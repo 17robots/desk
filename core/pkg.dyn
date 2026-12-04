@@ -1,0 +1,169 @@
+// DCF Package Manager (`desk pkg`) with deterministic `desk.lock` integrity hashes.
+// Fetches reusable DCF workload/stack bundles from local directories or Git repos
+// into `.desk/packages/<name>/` so manifests compose them directly with `use` / `extend`.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+
+pub struct LockedPackage {
+  name: str,
+  source: str,
+  rev: str,
+  sha256: str,
+  install_dir: str,
+}
+
+pub fn load_lockfile(arena: *mem.Arena, lock_path: str) []LockedPackage {
+  if !fs.exists(lock_path) { return [] }
+  src := fs.read_all(arena, lock_path, 4 * mem.MiB) catch { return [] }
+  problem: dcf.Problem
+  root := dcf.parse_tree(arena, src, &problem) catch { return [] }
+  pkgs := dcf.get(root, "packages")
+  if dcf.kind(pkgs) != .Table { return [] }
+  list := array.make<LockedPackage>(arena)
+  child := pkgs.first
+  for child != nil {
+    if dcf.kind(child) == .Table {
+      array.push(&list, LockedPackage{
+        name: child.key,
+        source: val_str(dcf.get(child, "source"), ""),
+        rev: val_str(dcf.get(child, "rev"), "main"),
+        sha256: val_str(dcf.get(child, "sha256"), ""),
+        install_dir: val_str(dcf.get(child, "dir"), ""),
+      })
+    }
+    child = child.next
+  }
+  return list.items
+}
+
+pub fn save_lockfile(arena: *mem.Arena, lock_path: str, items: []const LockedPackage) !io.IoErr {
+  b := strings.Builder{}
+  strings.append(arena, &b, "// Managed by `desk pkg` — deterministic DCF package lockfile.\n")
+  strings.append(arena, &b, "packages {\n")
+  for p in items {
+    strings.append(arena, &b, strings.format(arena, "  \"{}\" {{\n", p.name))
+    strings.append(arena, &b, strings.format(arena, "    source = \"{}\"\n", p.source))
+    strings.append(arena, &b, strings.format(arena, "    rev = \"{}\"\n", p.rev))
+    strings.append(arena, &b, strings.format(arena, "    sha256 = \"{}\"\n", p.sha256))
+    strings.append(arena, &b, strings.format(arena, "    dir = \"{}\"\n", p.install_dir))
+    strings.append(arena, &b, "  }\n")
+  }
+  strings.append(arena, &b, "}\n")
+  try fs.write_all(lock_path, strings.bytes(&b))
+}
+
+fn copy_dcf_tree(arena: *mem.Arena, src_dir: str, dst_dir: str, hash_acc: *strings.Builder) !io.IoErr {
+  try fs.make_directory_all(dst_dir)
+  entries := try fs.list(arena, src_dir)
+  for e in entries {
+    if bytes.equal(e.name, ".git") || bytes.equal(e.name, ".") || bytes.equal(e.name, "..") {
+      continue
+    }
+    sp := strings.format(arena, "{}/{}", src_dir, e.name)
+    dp := strings.format(arena, "{}/{}", dst_dir, e.name)
+    if e.kind == .Directory {
+      try copy_dcf_tree(arena, sp, dp, hash_acc)
+    } else if e.kind == .File {
+      data := try fs.read_all(arena, sp, 8 * mem.MiB)
+      try fs.write_all(dp, data)
+      strings.append(arena, hash_acc, e.name)
+      strings.append(arena, hash_acc, ":")
+      strings.append(arena, hash_acc, sha256_hex(arena, data))
+      strings.append(arena, hash_acc, "\n")
+    }
+  }
+}
+
+fn is_git_source(source: str) bool {
+  return bytes.starts_with(source, "http://") || bytes.starts_with(source, "https://") || bytes.starts_with(source, "git@") || bytes.starts_with(source, "file://") || bytes.ends_with(source, ".git")
+}
+
+// Installs a single package from a local directory or git URL into `<packages_root>/<name>`
+// and returns its locked record with computed SHA-256 content digest.
+pub fn install_package(
+  arena: *mem.Arena,
+  packages_root: str,
+  name: str,
+  source: str,
+  rev: str,
+) LockedPackage!io.IoErr {
+  dest := strings.format(arena, "{}/{}", packages_root, name)
+  hash_acc := strings.Builder{}
+  effective_rev := rev
+  if effective_rev.len == 0 { effective_rev = "main" }
+
+  if is_git_source(source) {
+    tmp_dir := strings.format(arena, "{}/.tmp-{}", packages_root, name)
+    try fs.make_directory_all(packages_root)
+    // Remove previous tmp dir via rm -rf if present, or clone directly into fresh dir
+    rm_exe := resolve_executable(arena, "rm")
+    if rm_exe.len > 0 {
+      rm_args: [3][]const u8 = [rm_exe, "-rf", tmp_dir]
+      no_cap := process.Captured{}
+      _ = process.capture(
+        arena,
+        rm_exe,
+        rm_args[..],
+        process.Options{ environment: inherit_base_env(arena), group: true },
+        process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch no_cap
+    }
+    clone_args: [7][]const u8 = ["clone", "--depth", "1", "--branch", effective_rev, source, tmp_dir]
+    cap := try run_git(arena, clone_args[..])
+    if !cap.exit.finished || cap.exit.code != 0 { fail .InvalidInput }
+
+    sha_args: [5][]const u8 = ["-C", tmp_dir, "rev-parse", "--short", "HEAD"]
+    scap := try run_git(arena, sha_args[..])
+    if scap.exit.finished && scap.exit.code == 0 {
+      effective_rev = trim_ascii(scap.output)
+    }
+    try copy_dcf_tree(arena, tmp_dir, dest, &hash_acc)
+    if rm_exe.len > 0 {
+      rm_args2: [3][]const u8 = [rm_exe, "-rf", tmp_dir]
+      no_cap := process.Captured{}
+      _ = process.capture(
+        arena,
+        rm_exe,
+        rm_args2[..],
+        process.Options{ environment: inherit_base_env(arena), group: true },
+        process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch no_cap
+    }
+  } else {
+    if !fs.exists(source) { fail .NotFound }
+    effective_rev = "local"
+    try copy_dcf_tree(arena, source, dest, &hash_acc)
+  }
+
+  digest := sha256_hex(arena, strings.bytes(&hash_acc))
+  return LockedPackage{
+    name: name,
+    source: source,
+    rev: effective_rev,
+    sha256: digest,
+    install_dir: dest,
+  }
+}
+
+pub fn upsert_locked_package(arena: *mem.Arena, list: []const LockedPackage, pkg: LockedPackage) []LockedPackage {
+  out := array.make<LockedPackage>(arena)
+  replaced := false
+  for p in list {
+    if bytes.equal(p.name, pkg.name) {
+      array.push(&out, pkg)
+      replaced = true
+    } else {
+      array.push(&out, p)
+    }
+  }
+  if !replaced { array.push(&out, pkg) }
+  return out.items
+}

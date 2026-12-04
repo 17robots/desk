@@ -154,4 +154,38 @@ echo "$UI_OUT" | grep -q 'Resources(2)'
 echo "==> 6. Teardown via active context"
 "$DESK" down | grep -q 'stopped 3 managed instance'
 
-echo "PHASE 3 + KUBECTL + TUI SMOKE TEST PASSED!"
+echo "==> 7. DCF Package Manager (desk pkg add / list / install with SHA-256 desk.lock)"
+mkdir -p "$TMP_DIR/pkg_src"
+cat > "$TMP_DIR/pkg_src/base.dcf" <<DCF
+name = pkg-worker
+namespace = pkgns
+runtime = process
+cmd = [/bin/sh, "-c", "echo from-pkg && sleep 60"]
+replicas = 1
+DCF
+"$DESK" pkg add mypkg "$TMP_DIR/pkg_src" --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages"
+"$DESK" pkg list --lock "$TMP_DIR/desk.lock" | grep -q 'mypkg.*rev=local'
+"$DESK" pkg install --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages" | grep -q 'verified sha256'
+
+echo "==> 8. GitOps sync controller (desk gitops --once against live Git repo)"
+mkdir -p "$TMP_DIR/gitops_repo"
+git -C "$TMP_DIR/gitops_repo" init -b main >/dev/null
+cat > "$TMP_DIR/gitops_repo/cluster.dcf" <<DCF
+name = gitops-demo
+provider = local
+workloads = [
+  use "$TMP_DIR/packages/mypkg/base.dcf"
+]
+DCF
+git -C "$TMP_DIR/gitops_repo" add cluster.dcf
+git -C "$TMP_DIR/gitops_repo" -c user.name="test" -c user.email="test@example.com" commit -m "init" >/dev/null
+
+"$DESK" gitops --repo "file://$TMP_DIR/gitops_repo" --branch main --path cluster.dcf \
+  --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB" | grep -q 'changed=true'
+"$DESK" get pods --state "$STATE_DB" | grep -q 'pkgns/pkg-worker.*running'
+# Second sync is idempotent (changed=false)
+"$DESK" gitops --repo "file://$TMP_DIR/gitops_repo" --branch main --path cluster.dcf \
+  --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB" | grep -q 'changed=false'
+"$DESK" down --state "$STATE_DB" | grep -q 'stopped 1 managed instance'
+
+echo "PHASE 3 + KUBECTL + TUI + PKG + GITOPS SMOKE TEST PASSED!"
