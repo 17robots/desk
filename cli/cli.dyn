@@ -1,16 +1,23 @@
-// Desk CLI: single binary interface for validating, planning, applying,
-// inspecting, rolling back, and orchestrating single-node and multi-node DCF clusters.
+// Desk CLI: single binary interface uniting kubectl-style inspection, contexts,
+// operators/CRDs, multi-node control plane & agent, and built-in k9s-style TUI (`desk ui`).
 
 use "core/bytes"
 use "core/parse"
+use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
 use core "../core"
 
-pub const Version: str = "0.2.0-dev"
+pub const Version: str = "0.3.0-dev"
 const DefaultStatePath: str = ".desk/state.db"
+
+struct ResolvedTarget {
+  server: str,
+  token: str,
+  state_path: str,
+}
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -33,6 +40,12 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "diff") { return cmd_diff(arena, rest) }
   if bytes.equal(cmd, "apply") { return cmd_apply(arena, rest) }
   if bytes.equal(cmd, "status") { return cmd_status(arena, rest) }
+  if bytes.equal(cmd, "get") { return cmd_get(arena, rest) }
+  if bytes.equal(cmd, "describe") { return cmd_describe(arena, rest) }
+  if bytes.equal(cmd, "exec") { return cmd_exec(arena, rest) }
+  if bytes.equal(cmd, "ui") || bytes.equal(cmd, "top") { return cmd_ui(arena, rest) }
+  if bytes.equal(cmd, "context") || bytes.equal(cmd, "ctx") { return cmd_context(arena, rest) }
+  if bytes.equal(cmd, "operator") || bytes.equal(cmd, "op") { return cmd_operator(arena, rest) }
   if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
   if bytes.equal(cmd, "logs") { return cmd_logs(arena, rest) }
   if bytes.equal(cmd, "rollback") { return cmd_rollback(arena, rest) }
@@ -53,6 +66,12 @@ fn print_usage() {
   console.println("desk {} — DCF-native container & workload orchestrator", Version)
   console.println("")
   console.println("Usage:")
+  console.println("  desk ui|top   [--once]                                      Interactive k9s-style terminal dashboard")
+  console.println("  desk get      <workloads|instances|pods|nodes|resources|dns|events|secrets|operators|all>")
+  console.println("  desk describe <workload|node/NAME|KIND/NAME>                Inspect full spec, instances & events")
+  console.println("  desk exec     <workload> [--ns NS] -- <cmd...>              Execute command in running instance")
+  console.println("  desk context  list|set|use|current                          Manage cluster contexts (~/.desk/config.dcf)")
+  console.println("  desk operator list|register|rm                              Manage CRD/Operator plugins")
   console.println("  desk validate <cluster.dcf>                                 Validate manifest against DCF schemas")
   console.println("  desk resolve  <cluster.dcf>                                 Print canonical resolved DCF")
   console.println("  desk diff     <cluster.dcf> [--state PATH]                  Show desired-vs-actual plan")
@@ -66,14 +85,21 @@ fn print_usage() {
   console.println("  desk dev      <cluster.dcf> [--port PORT]                   Apply and serve local HTTP ingress")
   console.println("  desk server   [--port 7443] [--token TOK] [--state PATH]    Run multi-node control plane API")
   console.println("  desk agent    --server URL --token TOK --name NODE ...      Join cluster as a worker node")
-  console.println("  desk nodes    [--server URL --token TOK] [--state PATH]     List registered cluster nodes")
-  console.println("  desk dns      [--server URL --token TOK] [--state PATH]     List cluster service discovery DNS")
-  console.println("  desk version                                                Print version")
+  console.println("  desk nodes    [--server URL --token TOK]                    List registered cluster nodes")
+  console.println("  desk dns      [--server URL --token TOK]                    List cluster service discovery DNS")
+}
+
+fn has_flag(args: [][]const u8, name: str) bool {
+  for a in args {
+    if bytes.equal(a, name) { return true }
+  }
+  return false
 }
 
 fn find_flag(args: [][]const u8, name: str, fallback: str) str {
   i: usize = 0
   for i < args.len {
+    if bytes.equal(args[i], "--") { break }
     if bytes.equal(args[i], name) && i + 1 < args.len {
       return args[i + 1]
     }
@@ -82,10 +108,19 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
   return fallback
 }
 
+fn is_bool_flag(arg: []const u8) bool {
+  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces")
+}
+
 fn first_positional(args: [][]const u8) str {
   i: usize = 0
   for i < args.len {
-    if bytes.starts_with(args[i], "--") {
+    if bytes.equal(args[i], "--") { break }
+    if is_bool_flag(args[i]) {
+      i += 1
+      continue
+    }
+    if bytes.starts_with(args[i], "--") || bytes.starts_with(args[i], "-n") {
       i += 2
       continue
     }
@@ -94,12 +129,391 @@ fn first_positional(args: [][]const u8) str {
   return ""
 }
 
+fn resolve_target(arena: *mem.Arena, args: [][]const u8, manifest_state_path: str) ResolvedTarget {
+  explicit_state := find_flag(args, "--state", "")
+  explicit_server := find_flag(args, "--server", "")
+  explicit_token := find_flag(args, "--token", "")
+
+  // Explicit --state always forces local mode.
+  if explicit_state.len > 0 {
+    return ResolvedTarget{ server: "", token: "", state_path: explicit_state }
+  }
+  if explicit_server.len > 0 {
+    return ResolvedTarget{ server: explicit_server, token: explicit_token, state_path: DefaultStatePath }
+  }
+
+  // Fall back to active context in ~/.desk/config.dcf (or DESK_CONFIG)
+  cfg_path := find_flag(args, "--config", core.default_config_path(arena))
+  cfg := core.load_context_config(arena, cfg_path)
+  ctx := core.active_context(&cfg)
+  if ctx != nil {
+    if ctx.server.len > 0 {
+      tok := explicit_token
+      if tok.len == 0 { tok = ctx.token }
+      return ResolvedTarget{ server: ctx.server, token: tok, state_path: DefaultStatePath }
+    }
+    if ctx.state_path.len > 0 {
+      return ResolvedTarget{ server: "", token: "", state_path: ctx.state_path }
+    }
+  }
+
+  st := manifest_state_path
+  if st.len == 0 { st = DefaultStatePath }
+  return ResolvedTarget{ server: "", token: "", state_path: st }
+}
+
 fn resolve_state_path(args: [][]const u8, manifest_state_path: str) str {
   flag := find_flag(args, "--state", "")
   if flag.len > 0 { return flag }
   if manifest_state_path.len > 0 { return manifest_state_path }
   return DefaultStatePath
 }
+
+fn collect_snapshot(arena: *mem.Arena, tgt: *const ResolvedTarget) core.ClusterSnapshot {
+  if tgt.server.len > 0 {
+    return core.collect_remote_snapshot(arena, tgt.server, tgt.token)
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    return core.ClusterSnapshot{ ok: false, error: strings.format(arena, "cannot open state store '{}'", tgt.state_path) }
+  }
+  defer core.close_store(&store)
+  return core.collect_local_snapshot(arena, &store)
+}
+
+// --- New Phase 3 + kubectl + TUI commands ---
+
+fn cmd_ui(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  once := has_flag(args, "--once")
+  if tgt.server.len > 0 {
+    dummy := core.StateStore{}
+    core.run_tui(&dummy, tgt.server, tgt.token, once) catch { return 1 }
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+  core.run_tui(&store, "", "", once) catch { return 1 }
+  return 0
+}
+
+fn cmd_get(arena: *mem.Arena, args: [][]const u8) i32 {
+  kind := first_positional(args)
+  if kind.len == 0 { kind = "all" }
+  ns_filter := find_flag(args, "--ns", "")
+  if ns_filter.len == 0 { ns_filter = find_flag(args, "-n", "") }
+  tgt := resolve_target(arena, args, "")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+
+  show_all := bytes.equal(kind, "all")
+  if show_all || bytes.equal(kind, "workloads") || bytes.equal(kind, "workload") || bytes.equal(kind, "wl") {
+    if show_all { console.println("=== WORKLOADS ===") }
+    printed: usize = 0
+    for w in snap.workloads {
+      if ns_filter.len > 0 && !bytes.equal(w.namespace, ns_filter) { continue }
+      console.println("{}/{}  runtime={}  ready={}/{}  port={}", w.namespace, w.name, w.runtime, w.ready, w.desired, w.port)
+      printed += 1
+    }
+    if printed == 0 { console.println("(no workloads)") }
+  }
+
+  if show_all || bytes.equal(kind, "instances") || bytes.equal(kind, "instance") || bytes.equal(kind, "pods") || bytes.equal(kind, "pod") || bytes.equal(kind, "po") {
+    if show_all { console.println("\n=== INSTANCES (PODS) ===") }
+    printed: usize = 0
+    for iv in snap.instances {
+      if ns_filter.len > 0 && !bytes.equal(iv.namespace, ns_filter) { continue }
+      hl: str = "no"
+      if iv.healthy { hl = "yes" }
+      console.println("{}  {}/{}  node={}  status={}  healthy={}  port={}", iv.id, iv.namespace, iv.workload, iv.node, iv.status, hl, iv.port)
+      printed += 1
+    }
+    if printed == 0 { console.println("(no instances)") }
+  }
+
+  if show_all || bytes.equal(kind, "resources") || bytes.equal(kind, "resource") || bytes.equal(kind, "cr") || bytes.equal(kind, "res") {
+    if show_all { console.println("\n=== CUSTOM RESOURCES ===") }
+    printed: usize = 0
+    for cr in snap.resources {
+      if ns_filter.len > 0 && !bytes.equal(cr.namespace, ns_filter) { continue }
+      console.println("{}/{}  ns={}  phase={}  children={}  ({})", cr.kind, cr.name, cr.namespace, cr.phase, cr.children_dcf, cr.message)
+      printed += 1
+    }
+    if printed == 0 { console.println("(no custom resources)") }
+  }
+
+  if show_all || bytes.equal(kind, "nodes") || bytes.equal(kind, "node") || bytes.equal(kind, "no") {
+    if show_all { console.println("\n=== NODES ===") }
+    if snap.nodes.len == 0 {
+      console.println("(no registered worker nodes)")
+    }
+    for n in snap.nodes {
+      console.println("{}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
+    }
+  }
+
+  if show_all || bytes.equal(kind, "dns") {
+    if show_all { console.println("\n=== DNS ===") }
+    if snap.dns.len == 0 { console.println("(no DNS records)") }
+    for d in snap.dns {
+      console.println("{} -> {}:{}", d.fqdn, d.address, d.port)
+    }
+  }
+
+  if bytes.equal(kind, "events") || bytes.equal(kind, "ev") {
+    if snap.events.len == 0 { console.println("(no events)") }
+    for ev in snap.events {
+      if ns_filter.len > 0 && !bytes.equal(ev.namespace, ns_filter) { continue }
+      console.println("[{}] {}/{}: {} (at {})", ev.kind, ev.namespace, ev.workload, ev.message, ev.created_at)
+    }
+  }
+
+  if bytes.equal(kind, "secrets") || bytes.equal(kind, "sec") {
+    if snap.secrets.len == 0 { console.println("(no secrets)") }
+    for s in snap.secrets {
+      if ns_filter.len > 0 && !bytes.equal(s.namespace, ns_filter) { continue }
+      console.println("{}/{}  updated_at={}", s.namespace, s.name, s.updated_at)
+    }
+  }
+
+  if bytes.equal(kind, "operators") || bytes.equal(kind, "op") {
+    list_args: [1][]const u8 = ["list"]
+    return cmd_operator(arena, list_args[..])
+  }
+
+  return 0
+}
+
+fn cmd_describe(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk describe <workload|node/NAME|KIND/NAME>")
+    return 2
+  }
+  tgt := resolve_target(arena, args, "")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+  console.print("{}", core.format_describe(arena, &snap, target))
+  return 0
+}
+
+fn cmd_exec(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk exec <workload> [--ns NS] [--state PATH] -- <cmd...>")
+    return 2
+  }
+  // Find `--` delimiter
+  sep: usize = args.len
+  for i in 0..args.len {
+    if bytes.equal(args[i], "--") {
+      sep = i
+      break
+    }
+  }
+  if sep + 1 >= args.len {
+    console.eprintln("usage: desk exec <workload> [--ns NS] [--state PATH] -- <cmd...>")
+    return 2
+  }
+  cmd_parts := args[sep + 1..]
+  ns := find_flag(args, "--ns", "default")
+  slash := find_slash(target)
+  wl_name := target
+  if slash < target.len {
+    ns = target[..slash]
+    wl_name = target[slash + 1..]
+  }
+
+  tgt := resolve_target(arena, args, "")
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  insts := core.list_workload_instances(arena, &store, ns, wl_name) catch []
+  if insts.len == 0 {
+    console.eprintln("error: no running instance found for '{}/{}'", ns, wl_name)
+    return 1
+  }
+  cmd_strs := mem.push_array<str>(arena, cmd_parts.len)
+  for i in 0..cmd_parts.len { cmd_strs[i] = cmd_parts[i] }
+
+  cap := core.runtime_exec(arena, &insts[0], cmd_strs) catch {
+    console.eprintln("error: exec failed for '{}/{}'", ns, wl_name)
+    return 1
+  }
+  if cap.output.len > 0 { console.print("{}", cap.output) }
+  if cap.errors.len > 0 { console.eprint("{}", cap.errors) }
+  return #cast(i32, cap.exit.code)
+}
+
+fn cmd_context(arena: *mem.Arena, args: [][]const u8) i32 {
+  cfg_path := find_flag(args, "--config", core.default_config_path(arena))
+  if args.len == 0 || bytes.equal(args[0], "list") {
+    cfg := core.load_context_config(arena, cfg_path)
+    if cfg.contexts.len == 0 {
+      console.println("No contexts configured in {}", cfg_path)
+      return 0
+    }
+    for c in cfg.contexts {
+      mark: str = " "
+      if bytes.equal(c.name, cfg.current) { mark = "*" }
+      if c.server.len > 0 {
+        console.println("{} {}  server={}", mark, c.name, c.server)
+      } else {
+        console.println("{} {}  state={}", mark, c.name, c.state_path)
+      }
+    }
+    return 0
+  }
+
+  sub := args[0]
+  rest := args[1..]
+  if bytes.equal(sub, "current") {
+    cfg := core.load_context_config(arena, cfg_path)
+    if cfg.current.len == 0 {
+      console.println("(none)")
+    } else {
+      console.println("{}", cfg.current)
+    }
+    return 0
+  }
+
+  if bytes.equal(sub, "use") {
+    name := first_positional(rest)
+    if name.len == 0 {
+      console.eprintln("usage: desk context use <name>")
+      return 2
+    }
+    cfg := core.load_context_config(arena, cfg_path)
+    found := false
+    for c in cfg.contexts {
+      if bytes.equal(c.name, name) {
+        found = true
+        break
+      }
+    }
+    if !found {
+      console.eprintln("error: context '{}' not found in {}", name, cfg_path)
+      return 1
+    }
+    cfg.current = name
+    core.save_context_config(arena, cfg_path, &cfg) catch {
+      console.eprintln("error: failed to save {}", cfg_path)
+      return 1
+    }
+    console.println("switched active context to '{}'", name)
+    return 0
+  }
+
+  if bytes.equal(sub, "set") {
+    name := first_positional(rest)
+    if name.len == 0 {
+      console.eprintln("usage: desk context set <name> [--server URL --token TOK] [--state PATH]")
+      return 2
+    }
+    cfg := core.load_context_config(arena, cfg_path)
+    entry := core.ContextEntry{
+      name: name,
+      server: find_flag(rest, "--server", ""),
+      token: find_flag(rest, "--token", ""),
+      state_path: find_flag(rest, "--state", ""),
+    }
+    core.upsert_context(arena, &cfg, entry)
+    core.save_context_config(arena, cfg_path, &cfg) catch {
+      console.eprintln("error: failed to save {}", cfg_path)
+      return 1
+    }
+    console.println("saved context '{}' in {}", name, cfg_path)
+    return 0
+  }
+
+  console.eprintln("unknown context subcommand '{}'", sub)
+  return 2
+}
+
+fn cmd_operator(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 || bytes.equal(args[0], "list") {
+    db_path := resolve_state_path(args, "")
+    store := core.open_sqlite_store(arena, db_path) catch {
+      console.eprintln("error: cannot open state store '{}'", db_path)
+      return 1
+    }
+    defer core.close_store(&store)
+    console.println("postgres  [builtin]  (embedded CRD schema)")
+    ops := core.list_operators(arena, &store) catch []
+    for op in ops {
+      console.println("{}  [{}]  endpoint={}", op.kind, op.mode, op.endpoint)
+    }
+    return 0
+  }
+
+  sub := args[0]
+  rest := args[1..]
+  db_path := resolve_state_path(rest, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  // Collect positional args
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < rest.len {
+    if bytes.starts_with(rest[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = rest[i]
+    } else if pos1.len == 0 {
+      pos1 = rest[i]
+    }
+    i += 1
+  }
+
+  if bytes.equal(sub, "register") {
+    if pos0.len == 0 || pos1.len == 0 {
+      console.eprintln("usage: desk operator register <kind> <http://endpoint> [--state PATH]")
+      return 2
+    }
+    rec := core.register_http_operator(arena, &store, pos0, pos1) catch {
+      console.eprintln("error: failed to fetch/validate CRD schema from {}/schema", pos1)
+      return 1
+    }
+    console.println("registered HTTP operator '{}' ({}, schema {} bytes)", rec.kind, rec.endpoint, rec.schema_dcf.len)
+    return 0
+  }
+
+  if bytes.equal(sub, "rm") || bytes.equal(sub, "delete") {
+    if pos0.len == 0 {
+      console.eprintln("usage: desk operator rm <kind> [--state PATH]")
+      return 2
+    }
+    core.delete_operator(&store, pos0) catch {
+      console.eprintln("error: failed to remove operator '{}'", pos0)
+      return 1
+    }
+    console.println("removed operator '{}'", pos0)
+    return 0
+  }
+
+  console.eprintln("unknown operator subcommand '{}'", sub)
+  return 2
+}
+
+// --- Core Phase 1 & 2 commands (now context-aware!) ---
 
 fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
@@ -148,15 +562,20 @@ fn cmd_diff(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  db_path := resolve_state_path(args, loaded.cluster.state_path)
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
 
+  expanded := core.expand_cluster_resources(arena, &store, &loaded.cluster)
+  if !expanded.ok {
+    console.eprintln("error: {}", expanded.error)
+    return 1
+  }
   current := core.refresh_instances(arena, &store) catch []
-  plan := core.build_plan(arena, &loaded.cluster, current)
+  plan := core.build_plan(arena, &expanded.cluster, current)
   console.print("{}", core.format_plan(arena, loaded.cluster.name, &plan))
   return 0
 }
@@ -173,17 +592,15 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
 
-  // Remote multi-node apply when --server is specified
-  server_url := find_flag(args, "--server", "")
-  if server_url.len > 0 {
-    token := find_flag(args, "--token", "")
+  tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  if tgt.server.len > 0 {
     body := strings.format(
       arena,
       "{{\"manifest_dcf\":{},\"note\":{}}}",
       json.write_string(arena, loaded.cluster.canonical_dcf),
       json.write_string(arena, strings.format(arena, "apply {}", path)),
     )
-    resp := core.cp_request(arena, server_url, token, "POST", "/api/v1/apply", body)
+    resp := core.cp_request(arena, tgt.server, tgt.token, "POST", "/api/v1/apply", body)
     if !resp.ok {
       console.eprintln("remote apply failed: {}", resp.error)
       return 1
@@ -211,9 +628,8 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
 
-  db_path := resolve_state_path(args, loaded.cluster.state_path)
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -236,10 +652,9 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
-  server_url := find_flag(args, "--server", "")
-  if server_url.len > 0 {
-    token := find_flag(args, "--token", "")
-    resp := core.cp_request(arena, server_url, token, "GET", "/api/v1/status", "")
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/status", "")
     if !resp.ok {
       console.eprintln("remote status failed: {}", resp.error)
       return 1
@@ -275,9 +690,8 @@ fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
 
-  db_path := resolve_state_path(args, "")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -317,9 +731,9 @@ fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
-  db_path := resolve_state_path(args, "")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  tgt := resolve_target(arena, args, "")
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -344,7 +758,7 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
   ns := find_flag(args, "--ns", "default")
   tail_str := find_flag(args, "--tail", "100")
   tail_n := parse.value<usize>(tail_str) catch 100
-  db_path := resolve_state_path(args, "")
+  tgt := resolve_target(arena, args, "")
 
   slash := find_slash(target)
   wl_name := target
@@ -353,8 +767,8 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
     wl_name = target[slash + 1..]
   }
 
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -375,7 +789,7 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_rollback(arena: *mem.Arena, args: [][]const u8) i32 {
-  db_path := resolve_state_path(args, "")
+  tgt := resolve_target(arena, args, "")
   rev_str := first_positional(args)
   target_rev: i64 = 0
   if rev_str.len > 0 {
@@ -384,8 +798,8 @@ fn cmd_rollback(arena: *mem.Arena, args: [][]const u8) i32 {
       return 2
     }
   }
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -400,10 +814,9 @@ fn cmd_rollback(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_down(arena: *mem.Arena, args: [][]const u8) i32 {
-  server_url := find_flag(args, "--server", "")
-  if server_url.len > 0 {
-    token := find_flag(args, "--token", "")
-    resp := core.cp_request(arena, server_url, token, "POST", "/api/v1/down", "{}")
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "POST", "/api/v1/down", "{}")
     if !resp.ok {
       console.eprintln("remote down failed: {}", resp.error)
       return 1
@@ -417,9 +830,8 @@ fn cmd_down(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
 
-  db_path := resolve_state_path(args, "")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -440,10 +852,10 @@ fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
   sub := args[0]
   rest := args[1..]
   ns := find_flag(rest, "--ns", "default")
-  db_path := resolve_state_path(rest, "")
+  tgt := resolve_target(arena, rest, "")
 
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -530,9 +942,9 @@ fn cmd_dev(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  db_path := resolve_state_path(args, loaded.cluster.state_path)
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -614,94 +1026,34 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_nodes(arena: *mem.Arena, args: [][]const u8) i32 {
-  server_url := find_flag(args, "--server", "")
-  if server_url.len > 0 {
-    token := find_flag(args, "--token", "")
-    resp := core.cp_request(arena, server_url, token, "GET", "/api/v1/nodes", "")
-    if !resp.ok {
-      console.eprintln("failed to query nodes: {}", resp.error)
-      return 1
-    }
-    parsed := json.parse(arena, resp.body) catch {
-      console.println("{}", resp.body)
-      return 0
-    }
-    arr := json.object_get(parsed, "nodes")
-    if !json.is_array(arr) || arr.first == nil {
-      console.println("No nodes registered.")
-      return 0
-    }
-    item := arr.first
-    for item != nil {
-      n := json.get<str>(item, "name") catch ""
-      addr := json.get<str>(item, "address") catch ""
-      st := json.get<str>(item, "status") catch ""
-      cpu := json.get<i64>(item, "cpu_total") catch 0
-      ram := json.get<i64>(item, "mem_total") catch 0
-      console.println("{}  addr={}  status={}  cpu={}m  mem={}", n, addr, st, cpu, ram)
-      item = item.next
-    }
-    return 0
-  }
-
-  db_path := resolve_state_path(args, ".desk/server.db")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  tgt := resolve_target(arena, args, ".desk/server.db")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
     return 1
   }
-  defer core.close_store(&store)
-  nodes := core.list_nodes(arena, &store) catch []
-  if nodes.len == 0 {
+  if snap.nodes.len == 0 {
     console.println("No nodes registered.")
     return 0
   }
-  for n in nodes {
+  for n in snap.nodes {
     console.println("{}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
   }
   return 0
 }
 
 fn cmd_dns(arena: *mem.Arena, args: [][]const u8) i32 {
-  server_url := find_flag(args, "--server", "")
-  if server_url.len > 0 {
-    token := find_flag(args, "--token", "")
-    resp := core.cp_request(arena, server_url, token, "GET", "/api/v1/dns", "")
-    if !resp.ok {
-      console.eprintln("failed to query dns: {}", resp.error)
-      return 1
-    }
-    parsed := json.parse(arena, resp.body) catch {
-      console.println("{}", resp.body)
-      return 0
-    }
-    arr := json.object_get(parsed, "records")
-    if !json.is_array(arr) || arr.first == nil {
-      console.println("No DNS records.")
-      return 0
-    }
-    item := arr.first
-    for item != nil {
-      fqdn := json.get<str>(item, "fqdn") catch ""
-      addr := json.get<str>(item, "address") catch ""
-      port := json.get<i64>(item, "port") catch 0
-      console.println("{} -> {}:{}", fqdn, addr, port)
-      item = item.next
-    }
-    return 0
-  }
-
-  db_path := resolve_state_path(args, ".desk/server.db")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
+  tgt := resolve_target(arena, args, ".desk/server.db")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
     return 1
   }
-  defer core.close_store(&store)
-  recs := core.list_dns_records(arena, &store) catch []
-  if recs.len == 0 {
+  if snap.dns.len == 0 {
     console.println("No DNS records.")
     return 0
   }
-  for r in recs {
+  for r in snap.dns {
     console.println("{} -> {}:{}", r.fqdn, r.address, r.port)
   }
   return 0

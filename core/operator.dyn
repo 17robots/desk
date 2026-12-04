@@ -1,0 +1,324 @@
+// Desk Phase 3 CRD & Operator Plugin Engine:
+// - Built-in reference `postgres` operator (schema-validated CRD -> managed workload + encrypted password secret)
+// - Out-of-process HTTP Operator Plugins (`GET /schema`, `POST /reconcile`)
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub const PostgresCrdSchema: []const u8 = "version: string = \"16\" min 1\nreplicas: u32 = 1 min 1 max 9\nstorage: size = 10GB min 100MiB\nport: u16 = 5432 min 1\ndatabase: string = app min 1\nuser: string = app min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\nbackups?: { retention: duration = 7d min 1h }\n"
+
+pub struct OperatorReconcileResult {
+  emitted_workloads: []WorkloadSpec,
+  resources: []CustomResourceRecord,
+  ok: bool,
+  error: str,
+}
+
+// Registers an out-of-process HTTP operator by fetching & validating its `.schema.dcf` from `GET /schema`.
+pub fn register_http_operator(arena: *mem.Arena, store: *const StateStore, kind: str, endpoint: str) OperatorRecord!io.IoErr {
+  resp := cp_request(arena, endpoint, "", "GET", "/schema", "")
+  if !resp.ok || resp.body.len == 0 { fail .InvalidInput }
+  // Validate the returned .schema.dcf with DCF!
+  problem: dcf.Problem
+  _ = dcf.schema(arena, resp.body, &problem) catch { fail .InvalidInput }
+
+  rec := OperatorRecord{
+    kind: kind,
+    mode: "http",
+    endpoint: endpoint,
+    schema_dcf: resp.body,
+    registered_at: now_unix_secs(),
+  }
+  try upsert_operator(store, &rec)
+  return rec
+}
+
+// Reconciles all `cluster.resources` against built-in and registered HTTP operators,
+// validating every resource's `spec` against its operator CRD `.schema.dcf` and returning
+// the emitted child workloads plus updated CustomResourceRecords.
+pub fn reconcile_custom_resources(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  cluster: *const ClusterSpec,
+) OperatorReconcileResult {
+  emitted := array.make<WorkloadSpec>(arena)
+  records := array.make<CustomResourceRecord>(arena)
+
+  for res in cluster.resources {
+    if bytes.equal(res.kind, "postgres") {
+      pg := reconcile_builtin_postgres(arena, store, &res)
+      if !pg.ok { return pg }
+      for w in pg.emitted_workloads { array.push(&emitted, w) }
+      for r in pg.resources { array.push(&records, r) }
+      continue
+    }
+
+    // Look up registered out-of-process HTTP operator for `res.kind`.
+    op := get_operator(arena, store, res.kind) catch {
+      return OperatorReconcileResult{
+        ok: false,
+        error: strings.format(
+          arena,
+          "no operator registered for custom resource kind '{}' ({}/{}); register one with `desk operator register {} <endpoint>`",
+          res.kind,
+          res.namespace,
+          res.name,
+          res.kind,
+        ),
+      }
+    }
+    ext := reconcile_http_operator(arena, store, &op, &res)
+    if !ext.ok { return ext }
+    for w in ext.emitted_workloads { array.push(&emitted, w) }
+    for r in ext.resources { array.push(&records, r) }
+  }
+
+  return OperatorReconcileResult{
+    emitted_workloads: emitted.items,
+    resources: records.items,
+    ok: true,
+  }
+}
+
+pub struct ExpandResult {
+  cluster: ClusterSpec,
+  resources: []CustomResourceRecord,
+  ok: bool,
+  error: str,
+}
+
+// Merges operator-emitted child workloads onto a cluster spec (producing a new ClusterSpec).
+pub fn expand_cluster_resources(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  cluster: *const ClusterSpec,
+) ExpandResult {
+  if cluster.resources.len == 0 {
+    return ExpandResult{ cluster: cluster.*, resources: [], ok: true }
+  }
+  op_res := reconcile_custom_resources(arena, store, cluster)
+  if !op_res.ok {
+    return ExpandResult{ cluster: cluster.*, resources: [], ok: false, error: op_res.error }
+  }
+  merged := array.make<WorkloadSpec>(arena)
+  for w in cluster.workloads { array.push(&merged, w) }
+  for cw in op_res.emitted_workloads { array.push(&merged, cw) }
+
+  out := cluster.*
+  out.workloads = merged.items
+  return ExpandResult{ cluster: out, resources: op_res.resources, ok: true }
+}
+
+fn validate_spec_against_crd(arena: *mem.Arena, spec_dcf: str, schema_dcf: str, res: *const ResourceSpec) *const dcf.Value!io.IoErr {
+  problem: dcf.Problem
+  crd_schema := dcf.schema(arena, schema_dcf, &problem) catch { fail .InvalidInput }
+  raw := dcf.parse_tree(arena, spec_dcf, &problem) catch { fail .InvalidInput }
+  _ = dcf.check(arena, raw, crd_schema, &problem) catch { fail .InvalidInput }
+  resolved := dcf.resolve(arena, raw, crd_schema, &problem) catch { fail .InvalidInput }
+  _ = res
+  return resolved
+}
+
+fn reconcile_builtin_postgres(arena: *mem.Arena, store: *const StateStore, res: *const ResourceSpec) OperatorReconcileResult {
+  problem: dcf.Problem
+  crd_schema := dcf.schema(arena, PostgresCrdSchema, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: "internal postgres CRD schema error" }
+  }
+  raw := dcf.parse_tree(arena, res.spec_dcf, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "postgres/{}: invalid spec DCF: {}", res.name, dcf.describe(arena, &problem)) }
+  }
+  problems := dcf.check_all(arena, raw, crd_schema)
+  if problems.len > 0 {
+    return OperatorReconcileResult{
+      ok: false,
+      error: strings.format(arena, "postgres/{}: CRD validation failed: {}", res.name, dcf.describe(arena, &problems[0])),
+    }
+  }
+  resolved := dcf.resolve(arena, raw, crd_schema, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+
+  ver := val_str(dcf.get(resolved, "version"), "16")
+  replicas := val_u32(dcf.get(resolved, "replicas"), 1)
+  storage := val_u64(dcf.get(resolved, "storage"), 10000000000)
+  port := val_u16(dcf.get(resolved, "port"), 5432)
+  db_name := val_str(dcf.get(resolved, "database"), "app")
+  pg_user := val_str(dcf.get(resolved, "user"), "app")
+  rt_str := val_str(dcf.get(resolved, "runtime"), "oci")
+  custom_cmd := decode_string_list(arena, dcf.get(resolved, "cmd"))
+
+  // Auto-provision an AEAD-encrypted password secret if not already present.
+  sec_name := strings.format(arena, "pg-{}-password", res.name)
+  existing_sec := get_secret(arena, store, res.namespace, sec_name) catch ""
+  if existing_sec.len == 0 {
+    raw_k := generate_key() catch {
+      return OperatorReconcileResult{ ok: false, error: "failed to generate postgres password" }
+    }
+    pw := hex_encode(arena, raw_k[..16])
+    _ = put_secret(arena, store, res.namespace, sec_name, pw) catch {}
+  }
+
+  child_name := strings.format(arena, "pg-{}", res.name)
+  wl_dcf := strings.Builder{}
+  strings.append(arena, &wl_dcf, strings.format(arena, "name = \"{}\"\n", child_name))
+  strings.append(arena, &wl_dcf, strings.format(arena, "namespace = \"{}\"\n", res.namespace))
+  strings.append(arena, &wl_dcf, strings.format(arena, "runtime = {}\n", rt_str))
+  if bytes.equal(rt_str, "oci") {
+    strings.append(arena, &wl_dcf, strings.format(arena, "image = \"postgres:{}\"\n", ver))
+  } else {
+    if custom_cmd.len == 0 {
+      return OperatorReconcileResult{
+        ok: false,
+        error: strings.format(arena, "postgres/{}: runtime = process requires spec.cmd", res.name),
+      }
+    }
+    strings.append(arena, &wl_dcf, "cmd = [")
+    for i in 0..custom_cmd.len {
+      if i > 0 { strings.append(arena, &wl_dcf, ", ") }
+      strings.append(arena, &wl_dcf, strings.format(arena, "\"{}\"", custom_cmd[i]))
+    }
+    strings.append(arena, &wl_dcf, "]\n")
+  }
+  strings.append(arena, &wl_dcf, strings.format(arena, "replicas = {}\n", replicas))
+  strings.append(arena, &wl_dcf, strings.format(arena, "ports {{ postgres = {} }}\n", port))
+  strings.append(arena, &wl_dcf, strings.format(arena, "env {{ POSTGRES_DB = \"{}\", POSTGRES_USER = \"{}\" }}\n", db_name, pg_user))
+  strings.append(arena, &wl_dcf, strings.format(arena, "secrets {{ POSTGRES_PASSWORD = \"{}\" }}\n", sec_name))
+  if bytes.equal(rt_str, "oci") {
+    strings.append(arena, &wl_dcf, strings.format(arena, "volumes = [{{ kind = persistent, name = \"pg-data-{}\", mount = \"/var/lib/postgresql/data\", size = {}B }}]\n", res.name, storage))
+    strings.append(arena, &wl_dcf, strings.format(arena, "health {{ kind = tcp, port = {}, interval = 5s, timeout = 2s }}\n", port))
+  }
+
+  parsed_wl := parse_workload_source(arena, strings.bytes(&wl_dcf))
+  if !parsed_wl.ok {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "postgres/{} child workload error: {}", res.name, parsed_wl.error) }
+  }
+
+  emitted := mem.push_array<WorkloadSpec>(arena, 1)
+  emitted[0] = parsed_wl.workload
+
+  recs := mem.push_array<CustomResourceRecord>(arena, 1)
+  recs[0] = CustomResourceRecord{
+    namespace: res.namespace,
+    kind: "postgres",
+    name: res.name,
+    spec_dcf: dcf.format_value(arena, resolved),
+    phase: "Ready",
+    message: strings.format(arena, "managed workload {}/{} (pg {}, secret {})", res.namespace, child_name, ver, sec_name),
+    children_dcf: strings.format(arena, "{}/{}", res.namespace, child_name),
+    updated_at: now_unix_secs(),
+  }
+
+  return OperatorReconcileResult{ emitted_workloads: emitted, resources: recs, ok: true }
+}
+
+fn reconcile_http_operator(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  op: *const OperatorRecord,
+  res: *const ResourceSpec,
+) OperatorReconcileResult {
+  // 1. Validate spec against operator's registered .schema.dcf CRD!
+  problem: dcf.Problem
+  crd_schema := dcf.schema(arena, op.schema_dcf, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "operator '{}' has invalid CRD schema", op.kind) }
+  }
+  raw := dcf.parse_tree(arena, res.spec_dcf, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "{}/{}: invalid spec DCF", res.kind, res.name) }
+  }
+  problems := dcf.check_all(arena, raw, crd_schema)
+  if problems.len > 0 {
+    return OperatorReconcileResult{
+      ok: false,
+      error: strings.format(arena, "{}/{}: CRD validation failed: {}", res.kind, res.name, dcf.describe(arena, &problems[0])),
+    }
+  }
+  resolved := dcf.resolve(arena, raw, crd_schema, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  resolved_dcf := dcf.format_value(arena, resolved)
+
+  // 2. Call operator's POST /reconcile endpoint
+  req_body := strings.format(
+    arena,
+    "{{\"kind\":{},\"name\":{},\"namespace\":{},\"spec_dcf\":{}}}",
+    json.write_string(arena, res.kind),
+    json.write_string(arena, res.name),
+    json.write_string(arena, res.namespace),
+    json.write_string(arena, resolved_dcf),
+  )
+  resp := cp_request(arena, op.endpoint, "", "POST", "/reconcile", req_body)
+  if !resp.ok {
+    return OperatorReconcileResult{
+      ok: false,
+      error: strings.format(arena, "operator '{}' reconcile failed: {}", op.kind, resp.error),
+    }
+  }
+  parsed := json.parse(arena, resp.body) catch {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "operator '{}' returned invalid JSON", op.kind) }
+  }
+  err_msg := json.get<str>(parsed, "error") catch ""
+  if err_msg.len > 0 {
+    return OperatorReconcileResult{ ok: false, error: err_msg }
+  }
+
+  // Store any secrets emitted by the operator
+  secs := json.object_get(parsed, "secrets")
+  if json.is_array(secs) {
+    s_item := secs.first
+    for s_item != nil {
+      if json.is_object(s_item) {
+        sname := json.get<str>(s_item, "name") catch ""
+        sval := json.get<str>(s_item, "value") catch ""
+        if sname.len > 0 {
+          _ = put_secret(arena, store, res.namespace, sname, sval) catch {}
+        }
+      }
+      s_item = s_item.next
+    }
+  }
+
+  emitted := array.make<WorkloadSpec>(arena)
+  children_names := strings.Builder{}
+  wls := json.object_get(parsed, "workloads")
+  if json.is_array(wls) {
+    w_item := wls.first
+    idx: usize = 0
+    for w_item != nil {
+      if json.is_string(w_item) {
+        pw := parse_workload_source(arena, w_item.text)
+        if !pw.ok {
+          return OperatorReconcileResult{
+            ok: false,
+            error: strings.format(arena, "operator '{}' emitted invalid workload: {}", op.kind, pw.error),
+          }
+        }
+        array.push(&emitted, pw.workload)
+        if idx > 0 { strings.append(arena, &children_names, ", ") }
+        strings.append(arena, &children_names, strings.format(arena, "{}/{}", pw.workload.namespace, pw.workload.name))
+        idx += 1
+      }
+      w_item = w_item.next
+    }
+  }
+
+  phase := json.get<str>(parsed, "phase") catch "Ready"
+  msg := json.get<str>(parsed, "message") catch "reconciled"
+  recs := mem.push_array<CustomResourceRecord>(arena, 1)
+  recs[0] = CustomResourceRecord{
+    namespace: res.namespace,
+    kind: res.kind,
+    name: res.name,
+    spec_dcf: resolved_dcf,
+    phase: phase,
+    message: msg,
+    children_dcf: strings.bytes(&children_names),
+    updated_at: now_unix_secs(),
+  }
+
+  return OperatorReconcileResult{ emitted_workloads: emitted.items, resources: recs, ok: true }
+}

@@ -1,0 +1,368 @@
+// Unified ClusterSnapshot collector powering `desk get`, `desk describe`, and `desk ui`
+// across both local SQLite state stores and remote `desk server` control planes.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+pub struct WorkloadSummary {
+  namespace: str,
+  name: str,
+  runtime: str,
+  desired: u32,
+  ready: u32,
+  port: i64,
+  spec_dcf: str,
+}
+
+pub struct InstanceView {
+  id: str,
+  namespace: str,
+  workload: str,
+  node: str,
+  runtime: str,
+  status: str,
+  healthy: bool,
+  port: i64,
+  pid: i64,
+  log_path: str,
+}
+
+pub struct ClusterSnapshot {
+  cluster_name: str,
+  revision: i64,
+  cluster_hash: str,
+  mode: str,
+  workloads: []WorkloadSummary,
+  instances: []InstanceView,
+  nodes: []NodeRecord,
+  resources: []CustomResourceRecord,
+  dns: []DnsRecord,
+  events: []EventRecord,
+  secrets: []SecretMeta,
+  ok: bool,
+  error: str,
+}
+
+pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) ClusterSnapshot {
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, store) catch empty_rev
+
+  insts := refresh_instances(arena, store) catch []
+  nodes := list_nodes(arena, store) catch []
+  crs := list_custom_resources(arena, store) catch []
+  dns := list_dns_records(arena, store) catch []
+  events := list_events(arena, store, 50) catch []
+  secrets := list_secrets(arena, store) catch []
+
+  views := array.make<InstanceView>(arena)
+  for inst in insts {
+    array.push(&views, InstanceView{
+      id: inst.id,
+      namespace: inst.namespace,
+      workload: inst.workload,
+      node: "local",
+      runtime: inst.runtime,
+      status: inst.status,
+      healthy: inst.healthy,
+      port: inst.port,
+      pid: inst.pid,
+      log_path: inst.log_path,
+    })
+  }
+
+  wls := array.make<WorkloadSummary>(arena)
+  if rev.id > 0 && rev.canonical_dcf.len > 0 {
+    parsed := parse_cluster_source(arena, rev.canonical_dcf, "rev.dcf")
+    if parsed.ok {
+      expanded := expand_cluster_resources(arena, store, &parsed.cluster)
+      src_cluster := &parsed.cluster
+      if expanded.ok { src_cluster = &expanded.cluster }
+      for w in src_cluster.workloads {
+        ready_n: u32 = 0
+        for iv in views.items {
+          if bytes.equal(iv.namespace, w.namespace) && bytes.equal(iv.workload, w.name) && bytes.equal(iv.status, "running") && iv.healthy {
+            ready_n += 1
+          }
+        }
+        array.push(&wls, WorkloadSummary{
+          namespace: w.namespace,
+          name: w.name,
+          runtime: runtime_name(w.runtime),
+          desired: w.replicas,
+          ready: ready_n,
+          port: primary_port(&w),
+          spec_dcf: w.canonical_dcf,
+        })
+      }
+    }
+  }
+
+  cname := rev.cluster_name
+  if cname.len == 0 { cname = "(none)" }
+  return ClusterSnapshot{
+    cluster_name: cname,
+    revision: rev.id,
+    cluster_hash: rev.cluster_hash,
+    mode: strings.format(arena, "local ({})", store.db_path),
+    workloads: wls.items,
+    instances: views.items,
+    nodes: nodes,
+    resources: crs,
+    dns: dns,
+    events: events,
+    secrets: secrets,
+    ok: true,
+  }
+}
+
+pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) ClusterSnapshot {
+  st_resp := cp_request(arena, server_url, token, "GET", "/api/v1/status", "")
+  if !st_resp.ok {
+    return ClusterSnapshot{ ok: false, error: st_resp.error }
+  }
+  st_json := json.parse(arena, st_resp.body) catch {
+    return ClusterSnapshot{ ok: false, error: "invalid JSON from /api/v1/status" }
+  }
+
+  cname := json.get<str>(st_json, "cluster") catch "(none)"
+  rev := json.get<i64>(st_json, "revision") catch 0
+  chash := json.get<str>(st_json, "hash") catch ""
+
+  views := array.make<InstanceView>(arena)
+  wls := array.make<WorkloadSummary>(arena)
+
+  arr := json.object_get(st_json, "assignments")
+  if json.is_array(arr) {
+    item := arr.first
+    for item != nil {
+      if json.is_object(item) {
+        iv := InstanceView{
+          id: json.get<str>(item, "instance_id") catch "",
+          namespace: json.get<str>(item, "namespace") catch "default",
+          workload: json.get<str>(item, "workload") catch "",
+          node: json.get<str>(item, "node") catch "",
+          runtime: "remote",
+          status: json.get<str>(item, "status") catch "scheduled",
+          healthy: json.get<bool>(item, "healthy") catch false,
+          port: json.get<i64>(item, "port") catch 0,
+        }
+        array.push(&views, iv)
+
+        // Aggregate into WorkloadSummary list
+        found := false
+        for i in 0..wls.items.len {
+          if bytes.equal(wls.items[i].namespace, iv.namespace) && bytes.equal(wls.items[i].name, iv.workload) {
+            wls.items[i].desired += 1
+            if bytes.equal(iv.status, "running") && iv.healthy {
+              wls.items[i].ready += 1
+            }
+            found = true
+            break
+          }
+        }
+        if !found {
+          r0: u32 = 0
+          if bytes.equal(iv.status, "running") && iv.healthy { r0 = 1 }
+          array.push(&wls, WorkloadSummary{
+            namespace: iv.namespace,
+            name: iv.workload,
+            runtime: "scheduled",
+            desired: 1,
+            ready: r0,
+            port: iv.port,
+          })
+        }
+      }
+      item = item.next
+    }
+  }
+
+  // Fetch nodes
+  nodes := array.make<NodeRecord>(arena)
+  n_resp := cp_request(arena, server_url, token, "GET", "/api/v1/nodes", "")
+  if n_resp.ok {
+    n_json := json.parse(arena, n_resp.body) catch &json.Nil
+    n_arr := json.object_get(n_json, "nodes")
+    if json.is_array(n_arr) {
+      it := n_arr.first
+      for it != nil {
+        if json.is_object(it) {
+          array.push(&nodes, NodeRecord{
+            name: json.get<str>(it, "name") catch "",
+            address: json.get<str>(it, "address") catch "",
+            labels_dcf: json.get<str>(it, "labels_dcf") catch "",
+            cpu_total: json.get<i64>(it, "cpu_total") catch 0,
+            mem_total: json.get<i64>(it, "mem_total") catch 0,
+            cpu_used: json.get<i64>(it, "cpu_used") catch 0,
+            mem_used: json.get<i64>(it, "mem_used") catch 0,
+            status: json.get<str>(it, "status") catch "",
+            last_heartbeat: json.get<i64>(it, "last_heartbeat") catch 0,
+          })
+        }
+        it = it.next
+      }
+    }
+  }
+
+  // Fetch custom resources
+  crs := array.make<CustomResourceRecord>(arena)
+  r_resp := cp_request(arena, server_url, token, "GET", "/api/v1/resources", "")
+  if r_resp.ok {
+    r_json := json.parse(arena, r_resp.body) catch &json.Nil
+    r_arr := json.object_get(r_json, "resources")
+    if json.is_array(r_arr) {
+      it := r_arr.first
+      for it != nil {
+        if json.is_object(it) {
+          array.push(&crs, CustomResourceRecord{
+            namespace: json.get<str>(it, "namespace") catch "default",
+            kind: json.get<str>(it, "kind") catch "",
+            name: json.get<str>(it, "name") catch "",
+            phase: json.get<str>(it, "phase") catch "",
+            message: json.get<str>(it, "message") catch "",
+            children_dcf: json.get<str>(it, "children") catch "",
+            spec_dcf: json.get<str>(it, "spec_dcf") catch "",
+          })
+        }
+        it = it.next
+      }
+    }
+  }
+
+  // Fetch DNS
+  dns := array.make<DnsRecord>(arena)
+  d_resp := cp_request(arena, server_url, token, "GET", "/api/v1/dns", "")
+  if d_resp.ok {
+    d_json := json.parse(arena, d_resp.body) catch &json.Nil
+    d_arr := json.object_get(d_json, "records")
+    if json.is_array(d_arr) {
+      it := d_arr.first
+      for it != nil {
+        if json.is_object(it) {
+          array.push(&dns, DnsRecord{
+            fqdn: json.get<str>(it, "fqdn") catch "",
+            address: json.get<str>(it, "address") catch "",
+            port: json.get<i64>(it, "port") catch 0,
+            namespace: json.get<str>(it, "namespace") catch "",
+            workload: json.get<str>(it, "workload") catch "",
+          })
+        }
+        it = it.next
+      }
+    }
+  }
+
+  // Fetch Events
+  events := array.make<EventRecord>(arena)
+  e_resp := cp_request(arena, server_url, token, "GET", "/api/v1/events", "")
+  if e_resp.ok {
+    e_json := json.parse(arena, e_resp.body) catch &json.Nil
+    e_arr := json.object_get(e_json, "events")
+    if json.is_array(e_arr) {
+      it := e_arr.first
+      for it != nil {
+        if json.is_object(it) {
+          array.push(&events, EventRecord{
+            id: json.get<i64>(it, "id") catch 0,
+            namespace: json.get<str>(it, "namespace") catch "",
+            workload: json.get<str>(it, "workload") catch "",
+            kind: json.get<str>(it, "kind") catch "",
+            message: json.get<str>(it, "message") catch "",
+            created_at: json.get<i64>(it, "created_at") catch 0,
+          })
+        }
+        it = it.next
+      }
+    }
+  }
+
+  return ClusterSnapshot{
+    cluster_name: cname,
+    revision: rev,
+    cluster_hash: chash,
+    mode: strings.format(arena, "remote ({})", server_url),
+    workloads: wls.items,
+    instances: views.items,
+    nodes: nodes.items,
+    resources: crs.items,
+    dns: dns.items,
+    events: events.items,
+    ok: true,
+  }
+}
+
+pub fn format_describe(arena: *mem.Arena, snap: *const ClusterSnapshot, target: str) str {
+  b := strings.Builder{}
+  // Check custom resource match first ("kind/name" or bare name)
+  for cr in snap.resources {
+    full := strings.format(arena, "{}/{}", cr.kind, cr.name)
+    ns_full := strings.format(arena, "{}/{}", cr.namespace, cr.name)
+    if bytes.equal(target, full) || bytes.equal(target, cr.name) || bytes.equal(target, ns_full) {
+      strings.append(arena, &b, strings.format(arena, "Resource:  {}/{}\n", cr.kind, cr.name))
+      strings.append(arena, &b, strings.format(arena, "Namespace: {}\n", cr.namespace))
+      strings.append(arena, &b, strings.format(arena, "Phase:     {}\n", cr.phase))
+      strings.append(arena, &b, strings.format(arena, "Message:   {}\n", cr.message))
+      strings.append(arena, &b, strings.format(arena, "Children:  {}\n", cr.children_dcf))
+      if cr.spec_dcf.len > 0 {
+        strings.append(arena, &b, "\nSpec (DCF):\n")
+        strings.append(arena, &b, cr.spec_dcf)
+      }
+      return strings.bytes(&b)
+    }
+  }
+
+  // Check node match ("node/<name>" or bare node name)
+  node_q := target
+  if bytes.starts_with(target, "node/") { node_q = target[5..] }
+  for n in snap.nodes {
+    if bytes.equal(n.name, node_q) {
+      strings.append(arena, &b, strings.format(arena, "Node:      {}\n", n.name))
+      strings.append(arena, &b, strings.format(arena, "Address:   {}\n", n.address))
+      strings.append(arena, &b, strings.format(arena, "Status:    {}\n", n.status))
+      strings.append(arena, &b, strings.format(arena, "Capacity:  {}m CPU, {} bytes RAM\n", n.cpu_total, n.mem_total))
+      if n.labels_dcf.len > 0 {
+        strings.append(arena, &b, strings.format(arena, "Labels:\n{}\n", n.labels_dcf))
+      }
+      strings.append(arena, &b, "\nScheduled Instances:\n")
+      for iv in snap.instances {
+        if bytes.equal(iv.node, n.name) {
+          strings.append(arena, &b, strings.format(arena, "  {}/{}  id={}  status={}  healthy={}\n", iv.namespace, iv.workload, iv.id, iv.status, iv.healthy))
+        }
+      }
+      return strings.bytes(&b)
+    }
+  }
+
+  // Check workload match ("ns/name" or bare name)
+  for w in snap.workloads {
+    full := strings.format(arena, "{}/{}", w.namespace, w.name)
+    if bytes.equal(target, full) || bytes.equal(target, w.name) {
+      strings.append(arena, &b, strings.format(arena, "Workload:  {}/{}\n", w.namespace, w.name))
+      strings.append(arena, &b, strings.format(arena, "Runtime:   {}\n", w.runtime))
+      strings.append(arena, &b, strings.format(arena, "Replicas:  {}/{} ready\n", w.ready, w.desired))
+      strings.append(arena, &b, strings.format(arena, "Port:      {}\n", w.port))
+      strings.append(arena, &b, "\nInstances:\n")
+      for iv in snap.instances {
+        if bytes.equal(iv.namespace, w.namespace) && bytes.equal(iv.workload, w.name) {
+          strings.append(arena, &b, strings.format(arena, "  {}  node={}  status={}  healthy={}  pid={}\n", iv.id, iv.node, iv.status, iv.healthy, iv.pid))
+        }
+      }
+      strings.append(arena, &b, "\nEvents:\n")
+      for ev in snap.events {
+        if bytes.equal(ev.namespace, w.namespace) && bytes.equal(ev.workload, w.name) {
+          strings.append(arena, &b, strings.format(arena, "  [{}] {} (at {})\n", ev.kind, ev.message, ev.created_at))
+        }
+      }
+      if w.spec_dcf.len > 0 {
+        strings.append(arena, &b, "\nSpec (DCF):\n")
+        strings.append(arena, &b, w.spec_dcf)
+      }
+      return strings.bytes(&b)
+    }
+  }
+
+  return strings.format(arena, "no workload, node, or custom resource matching '{}'\n", target)
+}

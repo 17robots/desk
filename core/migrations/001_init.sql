@@ -96,3 +96,23 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   output TEXT NOT NULL,
   ran_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS operators (
+  kind TEXT PRIMARY KEY,
+  mode TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  schema_dcf TEXT NOT NULL,
+  registered_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_resources (
+  namespace TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  spec_dcf TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  message TEXT NOT NULL,
+  children_dcf TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (namespace, kind, name)
+);

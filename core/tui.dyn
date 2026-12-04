@@ -1,0 +1,453 @@
+// Built-in k9s-style interactive terminal UI (`desk ui` / `desk top`).
+// Uses std/terminal (alt-screen, raw input, crash_restore) and socket.poll for
+// 1-second live auto-refresh with instant keyboard navigation.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net/socket"
+use "std/terminal"
+use "std/time"
+
+pub enum UiTab {
+  Workloads,
+  Instances,
+  Nodes,
+  Resources,
+  Dns,
+  Events,
+}
+
+pub struct UiState {
+  tab: UiTab,
+  cursor: usize,
+  show_detail: bool,
+  show_logs: bool,
+  status_msg: str,
+}
+
+fn tab_count(tab: UiTab, snap: *const ClusterSnapshot) usize {
+  case tab {
+    .Workloads => return snap.workloads.len
+    .Instances => return snap.instances.len
+    .Nodes => return snap.nodes.len
+    .Resources => return snap.resources.len
+    .Dns => return snap.dns.len
+    .Events => return snap.events.len
+  }
+}
+
+fn next_tab(tab: UiTab) UiTab {
+  case tab {
+    .Workloads => return .Instances
+    .Instances => return .Nodes
+    .Nodes => return .Resources
+    .Resources => return .Dns
+    .Dns => return .Events
+    .Events => return .Workloads
+  }
+}
+
+fn tab_label(tab: UiTab) str {
+  case tab {
+    .Workloads => return "Workloads"
+    .Instances => return "Instances"
+    .Nodes => return "Nodes"
+    .Resources => return "Resources"
+    .Dns => return "DNS"
+    .Events => return "Events"
+  }
+}
+
+fn append_tab_chip(arena: *mem.Arena, b: *strings.Builder, key: str, label: str, count: usize, active: bool) {
+  if active {
+    strings.append(arena, b, strings.format(arena, "\x1b[1;30;46m {}:{} ({}) \x1b[0m ", key, label, count))
+  } else {
+    strings.append(arena, b, strings.format(arena, "\x1b[37m{}:{}({})\x1b[0m  ", key, label, count))
+  }
+}
+
+// Renders a full terminal frame for the current snapshot & UI state.
+pub fn render_tui_frame(arena: *mem.Arena, snap: *const ClusterSnapshot, ui: *UiState, cols: usize, rows: usize, ansi: bool) str {
+  count := tab_count(ui.tab, snap)
+  if count == 0 {
+    ui.cursor = 0
+  } else if ui.cursor >= count {
+    ui.cursor = count - 1
+  }
+
+  b := strings.Builder{}
+  if ansi {
+    strings.append(arena, &b, "\x1b[H\x1b[2J")
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "\x1b[1;36m DESK \x1b[0m \x1b[1m{}\x1b[0m  rev={}  mode={}  nodes={}\n",
+        snap.cluster_name,
+        snap.revision,
+        snap.mode,
+        snap.nodes.len,
+      ),
+    )
+    append_tab_chip(arena, &b, "1", "Workloads", snap.workloads.len, ui.tab == .Workloads)
+    append_tab_chip(arena, &b, "2", "Instances", snap.instances.len, ui.tab == .Instances)
+    append_tab_chip(arena, &b, "3", "Nodes", snap.nodes.len, ui.tab == .Nodes)
+    append_tab_chip(arena, &b, "4", "Resources", snap.resources.len, ui.tab == .Resources)
+    append_tab_chip(arena, &b, "5", "DNS", snap.dns.len, ui.tab == .Dns)
+    append_tab_chip(arena, &b, "6", "Events", snap.events.len, ui.tab == .Events)
+    strings.append(arena, &b, "\n")
+  } else {
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "DESK  cluster={}  rev={}  mode={}  nodes={}\n",
+        snap.cluster_name,
+        snap.revision,
+        snap.mode,
+        snap.nodes.len,
+      ),
+    )
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "[Workloads({}) | Instances({}) | Nodes({}) | Resources({}) | DNS({}) | Events({})]\n",
+        snap.workloads.len,
+        snap.instances.len,
+        snap.nodes.len,
+        snap.resources.len,
+        snap.dns.len,
+        snap.events.len,
+      ),
+    )
+  }
+
+  // Divider
+  div_w := cols
+  if div_w == 0 || div_w > 120 { div_w = 88 }
+  for _ in 0..div_w { strings.append(arena, &b, "-") }
+  strings.append(arena, &b, "\n")
+
+  // Main table body
+  max_rows: usize = 16
+  if rows > 10 { max_rows = rows - 8 }
+  if ui.show_detail || ui.show_logs {
+    if max_rows > 8 { max_rows = max_rows / 2 }
+  }
+
+  case ui.tab {
+    .Workloads => {
+      strings.append(arena, &b, "  NAMESPACE/WORKLOAD        RUNTIME     READY   PORT\n")
+      if snap.workloads.len == 0 {
+        strings.append(arena, &b, "  (no workloads)\n")
+      }
+      for i in 0..snap.workloads.len {
+        if i >= max_rows { break }
+        w := &snap.workloads[i]
+        line := strings.format(arena, "  {}/{}  [{}]  {}/{}  port={}", w.namespace, w.name, w.runtime, w.ready, w.desired, w.port)
+        append_row(arena, &b, line, i == ui.cursor, ansi)
+      }
+    }
+    .Instances => {
+      strings.append(arena, &b, "  INSTANCE                               NODE       STATUS    HEALTHY  PORT\n")
+      if snap.instances.len == 0 {
+        strings.append(arena, &b, "  (no instances)\n")
+      }
+      for i in 0..snap.instances.len {
+        if i >= max_rows { break }
+        iv := &snap.instances[i]
+        hl: str = "no"
+        if iv.healthy { hl = "yes" }
+        line := strings.format(arena, "  {}  node={}  {}  healthy={}  port={}", iv.id, iv.node, iv.status, hl, iv.port)
+        append_row(arena, &b, line, i == ui.cursor, ansi)
+      }
+    }
+    .Nodes => {
+      strings.append(arena, &b, "  NODE              ADDRESS         STATUS   CAPACITY\n")
+      if snap.nodes.len == 0 {
+        strings.append(arena, &b, "  (no registered worker nodes — running in single-node mode)\n")
+      }
+      for i in 0..snap.nodes.len {
+        if i >= max_rows { break }
+        n := &snap.nodes[i]
+        line := strings.format(arena, "  {}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
+        append_row(arena, &b, line, i == ui.cursor, ansi)
+      }
+    }
+    .Resources => {
+      strings.append(arena, &b, "  NAMESPACE  KIND/NAME              PHASE   CHILDREN / MESSAGE\n")
+      if snap.resources.len == 0 {
+        strings.append(arena, &b, "  (no custom resources)\n")
+      }
+      for i in 0..snap.resources.len {
+        if i >= max_rows { break }
+        cr := &snap.resources[i]
+        line := strings.format(arena, "  {}  {}/{}  [{}]  {} — {}", cr.namespace, cr.kind, cr.name, cr.phase, cr.children_dcf, cr.message)
+        append_row(arena, &b, line, i == ui.cursor, ansi)
+      }
+    }
+    .Dns => {
+      strings.append(arena, &b, "  FQDN                                 ENDPOINT\n")
+      if snap.dns.len == 0 {
+        strings.append(arena, &b, "  (no DNS records)\n")
+      }
+      for i in 0..snap.dns.len {
+        if i >= max_rows { break }
+        d := &snap.dns[i]
+        line := strings.format(arena, "  {}  ->  {}:{}", d.fqdn, d.address, d.port)
+        append_row(arena, &b, line, i == ui.cursor, ansi)
+      }
+    }
+    .Events => {
+      strings.append(arena, &b, "  NAMESPACE/TARGET      KIND        MESSAGE\n")
+      if snap.events.len == 0 {
+        strings.append(arena, &b, "  (no recent events)\n")
+      }
+      for i in 0..snap.events.len {
+        if i >= max_rows { break }
+        ev := &snap.events[i]
+        line := strings.format(arena, "  {}/{}  [{}]  {}", ev.namespace, ev.workload, ev.kind, ev.message)
+        append_row(arena, &b, line, i == ui.cursor, ansi)
+      }
+    }
+  }
+
+  // Optional detail / logs inspector drawer
+  if ui.show_detail && count > 0 {
+    strings.append(arena, &b, "\n--- Detail ---\n")
+    target := selected_describe_target(arena, snap, ui)
+    if target.len > 0 {
+      strings.append(arena, &b, format_describe(arena, snap, target))
+    }
+  } else if ui.show_logs && count > 0 {
+    strings.append(arena, &b, "\n--- Logs (tail 12) ---\n")
+    log_text := selected_log_tail(arena, snap, ui)
+    if log_text.len == 0 {
+      strings.append(arena, &b, "(no local log output available for selected item)\n")
+    } else {
+      strings.append(arena, &b, log_text)
+    }
+  }
+
+  // Footer help bar
+  strings.append(arena, &b, "\n")
+  if ansi {
+    strings.append(arena, &b, "\x1b[7m [1-6/Tab] Switch View  [j/k/Arrows] Move  [Enter/d] Describe  [l] Logs  [r] Refresh  [q] Quit \x1b[0m")
+  } else {
+    strings.append(arena, &b, "View: ")
+    strings.append(arena, &b, tab_label(ui.tab))
+    strings.append(arena, &b, " | Keys: 1-6/Tab switch, j/k move, Enter describe, l logs, r refresh, q quit\n")
+  }
+  return strings.bytes(&b)
+}
+
+fn append_row(arena: *mem.Arena, b: *strings.Builder, line: str, selected: bool, ansi: bool) {
+  if selected {
+    if ansi {
+      strings.append(arena, b, "\x1b[1;30;47m>")
+      strings.append(arena, b, line)
+      strings.append(arena, b, "\x1b[0m\n")
+    } else {
+      strings.append(arena, b, ">")
+      strings.append(arena, b, line)
+      strings.append(arena, b, "\n")
+    }
+  } else {
+    strings.append(arena, b, " ")
+    strings.append(arena, b, line)
+    strings.append(arena, b, "\n")
+  }
+}
+
+fn selected_describe_target(arena: *mem.Arena, snap: *const ClusterSnapshot, ui: *const UiState) str {
+  case ui.tab {
+    .Workloads => {
+      if ui.cursor < snap.workloads.len {
+        w := &snap.workloads[ui.cursor]
+        return strings.format(arena, "{}/{}", w.namespace, w.name)
+      }
+    }
+    .Instances => {
+      if ui.cursor < snap.instances.len {
+        iv := &snap.instances[ui.cursor]
+        return strings.format(arena, "{}/{}", iv.namespace, iv.workload)
+      }
+    }
+    .Nodes => {
+      if ui.cursor < snap.nodes.len {
+        return strings.format(arena, "node/{}", snap.nodes[ui.cursor].name)
+      }
+    }
+    .Resources => {
+      if ui.cursor < snap.resources.len {
+        cr := &snap.resources[ui.cursor]
+        return strings.format(arena, "{}/{}", cr.kind, cr.name)
+      }
+    }
+    _ => {}
+  }
+  return ""
+}
+
+fn selected_log_tail(arena: *mem.Arena, snap: *const ClusterSnapshot, ui: *const UiState) str {
+  log_path: str = ""
+  case ui.tab {
+    .Instances => {
+      if ui.cursor < snap.instances.len { log_path = snap.instances[ui.cursor].log_path }
+    }
+    .Workloads => {
+      if ui.cursor < snap.workloads.len {
+        w := &snap.workloads[ui.cursor]
+        for iv in snap.instances {
+          if bytes.equal(iv.namespace, w.namespace) && bytes.equal(iv.workload, w.name) && iv.log_path.len > 0 {
+            log_path = iv.log_path
+            break
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  if log_path.len == 0 || !fs.exists(log_path) { return "" }
+  raw := fs.read_all(arena, log_path, 512 * 1024) catch { return "" }
+  return tail_text_lines(raw, 12)
+}
+
+// Runs the interactive `desk ui` TUI (or prints one snapshot frame when `once == true` or non-TTY).
+pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool) !io.IoErr {
+  ui := UiState{ tab: .Workloads, cursor: 0, show_detail: false, show_logs: false }
+
+  if once || !terminal.is_attached(0) || !terminal.is_attached(1) {
+    arena := mem.arena_alloc(0)
+    defer mem.arena_release(arena)
+    snap := fetch_snapshot(arena, store, server_url, token)
+    if !snap.ok {
+      console.eprintln("desk ui error: {}", snap.error)
+      fail .InvalidInput
+    }
+    frame := render_tui_frame(arena, &snap, &ui, 100, 30, false)
+    console.print("{}", frame)
+    return
+  }
+
+  session := terminal.Session{}
+  modes := terminal.Modes{
+    alternate_screen: true,
+    hide_cursor: true,
+    crash_restore: true,
+  }
+  try terminal.enter(&session, 0, 1, modes)
+  defer {
+    terminal.leave(&session) catch {}
+  }
+
+  stdin_file := fs.adopt_handle(0)
+  stdout_file := fs.adopt_handle(1)
+
+  for {
+    frame_arena := mem.arena_alloc(0)
+    snap := fetch_snapshot(frame_arena, store, server_url, token)
+    default_sz := terminal.Size{ columns: 100, rows: 30 }
+    sz := terminal.size(1) catch default_sz
+    frame := render_tui_frame(frame_arena, &snap, &ui, sz.columns, sz.rows, true)
+    fs.write(&stdout_file, frame) catch {}
+    mem.arena_release(frame_arena)
+
+    // Wait up to 1s for keyboard input, then auto-refresh.
+    fds: [1]socket.PollDescriptor = [
+      socket.PollDescriptor{ descriptor: 0, events: socket.PollReadable },
+    ]
+    ready := socket.poll(fds[..], time.Second) catch 0
+    if ready == 0 || !socket.poll_has(&fds[0], socket.PollReadable) {
+      continue
+    }
+
+    buf: [32]u8
+    n := fs.read(&stdin_file, buf[..]) catch 0
+    if n == 0 { break }
+    key := terminal.key_decode(buf[..n])
+
+    case key.kind {
+      .Up => {
+        if ui.cursor > 0 { ui.cursor -= 1 }
+      }
+      .Down => {
+        ui.cursor += 1
+      }
+      .Left => {
+        ui.show_detail = false
+        ui.show_logs = false
+      }
+      .Right => {
+        ui.show_detail = true
+        ui.show_logs = false
+      }
+      .Escape => {
+        if ui.show_detail || ui.show_logs {
+          ui.show_detail = false
+          ui.show_logs = false
+        } else {
+          break
+        }
+      }
+      .Text => {
+        cp := key.codepoint
+        if cp == 'q' || cp == 'Q' || cp == 3 { break }
+        if cp == 'j' { ui.cursor += 1 }
+        if cp == 'k' && ui.cursor > 0 { ui.cursor -= 1 }
+        if cp == '\t' {
+          ui.tab = next_tab(ui.tab)
+          ui.cursor = 0
+        }
+        if cp == '1' {
+          ui.tab = .Workloads
+          ui.cursor = 0
+        }
+        if cp == '2' {
+          ui.tab = .Instances
+          ui.cursor = 0
+        }
+        if cp == '3' {
+          ui.tab = .Nodes
+          ui.cursor = 0
+        }
+        if cp == '4' {
+          ui.tab = .Resources
+          ui.cursor = 0
+        }
+        if cp == '5' {
+          ui.tab = .Dns
+          ui.cursor = 0
+        }
+        if cp == '6' {
+          ui.tab = .Events
+          ui.cursor = 0
+        }
+        if cp == '\r' || cp == '\n' || cp == 'd' {
+          ui.show_detail = !ui.show_detail
+          ui.show_logs = false
+        }
+        if cp == 'l' {
+          ui.show_logs = !ui.show_logs
+          ui.show_detail = false
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn fetch_snapshot(arena: *mem.Arena, store: *const StateStore, server_url: str, token: str) ClusterSnapshot {
+  if server_url.len > 0 {
+    return collect_remote_snapshot(arena, server_url, token)
+  }
+  return collect_local_snapshot(arena, store)
+}
