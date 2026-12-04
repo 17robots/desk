@@ -1,0 +1,204 @@
+// Desired-vs-actual planner and human-readable diff engine for desk.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+
+pub enum ActionKind {
+  Create,
+  Update,
+  Scale,
+  Delete,
+  Unchanged,
+}
+
+pub struct WorkloadAction {
+  kind: ActionKind,
+  namespace: str,
+  name: str,
+  runtime: str,
+  current_replicas: u32,
+  desired_replicas: u32,
+  old_hash: str,
+  new_hash: str,
+  summary: str,
+}
+
+pub struct Plan {
+  actions: []WorkloadAction,
+  has_changes: bool,
+  creates: usize,
+  updates: usize,
+  scales: usize,
+  deletes: usize,
+  unchanged: usize,
+}
+
+pub fn build_plan(arena: *mem.Arena, cluster: *const ClusterSpec, current: []const InstanceRecord) Plan {
+  actions := array.make<WorkloadAction>(arena)
+  creates: usize = 0
+  updates: usize = 0
+  scales: usize = 0
+  deletes: usize = 0
+  unchanged: usize = 0
+
+  // 1. Evaluate every desired workload in the cluster manifest.
+  for w in cluster.workloads {
+    running_count: u32 = 0
+    matching_hash_count: u32 = 0
+    old_hash: str = ""
+    for inst in current {
+      if bytes.equal(inst.namespace, w.namespace) && bytes.equal(inst.workload, w.name) {
+        if bytes.equal(inst.status, "running") {
+          running_count += 1
+          if old_hash.len == 0 { old_hash = inst.spec_hash }
+          if bytes.equal(inst.spec_hash, w.spec_hash) {
+            matching_hash_count += 1
+          }
+        }
+      }
+    }
+
+    if running_count == 0 && w.replicas > 0 {
+      creates += 1
+      array.push(&actions, WorkloadAction{
+        kind: .Create,
+        namespace: w.namespace,
+        name: w.name,
+        runtime: runtime_name(w.runtime),
+        current_replicas: 0,
+        desired_replicas: w.replicas,
+        old_hash: "",
+        new_hash: w.spec_hash,
+        summary: strings.format(arena, "create {} replica(s) [{} {}]", w.replicas, runtime_name(w.runtime), w.spec_hash),
+      })
+    } else if running_count > 0 && matching_hash_count < running_count {
+      updates += 1
+      array.push(&actions, WorkloadAction{
+        kind: .Update,
+        namespace: w.namespace,
+        name: w.name,
+        runtime: runtime_name(w.runtime),
+        current_replicas: running_count,
+        desired_replicas: w.replicas,
+        old_hash: old_hash,
+        new_hash: w.spec_hash,
+        summary: strings.format(arena, "update spec {} -> {} ({} -> {} replica(s))", old_hash, w.spec_hash, running_count, w.replicas),
+      })
+    } else if running_count != w.replicas {
+      scales += 1
+      array.push(&actions, WorkloadAction{
+        kind: .Scale,
+        namespace: w.namespace,
+        name: w.name,
+        runtime: runtime_name(w.runtime),
+        current_replicas: running_count,
+        desired_replicas: w.replicas,
+        old_hash: old_hash,
+        new_hash: w.spec_hash,
+        summary: strings.format(arena, "scale {} -> {} replica(s)", running_count, w.replicas),
+      })
+    } else {
+      unchanged += 1
+      array.push(&actions, WorkloadAction{
+        kind: .Unchanged,
+        namespace: w.namespace,
+        name: w.name,
+        runtime: runtime_name(w.runtime),
+        current_replicas: running_count,
+        desired_replicas: w.replicas,
+        old_hash: old_hash,
+        new_hash: w.spec_hash,
+        summary: strings.format(arena, "unchanged ({} replica(s), {})", running_count, w.spec_hash),
+      })
+    }
+  }
+
+  // 2. Find managed workloads present in state that are no longer in the manifest.
+  seen_deleted := array.make<str>(arena)
+  for inst in current {
+    found_desired := false
+    for w in cluster.workloads {
+      if bytes.equal(inst.namespace, w.namespace) && bytes.equal(inst.workload, w.name) {
+        found_desired = true
+        break
+      }
+    }
+    if found_desired { continue }
+
+    key := workload_key(arena, inst.namespace, inst.workload)
+    already := false
+    for k in seen_deleted.items {
+      if bytes.equal(k, key) {
+        already = true
+        break
+      }
+    }
+    if already { continue }
+    array.push(&seen_deleted, key)
+
+    count: u32 = 0
+    for other in current {
+      if bytes.equal(other.namespace, inst.namespace) && bytes.equal(other.workload, inst.workload) {
+        count += 1
+      }
+    }
+    deletes += 1
+    array.push(&actions, WorkloadAction{
+      kind: .Delete,
+      namespace: inst.namespace,
+      name: inst.workload,
+      runtime: inst.runtime,
+      current_replicas: count,
+      desired_replicas: 0,
+      old_hash: inst.spec_hash,
+      new_hash: "",
+      summary: strings.format(arena, "delete {} instance(s)", count),
+    })
+  }
+
+  return Plan{
+    actions: actions.items,
+    has_changes: (creates + updates + scales + deletes) > 0,
+    creates: creates,
+    updates: updates,
+    scales: scales,
+    deletes: deletes,
+    unchanged: unchanged,
+  }
+}
+
+pub fn format_plan(arena: *mem.Arena, cluster_name: str, plan: *const Plan) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "Cluster: {}\n", cluster_name))
+  if plan.actions.len == 0 {
+    strings.append(arena, &b, "  (no workloads)\n")
+    return strings.bytes(&b)
+  }
+  for act in plan.actions {
+    symbol: str = "="
+    case act.kind {
+      .Create => { symbol = "+" }
+      .Update => { symbol = "~" }
+      .Scale => { symbol = "~" }
+      .Delete => { symbol = "-" }
+      .Unchanged => { symbol = "=" }
+    }
+    strings.append(arena, &b, strings.format(arena, "  {} {}/{}: {}\n", symbol, act.namespace, act.name, act.summary))
+  }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+      arena,
+      "Plan: {} create, {} update, {} scale, {} delete, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.scales,
+      plan.deletes,
+      plan.unchanged,
+    ),
+  )
+  return strings.bytes(&b)
+}

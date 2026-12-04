@@ -1,0 +1,206 @@
+// Unit tests for desk core: DCF manifest parsing & validation, AEAD secrets,
+// SQLite StateStore revisions/instances, desired-vs-actual planner, probes, and ingress routing.
+
+use "core/bytes"
+use "heap/mem"
+use "std/testing"
+
+fn test_parse_cluster_source_defaults() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = unit-cluster\nworkloads = [\n  {\n    name = api\n    runtime = process\n    cmd = [/bin/sh, \"-c\", \"sleep 1\"]\n    replicas = 2\n    ports { http = 8081 }\n    ingress { host = api.local, port = 8081 }\n  }\n]\n"
+  res := parse_cluster_source(arena, src, "unit.dcf")
+  testing.expect(res.ok, res.error)
+  testing.expect(bytes.equal(res.cluster.name, "unit-cluster"), "cluster name")
+  testing.expect(bytes.equal(res.cluster.provider, "local"), "default provider")
+  testing.expect(res.cluster.workloads.len == 1, "one workload")
+  w := res.cluster.workloads[0]
+  testing.expect(bytes.equal(w.namespace, "default"), "default namespace")
+  testing.expect(w.replicas == 2, "replicas")
+  testing.expect(w.runtime == .Process, "process runtime")
+  testing.expect(w.ingress.enabled && bytes.equal(w.ingress.path, "/"), "ingress default path")
+  testing.expect(w.spec_hash.len == 16, "spec hash length")
+}
+
+fn test_parse_cluster_source_semantic_errors() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  missing_img := "name = bad\nworkloads = [{ name = web, runtime = oci }]\n"
+  r1 := parse_cluster_source(arena, missing_img, "bad.dcf")
+  testing.expect(!r1.ok, "oci without image must fail")
+
+  dup := "name = dup\nworkloads = [\n  { name = web, runtime = process, cmd = [/bin/true] }\n  { name = web, runtime = process, cmd = [/bin/true] }\n]\n"
+  r2 := parse_cluster_source(arena, dup, "dup.dcf")
+  testing.expect(!r2.ok, "duplicate workload must fail")
+}
+
+fn test_load_prod_cluster_use_and_extend() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  res := load_cluster_file(arena, "examples/prod_cluster.dcf")
+  testing.expect(res.ok, res.error)
+  testing.expect(bytes.equal(res.cluster.name, "prod-us-east"), "prod cluster name")
+  testing.expect(res.cluster.workloads.len == 2, "two composed workloads")
+  testing.expect(res.cluster.resources.len == 1, "one custom resource")
+  api := res.cluster.workloads[0]
+  testing.expect(bytes.equal(api.name, "api"), "api workload")
+  testing.expect(api.replicas == 4, "extended replicas override")
+  testing.expect(bytes.equal(api.image, "ghcr.io/example/api:1.2.0"), "extended image override")
+  testing.expect(api.secrets.len == 2, "api secrets")
+}
+
+fn test_crypto_aead_secret_roundtrip() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  key := generate_key() catch {
+    testing.expect(false, "generate_key failed")
+    return
+  }
+  aad := "desk-secret:prod/db_password"
+  cipher := encrypt_secret(arena, &key, aad, "s3cr3t-value!") catch {
+    testing.expect(false, "encrypt_secret failed")
+    return
+  }
+  testing.expect(bytes.starts_with(cipher, "v1:"), "versioned prefix")
+  testing.expect(!bytes.contains(cipher, "s3cr3t"), "plaintext must not appear in ciphertext")
+
+  plain := decrypt_secret(arena, &key, aad, cipher) catch {
+    testing.expect(false, "decrypt_secret failed")
+    return
+  }
+  testing.expect(bytes.equal(plain, "s3cr3t-value!"), "decrypted matches plaintext")
+
+  // Wrong AAD must fail authentication.
+  wrong := decrypt_secret(arena, &key, "desk-secret:other/db_password", cipher) catch "__FAIL__"
+  testing.expect(bytes.equal(wrong, "__FAIL__"), "wrong AAD must fail decryption")
+}
+
+fn test_sqlite_state_store_revisions_instances_secrets() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  r1 := save_revision(&store, "demo", "hash1", "name = demo\nworkloads = []\n", "first") catch {
+    testing.expect(false, "save_revision 1 failed")
+    return
+  }
+  r2 := save_revision(&store, "demo", "hash2", "name = demo\nworkloads = []\n", "second") catch {
+    testing.expect(false, "save_revision 2 failed")
+    return
+  }
+  testing.expect(r1 == 1 && r2 == 2, "revision auto-increment")
+
+  latest := latest_revision(arena, &store) catch {
+    testing.expect(false, "latest_revision failed")
+    return
+  }
+  testing.expect(latest.id == 2 && bytes.equal(latest.note, "second"), "latest revision")
+
+  put_secret(arena, &store, "app", "db_url", "postgres://user:pass@localhost/db") catch {
+    testing.expect(false, "put_secret failed")
+    return
+  }
+  got := get_secret(arena, &store, "app", "db_url") catch {
+    testing.expect(false, "get_secret failed")
+    return
+  }
+  testing.expect(bytes.equal(got, "postgres://user:pass@localhost/db"), "secret round-trip")
+
+  metas := list_secrets(arena, &store) catch {
+    testing.expect(false, "list_secrets failed")
+    return
+  }
+  testing.expect(metas.len == 1 && bytes.equal(metas[0].name, "db_url"), "list secrets")
+
+  inst := InstanceRecord{
+    id: "desk-app-api-0-abc",
+    namespace: "app",
+    workload: "api",
+    replica_index: 0,
+    runtime: "process",
+    container_id: "desk-app-api-0-abc",
+    pid: 12345,
+    spec_hash: "abc123",
+    status: "running",
+    healthy: true,
+    port: 8080,
+    log_path: "/tmp/test.log",
+    started_at: 100,
+    updated_at: 100,
+  }
+  upsert_instance(&store, &inst) catch {
+    testing.expect(false, "upsert_instance failed")
+    return
+  }
+  listed := list_instances(arena, &store) catch {
+    testing.expect(false, "list_instances failed")
+    return
+  }
+  testing.expect(listed.len == 1 && listed[0].pid == 12345, "instance persisted")
+}
+
+fn test_planner_diff_actions() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = plan-test\nworkloads = [\n  { name = fresh, runtime = process, cmd = [/bin/true], replicas = 1 }\n  { name = scaled, runtime = process, cmd = [/bin/true], replicas = 3 }\n  { name = changed, runtime = process, cmd = [/bin/echo, v2], replicas = 1 }\n  { name = steady, runtime = process, cmd = [/bin/true], replicas = 1 }\n]\n"
+  loaded := parse_cluster_source(arena, src, "plan.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  scaled_hash := loaded.cluster.workloads[1].spec_hash
+  steady_hash := loaded.cluster.workloads[3].spec_hash
+
+  current: [4]InstanceRecord = [
+    InstanceRecord{ id: "i1", namespace: "default", workload: "scaled", status: "running", spec_hash: scaled_hash },
+    InstanceRecord{ id: "i2", namespace: "default", workload: "changed", status: "running", spec_hash: "oldhash000000000" },
+    InstanceRecord{ id: "i3", namespace: "default", workload: "steady", status: "running", spec_hash: steady_hash },
+    InstanceRecord{ id: "i4", namespace: "default", workload: "removed", status: "running", spec_hash: "deadbeef00000000" },
+  ]
+
+  plan := build_plan(arena, &loaded.cluster, current[..])
+  testing.expect(plan.has_changes, "plan should have changes")
+  testing.expect(plan.creates == 1, "1 create")
+  testing.expect(plan.scales == 1, "1 scale")
+  testing.expect(plan.updates == 1, "1 update")
+  testing.expect(plan.deletes == 1, "1 delete")
+  testing.expect(plan.unchanged == 1, "1 unchanged")
+}
+
+fn test_exec_probe() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  ok_cmd: [1]str = ["/bin/true"]
+  p_ok := ProbeSpec{ kind: .Exec, cmd: ok_cmd[..], timeout_ns: 2000000000 }
+  r_ok := run_probe(arena, &p_ok)
+  testing.expect(r_ok.ok, r_ok.detail)
+
+  fail_cmd: [1]str = ["/bin/false"]
+  p_fail := ProbeSpec{ kind: .Exec, cmd: fail_cmd[..], timeout_ns: 2000000000 }
+  r_fail := run_probe(arena, &p_fail)
+  testing.expect(!r_fail.ok, "false should fail exec probe")
+}
+
+fn test_ingress_longest_prefix_matching() {
+  routes: [2]IngressRoute = [
+    IngressRoute{ namespace: "default", workload: "web", host: "localhost", path: "/", port: 8081 },
+    IngressRoute{ namespace: "default", workload: "api", host: "localhost", path: "/api", port: 8082 },
+  ]
+  m1 := match_ingress_route(routes[..], "localhost:8080", "/api/users")
+  testing.expect(m1 != nil && bytes.equal(m1.workload, "api"), "longest prefix /api")
+
+  m2 := match_ingress_route(routes[..], "127.0.0.1:8080", "/index.html")
+  testing.expect(m2 != nil && bytes.equal(m2.workload, "web"), "fallback / route for 127.0.0.1")
+
+  m3 := match_ingress_route(routes[..], "other.example.com", "/")
+  testing.expect(m3 == nil, "unmatched host returns nil")
+}

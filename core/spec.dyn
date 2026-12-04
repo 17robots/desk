@@ -1,0 +1,548 @@
+// DCF manifest loading, schema validation, typed cluster/workload decoding,
+// and deterministic spec fingerprinting for desk.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+pub enum RuntimeKind {
+  Oci,
+  Process,
+}
+
+pub enum ProbeKind {
+  None,
+  Http,
+  Tcp,
+  Exec,
+}
+
+pub enum RolloutStrategy {
+  Rolling,
+  Recreate,
+}
+
+pub struct ProbeSpec {
+  kind: ProbeKind,
+  path: str,
+  port: u16,
+  cmd: []str,
+  interval_ns: u64,
+  timeout_ns: u64,
+  unhealthy_after: u32,
+}
+
+pub struct IngressSpec {
+  enabled: bool,
+  host: str,
+  path: str,
+  port: u16,
+  tls: bool,
+}
+
+pub struct RolloutSpec {
+  strategy: RolloutStrategy,
+  max_surge: u32,
+  drain_timeout_ns: u64,
+  ready_timeout_ns: u64,
+}
+
+pub struct KvPair {
+  key: str,
+  value: str,
+}
+
+pub struct PortMapping {
+  name: str,
+  port: u16,
+}
+
+pub struct VolumeSpec {
+  kind: str,
+  name: str,
+  source: str,
+  mount: str,
+  size_bytes: u64,
+  readonly: bool,
+}
+
+pub struct WorkloadSpec {
+  name: str,
+  namespace: str,
+  runtime: RuntimeKind,
+  image: str,
+  cmd: []str,
+  workdir: str,
+  replicas: u32,
+  cpu_millicores: u32,
+  memory_bytes: u64,
+  ports: []PortMapping,
+  env: []KvPair,
+  secrets: []KvPair,
+  volumes: []VolumeSpec,
+  health: ProbeSpec,
+  rollout: RolloutSpec,
+  ingress: IngressSpec,
+  spec_hash: str,
+  canonical_dcf: str,
+}
+
+pub struct ResourceSpec {
+  kind: str,
+  name: str,
+  namespace: str,
+  spec_dcf: str,
+}
+
+pub struct ClusterSpec {
+  name: str,
+  provider: str,
+  state_driver: str,
+  state_path: str,
+  ingress_port: u16,
+  dns_domain: str,
+  mesh: bool,
+  namespaces: []str,
+  workloads: []WorkloadSpec,
+  resources: []ResourceSpec,
+  canonical_dcf: str,
+  cluster_hash: str,
+}
+
+pub struct LoadResult {
+  cluster: ClusterSpec,
+  ok: bool,
+  error: str,
+}
+
+pub fn runtime_name(kind: RuntimeKind) str {
+  case kind {
+    .Oci => return "oci"
+    .Process => return "process"
+  }
+}
+
+pub fn workload_key(arena: *mem.Arena, namespace: str, name: str) str {
+  return strings.format(arena, "{}/{}", namespace, name)
+}
+
+fn dir_of(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+fn join_path(arena: *mem.Arena, base_dir: []const u8, rel: []const u8) []const u8 {
+  if rel.len > 0 && rel[0] == '/' { return rel }
+  clean_rel := rel
+  for bytes.starts_with(clean_rel, "./") {
+    clean_rel = clean_rel[2..]
+  }
+  if base_dir.len == 0 || bytes.equal(base_dir, ".") {
+    return clean_rel
+  }
+  if bytes.equal(base_dir, "/") {
+    return strings.format(arena, "/{}", clean_rel)
+  }
+  return strings.format(arena, "{}/{}", base_dir, clean_rel)
+}
+
+fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  resolved := join_path(arena, dir_of(base_path), import_path)
+  data := fs.read_all(arena, resolved, 16 * mem.MiB) catch {
+    return dcf.SchemaLoadResult{
+      ok: false,
+      resolved_path: resolved,
+      error_message: strings.format(arena, "cannot read imported file '{}'", resolved),
+    }
+  }
+  return dcf.SchemaLoadResult{
+    ok: true,
+    source: data,
+    resolved_path: resolved,
+  }
+}
+
+fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  clean := import_path
+  for bytes.starts_with(clean, "./") { clean = clean[2..] }
+  if bytes.ends_with(clean, "probe.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ProbeSchemaSrc, resolved_path: "embedded/probe.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "workload.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.WorkloadSchemaSrc, resolved_path: "embedded/workload.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "rbac.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.RbacSchemaSrc, resolved_path: "embedded/rbac.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "resource.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ResourceSchemaSrc, resolved_path: "embedded/resource.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "cluster.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ClusterSchemaSrc, resolved_path: "embedded/cluster.schema.dcf" }
+  }
+  return dcf.SchemaLoadResult{
+    ok: false,
+    resolved_path: import_path,
+    error_message: strings.format(arena, "unknown embedded schema '{}'", import_path),
+  }
+}
+
+fn load_embedded_cluster_schema(arena: *mem.Arena, problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+  return try dcf.schema_with_loader(arena, schemas.ClusterSchemaSrc, "embedded/cluster.schema.dcf", &loader, problem)
+}
+
+// Parses, validates, resolves defaults, and decodes a cluster manifest file on disk.
+pub fn load_cluster_file(arena: *mem.Arena, path: str) LoadResult {
+  source := fs.read_all(arena, path, 16 * mem.MiB) catch {
+    return LoadResult{ ok: false, error: strings.format(arena, "cannot read manifest '{}'", path) }
+  }
+  return parse_cluster_source(arena, source, path)
+}
+
+// Parses, validates, resolves defaults, and decodes a cluster manifest from source text.
+pub fn parse_cluster_source(arena: *mem.Arena, source: []const u8, base_path: str) LoadResult {
+  problem: dcf.Problem
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  raw_val := dcf.parse_tree_with_loader(arena, source, base_path, &loader, &problem) catch {
+    return LoadResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  cluster_schema := load_embedded_cluster_schema(arena, &problem) catch {
+    return LoadResult{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
+  }
+  problems := dcf.check_all(arena, raw_val, cluster_schema)
+  if problems.len > 0 {
+    out := strings.Builder{}
+    for i in 0..problems.len {
+      if i > 0 { strings.append(arena, &out, "\n") }
+      strings.append(arena, &out, dcf.describe(arena, &problems[i]))
+    }
+    return LoadResult{ ok: false, error: strings.bytes(&out) }
+  }
+  resolved := dcf.resolve(arena, raw_val, cluster_schema, &problem) catch {
+    return LoadResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  return decode_cluster_value(arena, resolved)
+}
+
+// Returns the canonical resolved DCF text for a cluster manifest file.
+pub fn resolve_cluster_dcf(arena: *mem.Arena, path: str) str!io.IoErr {
+  res := load_cluster_file(arena, path)
+  if !res.ok { fail .InvalidInput }
+  return res.cluster.canonical_dcf
+}
+
+fn val_str(v: *const dcf.Value, fallback: str) str {
+  if dcf.kind(v) == .String { return v.text }
+  return fallback
+}
+
+fn val_u32(v: *const dcf.Value, fallback: u32) u32 {
+  if dcf.kind(v) == .Integer && !v.negative { return #cast(u32, v.magnitude) }
+  return fallback
+}
+
+fn val_u16(v: *const dcf.Value, fallback: u16) u16 {
+  if dcf.kind(v) == .Integer && !v.negative { return #cast(u16, v.magnitude) }
+  return fallback
+}
+
+fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
+  k := dcf.kind(v)
+  if (k == .Integer || k == .Duration || k == .Size) && !v.negative {
+    return v.magnitude
+  }
+  return fallback
+}
+
+fn val_bool(v: *const dcf.Value, fallback: bool) bool {
+  if dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
+}
+
+fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make<str>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .String {
+      array.push(&list, item.text)
+    }
+    item = item.next
+  }
+  return list.items
+}
+
+fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
+  if dcf.kind(v) != .Table { return [] }
+  list := array.make<KvPair>(arena)
+  child := v.first
+  for child != nil {
+    if dcf.kind(child) == .String {
+      array.push(&list, KvPair{ key: child.key, value: child.text })
+    }
+    child = child.next
+  }
+  return list.items
+}
+
+fn decode_ports(arena: *mem.Arena, v: *const dcf.Value) []PortMapping {
+  if dcf.kind(v) != .Table { return [] }
+  list := array.make<PortMapping>(arena)
+  child := v.first
+  for child != nil {
+    if dcf.kind(child) == .Integer && !child.negative {
+      array.push(&list, PortMapping{ name: child.key, port: #cast(u16, child.magnitude) })
+    }
+    child = child.next
+  }
+  return list.items
+}
+
+fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value) []VolumeSpec {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make<VolumeSpec>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .Table {
+      array.push(&list, VolumeSpec{
+        kind: val_str(dcf.get(item, "kind"), "ephemeral"),
+        name: val_str(dcf.get(item, "name"), ""),
+        source: val_str(dcf.get(item, "source"), ""),
+        mount: val_str(dcf.get(item, "mount"), ""),
+        size_bytes: val_u64(dcf.get(item, "size"), 0),
+        readonly: val_bool(dcf.get(item, "readonly"), false),
+      })
+    }
+    item = item.next
+  }
+  return list.items
+}
+
+fn decode_probe(arena: *mem.Arena, v: *const dcf.Value) ProbeSpec {
+  if dcf.kind(v) != .Table {
+    return ProbeSpec{ kind: .None }
+  }
+  kind_str := val_str(dcf.get(v, "kind"), "")
+  kind := ProbeKind.None
+  if bytes.equal(kind_str, "http") {
+    kind = .Http
+  } else if bytes.equal(kind_str, "tcp") {
+    kind = .Tcp
+  } else if bytes.equal(kind_str, "exec") {
+    kind = .Exec
+  }
+  return ProbeSpec{
+    kind: kind,
+    path: val_str(dcf.get(v, "path"), "/"),
+    port: val_u16(dcf.get(v, "port"), 0),
+    cmd: decode_string_list(arena, dcf.get(v, "cmd")),
+    interval_ns: val_u64(dcf.get(v, "interval"), 5000000000),
+    timeout_ns: val_u64(dcf.get(v, "timeout"), 2000000000),
+    unhealthy_after: val_u32(dcf.get(v, "unhealthy_after"), 3),
+  }
+}
+
+fn decode_rollout(v: *const dcf.Value) RolloutSpec {
+  spec := RolloutSpec{
+    strategy: .Rolling,
+    max_surge: 1,
+    drain_timeout_ns: 10000000000,
+    ready_timeout_ns: 30000000000,
+  }
+  if dcf.kind(v) != .Table { return spec }
+  strat := val_str(dcf.get(v, "strategy"), "rolling")
+  if bytes.equal(strat, "recreate") {
+    spec.strategy = .Recreate
+  }
+  spec.max_surge = val_u32(dcf.get(v, "max_surge"), 1)
+  spec.drain_timeout_ns = val_u64(dcf.get(v, "drain_timeout"), 10000000000)
+  spec.ready_timeout_ns = val_u64(dcf.get(v, "ready_timeout"), 30000000000)
+  return spec
+}
+
+fn decode_ingress(v: *const dcf.Value) IngressSpec {
+  if dcf.kind(v) != .Table {
+    return IngressSpec{ enabled: false }
+  }
+  return IngressSpec{
+    enabled: true,
+    host: val_str(dcf.get(v, "host"), "localhost"),
+    path: val_str(dcf.get(v, "path"), "/"),
+    port: val_u16(dcf.get(v, "port"), 0),
+    tls: val_bool(dcf.get(v, "tls"), false),
+  }
+}
+
+// Computes the hash of a workload's runtime template (everything except replica count)
+// so pure scale up/down does NOT force rolling restarts of existing healthy replicas.
+fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "ns=")
+  strings.append(arena, &b, w.namespace)
+  strings.append(arena, &b, "\nname=")
+  strings.append(arena, &b, w.name)
+  strings.append(arena, &b, "\nrt=")
+  strings.append(arena, &b, runtime_name(w.runtime))
+  strings.append(arena, &b, "\nimg=")
+  strings.append(arena, &b, w.image)
+  strings.append(arena, &b, "\nwd=")
+  strings.append(arena, &b, w.workdir)
+  strings.append(arena, &b, "\ncpu=")
+  strings.append(arena, &b, strings.format(arena, "{}", w.cpu_millicores))
+  strings.append(arena, &b, "\nmem=")
+  strings.append(arena, &b, strings.format(arena, "{}", w.memory_bytes))
+  for arg in w.cmd {
+    strings.append(arena, &b, "\ncmd=")
+    strings.append(arena, &b, arg)
+  }
+  for p in w.ports {
+    strings.append(arena, &b, strings.format(arena, "\nport:{}={}", p.name, p.port))
+  }
+  for e in w.env {
+    strings.append(arena, &b, strings.format(arena, "\nenv:{}={}", e.key, e.value))
+  }
+  for s in w.secrets {
+    strings.append(arena, &b, strings.format(arena, "\nsecret:{}={}", s.key, s.value))
+  }
+  for vol in w.volumes {
+    strings.append(arena, &b, strings.format(arena, "\nvol:{}:{}:{}:{}:{}", vol.kind, vol.name, vol.source, vol.mount, vol.size_bytes))
+  }
+  strings.append(arena, &b, strings.format(arena, "\nprobe:{}:{}:{}", #cast(u32, w.health.kind), w.health.port, w.health.path))
+  for arg in w.health.cmd {
+    strings.append(arena, &b, "\npcmd=")
+    strings.append(arena, &b, arg)
+  }
+  if w.ingress.enabled {
+    strings.append(arena, &b, strings.format(arena, "\ningress:{}:{}:{}", w.ingress.host, w.ingress.path, w.ingress.port))
+  }
+  return short_hash(arena, strings.bytes(&b))
+}
+
+fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
+  canonical := dcf.format_value(arena, root)
+  cluster := ClusterSpec{
+    name: val_str(dcf.get(root, "name"), "default"),
+    provider: val_str(dcf.get(root, "provider"), "local"),
+    state_driver: "sqlite",
+    state_path: ".desk/state.db",
+    ingress_port: 8080,
+    dns_domain: "cluster.local",
+    mesh: false,
+    canonical_dcf: canonical,
+    cluster_hash: short_hash(arena, canonical),
+  }
+
+  state_val := dcf.get(root, "state")
+  if dcf.kind(state_val) == .Table {
+    cluster.state_driver = val_str(dcf.get(state_val, "driver"), "sqlite")
+    cluster.state_path = val_str(dcf.get(state_val, "path"), ".desk/state.db")
+  }
+
+  net_val := dcf.get(root, "network")
+  if dcf.kind(net_val) == .Table {
+    cluster.ingress_port = val_u16(dcf.get(net_val, "ingress_port"), 8080)
+    cluster.dns_domain = val_str(dcf.get(net_val, "dns_domain"), "cluster.local")
+    cluster.mesh = val_bool(dcf.get(net_val, "mesh"), false)
+  }
+
+  cluster.namespaces = decode_string_list(arena, dcf.get(root, "namespaces"))
+
+  workloads_list := array.make<WorkloadSpec>(arena)
+  w_node := dcf.get(root, "workloads")
+  if dcf.kind(w_node) == .List {
+    item := w_node.first
+    for item != nil {
+      rt_str := val_str(dcf.get(item, "runtime"), "oci")
+      rt := RuntimeKind.Oci
+      if bytes.equal(rt_str, "process") { rt = .Process }
+
+      res_val := dcf.get(item, "resources")
+      cpu_mc: u32 = 500
+      mem_bytes: u64 = 256 * 1024 * 1024
+      if dcf.kind(res_val) == .Table {
+        cpu_mc = val_u32(dcf.get(res_val, "cpu_millicores"), 500)
+        mem_bytes = val_u64(dcf.get(res_val, "memory"), 256 * 1024 * 1024)
+      }
+
+      w := WorkloadSpec{
+        name: val_str(dcf.get(item, "name"), ""),
+        namespace: val_str(dcf.get(item, "namespace"), "default"),
+        runtime: rt,
+        image: val_str(dcf.get(item, "image"), ""),
+        cmd: decode_string_list(arena, dcf.get(item, "cmd")),
+        workdir: val_str(dcf.get(item, "workdir"), ""),
+        replicas: val_u32(dcf.get(item, "replicas"), 1),
+        cpu_millicores: cpu_mc,
+        memory_bytes: mem_bytes,
+        ports: decode_ports(arena, dcf.get(item, "ports")),
+        env: decode_kv_map(arena, dcf.get(item, "env")),
+        secrets: decode_kv_map(arena, dcf.get(item, "secrets")),
+        volumes: decode_volumes(arena, dcf.get(item, "volumes")),
+        health: decode_probe(arena, dcf.get(item, "health")),
+        rollout: decode_rollout(dcf.get(item, "rollout")),
+        ingress: decode_ingress(dcf.get(item, "ingress")),
+        canonical_dcf: dcf.format_value(arena, item),
+      }
+
+      // Semantic checks beyond structural DCF schema:
+      if w.runtime == .Oci && w.image.len == 0 {
+        return LoadResult{
+          ok: false,
+          error: strings.format(arena, "workload '{}/{}': runtime = oci requires an 'image' field", w.namespace, w.name),
+        }
+      }
+      if w.runtime == .Process && w.cmd.len == 0 {
+        return LoadResult{
+          ok: false,
+          error: strings.format(arena, "workload '{}/{}': runtime = process requires a non-empty 'cmd' list", w.namespace, w.name),
+        }
+      }
+
+      // Check duplicate (namespace, name):
+      for existing in workloads_list.items {
+        if bytes.equal(existing.namespace, w.namespace) && bytes.equal(existing.name, w.name) {
+          return LoadResult{
+            ok: false,
+            error: strings.format(arena, "duplicate workload '{}/{}'", w.namespace, w.name),
+          }
+        }
+      }
+
+      w.spec_hash = compute_workload_template_hash(arena, &w)
+      array.push(&workloads_list, w)
+      item = item.next
+    }
+  }
+  cluster.workloads = workloads_list.items
+
+  res_list := array.make<ResourceSpec>(arena)
+  r_node := dcf.get(root, "resources")
+  if dcf.kind(r_node) == .List {
+    item := r_node.first
+    for item != nil {
+      array.push(&res_list, ResourceSpec{
+        kind: val_str(dcf.get(item, "kind"), ""),
+        name: val_str(dcf.get(item, "name"), ""),
+        namespace: val_str(dcf.get(item, "namespace"), "default"),
+        spec_dcf: dcf.format_value(arena, dcf.get(item, "spec")),
+      })
+      item = item.next
+    }
+  }
+  cluster.resources = res_list.items
+
+  return LoadResult{ cluster: cluster, ok: true }
+}

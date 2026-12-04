@@ -1,0 +1,144 @@
+// Built-in local HTTP reverse proxy for `desk dev`.
+// Routes incoming HTTP requests by Host header and longest path prefix to
+// workloads declaring an `ingress { host, path, port }` block.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/thread/posix"
+
+pub struct IngressRoute {
+  namespace: str,
+  workload: str,
+  host: str,
+  path: str,
+  port: u16,
+}
+
+pub struct IngressProxy {
+  cluster_name: str,
+  routes: []IngressRoute,
+}
+
+pub fn extract_ingress_routes(arena: *mem.Arena, cluster: *const ClusterSpec) []IngressRoute {
+  list := array.make<IngressRoute>(arena)
+  for w in cluster.workloads {
+    if w.ingress.enabled && w.ingress.port > 0 {
+      array.push(&list, IngressRoute{
+        namespace: w.namespace,
+        workload: w.name,
+        host: w.ingress.host,
+        path: w.ingress.path,
+        port: w.ingress.port,
+      })
+    }
+  }
+  return list.items
+}
+
+fn strip_host_port(host: []const u8) []const u8 {
+  for i in 0..host.len {
+    if host[i] == ':' { return host[..i] }
+  }
+  return host
+}
+
+// Matches incoming Host + request target path using longest-prefix matching.
+pub fn match_ingress_route(routes: []const IngressRoute, req_host: []const u8, req_path: []const u8) *const IngressRoute {
+  clean_host := strip_host_port(req_host)
+  best: *const IngressRoute = nil
+  best_len: usize = 0
+  for i in 0..routes.len {
+    r := &routes[i]
+    host_ok := bytes.equal(r.host, "*") || bytes.equal(r.host, clean_host) || (bytes.equal(r.host, "localhost") && bytes.equal(clean_host, "127.0.0.1"))
+    if !host_ok { continue }
+    if bytes.starts_with(req_path, r.path) && r.path.len >= best_len {
+      best = r
+      best_len = r.path.len
+    }
+  }
+  return best
+}
+
+fn proxy_handler(res: *http.Response, req: *const http.Request, proxy: *IngressProxy) !io.IoErr {
+  arena := evented.arena(res)
+  if bytes.equal(req.path, "/_desk/health") {
+    body := strings.format(arena, "{{\"status\":\"ok\",\"cluster\":\"{}\",\"routes\":{}}}\n", proxy.cluster_name, proxy.routes.len)
+    try http.respond(res, body, http.ResponseOptions{
+      status: 200,
+      content_type: "application/json",
+    })
+    return
+  }
+
+  req_host := http.header(req.raw, "Host") catch "localhost"
+  route := match_ingress_route(proxy.routes, req_host, req.path)
+  if route == nil {
+    body := strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", req_host, req.path)
+    try http.respond(res, body, http.ResponseOptions{
+      status: 404,
+      content_type: "text/plain",
+    })
+    return
+  }
+
+  addr := socket.ipv4(127, 0, 0, 1, route.port)
+  conn := net.connect_tcp_ipv4(&addr) catch {
+    body := strings.format(arena, "desk ingress: upstream {}/{} on 127.0.0.1:{} unavailable\n", route.namespace, route.workload, route.port)
+    try http.respond(res, body, http.ResponseOptions{
+      status: 502,
+      content_type: "text/plain",
+    })
+    return
+  }
+  defer net.connection_close(&conn)
+
+  upstream_host := strings.format(arena, "127.0.0.1:{}", route.port)
+  resp := http.client_do_connection(arena, &conn, req.method, req.target, upstream_host, req.body) catch {
+    try http.respond(res, "desk ingress: upstream proxy error\n", http.ResponseOptions{
+      status: 502,
+      content_type: "text/plain",
+    })
+    return
+  }
+
+  ctype := http.client_header(&resp, "Content-Type") catch "application/octet-stream"
+  try http.respond(res, resp.body, http.ResponseOptions{
+    status: resp.status,
+    content_type: ctype,
+  })
+}
+
+pub fn serve_ingress(cluster: *const ClusterSpec, listen_port: u16) !io.IoErr {
+  routes_arena := mem.arena_alloc(0)
+  defer mem.arena_release(routes_arena)
+  proxy := IngressProxy{
+    cluster_name: cluster.name,
+    routes: extract_ingress_routes(routes_arena, cluster),
+  }
+
+  spawner := posix.spawner()
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 32
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [2]evented.Worker
+  arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(arena)
+
+  console.println("desk ingress listening on http://127.0.0.1:{} ({} route(s))", listen_port, proxy.routes.len)
+  for r in proxy.routes {
+    console.println("  http://{}:{}{} -> {}/{} (127.0.0.1:{})", r.host, listen_port, r.path, r.namespace, r.workload, r.port)
+  }
+  try evented.serve(arena, workers[..], socket.ipv4(127, 0, 0, 1, listen_port), config, proxy_handler, &proxy)
+}

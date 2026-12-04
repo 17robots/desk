@@ -1,0 +1,46 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+dyn := env('DYN', 'mise exec -- dyn')
+dcf := env('DCF', 'mise exec -- dcf')
+
+# Fetch dependencies
+deps:
+    {{dyn}} get
+
+# Validate all DCF schemas and example manifests
+schemas:
+    {{dcf}} schema schemas/probe.schema.dcf
+    {{dcf}} schema schemas/workload.schema.dcf
+    {{dcf}} schema schemas/rbac.schema.dcf
+    {{dcf}} schema schemas/resource.schema.dcf
+    {{dcf}} schema schemas/cluster.schema.dcf
+    {{dcf}} check examples/local.dcf
+    {{dcf}} check examples/services/api_base.dcf
+    {{dcf}} check examples/services/api_prod.dcf
+    {{dcf}} check examples/services/worker.dcf
+    {{dcf}} check examples/prod_cluster.dcf
+
+# Typecheck all Dyn packages
+check:
+    {{dyn}} check .
+
+# Run Dyn unit tests
+test: schemas
+    {{dyn}} test core
+
+# Build the desk binary
+build:
+    mkdir -p build
+    {{dyn}} build . --output build/desk
+
+# Build optimized release binary
+release:
+    mkdir -p build
+    {{dyn}} build . --release --output build/desk
+
+# Format all Dyn sources
+fmt:
+    {{dyn}} fmt main.dyn core cli
+
+# Run full verification suite (schemas, unit tests, build, end-to-end smoke test)
+verify: test build
+    ./scripts/smoke.sh ./build/desk

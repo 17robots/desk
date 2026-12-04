@@ -1,0 +1,462 @@
+// Desk CLI: single binary interface for validating, planning, applying,
+// inspecting, rolling back, and managing DCF-native workloads.
+
+use "core/bytes"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use core "../core"
+
+pub const Version: str = "0.1.0-dev"
+const DefaultStatePath: str = ".desk/state.db"
+
+pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 {
+    print_usage()
+    return 0
+  }
+  cmd := args[1]
+  rest := args[2..]
+
+  if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+    print_usage()
+    return 0
+  }
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+    console.println("desk {}", Version)
+    return 0
+  }
+  if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
+  if bytes.equal(cmd, "resolve") { return cmd_resolve(arena, rest) }
+  if bytes.equal(cmd, "diff") { return cmd_diff(arena, rest) }
+  if bytes.equal(cmd, "apply") { return cmd_apply(arena, rest) }
+  if bytes.equal(cmd, "status") { return cmd_status(arena, rest) }
+  if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
+  if bytes.equal(cmd, "logs") { return cmd_logs(arena, rest) }
+  if bytes.equal(cmd, "rollback") { return cmd_rollback(arena, rest) }
+  if bytes.equal(cmd, "down") { return cmd_down(arena, rest) }
+  if bytes.equal(cmd, "secret") { return cmd_secret(arena, rest) }
+  if bytes.equal(cmd, "dev") { return cmd_dev(arena, rest) }
+
+  console.eprintln("error: unknown command '{}'", cmd)
+  print_usage()
+  return 2
+}
+
+fn print_usage() {
+  console.println("desk {} — DCF-native container & workload orchestrator", Version)
+  console.println("")
+  console.println("Usage:")
+  console.println("  desk validate <cluster.dcf>                        Validate manifest against DCF schemas")
+  console.println("  desk resolve  <cluster.dcf>                        Print canonical resolved DCF")
+  console.println("  desk diff     <cluster.dcf> [--state PATH]         Show desired-vs-actual plan")
+  console.println("  desk apply    <cluster.dcf> [--state PATH]         Reconcile cluster and wait for health")
+  console.println("  desk status   [--state PATH]                       Show active revision and instances")
+  console.println("  desk history  [--state PATH]                       List stored cluster revisions")
+  console.println("  desk logs     <workload> [--ns NS] [--tail N]      Read workload instance logs")
+  console.println("  desk rollback [rev] [--state PATH]                 Restore previous or specified revision")
+  console.println("  desk down     [--state PATH]                       Stop all managed workloads")
+  console.println("  desk secret   set|get|list|rm ...                  Manage AEAD-encrypted cluster secrets")
+  console.println("  desk dev      <cluster.dcf> [--port PORT]          Apply and serve local HTTP ingress")
+  console.println("  desk version                                       Print version")
+}
+
+fn find_flag(args: [][]const u8, name: str, fallback: str) str {
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], name) && i + 1 < args.len {
+      return args[i + 1]
+    }
+    i += 1
+  }
+  return fallback
+}
+
+fn first_positional(args: [][]const u8) str {
+  i: usize = 0
+  for i < args.len {
+    if bytes.starts_with(args[i], "--") {
+      i += 2
+      continue
+    }
+    return args[i]
+  }
+  return ""
+}
+
+fn resolve_state_path(args: [][]const u8, manifest_state_path: str) str {
+  flag := find_flag(args, "--state", "")
+  if flag.len > 0 { return flag }
+  if manifest_state_path.len > 0 { return manifest_state_path }
+  return DefaultStatePath
+}
+
+fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk validate <cluster.dcf>")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("invalid manifest '{}':\n{}", path, loaded.error)
+    return 1
+  }
+  console.println(
+    "valid: cluster '{}' ({} workload(s), {} custom resource(s), hash {})",
+    loaded.cluster.name,
+    loaded.cluster.workloads.len,
+    loaded.cluster.resources.len,
+    loaded.cluster.cluster_hash,
+  )
+  return 0
+}
+
+fn cmd_resolve(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk resolve <cluster.dcf>")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  console.print("{}", loaded.cluster.canonical_dcf)
+  return 0
+}
+
+fn cmd_diff(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk diff <cluster.dcf> [--state PATH]")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  db_path := resolve_state_path(args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  current := core.refresh_instances(arena, &store) catch []
+  plan := core.build_plan(arena, &loaded.cluster, current)
+  console.print("{}", core.format_plan(arena, loaded.cluster.name, &plan))
+  return 0
+}
+
+fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk apply <cluster.dcf> [--state PATH]")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  db_path := resolve_state_path(args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  note := strings.format(arena, "apply {}", path)
+  res := core.reconcile_cluster(arena, &store, &loaded.cluster, note)
+  if !res.ok {
+    console.eprintln("apply failed: {}", res.error)
+    return 1
+  }
+  console.print("{}", core.format_plan(arena, loaded.cluster.name, &res.plan))
+  console.println(
+    "applied rev {} (started {}, stopped {}, hash {})",
+    res.revision_id,
+    res.started,
+    res.stopped,
+    loaded.cluster.cluster_hash,
+  )
+  return 0
+}
+
+fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
+  db_path := resolve_state_path(args, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  empty_rev := core.RevisionRecord{ id: 0 }
+  latest := core.latest_revision(arena, &store) catch empty_rev
+  if latest.id > 0 {
+    console.println("Cluster: {}  Revision: {}  Hash: {}  Note: {}", latest.cluster_name, latest.id, latest.cluster_hash, latest.note)
+  } else {
+    console.println("Cluster: (none applied yet)")
+  }
+
+  instances := core.refresh_instances(arena, &store) catch []
+  if instances.len == 0 {
+    console.println("No managed instances.")
+    return 0
+  }
+  console.println("")
+  console.println("NAMESPACE/WORKLOAD          RUNTIME   STATUS    HEALTHY   PORT    PID/ID")
+  for inst in instances {
+    key := core.workload_key(arena, inst.namespace, inst.workload)
+    health_s: str = "no"
+    if inst.healthy { health_s = "yes" }
+    target_id: str = inst.container_id
+    if inst.pid > 0 { target_id = strings.format(arena, "pid:{}", inst.pid) }
+    console.println(
+      "{}  [{}]  {}  healthy={}  port={}  {}",
+      key,
+      inst.runtime,
+      inst.status,
+      health_s,
+      inst.port,
+      target_id,
+    )
+  }
+  return 0
+}
+
+fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
+  db_path := resolve_state_path(args, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  revs := core.list_revisions(arena, &store, 20) catch []
+  if revs.len == 0 {
+    console.println("No revisions recorded.")
+    return 0
+  }
+  for r in revs {
+    console.println("rev {}  cluster={}  hash={}  at={}  note={}", r.id, r.cluster_name, r.cluster_hash, r.created_at, r.note)
+  }
+  return 0
+}
+
+fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk logs <workload> [--ns NS] [--tail N] [--state PATH]")
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  tail_str := find_flag(args, "--tail", "100")
+  tail_n := parse.value<usize>(tail_str) catch 100
+  db_path := resolve_state_path(args, "")
+
+  // Support "namespace/workload" shorthand as positional target.
+  slash := find_slash(target)
+  wl_name := target
+  if slash < target.len {
+    ns = target[..slash]
+    wl_name = target[slash + 1..]
+  }
+
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  instances := core.list_workload_instances(arena, &store, ns, wl_name) catch []
+  if instances.len == 0 {
+    console.eprintln("no instances found for '{}/{}'", ns, wl_name)
+    return 1
+  }
+  for inst in instances {
+    if instances.len > 1 {
+      console.println("=== {} ===", inst.id)
+    }
+    text := core.runtime_logs(arena, &inst, tail_n) catch ""
+    console.print("{}", text)
+  }
+  return 0
+}
+
+fn cmd_rollback(arena: *mem.Arena, args: [][]const u8) i32 {
+  db_path := resolve_state_path(args, "")
+  rev_str := first_positional(args)
+  target_rev: i64 = 0
+  if rev_str.len > 0 {
+    target_rev = parse.value<i64>(rev_str) catch {
+      console.eprintln("error: invalid revision number '{}'", rev_str)
+      return 2
+    }
+  }
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.rollback_cluster(arena, &store, target_rev)
+  if !res.ok {
+    console.eprintln("rollback failed: {}", res.error)
+    return 1
+  }
+  console.println("rolled back -> rev {} (started {}, stopped {})", res.revision_id, res.started, res.stopped)
+  return 0
+}
+
+fn cmd_down(arena: *mem.Arena, args: [][]const u8) i32 {
+  db_path := resolve_state_path(args, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  stopped := core.teardown_cluster(arena, &store) catch {
+    console.eprintln("error: teardown failed")
+    return 1
+  }
+  console.println("stopped {} managed instance(s)", stopped)
+  return 0
+}
+
+fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: desk secret <set|get|list|rm> ...")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  ns := find_flag(rest, "--ns", "default")
+  db_path := resolve_state_path(rest, "")
+
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  if bytes.equal(sub, "list") {
+    items := core.list_secrets(arena, &store) catch []
+    if items.len == 0 {
+      console.println("No secrets stored.")
+      return 0
+    }
+    for s in items {
+      console.println("{}/{}  updated_at={}", s.namespace, s.name, s.updated_at)
+    }
+    return 0
+  }
+
+  // Gather positional args (skipping --flag val pairs)
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < rest.len {
+    if bytes.starts_with(rest[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = rest[i]
+    } else if pos1.len == 0 {
+      pos1 = rest[i]
+    }
+    i += 1
+  }
+
+  if bytes.equal(sub, "set") {
+    if pos0.len == 0 || pos1.len == 0 {
+      console.eprintln("usage: desk secret set <name> <value> [--ns NS] [--state PATH]")
+      return 2
+    }
+    core.put_secret(arena, &store, ns, pos0, pos1) catch {
+      console.eprintln("error: failed to store secret '{}/{}'", ns, pos0)
+      return 1
+    }
+    console.println("stored encrypted secret '{}/{}'", ns, pos0)
+    return 0
+  }
+
+  if bytes.equal(sub, "get") {
+    if pos0.len == 0 {
+      console.eprintln("usage: desk secret get <name> [--ns NS] [--state PATH]")
+      return 2
+    }
+    val := core.get_secret(arena, &store, ns, pos0) catch {
+      console.eprintln("error: secret '{}/{}' not found", ns, pos0)
+      return 1
+    }
+    console.println("{}", val)
+    return 0
+  }
+
+  if bytes.equal(sub, "rm") || bytes.equal(sub, "delete") {
+    if pos0.len == 0 {
+      console.eprintln("usage: desk secret rm <name> [--ns NS] [--state PATH]")
+      return 2
+    }
+    core.delete_secret(&store, ns, pos0) catch {
+      console.eprintln("error: failed to delete secret '{}/{}'", ns, pos0)
+      return 1
+    }
+    console.println("removed secret '{}/{}'", ns, pos0)
+    return 0
+  }
+
+  console.eprintln("unknown secret subcommand '{}'", sub)
+  return 2
+}
+
+fn cmd_dev(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk dev <cluster.dcf> [--port PORT] [--state PATH]")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  db_path := resolve_state_path(args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.reconcile_cluster(arena, &store, &loaded.cluster, strings.format(arena, "dev {}", path))
+  if !res.ok {
+    console.eprintln("dev apply failed: {}", res.error)
+    return 1
+  }
+  console.println("desk dev: cluster '{}' reconciled (rev {})", loaded.cluster.name, res.revision_id)
+
+  port := loaded.cluster.ingress_port
+  port_flag := find_flag(args, "--port", "")
+  if port_flag.len > 0 {
+    port = parse.value<u16>(port_flag) catch port
+  }
+  core.serve_ingress(&loaded.cluster, port) catch {
+    console.eprintln("error: ingress server failed on port {}", port)
+    return 1
+  }
+  return 0
+}
+
+fn find_slash(s: []const u8) usize {
+  for i in 0..s.len {
+    if s[i] == '/' { return i }
+  }
+  return s.len
+}

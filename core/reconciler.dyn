@@ -1,0 +1,405 @@
+// Core reconciliation engine for desk:
+// - Inspects live runtime state and prunes dead/crashed processes
+// - Resolves AEAD-encrypted secrets into workload env at launch time
+// - Executes Create, Rolling/Recreate Update, Scale, Delete, Rollback, and Teardown
+// - Runs readiness health probes before cutting over old replicas
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/time"
+
+pub struct ReconcileResult {
+  revision_id: i64,
+  plan: Plan,
+  started: usize,
+  stopped: usize,
+  ok: bool,
+  error: str,
+}
+
+// Refreshes live status & health of every stored instance via RuntimeDriver.
+pub fn refresh_instances(arena: *mem.Arena, store: *const StateStore) []InstanceRecord!io.IoErr {
+  stored := try list_instances(arena, store)
+  out := array.make<InstanceRecord>(arena)
+  for inst in stored {
+    insp := runtime_inspect(arena, &inst)
+    updated := inst
+    if !insp.running {
+      updated.status = "stopped"
+      updated.healthy = false
+      _ = update_instance_health(store, inst.id, "stopped", false) catch {}
+    } else {
+      updated.status = "running"
+    }
+    array.push(&out, updated)
+  }
+  return out.items
+}
+
+// Reconciles the running cluster to match `cluster`, saving a revision on success.
+pub fn reconcile_cluster(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec, note: str) ReconcileResult {
+  current := refresh_instances(arena, store) catch {
+    return ReconcileResult{ ok: false, error: "failed to inspect existing cluster state" }
+  }
+  plan := build_plan(arena, cluster, current)
+  started: usize = 0
+  stopped: usize = 0
+
+  // Clean out any dead/stopped DB rows for workloads we are about to manage
+  for inst in current {
+    if !bytes.equal(inst.status, "running") {
+      _ = delete_instance(store, inst.id) catch {}
+    }
+  }
+
+  for act in plan.actions {
+    case act.kind {
+      .Unchanged => {}
+      .Delete => {
+        existing := list_workload_instances(arena, store, act.namespace, act.name) catch []
+        for inst in existing {
+          _ = runtime_stop(arena, &inst, 5000000000) catch {}
+          _ = delete_instance(store, inst.id) catch {}
+          stopped += 1
+        }
+        _ = record_event(store, act.namespace, act.name, "delete", act.summary) catch {}
+      }
+      .Create => {
+        w := find_workload(cluster, act.namespace, act.name)
+        if w == nil { continue }
+        for idx in 0..w.replicas {
+          inst := launch_replica(arena, store, w, #cast(i64, idx)) catch {
+            return ReconcileResult{
+              ok: false,
+              plan: plan,
+              started: started,
+              stopped: stopped,
+              error: strings.format(arena, "failed to start {}/{} replica {}", w.namespace, w.name, idx),
+            }
+          }
+          probe := wait_instance_ready(arena, &inst, w)
+          if !probe.ok {
+            _ = runtime_stop(arena, &inst, 2000000000) catch {}
+            _ = delete_instance(store, inst.id) catch {}
+            return ReconcileResult{
+              ok: false,
+              plan: plan,
+              started: started,
+              stopped: stopped,
+              error: strings.format(arena, "workload {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
+            }
+          }
+          _ = update_instance_health(store, inst.id, "running", true) catch {}
+          started += 1
+        }
+        _ = record_event(store, act.namespace, act.name, "create", act.summary) catch {}
+      }
+      .Scale => {
+        w := find_workload(cluster, act.namespace, act.name)
+        if w == nil { continue }
+        existing := list_workload_instances(arena, store, act.namespace, act.name) catch []
+        if w.replicas > act.current_replicas {
+          needed := w.replicas - act.current_replicas
+          base_idx := next_replica_index(existing)
+          for i in 0..needed {
+            inst := launch_replica(arena, store, w, base_idx + #cast(i64, i)) catch {
+              return ReconcileResult{
+                ok: false,
+                plan: plan,
+                started: started,
+                stopped: stopped,
+                error: strings.format(arena, "failed to scale up {}/{}", w.namespace, w.name),
+              }
+            }
+            probe := wait_instance_ready(arena, &inst, w)
+            if !probe.ok {
+              _ = runtime_stop(arena, &inst, 2000000000) catch {}
+              _ = delete_instance(store, inst.id) catch {}
+              return ReconcileResult{
+                ok: false,
+                plan: plan,
+                started: started,
+                stopped: stopped,
+                error: strings.format(arena, "scaled replica of {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
+              }
+            }
+            _ = update_instance_health(store, inst.id, "running", true) catch {}
+            started += 1
+          }
+        } else {
+          // Scale down from highest replica index first.
+          to_remove := act.current_replicas - w.replicas
+          removed: u32 = 0
+          i := existing.len
+          for i > 0 && removed < to_remove {
+            i -= 1
+            _ = runtime_stop(arena, &existing[i], w.rollout.drain_timeout_ns) catch {}
+            _ = delete_instance(store, existing[i].id) catch {}
+            stopped += 1
+            removed += 1
+          }
+        }
+        _ = record_event(store, act.namespace, act.name, "scale", act.summary) catch {}
+      }
+      .Update => {
+        w := find_workload(cluster, act.namespace, act.name)
+        if w == nil { continue }
+        old_instances := list_workload_instances(arena, store, act.namespace, act.name) catch []
+        // If workload binds fixed host ports, we must stop old instances before starting new ones
+        // (same as Recreate strategy) to avoid EADDRINUSE collisions on single-node localhost.
+        use_recreate := w.rollout.strategy == .Recreate || w.ports.len > 0 || w.ingress.enabled
+
+        if use_recreate {
+          for old in old_instances {
+            _ = runtime_stop(arena, &old, w.rollout.drain_timeout_ns) catch {}
+            _ = delete_instance(store, old.id) catch {}
+            stopped += 1
+          }
+          for idx in 0..w.replicas {
+            inst := launch_replica(arena, store, w, #cast(i64, idx)) catch {
+              return ReconcileResult{
+                ok: false,
+                plan: plan,
+                started: started,
+                stopped: stopped,
+                error: strings.format(arena, "failed to launch updated {}/{}", w.namespace, w.name),
+              }
+            }
+            probe := wait_instance_ready(arena, &inst, w)
+            if !probe.ok {
+              _ = runtime_stop(arena, &inst, 2000000000) catch {}
+              _ = delete_instance(store, inst.id) catch {}
+              return ReconcileResult{
+                ok: false,
+                plan: plan,
+                started: started,
+                stopped: stopped,
+                error: strings.format(arena, "updated {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
+              }
+            }
+            _ = update_instance_health(store, inst.id, "running", true) catch {}
+            started += 1
+          }
+        } else {
+          // Zero-downtime rolling replacement: start new healthy replicas first, then drain old ones.
+          new_instances := array.make<InstanceRecord>(arena)
+          for idx in 0..w.replicas {
+            inst := launch_replica(arena, store, w, #cast(i64, idx)) catch {
+              // Rollback newly started instances on error.
+              for ni in new_instances.items {
+                _ = runtime_stop(arena, &ni, 2000000000) catch {}
+                _ = delete_instance(store, ni.id) catch {}
+              }
+              return ReconcileResult{
+                ok: false,
+                plan: plan,
+                started: started,
+                stopped: stopped,
+                error: strings.format(arena, "rolling update failed to start {}/{}", w.namespace, w.name),
+              }
+            }
+            probe := wait_instance_ready(arena, &inst, w)
+            if !probe.ok {
+              _ = runtime_stop(arena, &inst, 2000000000) catch {}
+              _ = delete_instance(store, inst.id) catch {}
+              for ni in new_instances.items {
+                _ = runtime_stop(arena, &ni, 2000000000) catch {}
+                _ = delete_instance(store, ni.id) catch {}
+              }
+              return ReconcileResult{
+                ok: false,
+                plan: plan,
+                started: started,
+                stopped: stopped,
+                error: strings.format(arena, "rolling update {}/{} failed health check: {} (old replicas preserved)", w.namespace, w.name, probe.detail),
+              }
+            }
+            _ = update_instance_health(store, inst.id, "running", true) catch {}
+            array.push(&new_instances, inst)
+            started += 1
+          }
+          for old in old_instances {
+            _ = runtime_stop(arena, &old, w.rollout.drain_timeout_ns) catch {}
+            _ = delete_instance(store, old.id) catch {}
+            stopped += 1
+          }
+        }
+        _ = record_event(store, act.namespace, act.name, "update", act.summary) catch {}
+      }
+    }
+  }
+
+  // Save a new revision when changes were applied or when no revision exists yet.
+  rev_id: i64 = 0
+  empty_rev := RevisionRecord{ id: 0 }
+  latest := latest_revision(arena, store) catch empty_rev
+  if latest.id == 0 || plan.has_changes || !bytes.equal(latest.cluster_hash, cluster.cluster_hash) {
+    rev_id = save_revision(store, cluster.name, cluster.cluster_hash, cluster.canonical_dcf, note) catch 0
+  } else {
+    rev_id = latest.id
+  }
+
+  return ReconcileResult{
+    revision_id: rev_id,
+    plan: plan,
+    started: started,
+    stopped: stopped,
+    ok: true,
+  }
+}
+
+// Rolls back the cluster to `target_rev` (or `latest - 1` when target_rev == 0).
+pub fn rollback_cluster(arena: *mem.Arena, store: *const StateStore, target_rev: i64) ReconcileResult {
+  rev_num := target_rev
+  if rev_num <= 0 {
+    latest := latest_revision(arena, store) catch {
+      return ReconcileResult{ ok: false, error: "no revisions found in state store" }
+    }
+    if latest.id <= 1 {
+      return ReconcileResult{ ok: false, error: "only one revision exists; nothing to roll back to" }
+    }
+    rev_num = latest.id - 1
+  }
+  rev := get_revision(arena, store, rev_num) catch {
+    return ReconcileResult{ ok: false, error: strings.format(arena, "revision {} not found", rev_num) }
+  }
+  loaded := parse_cluster_source(arena, rev.canonical_dcf, "rollback.dcf")
+  if !loaded.ok {
+    return ReconcileResult{ ok: false, error: strings.format(arena, "failed to parse revision {}: {}", rev_num, loaded.error) }
+  }
+  note := strings.format(arena, "rollback to rev {}", rev_num)
+  return reconcile_cluster(arena, store, &loaded.cluster, note)
+}
+
+// Stops and removes all managed instances in the cluster.
+pub fn teardown_cluster(arena: *mem.Arena, store: *const StateStore) usize!io.IoErr {
+  instances := try list_instances(arena, store)
+  stopped: usize = 0
+  for inst in instances {
+    _ = runtime_stop(arena, &inst, 5000000000) catch {}
+    _ = delete_instance(store, inst.id) catch {}
+    _ = record_event(store, inst.namespace, inst.workload, "down", strings.format(arena, "stopped {}", inst.id)) catch {}
+    stopped += 1
+  }
+  return stopped
+}
+
+fn find_workload(cluster: *const ClusterSpec, namespace: str, name: str) *const WorkloadSpec {
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    if bytes.equal(w.namespace, namespace) && bytes.equal(w.name, name) {
+      return w
+    }
+  }
+  return nil
+}
+
+fn next_replica_index(existing: []const InstanceRecord) i64 {
+  max_idx: i64 = -1
+  for inst in existing {
+    if inst.replica_index > max_idx { max_idx = inst.replica_index }
+  }
+  return max_idx + 1
+}
+
+fn resolve_workload_env(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec) []KvPair!io.IoErr {
+  list := array.make<KvPair>(arena)
+  for kv in w.env {
+    array.push(&list, kv)
+  }
+  for sec in w.secrets {
+    val := try get_secret(arena, store, w.namespace, sec.value)
+    array.push(&list, KvPair{ key: sec.key, value: val })
+  }
+  return list.items
+}
+
+fn primary_port(w: *const WorkloadSpec) i64 {
+  if w.ingress.enabled && w.ingress.port > 0 { return #cast(i64, w.ingress.port) }
+  if w.health.port > 0 { return #cast(i64, w.health.port) }
+  if w.ports.len > 0 { return #cast(i64, w.ports[0].port) }
+  return 0
+}
+
+fn launch_replica(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, replica_idx: i64) InstanceRecord!io.IoErr {
+  env := try resolve_workload_env(arena, store, w)
+  hash_prefix := w.spec_hash
+  if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
+  ts := now_unix_secs()
+  inst_id := strings.format(arena, "desk-{}-{}-{}-{}-{}", w.namespace, w.name, replica_idx, hash_prefix, ts)
+  log_dir := store.state_dir
+  if bytes.equal(log_dir, ":memory:") || log_dir.len == 0 {
+    log_dir = "/tmp/desk-logs"
+  }
+  log_path := strings.format(arena, "{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, inst_id)
+
+  req := StartRequest{
+    instance_id: inst_id,
+    namespace: w.namespace,
+    workload: w.name,
+    runtime: w.runtime,
+    image: w.image,
+    cmd: w.cmd,
+    workdir: w.workdir,
+    env: env,
+    ports: w.ports,
+    volumes: w.volumes,
+    log_path: log_path,
+    cpu_millicores: w.cpu_millicores,
+    memory_bytes: w.memory_bytes,
+  }
+  started := try runtime_start(arena, &req)
+  rec := InstanceRecord{
+    id: inst_id,
+    namespace: w.namespace,
+    workload: w.name,
+    replica_index: replica_idx,
+    runtime: runtime_name(w.runtime),
+    container_id: started.runtime_id,
+    pid: started.pid,
+    spec_hash: w.spec_hash,
+    status: "running",
+    healthy: w.health.kind == .None,
+    port: primary_port(w),
+    log_path: log_path,
+    started_at: ts,
+    updated_at: ts,
+  }
+  try upsert_instance(store, &rec)
+  return rec
+}
+
+fn wait_instance_ready(arena: *mem.Arena, inst: *const InstanceRecord, w: *const WorkloadSpec) ProbeResult {
+  if w.health.kind == .None {
+    // Brief grace check to make sure the process did not crash immediately on startup.
+    time.sleep(50 * time.Millisecond)
+    insp := runtime_inspect(arena, inst)
+    if !insp.running {
+      return ProbeResult{ ok: false, detail: "instance exited immediately after startup" }
+    }
+    return ProbeResult{ ok: true, detail: "running" }
+  }
+
+  timeout_ns := #cast(i64, w.rollout.ready_timeout_ns)
+  if timeout_ns <= 0 { timeout_ns = 15 * time.Second }
+  deadline := time.deadline_after(timeout_ns)
+  last := ProbeResult{ ok: false, detail: "probe pending" }
+
+  for {
+    insp := runtime_inspect(arena, inst)
+    if !insp.running {
+      return ProbeResult{ ok: false, detail: "instance exited before becoming healthy" }
+    }
+    last = run_probe(arena, &w.health)
+    if last.ok {
+      return last
+    }
+    if time.deadline_expired(&deadline) {
+      return last
+    }
+    time.sleep(150 * time.Millisecond)
+  }
+}

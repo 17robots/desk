@@ -1,0 +1,356 @@
+// Pluggable RuntimeDriver implementations for desk:
+// 1. ProcessDriver — native POSIX process groups with log capture & graceful drain
+// 2. OciCliDriver  — OCI container runner auto-detecting podman / docker / nerdctl
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use unix "std/os/unix"
+use "std/process"
+use "std/time"
+
+pub struct StartRequest {
+  instance_id: str,
+  namespace: str,
+  workload: str,
+  runtime: RuntimeKind,
+  image: str,
+  cmd: []str,
+  workdir: str,
+  env: []KvPair,
+  ports: []PortMapping,
+  volumes: []VolumeSpec,
+  log_path: str,
+  cpu_millicores: u32,
+  memory_bytes: u64,
+}
+
+pub struct StartResult {
+  runtime_id: str,
+  pid: i64,
+}
+
+pub struct InspectResult {
+  running: bool,
+  status: str,
+}
+
+// Starts a workload instance using either ProcessDriver or OciCliDriver.
+pub fn runtime_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoErr {
+  case req.runtime {
+    .Process => return try process_start(arena, req)
+    .Oci => return try oci_start(arena, req)
+  }
+}
+
+// Inspects whether an existing instance is currently running.
+pub fn runtime_inspect(arena: *mem.Arena, inst: *const InstanceRecord) InspectResult {
+  if bytes.equal(inst.runtime, "oci") {
+    return oci_inspect(arena, inst.container_id)
+  }
+  return process_inspect(inst.pid)
+}
+
+// Gracefully stops an instance (SIGTERM -> drain_timeout -> SIGKILL for process; stop+rm for OCI).
+pub fn runtime_stop(arena: *mem.Arena, inst: *const InstanceRecord, drain_timeout_ns: u64) !io.IoErr {
+  if bytes.equal(inst.runtime, "oci") {
+    try oci_stop(arena, inst.container_id, drain_timeout_ns)
+    return
+  }
+  process_stop(inst.pid, drain_timeout_ns)
+}
+
+// Reads the last `tail_lines` lines of logs from a managed instance.
+pub fn runtime_logs(arena: *mem.Arena, inst: *const InstanceRecord, tail_lines: usize) str!io.IoErr {
+  if bytes.equal(inst.runtime, "oci") {
+    return try oci_logs(arena, inst.container_id, tail_lines)
+  }
+  return try process_logs(arena, inst.log_path, tail_lines)
+}
+
+// Detects an available OCI container CLI (podman, docker, nerdctl).
+pub fn detect_oci_cli(arena: *mem.Arena) str {
+  candidates: [3]str = ["podman", "docker", "nerdctl"]
+  for name in candidates {
+    found := process.find_executable(arena, name) catch { continue }
+    if found.len > 0 { return found }
+  }
+  return ""
+}
+
+// --- ProcessDriver ---
+
+fn build_child_env(arena: *mem.Arena, extra: []KvPair) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  base := inherit_base_env(arena)
+  for entry in base {
+    // Skip base entries overridden by extra
+    eq := find_eq(entry)
+    k := entry[..eq]
+    overridden := false
+    for kv in extra {
+      if bytes.equal(kv.key, k) {
+        overridden = true
+        break
+      }
+    }
+    if !overridden {
+      array.push(&list, entry)
+    }
+  }
+  for kv in extra {
+    array.push(&list, strings.format(arena, "{}={}", kv.key, kv.value))
+  }
+  return list.items
+}
+
+fn find_eq(s: []const u8) usize {
+  for i in 0..s.len {
+    if s[i] == '=' { return i }
+  }
+  return s.len
+}
+
+fn process_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoErr {
+  if req.cmd.len == 0 { fail .InvalidInput }
+  exe := resolve_executable(arena, req.cmd[0])
+  if exe.len == 0 { fail .NotFound }
+
+  log_dir := parent_dir_of(req.log_path)
+  if log_dir.len > 0 && !bytes.equal(log_dir, ".") && !bytes.equal(log_dir, ":memory:") {
+    try fs.make_directory_all(log_dir)
+  }
+
+  log_file := try fs.create(req.log_path)
+  defer fs.close(&log_file)
+
+  dev_null := try fs.open("/dev/null")
+  defer fs.close(&dev_null)
+
+  argv := mem.push_array<[]const u8>(arena, req.cmd.len)
+  for i in 0..req.cmd.len {
+    argv[i] = req.cmd[i]
+  }
+  env := build_child_env(arena, req.env)
+
+  child := try process.spawn(arena, exe, argv, process.Options{
+    input: process.redirect(dev_null.descriptor),
+    output: process.redirect(log_file.descriptor),
+    error: process.redirect(log_file.descriptor),
+    environment: env,
+    directory: req.workdir,
+    group: true,
+  })
+  // Intentionally do NOT call process.close(child): workload outlives the CLI apply invocation.
+  return StartResult{
+    runtime_id: req.instance_id,
+    pid: #cast(i64, child.handle),
+  }
+}
+
+fn pid_is_alive(pid: i64) bool {
+  if pid <= 0 { return false }
+  p := #cast(isize, pid)
+  // Reap nonblockingly if this process is our direct child so zombies are detected immediately.
+  no_wait := unix.Waited{}
+  waited := unix.wait(p, true) catch no_wait
+  if waited.process == p {
+    return false
+  }
+  unix.send_signal(p, 0) catch {
+    return false
+  }
+  return true
+}
+
+fn process_inspect(pid: i64) InspectResult {
+  if pid_is_alive(pid) {
+    return InspectResult{ running: true, status: "running" }
+  }
+  return InspectResult{ running: false, status: "stopped" }
+}
+
+fn process_stop(pid: i64, drain_timeout_ns: u64) {
+  if pid <= 0 { return }
+  if !pid_is_alive(pid) { return }
+  p := #cast(isize, pid)
+  // SIGTERM (15) to process group first, then direct PID.
+  unix.send_signal(0 - p, 15) catch {}
+  unix.send_signal(p, 15) catch {}
+
+  wait_ns := #cast(i64, drain_timeout_ns)
+  if wait_ns <= 0 { wait_ns = 2 * time.Second }
+  if wait_ns > 15 * time.Second { wait_ns = 15 * time.Second }
+  deadline := time.deadline_after(wait_ns)
+  for !time.deadline_expired(&deadline) {
+    if !pid_is_alive(pid) { return }
+    time.sleep(50 * time.Millisecond)
+  }
+
+  // SIGKILL (9) if still alive after drain timeout.
+  unix.send_signal(0 - p, 9) catch {}
+  unix.send_signal(p, 9) catch {}
+  no_wait := unix.Waited{}
+  _ = unix.wait(p, true) catch no_wait
+}
+
+fn process_logs(arena: *mem.Arena, log_path: str, tail_lines: usize) str!io.IoErr {
+  if log_path.len == 0 || !fs.exists(log_path) {
+    return ""
+  }
+  raw := try fs.read_all(arena, log_path, 4 * mem.MiB)
+  if tail_lines == 0 { return raw }
+  return tail_text_lines(raw, tail_lines)
+}
+
+pub fn tail_text_lines(text: []const u8, max_lines: usize) str {
+  if text.len == 0 || max_lines == 0 { return text }
+  end := text.len
+  if text[end - 1] == '\n' { end -= 1 }
+  lines: usize = 0
+  i := end
+  for i > 0 {
+    i -= 1
+    if text[i] == '\n' {
+      lines += 1
+      if lines >= max_lines {
+        return text[i + 1..]
+      }
+    }
+  }
+  return text
+}
+
+// --- OciCliDriver ---
+
+fn oci_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoErr {
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 { fail .NotFound }
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, cli)
+  array.push(&args, "run")
+  array.push(&args, "-d")
+  array.push(&args, "--name")
+  array.push(&args, req.instance_id)
+  array.push(&args, "--label")
+  array.push(&args, "desk.managed=true")
+  array.push(&args, "--label")
+  array.push(&args, strings.format(arena, "desk.namespace={}", req.namespace))
+  array.push(&args, "--label")
+  array.push(&args, strings.format(arena, "desk.workload={}", req.workload))
+
+  if req.memory_bytes > 0 {
+    array.push(&args, "--memory")
+    array.push(&args, strings.format(arena, "{}", req.memory_bytes))
+  }
+  if req.workdir.len > 0 {
+    array.push(&args, "-w")
+    array.push(&args, req.workdir)
+  }
+  for p in req.ports {
+    array.push(&args, "-p")
+    array.push(&args, strings.format(arena, "127.0.0.1:{}:{}", p.port, p.port))
+  }
+  for kv in req.env {
+    array.push(&args, "-e")
+    array.push(&args, strings.format(arena, "{}={}", kv.key, kv.value))
+  }
+  for vol in req.volumes {
+    if bytes.equal(vol.kind, "host") && vol.source.len > 0 && vol.mount.len > 0 {
+      array.push(&args, "-v")
+      if vol.readonly {
+        array.push(&args, strings.format(arena, "{}:{}:ro", vol.source, vol.mount))
+      } else {
+        array.push(&args, strings.format(arena, "{}:{}", vol.source, vol.mount))
+      }
+    }
+  }
+  array.push(&args, req.image)
+  for c in req.cmd {
+    array.push(&args, c)
+  }
+
+  cap := try process.capture(
+    arena,
+    cli,
+    args.items,
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 65536, error_limit: 65536 },
+  )
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    fail .InvalidInput
+  }
+  cid := trim_ascii(cap.output)
+  if cid.len == 0 { cid = req.instance_id }
+  return StartResult{ runtime_id: cid, pid: 0 }
+}
+
+fn oci_inspect(arena: *mem.Arena, container_id: str) InspectResult {
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 || container_id.len == 0 {
+    return InspectResult{ running: false, status: "unknown" }
+  }
+  args: [5][]const u8 = [cli, "inspect", "--format", "{{.State.Running}}", container_id]
+  cap := process.capture(
+    arena,
+    cli,
+    args[..],
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch {
+    return InspectResult{ running: false, status: "stopped" }
+  }
+  if cap.exit.finished && cap.exit.code == 0 && bytes.equal(trim_ascii(cap.output), "true") {
+    return InspectResult{ running: true, status: "running" }
+  }
+  return InspectResult{ running: false, status: "stopped" }
+}
+
+fn oci_stop(arena: *mem.Arena, container_id: str, drain_timeout_ns: u64) !io.IoErr {
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 || container_id.len == 0 { return }
+  secs := drain_timeout_ns / 1000000000
+  if secs == 0 { secs = 2 }
+  secs_str := strings.format(arena, "{}", secs)
+  stop_args: [5][]const u8 = [cli, "stop", "-t", secs_str, container_id]
+  no_cap := process.Captured{}
+  _ = process.capture(
+    arena,
+    cli,
+    stop_args[..],
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch no_cap
+
+  rm_args: [4][]const u8 = [cli, "rm", "-f", container_id]
+  _ = process.capture(
+    arena,
+    cli,
+    rm_args[..],
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch no_cap
+}
+
+fn oci_logs(arena: *mem.Arena, container_id: str, tail_lines: usize) str!io.IoErr {
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 || container_id.len == 0 { return "" }
+  tail_str := strings.format(arena, "{}", tail_lines)
+  args: [5][]const u8 = [cli, "logs", "--tail", tail_str, container_id]
+  cap := try process.capture(
+    arena,
+    cli,
+    args[..],
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 1024 * 1024, error_limit: 1024 * 1024 },
+  )
+  if cap.output.len > 0 && cap.errors.len > 0 {
+    return strings.format(arena, "{}{}", cap.output, cap.errors)
+  }
+  if cap.output.len > 0 { return cap.output }
+  return cap.errors
+}
