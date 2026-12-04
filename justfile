@@ -41,6 +41,7 @@ release:
 fmt:
     {{dyn}} fmt main.dyn core cli
 
-# Run full verification suite (schemas, unit tests, build, end-to-end smoke test)
+# Run full verification suite (schemas, unit tests, build, single-node & multi-node smoke tests)
 verify: test build
     ./scripts/smoke.sh ./build/desk
+    ./scripts/smoke_multinode.sh ./build/desk

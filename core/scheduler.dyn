@@ -1,0 +1,193 @@
+// Multi-node bin-packing & anti-affinity spread scheduler for desk.
+// Places workload replicas across ready nodes respecting:
+//   1. Node readiness & heartbeat TTL
+//   2. Workload label selectors (all workload `labels` must match node labels when present)
+//   3. CPU millicores & memory byte capacity constraints
+//   4. Anti-affinity spreading (prefers nodes with fewer replicas of the same workload)
+//   5. Free-capacity tie-breaking for balanced placement
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub const DefaultHeartbeatTtlSecs: i64 = 30
+
+pub struct Placement {
+  instance_id: str,
+  node_name: str,
+  node_address: str,
+  namespace: str,
+  workload: str,
+  replica_index: u32,
+  spec_hash: str,
+  workload_dcf: str,
+  port: i64,
+}
+
+pub struct ScheduleResult {
+  placements: []Placement,
+  ok: bool,
+  error: str,
+}
+
+struct NodeBudget {
+  name: str,
+  address: str,
+  labels: *const dcf.Value,
+  cpu_free: i64,
+  mem_free: i64,
+  total_assigned: usize,
+}
+
+fn parse_node_labels(arena: *mem.Arena, labels_dcf: str) *const dcf.Value {
+  if labels_dcf.len == 0 { return nil }
+  problem: dcf.Problem
+  v := dcf.parse_tree(arena, labels_dcf, &problem) catch { return nil }
+  return v
+}
+
+fn node_matches_labels(node_labels: *const dcf.Value, required: []const KvPair) bool {
+  if required.len == 0 { return true }
+  if node_labels == nil || dcf.kind(node_labels) != .Table { return false }
+  for kv in required {
+    v := dcf.get(node_labels, kv.key)
+    if dcf.kind(v) != .String || !bytes.equal(v.text, kv.value) {
+      return false
+    }
+  }
+  return true
+}
+
+fn is_node_eligible(n: *const NodeRecord, now_secs: i64, ttl_secs: i64) bool {
+  if !bytes.equal(n.status, "ready") { return false }
+  if ttl_secs > 0 && now_secs > 0 && (now_secs - n.last_heartbeat) > ttl_secs {
+    return false
+  }
+  return true
+}
+
+// Schedules every replica of every workload in `cluster` onto eligible `nodes`.
+pub fn schedule_cluster(
+  arena: *mem.Arena,
+  cluster: *const ClusterSpec,
+  nodes: []const NodeRecord,
+  now_secs: i64,
+  heartbeat_ttl_secs: i64,
+) ScheduleResult {
+  budgets := array.make<NodeBudget>(arena)
+  for n in nodes {
+    if !is_node_eligible(&n, now_secs, heartbeat_ttl_secs) { continue }
+    array.push(&budgets, NodeBudget{
+      name: n.name,
+      address: n.address,
+      labels: parse_node_labels(arena, n.labels_dcf),
+      cpu_free: n.cpu_total,
+      mem_free: n.mem_total,
+      total_assigned: 0,
+    })
+  }
+
+  if budgets.items.len == 0 {
+    return ScheduleResult{
+      ok: false,
+      error: "no ready worker nodes available in cluster (join one with `desk agent`)",
+    }
+  }
+
+  placements := array.make<Placement>(arena)
+
+  for w in cluster.workloads {
+    // Track how many replicas of THIS workload each node already received (anti-affinity).
+    same_wl_count := mem.push_array<usize>(arena, budgets.items.len)
+    cpu_need := #cast(i64, w.cpu_millicores)
+    mem_need := #cast(i64, w.memory_bytes)
+    hash_prefix := w.spec_hash
+    if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
+
+    for r in 0..w.replicas {
+      best_idx: isize = -1
+      for i in 0..budgets.items.len {
+        nb := &budgets.items[i]
+        if !node_matches_labels(nb.labels, w.labels) { continue }
+        if nb.cpu_free < cpu_need || nb.mem_free < mem_need { continue }
+
+        if best_idx < 0 {
+          best_idx = #cast(isize, i)
+          continue
+        }
+        cur := #cast(usize, best_idx)
+        // 1. Primary: anti-affinity (fewest replicas of this workload on node)
+        if same_wl_count[i] < same_wl_count[cur] {
+          best_idx = #cast(isize, i)
+          continue
+        }
+        if same_wl_count[i] > same_wl_count[cur] { continue }
+        // 2. Secondary: fewest total assigned workloads (balanced spread)
+        if nb.total_assigned < budgets.items[cur].total_assigned {
+          best_idx = #cast(isize, i)
+          continue
+        }
+        if nb.total_assigned > budgets.items[cur].total_assigned { continue }
+        // 3. Tertiary: most remaining CPU capacity
+        if nb.cpu_free > budgets.items[cur].cpu_free {
+          best_idx = #cast(isize, i)
+        }
+      }
+
+      if best_idx < 0 {
+        return ScheduleResult{
+          ok: false,
+          error: strings.format(
+            arena,
+            "insufficient capacity or matching node labels to schedule {}/{} replica {} (needs {}m CPU, {} bytes RAM)",
+            w.namespace,
+            w.name,
+            r,
+            w.cpu_millicores,
+            w.memory_bytes,
+          ),
+        }
+      }
+
+      chosen := #cast(usize, best_idx)
+      budgets.items[chosen].cpu_free -= cpu_need
+      budgets.items[chosen].mem_free -= mem_need
+      budgets.items[chosen].total_assigned += 1
+      same_wl_count[chosen] += 1
+
+      inst_id := strings.format(arena, "desk-{}-{}-{}-{}", w.namespace, w.name, r, hash_prefix)
+      array.push(&placements, Placement{
+        instance_id: inst_id,
+        node_name: budgets.items[chosen].name,
+        node_address: budgets.items[chosen].address,
+        namespace: w.namespace,
+        workload: w.name,
+        replica_index: r,
+        spec_hash: w.spec_hash,
+        workload_dcf: w.canonical_dcf,
+        port: primary_port(&w),
+      })
+    }
+  }
+
+  return ScheduleResult{ placements: placements.items, ok: true }
+}
+
+// Builds cluster DNS records (<workload>.<namespace>.<dns_domain>) from scheduled placements.
+pub fn build_dns_records(arena: *mem.Arena, dns_domain: str, placements: []const Placement, now_secs: i64) []DnsRecord {
+  list := array.make<DnsRecord>(arena)
+  for p in placements {
+    fqdn := strings.format(arena, "{}.{}.{}", p.workload, p.namespace, dns_domain)
+    array.push(&list, DnsRecord{
+      fqdn: fqdn,
+      address: p.node_address,
+      port: p.port,
+      namespace: p.namespace,
+      workload: p.workload,
+      updated_at: now_secs,
+    })
+  }
+  return list.items
+}

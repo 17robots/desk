@@ -1,0 +1,324 @@
+// Desk Phase 2 Worker Node Agent (`desk agent`) & Remote Control-Plane HTTP Client.
+// Pull-based agent loop: registers with `desk server`, heartbeats live workload health,
+// receives desired workload assignments, and reconciles local RuntimeDriver instances.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/time"
+
+pub struct AgentConfig {
+  server_url: str,
+  token: str,
+  node_name: str,
+  address: str,
+  labels_dcf: str,
+  cpu_total: i64,
+  mem_total: i64,
+  interval_ms: i64,
+}
+
+pub struct RemoteResponse {
+  status: u16,
+  body: str,
+  ok: bool,
+  error: str,
+}
+
+struct ParsedUrl {
+  host: str,
+  port: u16,
+  prefix: str,
+  ok: bool,
+}
+
+fn parse_server_url(url: str) ParsedUrl {
+  if !bytes.starts_with(url, "http://") { return ParsedUrl{ ok: false } }
+  rest := url[7..]
+  slash := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  authority := rest[..slash]
+  prefix: str = ""
+  if slash < rest.len {
+    prefix = rest[slash..]
+    for prefix.len > 0 && prefix[prefix.len - 1] == '/' {
+      prefix = prefix[..prefix.len - 1]
+    }
+  }
+  colon := authority.len
+  for i in 0..authority.len {
+    if authority[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  host := authority[..colon]
+  port: u16 = 80
+  if colon + 1 < authority.len {
+    port = parse.value<u16>(authority[colon + 1..]) catch { return ParsedUrl{ ok: false } }
+  }
+  return ParsedUrl{ host: host, port: port, prefix: prefix, ok: true }
+}
+
+// Performs an authenticated HTTP JSON request against `desk server`.
+pub fn cp_request(
+  arena: *mem.Arena,
+  server_url: str,
+  token: str,
+  method: str,
+  path: str,
+  body: str,
+) RemoteResponse {
+  ep := parse_server_url(server_url)
+  if !ep.ok {
+    return RemoteResponse{ ok: false, error: strings.format(arena, "invalid server URL '{}' (expected http://host:port)", server_url) }
+  }
+  addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
+  sock_addr := socket.parse_ipv4(addr_str) catch {
+    return RemoteResponse{ ok: false, error: strings.format(arena, "cannot parse server address '{}'", addr_str) }
+  }
+  conn := net.connect_tcp_ipv4(&sock_addr) catch {
+    return RemoteResponse{ ok: false, error: strings.format(arena, "failed to connect to desk server at {}", server_url) }
+  }
+  defer net.connection_close(&conn)
+
+  headers: [2]http.Header = [
+    http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) },
+    http.Header{ name: "Content-Type", value: "application/json" },
+  ]
+  target := strings.format(arena, "{}{}", ep.prefix, path)
+  req := http.ClientRequest{
+    method: method,
+    target: target,
+    host: addr_str,
+    headers: headers[..],
+    body: body,
+    keep_alive: false,
+  }
+  resp := http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
+    return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed", method, target) }
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return RemoteResponse{
+      status: resp.status,
+      body: resp.body,
+      ok: false,
+      error: strings.format(arena, "server returned HTTP {}: {}", resp.status, trim_ascii(resp.body)),
+    }
+  }
+  return RemoteResponse{ status: resp.status, body: resp.body, ok: true }
+}
+
+struct DesiredAssignment {
+  instance_id: str,
+  namespace: str,
+  workload: str,
+  replica_index: i64,
+  spec_hash: str,
+  workload_dcf: str,
+  port: i64,
+}
+
+fn find_local_inst(list: []const InstanceRecord, id: str) *const InstanceRecord {
+  for i in 0..list.len {
+    if bytes.equal(list[i].id, id) { return &list[i] }
+  }
+  return nil
+}
+
+fn has_desired(list: []const DesiredAssignment, id: str) bool {
+  for d in list {
+    if bytes.equal(d.instance_id, id) { return true }
+  }
+  return false
+}
+
+// Runs one agent reconcile tick: inspects local instances, reports heartbeat, and reconciles assignments.
+pub fn agent_tick(arena: *mem.Arena, store: *const StateStore, cfg: *const AgentConfig) !io.IoErr {
+  // 1. Inspect local running instances & build heartbeat payload
+  local_insts := refresh_instances(arena, store) catch []
+
+  hb := strings.Builder{}
+  strings.append(arena, &hb, "{\"cpu_used\":0,\"mem_used\":0,\"statuses\":[")
+  for i in 0..local_insts.len {
+    if i > 0 { strings.append(arena, &hb, ",") }
+    inst := &local_insts[i]
+    hl_s: str = "false"
+    if inst.healthy { hl_s = "true" }
+    strings.append(
+      arena,
+      &hb,
+      strings.format(
+        arena,
+        "{{\"instance_id\":{},\"status\":{},\"healthy\":{}}}",
+        json.write_string(arena, inst.id),
+        json.write_string(arena, inst.status),
+        hl_s,
+      ),
+    )
+  }
+  strings.append(arena, &hb, "]}")
+
+  hb_path := strings.format(arena, "/api/v1/nodes/{}/heartbeat", cfg.node_name)
+  resp := cp_request(arena, cfg.server_url, cfg.token, "POST", hb_path, strings.bytes(&hb))
+  if !resp.ok {
+    console.eprintln("desk agent [{}]: heartbeat failed: {}", cfg.node_name, resp.error)
+    return
+  }
+
+  // 2. Parse desired assignments from control plane
+  parsed := json.parse(arena, resp.body) catch { return }
+  arr := json.object_get(parsed, "assignments")
+  desired := array.make<DesiredAssignment>(arena)
+  if json.is_array(arr) {
+    item := arr.first
+    for item != nil {
+      if json.is_object(item) {
+        array.push(&desired, DesiredAssignment{
+          instance_id: json.get<str>(item, "instance_id") catch "",
+          namespace: json.get<str>(item, "namespace") catch "default",
+          workload: json.get<str>(item, "workload") catch "",
+          replica_index: json.get<i64>(item, "replica_index") catch 0,
+          spec_hash: json.get<str>(item, "spec_hash") catch "",
+          workload_dcf: json.get<str>(item, "workload_dcf") catch "",
+          port: json.get<i64>(item, "port") catch 0,
+        })
+      }
+      item = item.next
+    }
+  }
+
+  // 3. Stop local instances that are no longer assigned to this node
+  for inst in local_insts {
+    if !has_desired(desired.items, inst.id) {
+      console.println("desk agent [{}]: stopping unassigned instance {}", cfg.node_name, inst.id)
+      _ = runtime_stop(arena, &inst, 5000000000) catch {}
+      _ = delete_instance(store, inst.id) catch {}
+    }
+  }
+
+  // 4. Start or restart desired assignments that are missing or stopped
+  for d in desired.items {
+    existing := find_local_inst(local_insts, d.instance_id)
+    if existing != nil && bytes.equal(existing.status, "running") && bytes.equal(existing.spec_hash, d.spec_hash) {
+      // Refresh probe health if configured
+      loaded := parse_workload_source(arena, d.workload_dcf)
+      if loaded.ok && loaded.workload.health.kind != .None {
+        pr := run_probe(arena, &loaded.workload.health)
+        _ = update_instance_health(store, existing.id, "running", pr.ok) catch {}
+      }
+      continue
+    }
+
+    if existing != nil {
+      _ = runtime_stop(arena, existing, 3000000000) catch {}
+      _ = delete_instance(store, existing.id) catch {}
+    }
+
+    loaded := parse_workload_source(arena, d.workload_dcf)
+    if !loaded.ok {
+      console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, loaded.error)
+      continue
+    }
+    w := &loaded.workload
+    env := resolve_workload_env(arena, store, w) catch w.env
+
+    // Execute before_switch hook if declared
+    if w.rollout.before_switch.len > 0 {
+      hr := run_rollout_hook(arena, w.rollout.before_switch, env, w.workdir)
+      if !hr.ok {
+        console.eprintln("desk agent [{}]: before_switch hook failed for {}: {}", cfg.node_name, d.instance_id, hr.output)
+        continue
+      }
+    }
+
+    log_dir := store.state_dir
+    if bytes.equal(log_dir, ":memory:") || log_dir.len == 0 { log_dir = "/tmp/desk-agent-logs" }
+    log_path := strings.format(arena, "{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, d.instance_id)
+
+    req := StartRequest{
+      instance_id: d.instance_id,
+      namespace: w.namespace,
+      workload: w.name,
+      runtime: w.runtime,
+      image: w.image,
+      cmd: w.cmd,
+      workdir: w.workdir,
+      env: env,
+      ports: w.ports,
+      volumes: w.volumes,
+      log_path: log_path,
+      cpu_millicores: w.cpu_millicores,
+      memory_bytes: w.memory_bytes,
+    }
+    started := runtime_start(arena, &req) catch {
+      console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
+      continue
+    }
+    ts := now_unix_secs()
+    rec := InstanceRecord{
+      id: d.instance_id,
+      namespace: w.namespace,
+      workload: w.name,
+      replica_index: d.replica_index,
+      runtime: runtime_name(w.runtime),
+      container_id: started.runtime_id,
+      pid: started.pid,
+      spec_hash: d.spec_hash,
+      status: "running",
+      healthy: w.health.kind == .None,
+      port: d.port,
+      log_path: log_path,
+      started_at: ts,
+      updated_at: ts,
+    }
+    _ = upsert_instance(store, &rec) catch {}
+    probe := wait_instance_ready(arena, &rec, w)
+    _ = update_instance_health(store, rec.id, "running", probe.ok) catch {}
+    console.println("desk agent [{}]: started {} (pid={}, healthy={})", cfg.node_name, rec.id, rec.pid, probe.ok)
+  }
+}
+
+// Registers the worker node and runs the continuous reconciliation loop.
+pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
+  reg_arena := mem.arena_alloc(0)
+  reg_body := strings.format(
+    reg_arena,
+    "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"cpu_total\":{},\"mem_total\":{}}}",
+    json.write_string(reg_arena, cfg.node_name),
+    json.write_string(reg_arena, cfg.address),
+    json.write_string(reg_arena, cfg.labels_dcf),
+    cfg.cpu_total,
+    cfg.mem_total,
+  )
+  reg_resp := cp_request(reg_arena, cfg.server_url, cfg.token, "POST", "/api/v1/nodes/register", reg_body)
+  mem.arena_release(reg_arena)
+  if !reg_resp.ok {
+    console.eprintln("desk agent [{}]: failed to join {}: {}", cfg.node_name, cfg.server_url, reg_resp.error)
+    fail .InvalidInput
+  }
+  console.println("desk agent [{}]: joined {} ({}m CPU, {} bytes RAM)", cfg.node_name, cfg.server_url, cfg.cpu_total, cfg.mem_total)
+
+  interval_ns := cfg.interval_ms * time.Millisecond
+  if interval_ns <= 0 { interval_ns = time.Second }
+
+  for {
+    tick_arena := mem.arena_alloc(0)
+    _ = agent_tick(tick_arena, store, cfg) catch {}
+    mem.arena_release(tick_arena)
+    time.sleep(interval_ns)
+  }
+}

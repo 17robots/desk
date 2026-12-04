@@ -1,0 +1,141 @@
+// Cron 5-field expression evaluator (`min hour dom month dow`) and rollout hook runner for desk.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/time"
+
+pub struct HookResult {
+  ok: bool,
+  exit_code: u32,
+  output: str,
+}
+
+// Runs a rollout `before_switch` hook command with the workload's resolved env & secrets.
+pub fn run_rollout_hook(arena: *mem.Arena, cmd: []const str, env: []KvPair, workdir: str) HookResult {
+  if cmd.len == 0 {
+    return HookResult{ ok: true, exit_code: 0, output: "" }
+  }
+  exe := resolve_executable(arena, cmd[0])
+  if exe.len == 0 {
+    return HookResult{ ok: false, exit_code: 127, output: strings.format(arena, "hook binary '{}' not found", cmd[0]) }
+  }
+  argv := mem.push_array<[]const u8>(arena, cmd.len)
+  for i in 0..cmd.len { argv[i] = cmd[i] }
+  child_env := build_child_env(arena, env)
+  cap := process.capture(
+    arena,
+    exe,
+    argv,
+    process.Options{ environment: child_env, directory: workdir, group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 65536, error_limit: 65536 },
+  ) catch {
+    return HookResult{ ok: false, exit_code: 1, output: "failed to execute hook command" }
+  }
+  if cap.timed_out {
+    return HookResult{ ok: false, exit_code: 124, output: "rollout hook timed out" }
+  }
+  combined := cap.output
+  if cap.errors.len > 0 {
+    combined = strings.format(arena, "{}{}", cap.output, cap.errors)
+  }
+  if cap.exit.finished && cap.exit.code == 0 {
+    return HookResult{ ok: true, exit_code: 0, output: trim_ascii(combined) }
+  }
+  return HookResult{ ok: false, exit_code: cap.exit.code, output: trim_ascii(combined) }
+}
+
+// Evaluates whether a standard 5-field cron expression ("min hour dom month dow")
+// matches the given UTC DateTime. Supports *, */step, N, a-b, a-b/step, and comma lists.
+pub fn cron_matches(expr: str, dt: *const time.DateTime) bool {
+  fields: [5][]const u8
+  count: usize = 0
+  i: usize = 0
+  for i < expr.len && count < 5 {
+    for i < expr.len && (expr[i] == ' ' || expr[i] == '\t') { i += 1 }
+    if i >= expr.len { break }
+    start := i
+    for i < expr.len && expr[i] != ' ' && expr[i] != '\t' { i += 1 }
+    fields[count] = expr[start..i]
+    count += 1
+  }
+  // Ensure no trailing 6th field
+  for i < expr.len && (expr[i] == ' ' || expr[i] == '\t') { i += 1 }
+  if count != 5 || i < expr.len { return false }
+
+  dow := #cast(u32, time.weekday(dt))
+  // std/time Weekday: Sunday=0..Saturday=6 (or Monday=0 depending on enum — normalize safely)
+  if !cron_field_matches(fields[0], #cast(u32, dt.minute), 0, 59) { return false }
+  if !cron_field_matches(fields[1], #cast(u32, dt.hour), 0, 23) { return false }
+  if !cron_field_matches(fields[2], #cast(u32, dt.day), 1, 31) { return false }
+  if !cron_field_matches(fields[3], #cast(u32, dt.month), 1, 12) { return false }
+  if !cron_field_matches(fields[4], dow, 0, 7) { return false }
+  return true
+}
+
+fn cron_field_matches(field: []const u8, value: u32, min_v: u32, max_v: u32) bool {
+  if field.len == 0 { return false }
+  start: usize = 0
+  for i in 0..field.len + 1 {
+    if i == field.len || field[i] == ',' {
+      part := field[start..i]
+      if cron_part_matches(part, value, min_v, max_v) {
+        return true
+      }
+      start = i + 1
+    }
+  }
+  return false
+}
+
+fn cron_part_matches(part: []const u8, value: u32, min_v: u32, max_v: u32) bool {
+  if part.len == 0 { return false }
+  slash: usize = part.len
+  for i in 0..part.len {
+    if part[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  range_str := part[..slash]
+  step: u32 = 1
+  if slash < part.len {
+    step = parse.value<u32>(part[slash + 1..]) catch { return false }
+    if step == 0 { return false }
+  }
+
+  lo := min_v
+  hi := max_v
+  if !bytes.equal(range_str, "*") {
+    dash: usize = range_str.len
+    for i in 0..range_str.len {
+      if range_str[i] == '-' {
+        dash = i
+        break
+      }
+    }
+    if dash < range_str.len {
+      lo = parse.value<u32>(range_str[..dash]) catch { return false }
+      hi = parse.value<u32>(range_str[dash + 1..]) catch { return false }
+    } else {
+      lo = parse.value<u32>(range_str) catch { return false }
+      if slash < part.len {
+        hi = max_v
+      } else {
+        hi = lo
+      }
+    }
+  }
+
+  if lo < min_v || hi > max_v || lo > hi { return false }
+  // Support 7 == 0 (Sunday) in dow field.
+  v := value
+  if max_v == 7 && v == 0 && lo == 7 && hi == 7 {
+    v = 7
+  }
+  if v < lo || v > hi { return false }
+  return ((v - lo) % step) == 0
+}

@@ -43,3 +43,56 @@ CREATE TABLE IF NOT EXISTS events (
   message TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cluster_auth (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  join_token TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+  name TEXT PRIMARY KEY,
+  address TEXT NOT NULL,
+  labels_dcf TEXT NOT NULL,
+  cpu_total INTEGER NOT NULL,
+  mem_total INTEGER NOT NULL,
+  cpu_used INTEGER NOT NULL,
+  mem_used INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  last_heartbeat INTEGER NOT NULL,
+  joined_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assignments (
+  instance_id TEXT PRIMARY KEY,
+  node_name TEXT NOT NULL,
+  namespace TEXT NOT NULL,
+  workload TEXT NOT NULL,
+  replica_index INTEGER NOT NULL,
+  spec_hash TEXT NOT NULL,
+  workload_dcf TEXT NOT NULL,
+  status TEXT NOT NULL,
+  healthy INTEGER NOT NULL,
+  port INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dns_records (
+  fqdn TEXT NOT NULL,
+  address TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  namespace TEXT NOT NULL,
+  workload TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (fqdn, address, port)
+);
+
+CREATE TABLE IF NOT EXISTS schedule_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  namespace TEXT NOT NULL,
+  workload TEXT NOT NULL,
+  schedule_name TEXT NOT NULL,
+  exit_code INTEGER NOT NULL,
+  output TEXT NOT NULL,
+  ran_at INTEGER NOT NULL
+);

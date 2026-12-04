@@ -1,0 +1,281 @@
+// Phase 2 multi-node StateStore extensions:
+// cluster join token, worker nodes, scheduled assignments, DNS service discovery records, and cron history.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use sq "vendor/sqlite"
+
+pub struct NodeRecord {
+  name: str,
+  address: str,
+  labels_dcf: str,
+  cpu_total: i64,
+  mem_total: i64,
+  cpu_used: i64,
+  mem_used: i64,
+  status: str,
+  last_heartbeat: i64,
+  joined_at: i64,
+}
+
+pub struct AssignmentRecord {
+  instance_id: str,
+  node_name: str,
+  namespace: str,
+  workload: str,
+  replica_index: i64,
+  spec_hash: str,
+  workload_dcf: str,
+  status: str,
+  healthy: bool,
+  port: i64,
+  updated_at: i64,
+}
+
+pub struct DnsRecord {
+  fqdn: str,
+  address: str,
+  port: i64,
+  namespace: str,
+  workload: str,
+  updated_at: i64,
+}
+
+pub struct ScheduleRunRecord {
+  id: i64,
+  namespace: str,
+  workload: str,
+  schedule_name: str,
+  exit_code: i64,
+  output: str,
+  ran_at: i64,
+}
+
+// Loads or creates the cluster join/API token (or sets explicit override when non-empty).
+pub fn ensure_cluster_token(arena: *mem.Arena, store: *const StateStore, override_token: str) str!io.IoErr {
+  if override_token.len > 0 {
+    prep := try sq.prepare(
+      store.db,
+      "INSERT INTO cluster_auth (id, join_token, created_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET join_token=excluded.join_token",
+    )
+    defer sq.finalize(&prep.statement)
+    try sq.bind_text(&prep.statement, 1, override_token)
+    try sq.bind_i64(&prep.statement, 2, now_unix_secs())
+    _ = try sq.step(&prep.statement)
+    return override_token
+  }
+  q := try sq.prepare(store.db, "SELECT join_token FROM cluster_auth WHERE id = 1")
+  defer sq.finalize(&q.statement)
+  if try sq.next(&q.statement) {
+    return sq.text(arena, &q.statement, 0)
+  }
+  raw := try generate_key()
+  tok := strings.format(arena, "desk_{}", hex_encode(arena, raw[..16]))
+  ins := try sq.prepare(store.db, "INSERT INTO cluster_auth (id, join_token, created_at) VALUES (1, ?, ?)")
+  defer sq.finalize(&ins.statement)
+  try sq.bind_text(&ins.statement, 1, tok)
+  try sq.bind_i64(&ins.statement, 2, now_unix_secs())
+  _ = try sq.step(&ins.statement)
+  return tok
+}
+
+pub fn upsert_node(store: *const StateStore, n: *const NodeRecord) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO nodes (name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET address=excluded.address, labels_dcf=excluded.labels_dcf, cpu_total=excluded.cpu_total, mem_total=excluded.mem_total, cpu_used=excluded.cpu_used, mem_used=excluded.mem_used, status=excluded.status, last_heartbeat=excluded.last_heartbeat",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, n.name)
+  try sq.bind_text(&prep.statement, 2, n.address)
+  try sq.bind_text(&prep.statement, 3, n.labels_dcf)
+  try sq.bind_i64(&prep.statement, 4, n.cpu_total)
+  try sq.bind_i64(&prep.statement, 5, n.mem_total)
+  try sq.bind_i64(&prep.statement, 6, n.cpu_used)
+  try sq.bind_i64(&prep.statement, 7, n.mem_used)
+  try sq.bind_text(&prep.statement, 8, n.status)
+  try sq.bind_i64(&prep.statement, 9, n.last_heartbeat)
+  try sq.bind_i64(&prep.statement, 10, n.joined_at)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn touch_node_heartbeat(store: *const StateStore, name: str, cpu_used: i64, mem_used: i64) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "UPDATE nodes SET status = 'ready', cpu_used = ?, mem_used = ?, last_heartbeat = ? WHERE name = ?",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, cpu_used)
+  try sq.bind_i64(&prep.statement, 2, mem_used)
+  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  try sq.bind_text(&prep.statement, 4, name)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn list_nodes(arena: *mem.Arena, store: *const StateStore) []NodeRecord!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at FROM nodes ORDER BY name",
+  )
+  defer sq.finalize(&prep.statement)
+  rows := array.make<NodeRecord>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, NodeRecord{
+      name: sq.text(arena, &prep.statement, 0),
+      address: sq.text(arena, &prep.statement, 1),
+      labels_dcf: sq.text(arena, &prep.statement, 2),
+      cpu_total: sq.integer(&prep.statement, 3),
+      mem_total: sq.integer(&prep.statement, 4),
+      cpu_used: sq.integer(&prep.statement, 5),
+      mem_used: sq.integer(&prep.statement, 6),
+      status: sq.text(arena, &prep.statement, 7),
+      last_heartbeat: sq.integer(&prep.statement, 8),
+      joined_at: sq.integer(&prep.statement, 9),
+    })
+  }
+  return rows.items
+}
+
+pub fn delete_all_assignments(store: *const StateStore) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM assignments")
+  defer sq.finalize(&prep.statement)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn upsert_assignment(store: *const StateStore, a: *const AssignmentRecord) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO assignments (instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(instance_id) DO UPDATE SET node_name=excluded.node_name, spec_hash=excluded.spec_hash, workload_dcf=excluded.workload_dcf, status=excluded.status, healthy=excluded.healthy, port=excluded.port, updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  h_i: i64 = 0
+  if a.healthy { h_i = 1 }
+  try sq.bind_text(&prep.statement, 1, a.instance_id)
+  try sq.bind_text(&prep.statement, 2, a.node_name)
+  try sq.bind_text(&prep.statement, 3, a.namespace)
+  try sq.bind_text(&prep.statement, 4, a.workload)
+  try sq.bind_i64(&prep.statement, 5, a.replica_index)
+  try sq.bind_text(&prep.statement, 6, a.spec_hash)
+  try sq.bind_text(&prep.statement, 7, a.workload_dcf)
+  try sq.bind_text(&prep.statement, 8, a.status)
+  try sq.bind_i64(&prep.statement, 9, h_i)
+  try sq.bind_i64(&prep.statement, 10, a.port)
+  try sq.bind_i64(&prep.statement, 11, a.updated_at)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn update_assignment_status(store: *const StateStore, instance_id: str, status: str, healthy: bool) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "UPDATE assignments SET status = ?, healthy = ?, updated_at = ? WHERE instance_id = ?",
+  )
+  defer sq.finalize(&prep.statement)
+  h_i: i64 = 0
+  if healthy { h_i = 1 }
+  try sq.bind_text(&prep.statement, 1, status)
+  try sq.bind_i64(&prep.statement, 2, h_i)
+  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  try sq.bind_text(&prep.statement, 4, instance_id)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn list_assignments(arena: *mem.Arena, store: *const StateStore) []AssignmentRecord!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at FROM assignments ORDER BY namespace, workload, replica_index",
+  )
+  defer sq.finalize(&prep.statement)
+  rows := array.make<AssignmentRecord>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, scan_assignment(arena, &prep.statement))
+  }
+  return rows.items
+}
+
+pub fn list_node_assignments(arena: *mem.Arena, store: *const StateStore, node_name: str) []AssignmentRecord!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at FROM assignments WHERE node_name = ? ORDER BY namespace, workload, replica_index",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, node_name)
+  rows := array.make<AssignmentRecord>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, scan_assignment(arena, &prep.statement))
+  }
+  return rows.items
+}
+
+fn scan_assignment(arena: *mem.Arena, stmt: *const sq.Statement) AssignmentRecord {
+  return AssignmentRecord{
+    instance_id: sq.text(arena, stmt, 0),
+    node_name: sq.text(arena, stmt, 1),
+    namespace: sq.text(arena, stmt, 2),
+    workload: sq.text(arena, stmt, 3),
+    replica_index: sq.integer(stmt, 4),
+    spec_hash: sq.text(arena, stmt, 5),
+    workload_dcf: sq.text(arena, stmt, 6),
+    status: sq.text(arena, stmt, 7),
+    healthy: sq.integer(stmt, 8) != 0,
+    port: sq.integer(stmt, 9),
+    updated_at: sq.integer(stmt, 10),
+  }
+}
+
+pub fn clear_dns_records(store: *const StateStore) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM dns_records")
+  defer sq.finalize(&prep.statement)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn upsert_dns_record(store: *const StateStore, r: *const DnsRecord) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO dns_records (fqdn, address, port, namespace, workload, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(fqdn, address, port) DO UPDATE SET updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, r.fqdn)
+  try sq.bind_text(&prep.statement, 2, r.address)
+  try sq.bind_i64(&prep.statement, 3, r.port)
+  try sq.bind_text(&prep.statement, 4, r.namespace)
+  try sq.bind_text(&prep.statement, 5, r.workload)
+  try sq.bind_i64(&prep.statement, 6, r.updated_at)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn list_dns_records(arena: *mem.Arena, store: *const StateStore) []DnsRecord!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT fqdn, address, port, namespace, workload, updated_at FROM dns_records ORDER BY fqdn, address, port",
+  )
+  defer sq.finalize(&prep.statement)
+  rows := array.make<DnsRecord>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, DnsRecord{
+      fqdn: sq.text(arena, &prep.statement, 0),
+      address: sq.text(arena, &prep.statement, 1),
+      port: sq.integer(&prep.statement, 2),
+      namespace: sq.text(arena, &prep.statement, 3),
+      workload: sq.text(arena, &prep.statement, 4),
+      updated_at: sq.integer(&prep.statement, 5),
+    })
+  }
+  return rows.items
+}
+
+pub fn record_schedule_run(store: *const StateStore, namespace: str, workload: str, schedule_name: str, exit_code: i64, output: str) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO schedule_runs (namespace, workload, schedule_name, exit_code, output, ran_at) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, namespace)
+  try sq.bind_text(&prep.statement, 2, workload)
+  try sq.bind_text(&prep.statement, 3, schedule_name)
+  try sq.bind_i64(&prep.statement, 4, exit_code)
+  try sq.bind_text(&prep.statement, 5, output)
+  try sq.bind_i64(&prep.statement, 6, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+}

@@ -4,6 +4,7 @@
 use "core/bytes"
 use "heap/mem"
 use "std/testing"
+use "std/time"
 
 fn test_parse_cluster_source_defaults() {
   arena := mem.arena_alloc(0)
@@ -203,4 +204,71 @@ fn test_ingress_longest_prefix_matching() {
 
   m3 := match_ingress_route(routes[..], "other.example.com", "/")
   testing.expect(m3 == nil, "unmatched host returns nil")
+}
+
+fn test_scheduler_anti_affinity_labels_and_capacity() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = multi\nworkloads = [\n  { name = api, runtime = process, cmd = [/bin/true], replicas = 2, resources { cpu_millicores = 500, memory = 256MiB }, ports { http = 8081 } }\n  { name = gpu_job, runtime = process, cmd = [/bin/true], replicas = 1, resources { cpu_millicores = 500, memory = 256MiB }, labels { role = gpu } }\n]\n"
+  loaded := parse_cluster_source(arena, src, "multi.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  now: i64 = 1000
+  nodes: [3]NodeRecord = [
+    NodeRecord{ name: "node-a", address: "10.0.0.1", labels_dcf: "role = web\n", cpu_total: 2000, mem_total: 2147483648, status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "node-b", address: "10.0.0.2", labels_dcf: "role = gpu\n", cpu_total: 2000, mem_total: 2147483648, status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "node-stale", address: "10.0.0.3", labels_dcf: "role = gpu\n", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now - 120 },
+  ]
+
+  res := schedule_cluster(arena, &loaded.cluster, nodes[..], now, 30)
+  testing.expect(res.ok, res.error)
+  testing.expect(res.placements.len == 3, "3 total placements")
+  // Anti-affinity spreads the 2 api replicas across node-a and node-b (never stale node-stale).
+  testing.expect(!bytes.equal(res.placements[0].node_name, res.placements[1].node_name), "api replicas spread across distinct nodes")
+  testing.expect(!bytes.equal(res.placements[0].node_name, "node-stale"), "stale node excluded")
+  // Label-pinned gpu_job must land on node-b.
+  testing.expect(bytes.equal(res.placements[2].node_name, "node-b"), "gpu_job pinned to role=gpu node-b")
+
+  dns := build_dns_records(arena, "cluster.local", res.placements, now)
+  testing.expect(dns.len == 3, "3 DNS records")
+  testing.expect(bytes.equal(dns[0].fqdn, "api.default.cluster.local"), "fqdn format")
+
+  // Capacity exhaustion check
+  tiny: [1]NodeRecord = [
+    NodeRecord{ name: "tiny", address: "10.0.0.9", labels_dcf: "role = gpu\n", cpu_total: 100, mem_total: 67108864, status: "ready", last_heartbeat: now },
+  ]
+  fail_res := schedule_cluster(arena, &loaded.cluster, tiny[..], now, 30)
+  testing.expect(!fail_res.ok, "insufficient capacity must fail scheduling")
+}
+
+fn test_cron_expression_matching() {
+  dt := time.DateTime{ year: 2026, month: 12, day: 4, hour: 14, minute: 30, second: 0 }
+  testing.expect(cron_matches("* * * * *", &dt), "wildcard matches")
+  testing.expect(cron_matches("*/15 9-17 * * *", &dt), "step + range matches 14:30")
+  testing.expect(cron_matches("0,30 14 4 12 *", &dt), "comma list matches")
+  testing.expect(!cron_matches("0 14 * * *", &dt), "minute 0 does not match 30")
+  testing.expect(!cron_matches("*/15 0-12 * * *", &dt), "hour range 0-12 does not match 14")
+  testing.expect(!cron_matches("invalid cron", &dt), "invalid cron rejected")
+}
+
+fn test_rollout_hook_and_workload_roundtrip() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  ok_cmd: [2]str = ["/bin/sh", "-c"]
+  _ = ok_cmd
+  pass_cmd: [1]str = ["/bin/true"]
+  r1 := run_rollout_hook(arena, pass_cmd[..], [], "")
+  testing.expect(r1.ok && r1.exit_code == 0, "true hook succeeds")
+
+  fail_cmd: [1]str = ["/bin/false"]
+  r2 := run_rollout_hook(arena, fail_cmd[..], [], "")
+  testing.expect(!r2.ok && r2.exit_code == 1, "false hook fails")
+
+  wl_src := "name = svc\nnamespace = app\nruntime = process\ncmd = [/bin/true]\nreplicas = 1\nrollout { before_switch = [/bin/true] }\n"
+  parsed := parse_workload_source(arena, wl_src)
+  testing.expect(parsed.ok, parsed.error)
+  testing.expect(bytes.equal(parsed.workload.name, "svc"), "workload name")
+  testing.expect(parsed.workload.rollout.before_switch.len == 1, "before_switch decoded")
 }

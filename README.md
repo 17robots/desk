@@ -4,16 +4,21 @@
 
 `desk` replaces sprawling Kubernetes YAML + Helm templates with typed, composable [DCF 0.5](https://17robots.github.io/dcf/) manifests (`use` / `extend` + `.schema.dcf` validation) compiled into a single native binary.
 
-## Features (Phase 1 MVP)
+## Features (Phase 1 & Phase 2)
 
 - **DCF-first manifests:** Workload-centric `.dcf` files validated against embedded `schemas/*.schema.dcf` (`cluster`, `workload`, `probe`, `rbac`, `resource`).
 - **Two `RuntimeDriver` implementations:**
   - `process`: native POSIX process groups with log capture & graceful drain (`SIGTERM` → `SIGKILL`).
   - `oci`: auto-detects `podman`, `docker`, or `nerdctl` for OCI containers.
+- **Multi-node control plane & worker agents (`desk server` + `desk agent`):**
+  - Bearer-token authenticated HTTP API (`/api/v1/nodes`, `/api/v1/apply`, `/api/v1/status`, `/api/v1/dns`, `/api/v1/down`).
+  - Pull-based node agent reconciliation loop with heartbeat health reporting & automatic crash restart.
+  - Bin-packing + anti-affinity spread + node label-selector scheduler.
+  - Cluster service discovery DNS records (`<workload>.<namespace>.cluster.local`).
+- **Rollout hooks & Cron schedules:** `rollout.before_switch` pre-cutover migration hooks + 5-field cron expression evaluator.
 - **SQLite `StateStore` (WAL mode):** Full revision history, `desk rollback`, desired-vs-actual diffing, and audit events.
 - **Encrypted secrets at rest:** ChaCha20-Poly1305 AEAD (`desk secret set/get/list/rm`) injected only at workload launch.
-- **Health probes:** Native `http`, `tcp`, and `exec` readiness probes.
-- **Built-in local HTTP ingress:** `desk dev` applies your cluster and serves host + longest-prefix path routing on `:8080`.
+- **Health probes & Local HTTP ingress:** Native `http`, `tcp`, and `exec` readiness probes + `desk dev` reverse proxy.
 
 ## Quick Start
 
@@ -48,3 +53,7 @@ just build
 | `desk down` | Gracefully stop all managed workloads |
 | `desk secret set\|get\|list\|rm` | Manage ChaCha20-Poly1305 encrypted secrets |
 | `desk dev <cluster.dcf>` | Apply cluster and run local HTTP ingress reverse proxy |
+| `desk server [--port 7443]` | Run multi-node control plane API server |
+| `desk agent --server URL --token TOK --name NODE` | Join cluster as a worker node agent |
+| `desk nodes [--server URL --token TOK]` | List registered cluster nodes and capacity |
+| `desk dns [--server URL --token TOK]` | List cluster service discovery DNS records |

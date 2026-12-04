@@ -1,0 +1,459 @@
+// Desk Phase 2 Control Plane HTTP API Server (`desk server`).
+// Manages worker node registration, heartbeats, bin-packing/anti-affinity scheduling,
+// cluster-wide DNS service discovery records, and remote `desk apply`/`status`/`down`.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+
+struct ControlPlane {
+  store: *StateStore,
+  token: str,
+  lock: sync.Mutex,
+}
+
+server_routes: [8]http.Route<ControlPlane> = [
+  http.get("/api/v1/health", cp_health),
+  http.get("/api/v1/nodes", cp_list_nodes),
+  http.post("/api/v1/nodes/register", cp_register_node),
+  http.post("/api/v1/nodes/:name/heartbeat", cp_heartbeat),
+  http.post("/api/v1/apply", cp_apply),
+  http.get("/api/v1/status", cp_status),
+  http.get("/api/v1/dns", cp_dns),
+  http.post("/api/v1/down", cp_down),
+]
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn check_auth(req: *const http.Request, cp: *const ControlPlane) bool {
+  if cp.token.len == 0 { return true }
+  hdr := http.header(req.raw, "Authorization") catch ""
+  if !bytes.starts_with(hdr, "Bearer ") { return false }
+  return bytes.equal(hdr[7..], cp.token)
+}
+
+fn cp_fallback(res: *http.Response, _req: *const http.Request, _cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  try send_json(res, 404, json_err(arena, "not found"))
+}
+
+fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  nodes := list_nodes(arena, cp.store) catch []
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  body := strings.format(
+    arena,
+    "{{\"status\":\"ok\",\"nodes\":{},\"revision\":{},\"cluster\":{}}}",
+    nodes.len,
+    rev.id,
+    json.write_string(arena, rev.cluster_name),
+  )
+  try send_json(res, 200, body)
+}
+
+fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  nodes := list_nodes(arena, cp.store) catch []
+  now := now_unix_secs()
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"nodes\":[")
+  for i in 0..nodes.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    n := &nodes[i]
+    eff_status := n.status
+    if (now - n.last_heartbeat) > DefaultHeartbeatTtlSecs {
+      eff_status = "stale"
+    }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"cpu_total\":{},\"mem_total\":{},\"cpu_used\":{},\"mem_used\":{},\"status\":{},\"last_heartbeat\":{}}}",
+        json.write_string(arena, n.name),
+        json.write_string(arena, n.address),
+        json.write_string(arena, n.labels_dcf),
+        n.cpu_total,
+        n.mem_total,
+        n.cpu_used,
+        n.mem_used,
+        json.write_string(arena, eff_status),
+        n.last_heartbeat,
+      ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  name := json.get<str>(parsed, "name") catch ""
+  address := json.get<str>(parsed, "address") catch "127.0.0.1"
+  labels_dcf := json.get<str>(parsed, "labels_dcf") catch ""
+  cpu_total := json.get<i64>(parsed, "cpu_total") catch 4000
+  mem_total := json.get<i64>(parsed, "mem_total") catch 4294967296
+  if name.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing node name"))
+    return
+  }
+
+  now := now_unix_secs()
+  node := NodeRecord{
+    name: name,
+    address: address,
+    labels_dcf: labels_dcf,
+    cpu_total: cpu_total,
+    mem_total: mem_total,
+    cpu_used: 0,
+    mem_used: 0,
+    status: "ready",
+    last_heartbeat: now,
+    joined_at: now,
+  }
+
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  upsert_node(cp.store, &node) catch {
+    try send_json(res, 500, json_err(arena, "failed to register node"))
+    return
+  }
+  _ = record_event(cp.store, "system", name, "node_join", strings.format(arena, "node {} ({}) joined", name, address)) catch {}
+  console.println("desk server: node '{}' ({}) joined ({}m CPU, {} bytes RAM)", name, address, cpu_total, mem_total)
+  try send_json(res, 200, strings.format(arena, "{{\"registered\":true,\"name\":{}}}", json.write_string(arena, name)))
+}
+
+fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  node_name := http.param(req, "name") catch ""
+  if node_name.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing node name"))
+    return
+  }
+
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  cpu_used := json.get<i64>(parsed, "cpu_used") catch 0
+  mem_used := json.get<i64>(parsed, "mem_used") catch 0
+
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+
+  _ = touch_node_heartbeat(cp.store, node_name, cpu_used, mem_used) catch {}
+
+  // Update status of any instances reported by this worker agent.
+  statuses := json.object_get(parsed, "statuses")
+  if json.is_array(statuses) {
+    item := statuses.first
+    for item != nil {
+      if json.is_object(item) {
+        iid := json.get<str>(item, "instance_id") catch ""
+        st := json.get<str>(item, "status") catch "running"
+        hl := json.get<bool>(item, "healthy") catch false
+        if iid.len > 0 {
+          _ = update_assignment_status(cp.store, iid, st, hl) catch {}
+        }
+      }
+      item = item.next
+    }
+  }
+
+  // Return all desired assignments currently scheduled to this node.
+  assigned := list_node_assignments(arena, cp.store, node_name) catch []
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"assignments\":[")
+  for i in 0..assigned.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    a := &assigned[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"spec_hash\":{},\"workload_dcf\":{},\"port\":{}}}",
+        json.write_string(arena, a.instance_id),
+        json.write_string(arena, a.namespace),
+        json.write_string(arena, a.workload),
+        a.replica_index,
+        json.write_string(arena, a.spec_hash),
+        json.write_string(arena, a.workload_dcf),
+        a.port,
+      ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  manifest_dcf := json.get<str>(parsed, "manifest_dcf") catch ""
+  note := json.get<str>(parsed, "note") catch "remote apply"
+  if manifest_dcf.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing manifest_dcf"))
+    return
+  }
+
+  loaded := parse_cluster_source(arena, manifest_dcf, "remote.dcf")
+  if !loaded.ok {
+    try send_json(res, 400, json_err(arena, loaded.error))
+    return
+  }
+
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+
+  nodes := list_nodes(arena, cp.store) catch []
+  now := now_unix_secs()
+  sched := schedule_cluster(arena, &loaded.cluster, nodes, now, DefaultHeartbeatTtlSecs)
+  if !sched.ok {
+    try send_json(res, 409, json_err(arena, sched.error))
+    return
+  }
+
+  // Replace assignments & DNS records cleanly.
+  _ = delete_all_assignments(cp.store) catch {}
+  for p in sched.placements {
+    a := AssignmentRecord{
+      instance_id: p.instance_id,
+      node_name: p.node_name,
+      namespace: p.namespace,
+      workload: p.workload,
+      replica_index: #cast(i64, p.replica_index),
+      spec_hash: p.spec_hash,
+      workload_dcf: p.workload_dcf,
+      status: "scheduled",
+      healthy: false,
+      port: p.port,
+      updated_at: now,
+    }
+    _ = upsert_assignment(cp.store, &a) catch {}
+  }
+
+  _ = clear_dns_records(cp.store) catch {}
+  dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
+  for d in dns_recs {
+    _ = upsert_dns_record(cp.store, &d) catch {}
+  }
+
+  rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
+
+  b := strings.Builder{}
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+      arena,
+      "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"placements\":[",
+      rev_id,
+      json.write_string(arena, loaded.cluster.name),
+      json.write_string(arena, loaded.cluster.cluster_hash),
+    ),
+  )
+  for i in 0..sched.placements.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    p := &sched.placements[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"port\":{}}}",
+        json.write_string(arena, p.instance_id),
+        json.write_string(arena, p.node_name),
+        json.write_string(arena, p.namespace),
+        json.write_string(arena, p.workload),
+        p.replica_index,
+        p.port,
+      ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  console.println("desk server: applied '{}' rev {} ({} placement(s))", loaded.cluster.name, rev_id, sched.placements.len)
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  nodes := list_nodes(arena, cp.store) catch []
+  assignments := list_assignments(arena, cp.store) catch []
+  dns_recs := list_dns_records(arena, cp.store) catch []
+
+  b := strings.Builder{}
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+      arena,
+      "{{\"cluster\":{},\"revision\":{},\"hash\":{},\"nodes\":{},\"dns_count\":{},\"assignments\":[",
+      json.write_string(arena, rev.cluster_name),
+      rev.id,
+      json.write_string(arena, rev.cluster_hash),
+      nodes.len,
+      dns_recs.len,
+    ),
+  )
+  for i in 0..assignments.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    a := &assignments[i]
+    hl_s: str = "false"
+    if a.healthy { hl_s = "true" }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"status\":{},\"healthy\":{},\"port\":{}}}",
+        json.write_string(arena, a.instance_id),
+        json.write_string(arena, a.node_name),
+        json.write_string(arena, a.namespace),
+        json.write_string(arena, a.workload),
+        a.replica_index,
+        json.write_string(arena, a.status),
+        hl_s,
+        a.port,
+      ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+
+  recs := list_dns_records(arena, cp.store) catch []
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"records\":[")
+  for i in 0..recs.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    r := &recs[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+        arena,
+        "{{\"fqdn\":{},\"address\":{},\"port\":{},\"namespace\":{},\"workload\":{}}}",
+        json.write_string(arena, r.fqdn),
+        json.write_string(arena, r.address),
+        r.port,
+        json.write_string(arena, r.namespace),
+        json.write_string(arena, r.workload),
+      ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+
+  existing := list_assignments(arena, cp.store) catch []
+  _ = delete_all_assignments(cp.store) catch {}
+  _ = clear_dns_records(cp.store) catch {}
+  console.println("desk server: cleared {} assignment(s) (workers will drain on next heartbeat)", existing.len)
+  try send_json(res, 200, strings.format(arena, "{{\"cleared\":{}}}", existing.len))
+}
+
+fn cp_dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<ControlPlane>) !io.IoErr {
+  try http.dispatch(table, res, req)
+}
+
+pub fn serve_control_plane(store: *StateStore, port: u16, override_token: str) !io.IoErr {
+  tok_arena := mem.arena_alloc(0)
+  defer mem.arena_release(tok_arena)
+  token := try ensure_cluster_token(tok_arena, store, override_token)
+
+  cp := ControlPlane{ store: store, token: token }
+  spawner := posix.spawner()
+  router := http.router(server_routes[..], &cp)
+  router.fallback = cp_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 32
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [2]evented.Worker
+  arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 4 * mem.MiB)
+  defer mem.arena_release(arena)
+
+  console.println("desk server listening on http://127.0.0.1:{}", port)
+  console.println("join token: {}", token)
+  console.println("join worker: desk agent --server http://127.0.0.1:{} --token {} --name worker-1", port, token)
+  if router.failed { fail router.failure }
+  try evented.serve(arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, cp_dispatch, &router)
+}
