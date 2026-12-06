@@ -90,7 +90,21 @@ pub struct ScaleSpec {
 pub struct SecuritySpec {
   run_as_non_root: bool,
   read_only_rootfs: bool,
+  no_new_privileges: bool,
+  sandbox: str,
+  pids_limit: u32,
+  kernel: str,
+  rootfs: str,
   drop_caps: []str,
+}
+
+pub struct NamespaceQuotaSpec {
+  namespace: str,
+  max_cpu_millicores: u64,
+  max_memory_bytes: u64,
+  max_replicas: u32,
+  max_workloads: u32,
+  max_pids: u32,
 }
 
 pub struct CanarySpec {
@@ -172,8 +186,10 @@ pub struct ClusterSpec {
   dns_domain: str,
   oci_network: str,
   mesh: bool,
+  multi_tenant: bool,
   namespaces: []str,
   rbac: RbacPolicy,
+  quotas: []NamespaceQuotaSpec,
   network_policies: []NetworkPolicySpec,
   workloads: []WorkloadSpec,
   resources: []ResourceSpec,
@@ -734,6 +750,21 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
   if w.security.read_only_rootfs {
     strings.append(arena, &b, "\nsec:ro=1")
   }
+  if w.security.no_new_privileges {
+    strings.append(arena, &b, "\nsec:nnp=1")
+  }
+  if w.security.sandbox.len > 0 && !bytes.equal(w.security.sandbox, "none") {
+    strings.append(arena, &b, strings.format(arena, "\nsec:sandbox={}", w.security.sandbox))
+  }
+  if w.security.pids_limit > 0 {
+    strings.append(arena, &b, strings.format(arena, "\nsec:pids={}", w.security.pids_limit))
+  }
+  if w.security.kernel.len > 0 {
+    strings.append(arena, &b, strings.format(arena, "\nsec:kernel={}", w.security.kernel))
+  }
+  if w.security.rootfs.len > 0 {
+    strings.append(arena, &b, strings.format(arena, "\nsec:rootfs={}", w.security.rootfs))
+  }
   for cap in w.security.drop_caps {
     strings.append(arena, &b, "\nsec:drop=")
     strings.append(arena, &b, cap)
@@ -853,11 +884,16 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   if wl_net.len == 0 { wl_net = cluster.oci_network }
 
   sec_val := dcf.get(item, "security")
-  sec_spec := SecuritySpec{}
+  sec_spec := SecuritySpec{ no_new_privileges: true, sandbox: "none" }
   if dcf.kind(sec_val) == .Table {
     sec_spec = SecuritySpec{
       run_as_non_root: val_bool(dcf.get(sec_val, "run_as_non_root"), false),
       read_only_rootfs: val_bool(dcf.get(sec_val, "read_only_rootfs"), false),
+      no_new_privileges: val_bool(dcf.get(sec_val, "no_new_privileges"), true),
+      sandbox: val_str(dcf.get(sec_val, "sandbox"), "none"),
+      pids_limit: val_u32(dcf.get(sec_val, "pids_limit"), 0),
+      kernel: val_str(dcf.get(sec_val, "kernel"), ""),
+      rootfs: val_str(dcf.get(sec_val, "rootfs"), ""),
       drop_caps: decode_string_list(arena, dcf.get(sec_val, "drop_caps")),
     }
   }
@@ -1050,6 +1086,7 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     cluster.dns_domain = val_str(dcf.get(net_val, "dns_domain"), "cluster.local")
     cluster.oci_network = val_str(dcf.get(net_val, "oci_network"), "")
     cluster.mesh = val_bool(dcf.get(net_val, "mesh"), false)
+    cluster.multi_tenant = val_bool(dcf.get(net_val, "multi_tenant"), false)
   }
 
   ns_list := array.make<str>(arena)
@@ -1060,6 +1097,26 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     push_unique_ns(&ns_list, default_ns)
   }
   cluster.rbac = decode_rbac_policy(arena, dcf.get(root, "rbac"))
+
+  q_list := array.make<NamespaceQuotaSpec>(arena)
+  q_node := dcf.get(root, "quotas")
+  if dcf.kind(q_node) == .Table {
+    qi := q_node.first
+    for qi != nil {
+      if dcf.kind(qi) == .Table && qi.key.len > 0 {
+        array.push(&q_list, NamespaceQuotaSpec{
+          namespace: qi.key,
+          max_cpu_millicores: val_u64(dcf.get(qi, "max_cpu_millicores"), 0),
+          max_memory_bytes: val_u64(dcf.get(qi, "max_memory"), 0),
+          max_replicas: val_u32(dcf.get(qi, "max_replicas"), 0),
+          max_workloads: val_u32(dcf.get(qi, "max_workloads"), 0),
+          max_pids: val_u32(dcf.get(qi, "max_pids"), 0),
+        })
+      }
+      qi = qi.next
+    }
+  }
+  cluster.quotas = q_list.items
 
   netpols := array.make<NetworkPolicySpec>(arena)
   np_node := dcf.get(root, "network_policies")
@@ -1115,6 +1172,18 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   for w in workloads_list.items {
     if !bytes.equal(w.namespace, "default") { push_unique_ns(&ns_list, w.namespace) }
   }
+  // Apply namespace quota `max_pids` ceiling to workloads in that namespace automatically.
+  for i in 0..workloads_list.items.len {
+    w := &workloads_list.items[i]
+    for q in cluster.quotas {
+      if bytes.equal(q.namespace, w.namespace) && q.max_pids > 0 {
+        if w.security.pids_limit == 0 || w.security.pids_limit > q.max_pids {
+          w.security.pids_limit = q.max_pids
+          w.spec_hash = compute_workload_template_hash(arena, w)
+        }
+      }
+    }
+  }
   cluster.workloads = workloads_list.items
 
   res_list := array.make<ResourceSpec>(arena)
@@ -1155,6 +1224,37 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
 
   cluster.infra_path = val_str(dcf.get(root, "infra"), "")
   return LoadResult{ cluster: cluster, ok: true }
+}
+
+// Validates that every namespace's aggregate CPU, memory, replica, and workload totals
+// stay within declared `quotas { <ns> { ... } }` ceilings. Returns "" when compliant.
+pub fn check_namespace_quotas(arena: *mem.Arena, cluster: *const ClusterSpec) str {
+  for q in cluster.quotas {
+    total_cpu: u64 = 0
+    total_mem: u64 = 0
+    total_reps: u32 = 0
+    total_wls: u32 = 0
+    for w in cluster.workloads {
+      if !bytes.equal(w.namespace, q.namespace) { continue }
+      total_wls += 1
+      total_reps += w.replicas
+      total_cpu += #cast(u64, w.cpu_millicores) * #cast(u64, w.replicas)
+      total_mem += w.memory_bytes * w.replicas
+    }
+    if q.max_workloads > 0 && total_wls > q.max_workloads {
+      return strings.format(arena, "quota exceeded in namespace '{}': {} workloads > max_workloads={}", q.namespace, total_wls, q.max_workloads)
+    }
+    if q.max_replicas > 0 && total_reps > q.max_replicas {
+      return strings.format(arena, "quota exceeded in namespace '{}': {} replicas > max_replicas={}", q.namespace, total_reps, q.max_replicas)
+    }
+    if q.max_cpu_millicores > 0 && total_cpu > q.max_cpu_millicores {
+      return strings.format(arena, "quota exceeded in namespace '{}': {}m CPU > max_cpu_millicores={}m", q.namespace, total_cpu, q.max_cpu_millicores)
+    }
+    if q.max_memory_bytes > 0 && total_mem > q.max_memory_bytes {
+      return strings.format(arena, "quota exceeded in namespace '{}': {} MiB memory > max_memory={} MiB", q.namespace, total_mem / (1024 * 1024), q.max_memory_bytes / (1024 * 1024))
+    }
+  }
+  return ""
 }
 
 pub struct WorkloadLoadResult {

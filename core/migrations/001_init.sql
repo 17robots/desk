@@ -128,3 +128,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  revoked_by TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  revoked_at INTEGER NOT NULL
+);

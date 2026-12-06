@@ -60,7 +60,7 @@ struct ControlPlane {
   lock: sync.Mutex,
 }
 
-server_routes: [30]http.Route<ControlPlane> = [
+server_routes: [31]http.Route<ControlPlane> = [
   http.get("/api/v1/health", cp_health),
   http.get("/metrics", cp_metrics),
   http.get("/api/v1/nodes", cp_list_nodes),
@@ -80,6 +80,7 @@ server_routes: [30]http.Route<ControlPlane> = [
   http.get("/api/v1/resources", cp_resources),
   http.get("/api/v1/events", cp_events),
   http.get("/api/v1/audit", cp_audit),
+  http.post("/api/v1/tokens/revoke", cp_revoke_token),
   http.post("/api/v1/down", cp_down),
   http.get("/api/v1/secrets", cp_list_secrets),
   http.post("/api/v1/secrets", cp_put_secret),
@@ -104,17 +105,69 @@ fn json_err(arena: *mem.Arena, msg: str) str {
   return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
 }
 
-fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *const ControlPlane) AuthSubject {
+fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) AuthSubject {
   if cp.token.len == 0 { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
   hdr := http.header(req.raw, "Authorization") catch ""
   if !bytes.starts_with(hdr, "Bearer ") { return AuthSubject{ ok: false } }
-  return verify_bearer_token(arena, cp.token, hdr[7..])
+  res := verify_bearer_token(arena, cp.token, hdr[7..])
+  if !res.ok {
+    if res.expires_at > 0 && res.subject.len > 0 {
+      sync.lock(&cp.lock)
+      _ = record_audit(cp.store, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti)) catch {}
+      sync.unlock(&cp.lock)
+    }
+    return res
+  }
+  if res.jti.len > 0 {
+    sync.lock(&cp.lock)
+    revoked := is_token_revoked(cp.store, res.jti)
+    if revoked {
+      _ = record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
+    }
+    sync.unlock(&cp.lock)
+    if revoked { return AuthSubject{ ok: false, subject: res.subject, jti: res.jti } }
+  }
+  return res
 }
 
-fn check_auth(req: *const http.Request, cp: *const ControlPlane) bool {
+fn check_auth(req: *const http.Request, cp: *ControlPlane) bool {
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
   return auth_subject(a, req, cp).ok
+}
+
+fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !auth.is_admin && !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: admin permission required to revoke tokens"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  jti := json.get<str>(parsed, "jti") catch ""
+  reason := json.get<str>(parsed, "reason") catch "revoked"
+  if jti.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing 'jti'"))
+    return
+  }
+  actor := auth.subject
+  if actor.len == 0 { actor = "admin" }
+  sync.lock(&cp.lock)
+  revoke_token(cp.store, jti, actor, reason) catch {
+    sync.unlock(&cp.lock)
+    try send_json(res, 500, json_err(arena, "failed to revoke token"))
+    return
+  }
+  _ = record_audit(cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
+  sync.unlock(&cp.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"revoked\",\"jti\":{}}}", json.write_string(arena, jti)))
 }
 
 // Resolves the effective subject for RBAC checks:
@@ -572,6 +625,16 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   if !expanded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 400, json_err(arena, expanded.error))
+    return
+  }
+
+  quota_err := check_namespace_quotas(arena, &expanded.cluster)
+  if quota_err.len > 0 {
+    actor := subj
+    if actor.len == 0 { actor = auth.subject }
+    _ = record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_quota", quota_err) catch {}
+    sync.unlock(&cp.lock)
+    try send_json(res, 422, json_err(arena, quota_err))
     return
   }
 

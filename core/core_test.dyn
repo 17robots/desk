@@ -74,7 +74,7 @@ fn test_crypto_aead_secret_roundtrip() {
     testing.expect(false, "encrypt_secret failed")
     return
   }
-  testing.expect(bytes.starts_with(cipher, "v1:"), "versioned prefix")
+  testing.expect(bytes.starts_with(cipher, "v2:"), "versioned prefix")
   testing.expect(!bytes.contains(cipher, "s3cr3t"), "plaintext must not appear in ciphertext")
 
   plain := decrypt_secret(arena, &key, aad, cipher) catch {
@@ -1167,4 +1167,84 @@ fn test_v010_hpa_cooldown_pdb_and_audit_log() {
   pub_b64 := base64.encode(arena, pub_raw[..])
   vr := verify_image_signature(arena, "api", "localhost/tagmatch-test:v9", pub_b64)
   testing.expect(vr.ok && bytes.equal(vr.source, sig_path), vr.error)
+}
+
+fn test_v011_multitenant_isolation_quotas_tokens_and_edge() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Per-namespace derived secret DEK (v2:) isolates tenant namespaces cryptographically
+  master: [32]u8
+  for i in 0..32 { master[i] = #cast(u8, i + 41) }
+  k_a := derive_namespace_key(arena, &master, "tenant-a")
+  k_b := derive_namespace_key(arena, &master, "tenant-b")
+  testing.expect(!bytes.equal(k_a[..], k_b[..]), "distinct namespaces must derive distinct DEKs")
+  ct := encrypt_secret(arena, &master, "tenant-a/db_pass", "super-secret-a") catch ""
+  testing.expect(bytes.starts_with(ct, "v2:"), "v2 per-namespace envelope prefix")
+  pt := decrypt_secret(arena, &master, "tenant-a/db_pass", ct) catch ""
+  testing.expect(bytes.equal(pt, "super-secret-a"), "decrypt v2 secret in same namespace")
+  wrong_ns := decrypt_secret(arena, &master, "tenant-b/db_pass", ct) catch "DENIED"
+  testing.expect(bytes.equal(wrong_ns, "DENIED"), "cross-namespace decryption MUST fail")
+
+  // 2. Expiring + revocable dsk2 RBAC tokens
+  t_live := mint_subject_token_ttl(arena, "cluster-master", "tenant-a-ci", 3600)
+  testing.expect(bytes.starts_with(t_live, "dsk2.tenant-a-ci."), "dsk2 token minted")
+  v_live := verify_bearer_token(arena, "cluster-master", t_live)
+  testing.expect(v_live.ok && bytes.equal(v_live.subject, "tenant-a-ci") && v_live.jti.len == 16, "live dsk2 token verifies with jti")
+
+  t_exp := sign_dsk2_token(arena, "cluster-master", "tenant-a-ci", 1000, "deadbeef00112233")
+  v_exp := verify_bearer_token(arena, "cluster-master", t_exp)
+  testing.expect(!v_exp.ok && v_exp.expires_at == 1000, "expired dsk2 token rejected")
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  testing.expect(!is_token_revoked(&store, v_live.jti), "jti not revoked initially")
+  _ = revoke_token(&store, v_live.jti, "admin", "compromised") catch {}
+  testing.expect(is_token_revoked(&store, v_live.jti), "revoked jti persisted and detected")
+
+  // 3. Namespace quotas + sandbox + pids_limit + multi_tenant nftables
+  src := "name = mt-cloud\nnetwork { multi_tenant = true }\nquotas {\n  \"tenant-a\" { max_cpu_millicores = 1000, max_memory = 512MiB, max_replicas = 2, max_pids = 128 }\n}\nworkloads {\n  app {\n    namespace = tenant-a\n    runtime = oci\n    image = \"localhost/a:v1\"\n    replicas = 3\n    resources { cpu_millicores = 500, memory = 256MiB }\n    security { sandbox = gvisor, run_as_non_root = true, read_only_rootfs = true }\n  }\n}\n"
+  loaded := parse_cluster_source(arena, src, "mt.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.cluster.multi_tenant, "multi_tenant flag parsed")
+  testing.expect(loaded.cluster.workloads[0].security.pids_limit == 128, "quota max_pids applied to workload")
+  testing.expect(bytes.equal(loaded.cluster.workloads[0].security.sandbox, "gvisor"), "sandbox=gvisor parsed")
+  qerr := check_namespace_quotas(arena, &loaded.cluster)
+  testing.expect(qerr.len > 0 && bytes.contains(qerr, "max_replicas=2"), "quota check catches replica overflow")
+
+  // 4. Firecracker microVM config rendering
+  fc_req := StartRequest{
+    instance_id: "fc-tenant-a-0",
+    cpu_millicores: 2000,
+    memory_bytes: 512 * 1024 * 1024,
+    security: SecuritySpec{ sandbox: "firecracker", kernel: "/boot/vmlinux", rootfs: "/var/lib/desk/a.ext4", read_only_rootfs: true },
+  }
+  fc_cfg := render_firecracker_config(arena, &fc_req)
+  testing.expect(bytes.contains(fc_cfg, "\"vcpu_count\":2") && bytes.contains(fc_cfg, "\"mem_size_mib\":512") && bytes.contains(fc_cfg, "/boot/vmlinux"), "firecracker VM config rendered")
+
+  // 5. Multi-tenant nftables includes cloud IMDS drop & cross-namespace drop
+  recs: [2]DnsRecord = [
+    DnsRecord{ fqdn: "a.tenant-a.cluster.local", address: "10.200.0.10", port: 8080, namespace: "tenant-a", workload: "a" },
+    DnsRecord{ fqdn: "b.tenant-b.cluster.local", address: "10.200.0.20", port: 8080, namespace: "tenant-b", workload: "b" },
+  ]
+  nft := render_netpol_nftables(arena, &loaded.cluster, recs[..])
+  testing.expect(bytes.contains(nft, "169.254.169.254 counter drop") && bytes.contains(nft, "ip saddr 10.200.0.10 ip daddr 10.200.0.20 tcp dport 8080 counter drop"), "multi-tenant nftables blocks IMDS and cross-namespace traffic")
+
+  // 6. Per-IP token-bucket rate limiter & chunked body terminator matcher
+  rl := EdgeRateLimiter{}
+  edge_rate_limiter_init(&rl, 2) // burst = 4
+  testing.expect(edge_rate_limit_allow(&rl, 0x7f000001, 1000), "req 1 allowed")
+  testing.expect(edge_rate_limit_allow(&rl, 0x7f000001, 1000), "req 2 allowed")
+  testing.expect(edge_rate_limit_allow(&rl, 0x7f000001, 1000), "req 3 allowed")
+  testing.expect(edge_rate_limit_allow(&rl, 0x7f000001, 1000), "req 4 allowed")
+  testing.expect(!edge_rate_limit_allow(&rl, 0x7f000001, 1000), "req 5 rate-limited (429)")
+  testing.expect(edge_rate_limit_allow(&rl, 0x7f000002, 1000), "different client IP unaffected")
+  testing.expect(edge_rate_limit_allow(&rl, 0x7f000001, 1600), "refilled after 600ms")
+
+  cm := ChunkTailMatcher{}
+  testing.expect(!chunk_tail_feed(&cm, "5\r\nhello\r\n"), "chunk 1 not done")
+  testing.expect(chunk_tail_feed(&cm, "0\r\n\r\n"), "terminating 0-chunk detected")
 }

@@ -15,7 +15,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.10.3"
+pub const Version: str = "0.11.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -25,6 +25,7 @@ struct ResolvedTarget {
 }
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  core.ignore_sigpipe()
   if args.len < 2 {
     print_usage()
     return 0
@@ -2216,7 +2217,7 @@ fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
 fn cmd_ingress(arena: *mem.Arena, args: [][]const u8) i32 {
   tgt := resolve_target(arena, args, "")
   if tgt.server.len == 0 {
-    console.eprintln("usage: desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--interval MS]")
+    console.eprintln("usage: desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--max-conns 4096] [--rate-limit RPS] [--interval MS]")
     return 2
   }
   port_s := find_flag(args, "--port", "8080")
@@ -2254,9 +2255,17 @@ fn cmd_ingress(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   int_s := find_flag(args, "--interval", "1000")
   poll_ms := parse.value<i64>(int_s) catch 1000
+  tls_dir := find_flag(args, "--tls-dir", "")
+  max_conns := parse.value<u32>(find_flag(args, "--max-conns", "4096")) catch 4096
+  rate_limit := parse.value<u32>(find_flag(args, "--rate-limit", "0")) catch 0
+  edge_opts := core.IngressEdgeOptions{
+    tls_dir: tls_dir,
+    max_conns: max_conns,
+    rate_limit_rps: rate_limit,
+  }
   acme_ptr: *const core.AcmeConfig = nil
   if has_acme { acme_ptr = &acme_cfg }
-  core.serve_remote_ingress_with_acme(tgt.server, tgt.token, port, tls_cert, tls_key, poll_ms, acme_ptr) catch {
+  core.serve_remote_ingress_full(tgt.server, tgt.token, port, tls_cert, tls_key, poll_ms, acme_ptr, &edge_opts) catch {
     console.eprintln("error: multi-node ingress failed on port {}", port)
     return 1
   }
@@ -2414,15 +2423,62 @@ fn trim_ascii_cli(s: []const u8) []const u8 {
   return s[start..end]
 }
 
+fn parse_ttl_secs(raw: str) i64 {
+  if raw.len == 0 { return 0 }
+  last := raw[raw.len - 1]
+  if last == 's' && raw.len > 1 { return parse.value<i64>(raw[..raw.len - 1]) catch 0 }
+  if last == 'm' && raw.len > 1 { return (parse.value<i64>(raw[..raw.len - 1]) catch 0) * 60 }
+  if last == 'h' && raw.len > 1 { return (parse.value<i64>(raw[..raw.len - 1]) catch 0) * 3600 }
+  if last == 'd' && raw.len > 1 { return (parse.value<i64>(raw[..raw.len - 1]) catch 0) * 86400 }
+  return parse.value<i64>(raw) catch 0
+}
+
 fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
-  if args.len < 2 || !bytes.equal(args[0], "mint") {
-    console.eprintln("usage: desk token mint <subject> [--token MASTER_TOKEN]")
+  if args.len < 2 {
+    console.eprintln("usage: desk token mint <subject> [--token MASTER] [--ttl 24h]")
+    console.eprintln("       desk token revoke <jti> [--reason TEXT] [--server URL] [--token MASTER]")
     return 2
   }
+  sub := args[0]
   rest := args[1..]
+  if bytes.equal(sub, "revoke") {
+    jti := first_positional(rest)
+    if jti.len == 0 {
+      console.eprintln("usage: desk token revoke <jti> [--reason TEXT] [--server URL] [--token MASTER]")
+      return 2
+    }
+    reason := find_flag(rest, "--reason", "revoked")
+    tgt := resolve_target(arena, rest, "")
+    if tgt.server.len > 0 {
+      body := strings.format(arena, "{{\"jti\":{},\"reason\":{}}}", json.write_string(arena, jti), json.write_string(arena, reason))
+      resp := core.cp_request(arena, tgt.server, tgt.token, "POST", "/api/v1/tokens/revoke", body)
+      if !resp.ok {
+        console.eprintln("token revoke failed: {}", resp.error)
+        return 1
+      }
+      console.println("revoked token jti '{}'", jti)
+      return 0
+    }
+    store := core.open_sqlite_store(arena, tgt.state_path) catch {
+      console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+      return 1
+    }
+    defer core.close_store(&store)
+    core.revoke_token(&store, jti, "admin", reason) catch {
+      console.eprintln("error: failed to revoke token")
+      return 1
+    }
+    console.println("revoked token jti '{}'", jti)
+    return 0
+  }
+  if !bytes.equal(sub, "mint") {
+    console.eprintln("usage: desk token mint <subject> [--token MASTER] [--ttl 24h]")
+    console.eprintln("       desk token revoke <jti> [--reason TEXT] [--server URL] [--token MASTER]")
+    return 2
+  }
   subject := first_positional(rest)
   if subject.len == 0 {
-    console.eprintln("usage: desk token mint <subject> [--token MASTER_TOKEN]")
+    console.eprintln("usage: desk token mint <subject> [--token MASTER] [--ttl 24h]")
     return 2
   }
   tgt := resolve_target(arena, rest, "")
@@ -2430,6 +2486,13 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
   if master.len == 0 {
     console.eprintln("error: pass --token <master-token> or configure an active context")
     return 2
+  }
+  ttl_s := find_flag(rest, "--ttl", "")
+  if ttl_s.len > 0 {
+    ttl := parse_ttl_secs(ttl_s)
+    signed := core.mint_subject_token_ttl(arena, master, subject, ttl)
+    console.println("{}", signed)
+    return 0
   }
   signed := core.mint_subject_token(arena, master, subject)
   console.println("{}", signed)

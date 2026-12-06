@@ -35,6 +35,17 @@ network {
   dns_domain = cluster.local
   mesh = false             // enable WireGuard mesh metadata (`desk mesh`)
   oci_network = my_net     // shared Podman/Docker network for all OCI workloads & CRDs
+  multi_tenant = false     // strict cross-namespace default-deny nftables + cloud IMDS drops
+}
+
+quotas {
+  "tenant-a" {             // per-namespace tenant resource ceilings enforced at apply time
+    max_cpu_millicores = 4000
+    max_memory = 4GiB
+    max_replicas = 20
+    max_workloads = 10
+    max_pids = 256
+  }
 }
 
 rbac { ... }               // see Section 5
@@ -89,6 +100,9 @@ volumes = [
 security {
   run_as_non_root = true          // --user 1000:1000
   read_only_rootfs = true         // --read-only
+  no_new_privileges = true        // --security-opt=no-new-privileges:true (default: true)
+  sandbox = none                  // none | gvisor (runsc) | kata | firecracker
+  pids_limit = 256                // --pids-limit=<N> (also inherited from quotas.<ns>.max_pids)
   drop_caps = [ALL]               // --cap-drop ALL
 }
 
@@ -220,7 +234,7 @@ rbac {
 }
 ```
 Permissions: `read` | `apply` | `exec` | `admin`.  
-Mint signed per-subject tokens with `desk token mint ci-bot --token <master>`, or test rules as admin with `desk apply cluster.dcf --as auditor-bot`.
+Mint short-lived, revocable per-subject tokens (`dsk2`) with `desk token mint ci-bot --token <master> --ttl 24h`, revoke a token ID immediately with `desk token revoke <jti> --server URL --token <master>`, or test rules as admin with `desk apply cluster.dcf --as auditor-bot`. Secrets are encrypted with per-namespace derived keys (`v2:` envelope) for cryptographic tenant isolation.
 
 ---
 
@@ -253,12 +267,13 @@ desk describe|logs|exec|port-forward|scale|restart|history|rollback|down
 desk secret set|get|list|rm ...
 desk server [--port 7443] [--tls-cert C --tls-key K] [--pg-url URL] [--node-provider URL ...]
 desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"] [--enforce-netpol]
-desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--acme-domain D]
+desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--max-conns 4096] [--rate-limit RPS] [--acme-domain D]
 desk netpol [cluster.dcf] [--nft|--apply|--check] [--server URL]
 desk snapshot push|restore <src|s3://b/k> <s3://b/k|dst> [--region R] [--endpoint URL]
 desk audit [--limit 50] [--json] [--server URL]
 desk cordon|uncordon|drain <node> [--force]
-desk token mint <subject> --token <master>
+desk token mint <subject> --token <master> [--ttl 24h]
+desk token revoke <jti> --server URL --token <master> [--reason TEXT]
 desk mesh [config NODE]
 desk context set|use|list|current
 ```

@@ -16,8 +16,79 @@ use "std/net/http"
 use "std/net/socket"
 use "std/process"
 use "std/sync"
+use "core/sync/atomic"
 use "std/thread/posix"
 use "std/time"
+
+pub struct IngressEdgeOptions {
+  tls_dir: str,
+  max_conns: u32,
+  rate_limit_rps: u32,
+}
+
+const RateBucketCount: usize = 2048
+
+struct RateBucket {
+  ip_key: u32,
+  tokens_milli: i64,
+  last_ms: i64,
+}
+
+pub struct EdgeRateLimiter {
+  rps: u32,
+  burst_milli: i64,
+  buckets: [RateBucketCount]RateBucket,
+  lock: sync.Mutex,
+}
+
+pub fn edge_rate_limiter_init(rl: *EdgeRateLimiter, rps: u32) {
+  rl.rps = rps
+  burst := #cast(i64, rps) * 2
+  if burst < 4 { burst = 4 }
+  rl.burst_milli = burst * 1000
+  rl.lock = sync.mutex()
+}
+
+fn peer_ipv4_key(fd: isize) u32 {
+  addr := socket.Address{}
+  socket.peer_address(fd, &addr) catch { return 0 }
+  if addr.length < 8 { return 0 }
+  return (#cast(u32, addr.bytes[4]) << 24) | (#cast(u32, addr.bytes[5]) << 16) | (#cast(u32, addr.bytes[6]) << 8) | #cast(u32, addr.bytes[7])
+}
+
+// Per-client-IP token-bucket rate limiter. Returns true if allowed, false if rate-limited (HTTP 429).
+pub fn edge_rate_limit_allow(rl: *EdgeRateLimiter, ip_key: u32, now_ms: i64) bool {
+  if rl.rps == 0 { return true }
+  idx := #cast(usize, (ip_key * 2654435761) & #cast(u32, RateBucketCount - 1))
+  sync.lock(&rl.lock)
+  b := &rl.buckets[idx]
+  if b.ip_key != ip_key || b.last_ms == 0 {
+    b.ip_key = ip_key
+    b.tokens_milli = rl.burst_milli - 1000
+    b.last_ms = now_ms
+    sync.unlock(&rl.lock)
+    return true
+  }
+  elapsed := now_ms - b.last_ms
+  if elapsed > 0 {
+    add := elapsed * rl.rps
+    b.tokens_milli += add
+    if b.tokens_milli > rl.burst_milli { b.tokens_milli = rl.burst_milli }
+    b.last_ms = now_ms
+  }
+  if b.tokens_milli >= 1000 {
+    b.tokens_milli -= 1000
+    sync.unlock(&rl.lock)
+    return true
+  }
+  sync.unlock(&rl.lock)
+  return false
+}
+
+fn now_unix_ms() i64 {
+  inst := time.realtime_now()
+  return inst.seconds * 1000 + inst.nanoseconds / 1000000
+}
 
 pub struct IngressRoute {
   namespace: str,
@@ -32,6 +103,9 @@ pub struct IngressProxy {
   state_path: str,
   routes: []IngressRoute,
   routes_arena: *mem.Arena,
+  inst_cache: []InstanceRecord,
+  inst_cache_arena: *mem.Arena,
+  inst_cache_ms: i64,
   lock: sync.Mutex,
   rr_tick: u64,
 }
@@ -564,8 +638,41 @@ struct ParsedRawHttpReq {
   path: str,
   host: str,
   is_upgrade: bool,
+  is_chunked: bool,
   content_length: usize,
   hdr_end: usize,
+}
+
+// Tracks sliding 5-byte window for HTTP/1.1 chunked body terminator (`0\r\n\r\n` or `\r\n0\r\n\r\n`).
+struct ChunkTailMatcher {
+  tail: [7]u8,
+  len: usize,
+  total: usize,
+}
+
+fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
+  for i in 0..data.len {
+    b := data[i]
+    m.total += 1
+    if m.len < 7 {
+      m.tail[m.len] = b
+      m.len += 1
+    } else {
+      for k in 0..6 { m.tail[k] = m.tail[k + 1] }
+      m.tail[6] = b
+    }
+    if m.total == 5 && m.len >= 5 {
+      if m.tail[0] == '0' && m.tail[1] == '\r' && m.tail[2] == '\n' && m.tail[3] == '\r' && m.tail[4] == '\n' {
+        return true
+      }
+    }
+    if m.len == 7 {
+      if m.tail[0] == '\r' && m.tail[1] == '\n' && m.tail[2] == '0' && m.tail[3] == '\r' && m.tail[4] == '\n' && m.tail[5] == '\r' && m.tail[6] == '\n' {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 fn find_header_end(buf: []const u8) usize {
@@ -615,6 +722,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
 
   host: str = "localhost"
   is_upgrade := false
+  is_chunked := false
   content_len: usize = 0
 
   pos := line_end + 2
@@ -642,6 +750,8 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
         is_upgrade = true
       } else if ascii_eq_icase(name, "Connection") && ascii_contains_icase(val, "upgrade") {
         is_upgrade = true
+      } else if ascii_eq_icase(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
+        is_chunked = true
       } else if ascii_eq_icase(name, "Content-Length") {
         content_len = parse.value<usize>(val) catch 0
       }
@@ -655,6 +765,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     path: path,
     host: host,
     is_upgrade: is_upgrade,
+    is_chunked: is_chunked,
     content_length: content_len,
     hdr_end: hdr_end,
   }
@@ -771,8 +882,18 @@ fn proxy_stream_to_endpoints(
     return
   }
 
-  // Forward remaining fixed-length HTTP request body synchronously.
-  if parsed.content_length > body_already.len {
+  // Forward remaining HTTP/1.1 request body (chunked or fixed Content-Length).
+  if parsed.is_chunked {
+    matcher := ChunkTailMatcher{}
+    done := chunk_tail_feed(&matcher, body_already)
+    tmp: [16384]u8
+    for !done {
+      n := net.connection_read(client, tmp[..]) catch 0
+      if n == 0 { break }
+      write_all_conn(&upstream, tmp[..n]) catch { return }
+      done = chunk_tail_feed(&matcher, tmp[..n])
+    }
+  } else if parsed.content_length > body_already.len {
     rem := parsed.content_length - body_already.len
     tmp: [16384]u8
     for rem > 0 {
@@ -797,14 +918,28 @@ fn proxy_stream_to_endpoints(
 fn collect_local_endpoints(arena: *mem.Arena, proxy: *IngressProxy, route: *const IngressRoute) []RemoteEndpoint {
   eps := array.make<RemoteEndpoint>(arena)
   if proxy.state_path.len > 0 {
-    store := open_sqlite_store(arena, proxy.state_path) catch {
-      array.push(&eps, RemoteEndpoint{ address: "127.0.0.1", port: route.port, healthy: true })
-      return eps.items
+    now_ms := now_unix_ms()
+    sync.lock(&proxy.lock)
+    need_refresh := proxy.inst_cache_arena == nil || (now_ms - proxy.inst_cache_ms) >= 500
+    if need_refresh {
+      sync.unlock(&proxy.lock)
+      next_a := mem.arena_alloc(0)
+      store := open_sqlite_store(next_a, proxy.state_path) catch {
+        mem.arena_release(next_a)
+        array.push(&eps, RemoteEndpoint{ address: "127.0.0.1", port: route.port, healthy: true })
+        return eps.items
+      }
+      all_insts := list_instances(next_a, &store) catch []
+      close_store(&store)
+      sync.lock(&proxy.lock)
+      old_a := proxy.inst_cache_arena
+      proxy.inst_cache = all_insts
+      proxy.inst_cache_arena = next_a
+      proxy.inst_cache_ms = now_ms
+      if old_a != nil { mem.arena_release(old_a) }
     }
-    defer close_store(&store)
-    instances := list_workload_instances(arena, &store, route.namespace, route.workload) catch []
-    for inst in instances {
-      if bytes.equal(inst.status, "running") && inst.port > 0 && inst.port <= 65535 {
+    for inst in proxy.inst_cache {
+      if bytes.equal(inst.namespace, route.namespace) && bytes.equal(inst.workload, route.workload) && bytes.equal(inst.status, "running") && inst.port > 0 && inst.port <= 65535 {
         array.push(&eps, RemoteEndpoint{
           address: "127.0.0.1",
           port: #cast(u16, inst.port),
@@ -812,6 +947,7 @@ fn collect_local_endpoints(arena: *mem.Arena, proxy: *IngressProxy, route: *cons
         })
       }
     }
+    sync.unlock(&proxy.lock)
   }
   if eps.items.len == 0 {
     array.push(&eps, RemoteEndpoint{ address: "127.0.0.1", port: route.port, healthy: true })
@@ -1032,6 +1168,9 @@ struct RemoteIngressProxy {
   routes_arena: *mem.Arena,
   poll_ms: i64,
   rr_tick: u64,
+  max_conns: u32,
+  active_conns: atomic.AtomicU32,
+  rate_limiter: EdgeRateLimiter,
   lock: sync.Mutex,
 }
 
@@ -1219,6 +1358,7 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) isize {
   arena := ctx.arena
   defer {
     net.connection_close(&ctx.client)
+    _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
     mem.arena_release(arena)
   }
   _ = socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
@@ -1233,6 +1373,14 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) isize {
     if hdr_end > 0 { break }
   }
   if hdr_end == 0 { return 0 }
+  if ctx.proxy.rate_limiter.rps > 0 {
+    ip_k := peer_ipv4_key(ctx.client.descriptor)
+    if !edge_rate_limit_allow(&ctx.proxy.rate_limiter, ip_k, now_unix_ms()) {
+      resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
+      _ = write_all_conn(&ctx.client, resp) catch {}
+      return 0
+    }
+  }
   parsed := parse_raw_http_headers(buf[..total], hdr_end)
   if !parsed.ok {
     write_http_response(arena, &ctx.client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
@@ -1296,11 +1444,34 @@ pub fn serve_remote_ingress_with_acme(
   poll_ms: i64,
   acme_cfg: *const AcmeConfig,
 ) !io.IoErr {
+  default_edge := IngressEdgeOptions{ max_conns: 4096 }
+  try serve_remote_ingress_full(server_url, token, listen_port, tls_cert, tls_key, poll_ms, acme_cfg, &default_edge)
+}
+
+pub fn serve_remote_ingress_full(
+  server_url: str,
+  token: str,
+  listen_port: u16,
+  tls_cert: str,
+  tls_key: str,
+  poll_ms: i64,
+  acme_cfg: *const AcmeConfig,
+  edge_opts: *const IngressEdgeOptions,
+) !io.IoErr {
   bg_arena := mem.arena_alloc(0)
   defer mem.arena_release(bg_arena)
   init_arena := mem.arena_alloc(0)
   cname: str = ""
   init_routes := fetch_remote_routes(init_arena, server_url, token, &cname)
+
+  max_c: u32 = 4096
+  rps: u32 = 0
+  tls_dir: str = ""
+  if edge_opts != nil {
+    if edge_opts.max_conns > 0 { max_c = edge_opts.max_conns }
+    rps = edge_opts.rate_limit_rps
+    tls_dir = edge_opts.tls_dir
+  }
 
   proxy := RemoteIngressProxy{
     server_url: server_url,
@@ -1310,19 +1481,28 @@ pub fn serve_remote_ingress_with_acme(
     routes_arena: init_arena,
     poll_ms: poll_ms,
     rr_tick: 0,
+    max_conns: max_c,
   }
+  edge_rate_limiter_init(&proxy.rate_limiter, rps)
   no_t: *posix.Thread = nil
   _ = posix.spawn<RemoteIngressProxy>(bg_arena, 512 * mem.KiB, remote_ingress_poll_loop, &proxy) catch no_t
 
-  has_tls := tls_cert.len > 0 && tls_key.len > 0
+  has_tls := (tls_cert.len > 0 && tls_key.len > 0) || tls_dir.len > 0
   bind_addr := socket.ipv4(0, 0, 0, 0, listen_port)
   ln := try net.listen_tcp_ipv4(&bind_addr, 256)
   defer net.listener_close(&ln)
 
   if !has_tls {
-    console.println("desk ingress listening on http://0.0.0.0:{} (polling {} -> {} route(s), HTTP/1.1 + WebSocket + SSE)", listen_port, server_url, proxy.routes.len)
+    console.println("desk ingress listening on http://0.0.0.0:{} (polling {} -> {} route(s), HTTP/1.1 + WebSocket + SSE, max_conns={}, rate_limit={}/s)", listen_port, server_url, proxy.routes.len, max_c, rps)
     for {
       client := try net.listener_accept(&ln)
+      cur := atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)
+      if proxy.max_conns > 0 && cur >= proxy.max_conns {
+        _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
+        _ = write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 29\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+        net.connection_close(&client)
+        continue
+      }
       ca := mem.arena_alloc(0)
       ctx := mem.push<RemoteStreamConnCtx>(ca)
       ctx.* = RemoteStreamConnCtx{ client: client, proxy: &proxy, arena: ca, ready_lock: sync.mutex() }
@@ -1338,7 +1518,7 @@ pub fn serve_remote_ingress_with_acme(
     }
   }
 
-  try serve_remote_ingress_tls_loop(&ln, &proxy, bg_arena, server_url, listen_port, tls_cert, tls_key, acme_cfg)
+  try serve_remote_ingress_tls_loop(&ln, &proxy, bg_arena, server_url, listen_port, tls_cert, tls_key, tls_dir, acme_cfg)
 }
 
 // --- Bidirectional TCP port-forwarding (`desk port-forward`) ---

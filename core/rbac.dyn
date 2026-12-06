@@ -3,18 +3,22 @@
 
 use "core/bytes"
 use "core/crypto/hmac"
+use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use "std/crypto/random"
 use dcf "../deps/dcf"
 
 pub struct AuthSubject {
   ok: bool,
   is_admin: bool,
   subject: str,
+  jti: str,
+  expires_at: i64,
 }
 
-// Mints a cryptographically signed per-subject bearer token: `dsk1.<subject>.<hmac_sha256_hex>`.
+// Mints a legacy non-expiring signed per-subject bearer token: `dsk1.<subject>.<hmac_sha256_hex>`.
 pub fn mint_subject_token(arena: *mem.Arena, master_secret: str, subject: str) str {
   payload := strings.format(arena, "dsk1.{}", subject)
   mac: [32]u8
@@ -23,29 +27,70 @@ pub fn mint_subject_token(arena: *mem.Arena, master_secret: str, subject: str) s
   return strings.format(arena, "{}.{}", payload, sig)
 }
 
-// Verifies either the cluster master bearer token (admin) or a signed `dsk1.<subject>.<hmac>` token.
+// Mints an expiring, revocable signed bearer token: `dsk2.<subject>.<exp_unix>.<jti>.<hmac_sha256_hex>`.
+// Pass `ttl_secs <= 0` for non-expiring (`exp_unix = 0`, still revocable via its unique `jti`).
+pub fn mint_subject_token_ttl(arena: *mem.Arena, master_secret: str, subject: str, ttl_secs: i64) str {
+  jti_raw: [8]u8
+  random.fill(jti_raw[..]) catch {
+    for i in 0..8 { jti_raw[i] = (now_unix_secs() >> (i * 4)) & 0xFF }
+  }
+  jti := hex_encode(arena, jti_raw[..])
+  exp: i64 = 0
+  if ttl_secs > 0 { exp = now_unix_secs() + ttl_secs }
+  return sign_dsk2_token(arena, master_secret, subject, exp, jti)
+}
+
+pub fn sign_dsk2_token(arena: *mem.Arena, master_secret: str, subject: str, exp_unix: i64, jti: str) str {
+  payload := strings.format(arena, "dsk2.{}.{}.{}", subject, exp_unix, jti)
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], master_secret, payload)
+  sig := hex_encode(arena, mac[..])
+  return strings.format(arena, "{}.{}", payload, sig)
+}
+
+fn find_dot(s: []const u8) usize {
+  for i in 0..s.len {
+    if s[i] == '.' { return i }
+  }
+  return s.len
+}
+
+// Verifies the master bearer token (admin), `dsk2.<subject>.<exp>.<jti>.<hmac>` (checking expiration),
+// or legacy `dsk1.<subject>.<hmac>` token.
 pub fn verify_bearer_token(arena: *mem.Arena, master_secret: str, presented: str) AuthSubject {
   if master_secret.len == 0 { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
   if bytes.equal(presented, master_secret) {
     return AuthSubject{ ok: true, is_admin: true, subject: "admin" }
   }
+  if bytes.starts_with(presented, "dsk2.") {
+    r1 := presented[5..]
+    d1 := find_dot(r1)
+    if d1 == 0 || d1 + 1 >= r1.len { return AuthSubject{ ok: false } }
+    subject := r1[..d1]
+    r2 := r1[d1 + 1..]
+    d2 := find_dot(r2)
+    if d2 == 0 || d2 + 1 >= r2.len { return AuthSubject{ ok: false } }
+    exp_s := r2[..d2]
+    r3 := r2[d2 + 1..]
+    d3 := find_dot(r3)
+    if d3 == 0 || d3 + 1 >= r3.len { return AuthSubject{ ok: false } }
+    jti := r3[..d3]
+    exp_unix := parse.value<i64>(exp_s) catch -1
+    if exp_unix < 0 { return AuthSubject{ ok: false } }
+    expected := sign_dsk2_token(arena, master_secret, subject, exp_unix, jti)
+    if !bytes.equal(presented, expected) { return AuthSubject{ ok: false } }
+    if exp_unix > 0 && now_unix_secs() > exp_unix { return AuthSubject{ ok: false, subject: subject, jti: jti, expires_at: exp_unix } }
+    return AuthSubject{ ok: true, is_admin: false, subject: subject, jti: jti, expires_at: exp_unix }
+  }
   if !bytes.starts_with(presented, "dsk1.") { return AuthSubject{ ok: false } }
   rest := presented[5..]
-  dot := rest.len
-  for i in 0..rest.len {
-    if rest[i] == '.' {
-      dot = i
-      break
-    }
-  }
+  dot := find_dot(rest)
   if dot == 0 || dot + 1 >= rest.len { return AuthSubject{ ok: false } }
   subject := rest[..dot]
-  sig := rest[dot + 1..]
   expected := mint_subject_token(arena, master_secret, subject)
   if bytes.equal(presented, expected) {
     return AuthSubject{ ok: true, is_admin: false, subject: subject }
   }
-  _ = sig
   return AuthSubject{ ok: false }
 }
 

@@ -4,10 +4,12 @@
 
 use "core/bytes"
 use "core/io"
+use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
 use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
@@ -15,8 +17,19 @@ use evented_tls "std/net/http/evented/tls"
 use "std/net/socket"
 use "std/net/tls"
 use "std/sync"
+use "core/sync/atomic"
 use "std/thread/posix"
 use "std/time"
+
+extern fn c_ssl_ctx_ctrl "SSL_CTX_ctrl"(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64
+extern fn c_ssl_ctx_callback_ctrl "SSL_CTX_callback_ctrl"(ctx: rawptr, cmd: i32, cb: rawptr) i64
+extern fn c_ssl_get_servername "SSL_get_servername"(ssl: rawptr, typ: i32) *const u8
+extern fn c_ssl_set_ssl_ctx "SSL_set_SSL_CTX"(ssl: rawptr, ctx: rawptr) rawptr
+
+const SslCtrlSetTlsextServernameCb: i32 = 53
+const SslCtrlSetTlsextServernameArg: i32 = 54
+const TlsextNametypeHostName: i32 = 0
+const SslTlsextErrOk: i32 = 0
 
 fn serve_control_plane_listener(
   tok_arena: *mem.Arena,
@@ -53,16 +66,147 @@ fn serve_control_plane_listener(
   try evented.serve(arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, cp_dispatch, router)
 }
 
+struct SniCertEntry {
+  host: str,
+  is_wildcard: bool,
+  ctx: tls.Context,
+}
+
 struct TlsContextHolder {
   ctx: tls.Context,
   ctx_arena: *mem.Arena,
   cert_path: str,
   key_path: str,
+  tls_dir: str,
+  sni_entries: []SniCertEntry,
+  sni_arena: *mem.Arena,
+  sni_fp_buf: [64]u8,
+  sni_fp_len: usize,
   cur_fp_buf: [64]u8,
   cur_fp_len: usize,
   acme_cfg: *const AcmeConfig,
   gen: u64,
   lock: sync.Mutex,
+}
+
+fn tls_holder_set_sni_fp(holder: *TlsContextHolder, fp: str) {
+  n := fp.len
+  if n > 64 { n = 64 }
+  for i in 0..n { holder.sni_fp_buf[i] = fp[i] }
+  holder.sni_fp_len = n
+}
+
+fn sni_host_matches(entry: *const SniCertEntry, sni: []const u8) bool {
+  if !entry.is_wildcard { return ascii_eq_icase(entry.host, sni) }
+  // Wildcard entry.host is ".example.com" (from "_.example.com.crt"), matching "a.example.com".
+  if sni.len <= entry.host.len { return false }
+  suffix := sni[sni.len - entry.host.len..]
+  if !ascii_eq_icase(suffix, entry.host) { return false }
+  prefix := sni[..sni.len - entry.host.len]
+  for i in 0..prefix.len {
+    if prefix[i] == '.' { return false }
+  }
+  return prefix.len > 0
+}
+
+fn sni_servername_cb(ssl: rawptr, _ad: *i32, arg: rawptr) i32 {
+  if ssl == nil || arg == nil { return SslTlsextErrOk }
+  raw_name := c_ssl_get_servername(ssl, TlsextNametypeHostName)
+  if raw_name == nil { return SslTlsextErrOk }
+  raw_slice := #slice(raw_name, 255)
+  name_buf: [256]u8
+  nlen: usize = 0
+  for nlen < 255 {
+    ch := raw_slice[nlen]
+    if ch == 0 { break }
+    name_buf[nlen] = ch
+    nlen += 1
+  }
+  if nlen == 0 { return SslTlsextErrOk }
+  sni := name_buf[..nlen]
+
+  holder := #cast(*TlsContextHolder, arg)
+  sync.lock(&holder.lock)
+  matched: tls.Context = nil
+  // Exact match takes priority over wildcard match.
+  for i in 0..holder.sni_entries.len {
+    if !holder.sni_entries[i].is_wildcard && sni_host_matches(&holder.sni_entries[i], sni) {
+      matched = holder.sni_entries[i].ctx
+      break
+    }
+  }
+  if matched == nil {
+    for i in 0..holder.sni_entries.len {
+      if holder.sni_entries[i].is_wildcard && sni_host_matches(&holder.sni_entries[i], sni) {
+        matched = holder.sni_entries[i].ctx
+        break
+      }
+    }
+  }
+  if matched != nil {
+    _ = c_ssl_set_ssl_ctx(ssl, matched)
+  }
+  sync.unlock(&holder.lock)
+  return SslTlsextErrOk
+}
+
+fn attach_sni_callback(ctx: tls.Context, holder: *TlsContextHolder) {
+  if ctx == nil || holder == nil { return }
+  _ = c_ssl_ctx_callback_ctrl(ctx, SslCtrlSetTlsextServernameCb, #cast(rawptr, sni_servername_cb))
+  _ = c_ssl_ctx_ctrl(ctx, SslCtrlSetTlsextServernameArg, 0, #cast(rawptr, holder))
+}
+
+fn sni_dir_fingerprint(arena: *mem.Arena, tls_dir: str) str {
+  if tls_dir.len == 0 { return "" }
+  entries := fs.list(arena, tls_dir) catch { return "" }
+  b := strings.Builder{}
+  for e in entries {
+    if !bytes.ends_with(e.name, ".crt") && !bytes.ends_with(e.name, ".pem") { continue }
+    base := e.name[..e.name.len - 4]
+    if base.len == 0 { continue }
+    cpath := strings.format(arena, "{}/{}", tls_dir, e.name)
+    kpath := strings.format(arena, "{}/{}.key", tls_dir, base)
+    if !fs.exists(kpath) { continue }
+    fp := tls_cert_fingerprint(arena, cpath, kpath)
+    strings.append(arena, &b, base)
+    strings.append(arena, &b, ":")
+    strings.append(arena, &b, fp)
+    strings.append(arena, &b, ";")
+  }
+  raw := strings.bytes(&b)
+  if raw.len == 0 { return "" }
+  return short_hash(arena, raw)
+}
+
+fn load_sni_dir_entries(arena: *mem.Arena, tls_dir: str) []SniCertEntry {
+  out := array.make<SniCertEntry>(arena)
+  if tls_dir.len == 0 { return out.items }
+  entries := fs.list(arena, tls_dir) catch { return out.items }
+  for e in entries {
+    if !bytes.ends_with(e.name, ".crt") && !bytes.ends_with(e.name, ".pem") { continue }
+    base := e.name[..e.name.len - 4]
+    if base.len == 0 { continue }
+    cpath := strings.format(arena, "{}/{}", tls_dir, e.name)
+    kpath := strings.format(arena, "{}/{}.key", tls_dir, base)
+    if !fs.exists(kpath) { continue }
+    ctx := tls.server_config_alloc(arena, cpath, kpath) catch { continue }
+    is_wc := bytes.starts_with(base, "_.")
+    host := base
+    if is_wc { host = base[1..] } // "_.example.com" -> ".example.com"
+    array.push(&out, SniCertEntry{
+      host: strings.clone(arena, host),
+      is_wildcard: is_wc,
+      ctx: ctx,
+    })
+  }
+  return out.items
+}
+
+fn release_sni_entries(entries: []SniCertEntry) {
+  for i in 0..entries.len {
+    c := entries[i].ctx
+    if c != nil { tls.config_release(&c) }
+  }
 }
 
 fn tls_holder_set_fp(holder: *TlsContextHolder, fp: str) {
@@ -186,7 +330,17 @@ fn tls_proxy_stream_to_endpoints(
     return
   }
 
-  if parsed.content_length > body_already.len {
+  if parsed.is_chunked {
+    matcher := ChunkTailMatcher{}
+    done := chunk_tail_feed(&matcher, body_already)
+    tmp: [16384]u8
+    for !done {
+      n := tls_read_some(tconn, tmp[..])
+      if n == 0 { break }
+      write_all_conn(&upstream, tmp[..n]) catch { return }
+      done = chunk_tail_feed(&matcher, tmp[..n])
+    }
+  } else if parsed.content_length > body_already.len {
     rem := parsed.content_length - body_already.len
     tmp: [16384]u8
     for rem > 0 {
@@ -222,6 +376,7 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
   arena := ctx.arena
   defer {
     net.connection_close(&ctx.client)
+    _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
     mem.arena_release(arena)
   }
   _ = socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
@@ -252,6 +407,14 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
     if hdr_end > 0 { break }
   }
   if hdr_end == 0 { return 0 }
+  if ctx.proxy.rate_limiter.rps > 0 {
+    ip_k := peer_ipv4_key(ctx.client.descriptor)
+    if !edge_rate_limit_allow(&ctx.proxy.rate_limiter, ip_k, now_unix_ms()) {
+      resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
+      _ = tls_write_all(tconn, resp) catch {}
+      return 0
+    }
+  }
   parsed := parse_raw_http_headers(buf[..total], hdr_end)
   if !parsed.ok {
     tls_write_http_response(arena, tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
@@ -306,28 +469,59 @@ fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
       console.println("desk acme: renewed certificate for '{}'", holder.acme_cfg.domain)
     }
   }
-  next_fp := tls_cert_fingerprint(chk, holder.cert_path, holder.key_path)
-  sync.lock(&holder.lock)
-  changed := next_fp.len > 0 && !bytes.equal(next_fp, holder.cur_fp_buf[..holder.cur_fp_len])
-  sync.unlock(&holder.lock)
-  if !changed { return }
-  next_arena := mem.arena_alloc(0)
-  next_ctx := tls.server_config_alloc(next_arena, holder.cert_path, holder.key_path) catch {
-    mem.arena_release(next_arena)
-    return
+  if holder.cert_path.len > 0 && holder.key_path.len > 0 {
+    next_fp := tls_cert_fingerprint(chk, holder.cert_path, holder.key_path)
+    sync.lock(&holder.lock)
+    changed := next_fp.len > 0 && !bytes.equal(next_fp, holder.cur_fp_buf[..holder.cur_fp_len])
+    sync.unlock(&holder.lock)
+    if changed {
+      next_arena := mem.arena_alloc(0)
+      next_ctx := tls.server_config_alloc(next_arena, holder.cert_path, holder.key_path) catch {
+        mem.arena_release(next_arena)
+        return
+      }
+      if holder.tls_dir.len > 0 { attach_sni_callback(next_ctx, holder) }
+      sync.lock(&holder.lock)
+      old_ctx := holder.ctx
+      old_arena := holder.ctx_arena
+      holder.ctx = next_ctx
+      holder.ctx_arena = next_arena
+      tls_holder_set_fp(holder, next_fp)
+      holder.gen += 1
+      g := holder.gen
+      sync.unlock(&holder.lock)
+      tls.config_release(&old_ctx)
+      if old_arena != nil { mem.arena_release(old_arena) }
+      console.println("desk ingress: hot-reloaded TLS certificate in-place (gen={}, tls_fp={})", g, next_fp)
+    }
   }
-  sync.lock(&holder.lock)
-  old_ctx := holder.ctx
-  old_arena := holder.ctx_arena
-  holder.ctx = next_ctx
-  holder.ctx_arena = next_arena
-  tls_holder_set_fp(holder, next_fp)
-  holder.gen += 1
-  g := holder.gen
-  sync.unlock(&holder.lock)
-  tls.config_release(&old_ctx)
-  if old_arena != nil { mem.arena_release(old_arena) }
-  console.println("desk ingress: hot-reloaded TLS certificate in-place (gen={}, tls_fp={})", g, next_fp)
+
+  if holder.tls_dir.len > 0 {
+    next_sni_fp := sni_dir_fingerprint(chk, holder.tls_dir)
+    sync.lock(&holder.lock)
+    sni_changed := next_sni_fp.len > 0 && !bytes.equal(next_sni_fp, holder.sni_fp_buf[..holder.sni_fp_len])
+    sync.unlock(&holder.lock)
+    if sni_changed {
+      next_sa := mem.arena_alloc(0)
+      next_entries := load_sni_dir_entries(next_sa, holder.tls_dir)
+      if next_entries.len > 0 {
+        sync.lock(&holder.lock)
+        old_entries := holder.sni_entries
+        old_sa := holder.sni_arena
+        holder.sni_entries = next_entries
+        holder.sni_arena = next_sa
+        tls_holder_set_sni_fp(holder, next_sni_fp)
+        holder.gen += 1
+        g := holder.gen
+        sync.unlock(&holder.lock)
+        release_sni_entries(old_entries)
+        if old_sa != nil { mem.arena_release(old_sa) }
+        console.println("desk ingress: hot-reloaded {} SNI tenant cert(s) from '{}' (gen={})", next_entries.len, holder.tls_dir, g)
+      } else {
+        mem.arena_release(next_sa)
+      }
+    }
+  }
 }
 
 fn tls_hot_reload_watch_loop(holder: *TlsContextHolder) isize {
@@ -348,30 +542,75 @@ fn serve_remote_ingress_tls_loop(
   listen_port: u16,
   tls_cert: str,
   tls_key: str,
+  tls_dir: str,
   acme_cfg: *const AcmeConfig,
 ) !io.IoErr {
   no_t: *posix.Thread = nil
+  init_sni_arena := mem.arena_alloc(0)
+  init_sni_entries := load_sni_dir_entries(init_sni_arena, tls_dir)
+  init_sni_fp := sni_dir_fingerprint(bg_arena, tls_dir)
+
   init_ctx_arena := mem.arena_alloc(0)
-  tls_ctx := try tls.server_config_alloc(init_ctx_arena, tls_cert, tls_key)
-  init_fp := tls_cert_fingerprint(bg_arena, tls_cert, tls_key)
+  tls_ctx: tls.Context = nil
+  init_fp: str = ""
+  if tls_cert.len > 0 && tls_key.len > 0 {
+    tls_ctx = try tls.server_config_alloc(init_ctx_arena, tls_cert, tls_key)
+    init_fp = tls_cert_fingerprint(bg_arena, tls_cert, tls_key)
+  } else if init_sni_entries.len > 0 {
+    // Use first SNI cert in --tls-dir as default fallback context.
+    entries := fs.list(bg_arena, tls_dir) catch []
+    for e in entries {
+      if !bytes.ends_with(e.name, ".crt") && !bytes.ends_with(e.name, ".pem") { continue }
+      base := e.name[..e.name.len - 4]
+      kpath := strings.format(bg_arena, "{}/{}.key", tls_dir, base)
+      if !fs.exists(kpath) { continue }
+      cpath := strings.format(bg_arena, "{}/{}", tls_dir, e.name)
+      tls_ctx = try tls.server_config_alloc(init_ctx_arena, cpath, kpath)
+      init_fp = tls_cert_fingerprint(bg_arena, cpath, kpath)
+      break
+    }
+  }
+  if tls_ctx == nil {
+    release_sni_entries(init_sni_entries)
+    mem.arena_release(init_sni_arena)
+    mem.arena_release(init_ctx_arena)
+    fail .NotFound
+  }
+
   holder := TlsContextHolder{
     ctx: tls_ctx,
     ctx_arena: init_ctx_arena,
     cert_path: tls_cert,
     key_path: tls_key,
+    tls_dir: tls_dir,
+    sni_entries: init_sni_entries,
+    sni_arena: init_sni_arena,
     acme_cfg: acme_cfg,
     gen: 1,
+    lock: sync.mutex(),
   }
   tls_holder_set_fp(&holder, init_fp)
+  tls_holder_set_sni_fp(&holder, init_sni_fp)
+  if tls_dir.len > 0 {
+    attach_sni_callback(holder.ctx, &holder)
+  }
   defer {
     tls.config_release(&holder.ctx)
+    release_sni_entries(holder.sni_entries)
+    if holder.sni_arena != nil { mem.arena_release(holder.sni_arena) }
     if holder.ctx_arena != nil { mem.arena_release(holder.ctx_arena) }
   }
   _ = posix.spawn<TlsContextHolder>(bg_arena, 512 * mem.KiB, tls_hot_reload_watch_loop, &holder) catch no_t
-  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS + WSS + SSE, tls_fp={}, hot-reload=on)", listen_port, server_url, proxy.routes.len, init_fp)
+  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS + WSS + SSE, sni_certs={}, max_conns={}, rate_limit={}/s, hot-reload=on)", listen_port, server_url, proxy.routes.len, holder.sni_entries.len, proxy.max_conns, proxy.rate_limiter.rps)
 
   for {
     client := try net.listener_accept(ln)
+    cur := atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)
+    if proxy.max_conns > 0 && cur >= proxy.max_conns {
+      _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
+      net.connection_close(&client)
+      continue
+    }
     ca := mem.arena_alloc(0)
     ctx := mem.push<RemoteTlsStreamConnCtx>(ca)
     ctx.* = RemoteTlsStreamConnCtx{ client: client, proxy: proxy, holder: &holder, arena: ca, ready_lock: sync.mutex() }

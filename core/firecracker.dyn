@@ -1,0 +1,74 @@
+// Native Firecracker microVM runtime driver for hardware-isolated multi-tenant workloads
+// (`security { sandbox = firecracker, kernel = "...", rootfs = "..." }`).
+// Generates a Firecracker VM configuration JSON and launches an isolated KVM microVM process.
+
+use "core/bytes"
+use "core/io"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+
+// Renders a Firecracker microVM JSON configuration (`--config-file`) from a StartRequest.
+pub fn render_firecracker_config(arena: *mem.Arena, req: *const StartRequest) str {
+  vcpus := (req.cpu_millicores + 999) / 1000
+  if vcpus < 1 { vcpus = 1 }
+  mem_mib := req.memory_bytes / (1024 * 1024)
+  if mem_mib < 64 { mem_mib = 128 }
+  kernel := req.security.kernel
+  if kernel.len == 0 { kernel = "/var/lib/desk/vmlinux" }
+  rootfs := req.security.rootfs
+  if rootfs.len == 0 { rootfs = req.image }
+  ro_str: str = "false"
+  if req.security.read_only_rootfs { ro_str = "true" }
+  boot_args := "console=ttyS0 reboot=k panic=1 pci=off"
+  return strings.format(
+    arena,
+    "{{\"boot-source\":{{\"kernel_image_path\":{},\"boot_args\":{}}},\"drives\":[{{\"drive_id\":\"rootfs\",\"path_on_host\":{},\"is_root_device\":true,\"is_read_only\":{}}}],\"machine-config\":{{\"vcpu_count\":{},\"mem_size_mib\":{},\"smt\":false}}}}\n",
+    json.write_string(arena, kernel),
+    json.write_string(arena, boot_args),
+    json.write_string(arena, rootfs),
+    ro_str,
+    vcpus,
+    mem_mib,
+  )
+}
+
+// Launches a Firecracker microVM process for `req` using `--api-sock` and `--config-file`.
+pub fn firecracker_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoErr {
+  empty_e: []u8
+  fc_bin := process.find_executable(arena, "firecracker") catch empty_e
+  if fc_bin.len == 0 { fail .NotFound }
+  _ = fs.make_directory_all(".desk/fc") catch {}
+  cfg_path := strings.format(arena, ".desk/fc/{}.json", req.instance_id)
+  sock_path := strings.format(arena, ".desk/fc/{}.sock", req.instance_id)
+  _ = fs.remove(sock_path) catch {}
+  cfg_json := render_firecracker_config(arena, req)
+  try fs.write_all(cfg_path, cfg_json)
+
+  argv: [5][]const u8 = [fc_bin, "--api-sock", sock_path, "--config-file", cfg_path]
+  env_pairs := build_child_env(arena, req.env)
+  log_file := try fs.create(req.log_path)
+  defer fs.close(&log_file)
+  dev_null := try fs.open("/dev/null")
+  defer fs.close(&dev_null)
+  child := try process.spawn(
+    arena,
+    fc_bin,
+    argv[..],
+    process.Options{
+    input: process.redirect(dev_null.descriptor),
+    output: process.redirect(log_file.descriptor),
+    error: process.redirect(log_file.descriptor),
+    environment: env_pairs,
+    group: true,
+  },
+  )
+  pid := #cast(i64, child.handle)
+  if pid <= 0 { fail .InvalidInput }
+  return StartResult{
+    runtime_id: strings.format(arena, "fc:{}", req.instance_id),
+    pid: pid,
+  }
+}
