@@ -26,6 +26,9 @@ pub struct AgentConfig {
   cpu_total: i64,
   mem_total: i64,
   interval_ms: i64,
+  dns_port: u16,
+  wg_key_path: str,
+  mesh_conf_path: str,
 }
 
 pub struct RemoteResponse {
@@ -205,6 +208,75 @@ struct AgentCache {
   desired: []DesiredAssignment,
   dns_hosts: []KvPair,
   tick_count: u64,
+  wg_privkey: str,
+  wg_pubkey: str,
+  dns_srv: *DnsServer,
+}
+
+fn execute_pending_execs(
+  arena: *mem.Arena,
+  cfg: *const AgentConfig,
+  parsed: *const json.Value,
+  local_insts: []const InstanceRecord,
+) {
+  pe := json.object_get(parsed, "pending_execs")
+  if !json.is_array(pe) { return }
+  item := pe.first
+  for item != nil {
+    if json.is_object(item) {
+      req_id := json.get<str>(item, "req_id") catch ""
+      iid := json.get<str>(item, "instance_id") catch ""
+      cmd_arr := array.make<str>(arena)
+      cv := json.object_get(item, "cmd")
+      if json.is_array(cv) {
+        ci := cv.first
+        for ci != nil {
+          if json.is_string(ci) { array.push(&cmd_arr, ci.text) }
+          ci = ci.next
+        }
+      }
+      if req_id.len > 0 && cmd_arr.items.len > 0 {
+        inst := find_local_inst(local_insts, iid)
+        exit_code: i32 = -1
+        out_str: str = ""
+        if inst == nil {
+          out_str = strings.format(arena, "instance '{}' not found on node '{}'", iid, cfg.node_name)
+        } else {
+          cap_ok := true
+          empty_cap := process.Captured{}
+          cap := runtime_exec(arena, inst, cmd_arr.items) catch empty_cap
+          if !cap.exit.finished && !cap.timed_out && cap.output.len == 0 && cap.errors.len == 0 {
+            cap_ok = false
+            out_str = "failed to execute command on worker node"
+          }
+          if cap_ok {
+            if cap.exit.finished {
+              exit_code = #cast(i32, cap.exit.code)
+            } else if cap.timed_out {
+              exit_code = 124
+            }
+            if cap.errors.len > 0 && cap.output.len > 0 {
+              out_str = strings.format(arena, "{}{}", cap.output, cap.errors)
+            } else if cap.output.len > 0 {
+              out_str = cap.output
+            } else {
+              out_str = cap.errors
+            }
+          }
+        }
+        res_path := strings.format(arena, "/api/v1/nodes/{}/exec_result", cfg.node_name)
+        res_body := strings.format(
+          arena,
+          "{{\"req_id\":{},\"exit_code\":{},\"output\":{}}}",
+          json.write_string(arena, req_id),
+          exit_code,
+          json.write_string(arena, out_str),
+        )
+        _ = cp_request(arena, cfg.server_url, cfg.token, "POST", res_path, res_body)
+      }
+    }
+    item = item.next
+  }
 }
 
 // Runs one agent reconcile tick: inspects local instances, reports heartbeat, and reconciles assignments.
@@ -229,7 +301,16 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   oci_metrics := collect_oci_metrics_batch(arena, oci_cids.items)
 
   hb := strings.Builder{}
-  strings.append(arena, &hb, strings.format(arena, "{{\"version\":{},\"cpu_used\":0,\"mem_used\":0,\"statuses\":[", cache.version))
+  strings.append(
+    arena,
+    &hb,
+    strings.format(
+    arena,
+    "{{\"version\":{},\"wg_pubkey\":{},\"cpu_used\":0,\"mem_used\":0,\"statuses\":[",
+    cache.version,
+    json.write_string(arena, cache.wg_pubkey),
+  ),
+  )
   oci_idx: usize = 0
   for i in 0..local_insts.len {
     if i > 0 { strings.append(arena, &hb, ",") }
@@ -254,11 +335,9 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       }
     }
     log_tail: str = ""
-    if sample_metrics {
-      lt := runtime_logs(arena, inst, 40) catch ""
-      if lt.len > 4096 { lt = lt[lt.len - 4096..] }
-      log_tail = lt
-    }
+    lt := runtime_logs(arena, inst, 120) catch ""
+    if lt.len > 16384 { lt = lt[lt.len - 16384..] }
+    log_tail = lt
     strings.append(
       arena,
       &hb,
@@ -285,8 +364,11 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     return
   }
 
-  // 2. Parse desired assignments & cross-node DNS hosts (or reuse cached assignments when version is unchanged!)
+  // 2. Parse response, run any pending remote `desk exec` jobs immediately,
+  // and update assignments / live DNS / WireGuard mesh when version changes.
   parsed := json.parse(arena, resp.body) catch { return }
+  execute_pending_execs(arena, cfg, parsed, local_insts)
+
   unchanged := json.get<bool>(parsed, "unchanged") catch false
   srv_ver := json.get<u64>(parsed, "version") catch 0
 
@@ -329,6 +411,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       }
     }
     next_dns := array.make<KvPair>(next_arena)
+    dns_recs := array.make<DnsRecord>(arena)
     dns_arr := json.object_get(parsed, "dns")
     if json.is_array(dns_arr) {
       di := dns_arr.first
@@ -338,17 +421,56 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
           ns := json.get<str>(di, "namespace") catch "default"
           addr := json.get<str>(di, "address") catch ""
           fqdn := json.get<str>(di, "fqdn") catch ""
+          dport := json.get<i64>(di, "port") catch 0
           if wl.len > 0 && addr.len > 0 {
             array.push(&next_dns, KvPair{ key: strings.clone(next_arena, wl), value: strings.clone(next_arena, addr) })
             array.push(&next_dns, KvPair{ key: strings.format(next_arena, "{}.{}", wl, ns), value: strings.clone(next_arena, addr) })
           }
           if fqdn.len > 0 && addr.len > 0 {
             array.push(&next_dns, KvPair{ key: strings.clone(next_arena, fqdn), value: strings.clone(next_arena, addr) })
+            array.push(&dns_recs, DnsRecord{
+              fqdn: fqdn,
+              address: addr,
+              port: dport,
+              namespace: ns,
+              workload: wl,
+            })
           }
         }
         di = di.next
       }
     }
+    if cache.dns_srv != nil {
+      dns_server_update(cache.dns_srv, dns_recs.items)
+    }
+
+    // Update WireGuard mesh config if configured
+    if cfg.mesh_conf_path.len > 0 {
+      peers_arr := json.object_get(parsed, "mesh_peers")
+      if json.is_array(peers_arr) {
+        peers := array.make<MeshPeer>(arena)
+        pi := peers_arr.first
+        for pi != nil {
+          if json.is_object(pi) {
+            wgp := json.get<i64>(pi, "wg_port") catch 51820
+            array.push(&peers, MeshPeer{
+              node_name: json.get<str>(pi, "node") catch "",
+              endpoint_ip: json.get<str>(pi, "endpoint") catch "",
+              overlay_ip: json.get<str>(pi, "overlay_ip") catch "",
+              public_key: json.get<str>(pi, "public_key") catch "",
+              wg_port: #cast(u16, wgp),
+              status: json.get<str>(pi, "status") catch "ready",
+            })
+          }
+          pi = pi.next
+        }
+        if peers.items.len > 0 {
+          wg_conf := format_wireguard_config_with_key(arena, cfg.node_name, cache.wg_privkey, peers.items)
+          _ = apply_wireguard_mesh(arena, cfg.mesh_conf_path, wg_conf)
+        }
+      }
+    }
+
     if cache.arena != nil { mem.arena_release(cache.arena) }
     cache.arena = next_arena
     cache.desired = next_desired.items
@@ -494,28 +616,67 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
 
 // Registers the worker node and runs the continuous reconciliation loop.
 pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
+  key_arena := mem.arena_alloc(0)
+  defer mem.arena_release(key_arena)
+  key_path := cfg.wg_key_path
+  if key_path.len == 0 {
+    base := store.state_dir
+    if bytes.equal(base, ":memory:") || base.len == 0 { base = "/tmp" }
+    key_path = strings.format(key_arena, "{}/wg-{}.key", base, cfg.node_name)
+  }
+  empty_kp := WgKeypair{}
+  kp := ensure_node_wg_keypair(key_arena, key_path) catch empty_kp
+
   reg_arena := mem.arena_alloc(0)
   reg_body := strings.format(
     reg_arena,
-    "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"cpu_total\":{},\"mem_total\":{}}}",
+    "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"wg_pubkey\":{},\"cpu_total\":{},\"mem_total\":{}}}",
     json.write_string(reg_arena, cfg.node_name),
     json.write_string(reg_arena, cfg.address),
     json.write_string(reg_arena, cfg.labels_dcf),
+    json.write_string(reg_arena, kp.public_key),
     cfg.cpu_total,
     cfg.mem_total,
   )
   reg_resp := cp_request(reg_arena, cfg.server_url, cfg.token, "POST", "/api/v1/nodes/register", reg_body)
+  overlay_ip: str = ""
+  if reg_resp.ok {
+    rp := json.parse(reg_arena, reg_resp.body) catch nil
+    if rp != nil {
+      overlay_ip = strings.clone(key_arena, json.get<str>(rp, "overlay_ip") catch "")
+    }
+  }
   mem.arena_release(reg_arena)
   if !reg_resp.ok {
     console.eprintln("desk agent [{}]: failed to join {}: {}", cfg.node_name, cfg.server_url, reg_resp.error)
     fail .InvalidInput
   }
-  console.println("desk agent [{}]: joined {} ({}m CPU, {} bytes RAM)", cfg.node_name, cfg.server_url, cfg.cpu_total, cfg.mem_total)
+  pk_short := kp.public_key
+  if pk_short.len > 12 { pk_short = pk_short[..12] }
+  console.println("desk agent [{}]: joined {} (overlay {}, wg_key={}..., {}m CPU, {} bytes RAM)", cfg.node_name, cfg.server_url, overlay_ip, pk_short, cfg.cpu_total, cfg.mem_total)
 
   interval_ns := cfg.interval_ms * time.Millisecond
   if interval_ns <= 0 { interval_ns = time.Second }
 
-  cache := AgentCache{}
+  dns_srv: *DnsServer = nil
+  if cfg.dns_port > 0 {
+    no_dns: *DnsServer = nil
+    dns_srv = start_dns_server(cfg.dns_port) catch no_dns
+    if dns_srv != nil {
+      console.println("desk agent [{}]: embedded UDP DNS listening on 127.0.0.1:{}", cfg.node_name, cfg.dns_port)
+    } else {
+      console.eprintln("desk agent [{}]: warning: failed to bind UDP DNS on port {}", cfg.node_name, cfg.dns_port)
+    }
+  }
+  defer {
+    if dns_srv != nil { dns_server_stop(dns_srv) }
+  }
+
+  cache := AgentCache{
+    wg_privkey: kp.private_key,
+    wg_pubkey: kp.public_key,
+    dns_srv: dns_srv,
+  }
   defer {
     if cache.arena != nil { mem.arena_release(cache.arena) }
   }

@@ -10,7 +10,7 @@ Start the control plane server (with SQLite or PostgreSQL state via `--pg-url`):
 desk server --port 7443 --token "$MASTER_TOKEN" --tls-cert cert.pem --tls-key key.pem
 ```
 
-Join worker nodes with capacity and scheduling labels:
+Join worker nodes with capacity, scheduling labels, embedded live UDP DNS, and automated WireGuard mesh sync:
 
 ```bash
 desk agent \
@@ -20,8 +20,12 @@ desk agent \
   --address 10.0.1.11 \
   --labels "env=prod,az=a,tier=app" \
   --cpu 4000 \
-  --memory 4294967296
+  --memory 4294967296 \
+  --dns-port 15353 \
+  --mesh-conf /etc/wireguard/wg0.conf
 ```
+
+Each agent automatically generates and persists a real RFC 7748 X25519 WireGuard keypair, receives a collision-free `10.200.x.y/16` overlay IP from the control plane, serves live round-robin `A` and `SRV` records when `--dns-port` is set, and runs remote `desk exec` commands over its outbound heartbeat pull-channel (no inbound ports required on worker nodes behind NAT).
 
 Configure a reusable CLI context in `~/.desk/config.dcf`:
 
@@ -30,27 +34,32 @@ desk context set prod --server https://cp.example.com:7443 --token "$MASTER_TOKE
 desk context use prod
 desk nodes
 desk apply deploy/prod.dcf
+desk exec api -- /bin/sh -c "id"
+desk logs -f api
 ```
 
-## Scheduling, Maintenance & Auto-Rollback
+## Scheduling, Self-Healing, Secret Rotation & Auto-Rollback
 
 - Workloads spread across healthy worker nodes respecting CPU/memory capacity, label selectors, and anti-affinity.
+- When a worker misses heartbeats past `--node-ttl` (default `30`s), the control plane marks it `not_ready` and automatically reschedules its replicas onto surviving nodes.
+- Rotating a cluster secret (`desk secret set ...`) folds the new secret digest into `spec_hash` and automatically rolls only the workloads referencing that secret.
 - `desk cordon <node>`, `desk uncordon <node>`, and `desk drain <node>` handle zero-downtime maintenance.
 - `desk rollout status` reports rollout progress and automatic rollback state if a revision fails readiness checks before `ready_timeout`.
 
-## WireGuard Mesh & Service Discovery
+## WireGuard Mesh, Live UDP DNS & Network Policies
 
-Enable `network { mesh = true, dns_domain = prod.pulse.local }` to generate overlay IPs and export ready-to-apply WireGuard configs:
+Every joined worker node has a real X25519 public key and persistent `10.200.x.y` overlay IP. Declare L3/L4 isolation directly on workloads (`allow_from = ["api", "admin/migrator"]`) or via cluster `network_policies`:
 
 ```bash
 desk dns
 desk mesh
 desk mesh config worker-1 > /etc/wireguard/wg0.conf
+desk netpol --nft
 ```
 
-## Edge Ingress & Pure-Dyn ACME TLS
+## Edge Ingress (HTTP/1.1, WebSocket, SSE & ACME TLS)
 
-Run the multi-node edge reverse proxy with built-in RFC 8555 ACME v2 HTTP-01 certificate provisioning (zero `certbot` or external TLS sidecars):
+Run the multi-node edge reverse proxy with full header forwarding, full-duplex WebSocket (`101 Switching Protocols`), unbuffered SSE (`text/event-stream`), automatic upstream failover retry across healthy replicas, and built-in RFC 8555 ACME v2 HTTP-01 TLS provisioning:
 
 ```bash
 desk ingress \

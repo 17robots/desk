@@ -128,10 +128,21 @@ ingress {
   tls = false
 }
 
+// Declarative L3/L4 ingress isolation (default-allow when omitted; default-deny + allowlist when set)
+allow_from = [api, "admin/migrator"]   // or scalar shorthand: allow_from = api
+
 labels {
   tier = web                      // must match worker node `--labels` to schedule
 }
 ```
+
+You can also declare explicit port-scoped cluster-level policies:
+```dcf
+network_policies = [
+  { name = db-only-api, target = db, allow_from = [api], ports = [5432] }
+]
+```
+Inspect active policies or emit `nftables` rules with `desk netpol [--nft]`.
 
 ### Composing Environments with `use` & `extend`
 Instead of Helm templates or Kustomize YAML patches, DCF has native composition:

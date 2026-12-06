@@ -10,11 +10,12 @@ use "heap/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
+use "std/time"
 use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.6.0"
+pub const Version: str = "0.7.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -68,6 +69,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "nodes") { return cmd_nodes(arena, rest) }
   if bytes.equal(cmd, "dns") { return cmd_dns(arena, rest) }
   if bytes.equal(cmd, "mesh") { return cmd_mesh(arena, rest) }
+  if bytes.equal(cmd, "netpol") { return cmd_netpol(arena, rest) }
   if bytes.equal(cmd, "ingress") { return cmd_ingress(arena, rest) }
   if bytes.equal(cmd, "cordon") { return cmd_node_maint(arena, "cordon", rest) }
   if bytes.equal(cmd, "uncordon") { return cmd_node_maint(arena, "uncordon", rest) }
@@ -114,7 +116,8 @@ fn print_usage() {
   console.println("  desk nodes    [--server URL --token TOK]                    List registered cluster nodes")
   console.println("  desk dns      [--server URL --token TOK]                    List cluster service discovery DNS")
   console.println("  desk mesh     [config NODE] [--server URL --token TOK]      Inspect WireGuard mesh or emit wg0.conf")
-  console.println("  desk ingress  [--port 8080] [--tls-cert C --tls-key K]      Multi-node edge load balancer")
+  console.println("  desk netpol   [cluster.dcf] [--nft] [--server URL]          Inspect L3/L4 network policies & nftables")
+  console.println("  desk ingress  [--port 8080] [--tls-cert C --tls-key K]      Multi-node edge load balancer (HTTP/WS/SSE)")
   console.println("  desk cordon   <node>                                        Mark worker unschedulable for maintenance")
   console.println("  desk uncordon <node>                                        Mark worker schedulable again")
   console.println("  desk drain    <node>                                        Cordon & move workloads off worker")
@@ -142,7 +145,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_bool_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build") || bytes.equal(arg, "--exit-code") || bytes.equal(arg, "--volumes") || bytes.equal(arg, "-v") || bytes.equal(arg, "-i") || bytes.equal(arg, "-t") || bytes.equal(arg, "-it") || bytes.equal(arg, "-ti") || bytes.equal(arg, "--interactive") || bytes.equal(arg, "--tty") || bytes.equal(arg, "--acme-staging") || bytes.equal(arg, "--acme-renew")
+  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build") || bytes.equal(arg, "--exit-code") || bytes.equal(arg, "--volumes") || bytes.equal(arg, "-v") || bytes.equal(arg, "-i") || bytes.equal(arg, "-t") || bytes.equal(arg, "-it") || bytes.equal(arg, "-ti") || bytes.equal(arg, "--interactive") || bytes.equal(arg, "--tty") || bytes.equal(arg, "--acme-staging") || bytes.equal(arg, "--acme-renew") || bytes.equal(arg, "--nft")
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -376,6 +379,59 @@ fn cmd_exec(arena: *mem.Arena, args: [][]const u8) i32 {
   }
 
   tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    inst_id := find_flag(args, "--instance", "")
+    jb := strings.Builder{}
+    strings.append(arena, &jb, "{")
+    if inst_id.len > 0 {
+      strings.append(arena, &jb, strings.format(arena, "\"instance_id\":{},", json.write_string(arena, inst_id)))
+    }
+    strings.append(arena, &jb, "\"cmd\":[")
+    for ci in 0..cmd_parts.len {
+      if ci > 0 { strings.append(arena, &jb, ",") }
+      strings.append(arena, &jb, json.write_string(arena, cmd_parts[ci]))
+    }
+    strings.append(arena, &jb, "]}")
+    ep := strings.format(arena, "/api/v1/exec/{}/{}", ns, wl_name)
+    resp := core.cp_request(arena, tgt.server, tgt.token, "POST", ep, strings.bytes(&jb))
+    if !resp.ok {
+      console.eprintln("remote exec failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    done := json.get<bool>(parsed, "done") catch true
+    req_id := json.get<str>(parsed, "req_id") catch ""
+    if !done && req_id.len > 0 {
+      poll_ep := strings.format(arena, "/api/v1/exec/result/{}", req_id)
+      deadline := time.deadline_after(30 * time.Second)
+      for !time.deadline_expired(&deadline) {
+        p_arena := mem.arena_alloc(0)
+        pr := core.cp_request(p_arena, tgt.server, tgt.token, "GET", poll_ep, "")
+        if pr.ok {
+          pp := json.parse(p_arena, pr.body) catch nil
+          if pp != nil && (json.get<bool>(pp, "done") catch false) {
+            out_s := json.get<str>(pp, "output") catch ""
+            ec := json.get<i32>(pp, "exit_code") catch 0
+            if out_s.len > 0 { console.print("{}", out_s) }
+            mem.arena_release(p_arena)
+            return ec
+          }
+        }
+        mem.arena_release(p_arena)
+        time.sleep(100 * time.Millisecond)
+      }
+      console.eprintln("remote exec failed: timed out waiting for worker result ({})", req_id)
+      return 1
+    }
+    out_s := json.get<str>(parsed, "output") catch ""
+    ec := json.get<i32>(parsed, "exit_code") catch 0
+    if out_s.len > 0 { console.print("{}", out_s) }
+    return ec
+  }
+
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
@@ -1184,31 +1240,108 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
     wl_name = target[slash + 1..]
   }
 
+  follow := has_flag(args, "-f") || has_flag(args, "--follow")
   if tgt.server.len > 0 {
     ep := strings.format(arena, "/api/v1/logs/{}/{}", ns, wl_name)
-    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", ep, "")
-    if !resp.ok {
-      console.eprintln("remote logs failed: {}", resp.error)
-      return 1
-    }
-    parsed := json.parse(arena, resp.body) catch {
-      console.println("{}", resp.body)
+    if !follow {
+      resp := core.cp_request(arena, tgt.server, tgt.token, "GET", ep, "")
+      if !resp.ok {
+        console.eprintln("remote logs failed: {}", resp.error)
+        return 1
+      }
+      parsed := json.parse(arena, resp.body) catch {
+        console.println("{}", resp.body)
+        return 0
+      }
+      arr := json.object_get(parsed, "logs")
+      if !json.is_array(arr) || arr.first == nil {
+        console.println("(no logs reported yet for {}/{})", ns, wl_name)
+        return 0
+      }
+      item := arr.first
+      for item != nil {
+        iid := json.get<str>(item, "instance_id") catch ""
+        node := json.get<str>(item, "node") catch ""
+        text := json.get<str>(item, "text") catch ""
+        console.println("=== {} (node={}) ===", iid, node)
+        console.print("{}", text)
+        if text.len > 0 && text[text.len - 1] != '\n' { console.println("") }
+        item = item.next
+      }
       return 0
     }
-    arr := json.object_get(parsed, "logs")
-    if !json.is_array(arr) || arr.first == nil {
-      console.println("(no logs reported yet for {}/{})", ns, wl_name)
-      return 0
-    }
-    item := arr.first
-    for item != nil {
-      iid := json.get<str>(item, "instance_id") catch ""
-      node := json.get<str>(item, "node") catch ""
-      text := json.get<str>(item, "text") catch ""
-      console.println("=== {} (node={}) ===", iid, node)
-      console.print("{}", text)
-      if text.len > 0 && text[text.len - 1] != '\n' { console.println("") }
-      item = item.next
+
+    // Live remote streaming follow (`desk logs -f <workload> --server ...`):
+    // tracks last-printed snapshot per instance and emits only newly appended bytes!
+    seen_arena := mem.arena_alloc(0)
+    defer mem.arena_release(seen_arena)
+    seen := array.make<core.KvPair>(seen_arena)
+    for {
+      tick_arena := mem.arena_alloc(0)
+      resp := core.cp_request(tick_arena, tgt.server, tgt.token, "GET", ep, "")
+      if resp.ok {
+        parsed := json.parse(tick_arena, resp.body) catch nil
+        if parsed != nil {
+          arr := json.object_get(parsed, "logs")
+          if json.is_array(arr) {
+            item := arr.first
+            for item != nil {
+              iid := json.get<str>(item, "instance_id") catch ""
+              node := json.get<str>(item, "node") catch ""
+              text := json.get<str>(item, "text") catch ""
+              if iid.len > 0 && text.len > 0 {
+                found_idx := seen.items.len
+                for si in 0..seen.items.len {
+                  if bytes.equal(seen.items[si].key, iid) {
+                    found_idx = si
+                    break
+                  }
+                }
+                if found_idx == seen.items.len {
+                  console.println("=== {} (node={}) ===", iid, node)
+                  console.print("{}", text)
+                  if text[text.len - 1] != '\n' { console.println("") }
+                  array.push(&seen, core.KvPair{
+                    key: strings.clone(seen_arena, iid),
+                    value: strings.clone(seen_arena, text),
+                  })
+                } else {
+                  prev := seen.items[found_idx].value
+                  if !bytes.equal(prev, text) {
+                    if text.len > prev.len && bytes.starts_with(text, prev) {
+                      delta := text[prev.len..]
+                      console.print("{}", delta)
+                      if delta.len > 0 && delta[delta.len - 1] != '\n' { console.println("") }
+                    } else {
+                      // Ring buffer wrapped or restarted — find longest suffix-prefix overlap.
+                      overlap: usize = 0
+                      max_ov := prev.len
+                      if text.len < max_ov { max_ov = text.len }
+                      k := max_ov
+                      for k > 0 {
+                        if bytes.equal(prev[prev.len - k..], text[..k]) {
+                          overlap = k
+                          break
+                        }
+                        k -= 1
+                      }
+                      delta := text[overlap..]
+                      if delta.len > 0 {
+                        console.print("{}", delta)
+                        if delta[delta.len - 1] != '\n' { console.println("") }
+                      }
+                    }
+                    seen.items[found_idx].value = strings.clone(seen_arena, text)
+                  }
+                }
+              }
+              item = item.next
+            }
+          }
+        }
+      }
+      mem.arena_release(tick_arena)
+      time.sleep(500 * time.Millisecond)
     }
     return 0
   }
@@ -1224,7 +1357,6 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("no instances found for '{}/{}'", ns, wl_name)
     return 1
   }
-  follow := has_flag(args, "-f") || has_flag(args, "--follow")
   if follow {
     core.runtime_logs_follow(arena, &instances[0], tail_n) catch {
       console.eprintln("error: failed to follow logs for '{}/{}'", ns, wl_name)
@@ -1689,9 +1821,12 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
   cpu_str := find_flag(args, "--cpu", "4000")
   mem_str := find_flag(args, "--memory", "4294967296")
   int_str := find_flag(args, "--interval", "500")
+  dns_port_str := find_flag(args, "--dns-port", "0")
+  wg_key_path := find_flag(args, "--wg-key", "")
+  mesh_conf_path := find_flag(args, "--mesh-conf", "")
 
   if server_url.len == 0 || name.len == 0 {
-    console.eprintln("usage: desk agent --server URL --token TOK --name NODE [--address IP] [--labels DCF] [--cpu 4000] [--memory BYTES] [--interval MS] [--state PATH]")
+    console.eprintln("usage: desk agent --server URL --token TOK --name NODE [--address IP] [--labels DCF] [--cpu 4000] [--memory BYTES] [--interval MS] [--dns-port PORT] [--wg-key PATH] [--mesh-conf PATH] [--state PATH]")
     return 2
   }
   default_db := strings.format(arena, ".desk/agent-{}.db", name)
@@ -1711,6 +1846,9 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
     cpu_total: parse.value<i64>(cpu_str) catch 4000,
     mem_total: parse.value<i64>(mem_str) catch 4294967296,
     interval_ms: parse.value<i64>(int_str) catch 500,
+    dns_port: parse.value<u16>(dns_port_str) catch 0,
+    wg_key_path: wg_key_path,
+    mesh_conf_path: mesh_conf_path,
   }
   core.run_agent(&store, &cfg) catch {
     return 1
@@ -1754,12 +1892,45 @@ fn cmd_dns(arena: *mem.Arena, args: [][]const u8) i32 {
 
 fn cmd_mesh(arena: *mem.Arena, args: [][]const u8) i32 {
   tgt := resolve_target(arena, args, ".desk/server.db")
-  snap := collect_snapshot(arena, &tgt)
-  if !snap.ok {
-    console.eprintln("error: {}", snap.error)
-    return 1
+  peers: []core.MeshPeer
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/mesh", "")
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.eprintln("error: invalid mesh response from server")
+      return 1
+    }
+    arr := json.object_get(parsed, "peers")
+    list := array.make<core.MeshPeer>(arena)
+    if json.is_array(arr) {
+      pi := arr.first
+      for pi != nil {
+        if json.is_object(pi) {
+          wgp := json.get<i64>(pi, "wg_port") catch 51820
+          array.push(&list, core.MeshPeer{
+            node_name: json.get<str>(pi, "node") catch "",
+            endpoint_ip: json.get<str>(pi, "endpoint") catch "",
+            overlay_ip: json.get<str>(pi, "overlay_ip") catch "",
+            public_key: json.get<str>(pi, "public_key") catch "",
+            wg_port: #cast(u16, wgp),
+            status: json.get<str>(pi, "status") catch "ready",
+          })
+        }
+        pi = pi.next
+      }
+    }
+    peers = list.items
+  } else {
+    snap := collect_snapshot(arena, &tgt)
+    if !snap.ok {
+      console.eprintln("error: {}", snap.error)
+      return 1
+    }
+    peers = core.build_mesh_topology(arena, snap.nodes)
   }
-  peers := core.build_mesh_topology(arena, snap.nodes)
   if args.len >= 2 && bytes.equal(args[0], "config") {
     console.print("{}", core.format_wireguard_config(arena, args[1], peers))
     return 0
@@ -1769,8 +1940,72 @@ fn cmd_mesh(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   for p in peers {
-    console.println("{}  overlay={}  endpoint={}:{}  status={}", p.node_name, p.overlay_ip, p.endpoint_ip, p.wg_port, p.status)
+    console.println("{}  overlay={}  endpoint={}:{}  pubkey={}  status={}", p.node_name, p.overlay_ip, p.endpoint_ip, p.wg_port, p.public_key, p.status)
   }
+  return 0
+}
+
+fn cmd_netpol(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, ".desk/server.db")
+  only_nft := has_flag(args, "--nft")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/netpol", "")
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    nft := json.get<str>(parsed, "nftables") catch ""
+    if only_nft {
+      console.print("{}", nft)
+      return 0
+    }
+    arr := json.object_get(parsed, "policies")
+    if json.is_array(arr) && arr.first != nil {
+      pi := arr.first
+      for pi != nil {
+        name := json.get<str>(pi, "name") catch ""
+        ns := json.get<str>(pi, "namespace") catch "default"
+        target := json.get<str>(pi, "target") catch ""
+        console.println("policy {}  target={}/{}", name, ns, target)
+        pi = pi.next
+      }
+      console.println("")
+    } else {
+      console.println("No declarative network policies active (default allow).")
+    }
+    if nft.len > 0 { console.print("{}", nft) }
+    return 0
+  }
+
+  manifest := first_positional(args)
+  if manifest.len == 0 {
+    console.eprintln("usage: desk netpol <cluster.dcf> [--nft]  OR  desk netpol --server URL --token TOK [--nft]")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, manifest)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  pols := core.collect_cluster_netpols(arena, &loaded.cluster)
+  nft := core.render_netpol_nftables(arena, &loaded.cluster, [])
+  if only_nft {
+    console.print("{}", nft)
+    return 0
+  }
+  if pols.len == 0 {
+    console.println("No declarative network policies declared in '{}' (default allow).", manifest)
+    return 0
+  }
+  for p in pols {
+    console.println("policy {}  target={}/{}  allow_from={} source(s)", p.name, p.namespace, p.target, p.allow_from.len)
+  }
+  console.println("")
+  console.print("{}", nft)
   return 0
 }
 

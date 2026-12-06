@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS nodes (
   mem_used INTEGER NOT NULL,
   status TEXT NOT NULL,
   last_heartbeat INTEGER NOT NULL,
-  joined_at INTEGER NOT NULL
+  joined_at INTEGER NOT NULL,
+  wg_pubkey TEXT NOT NULL DEFAULT '',
+  overlay_ip TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS assignments (

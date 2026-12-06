@@ -23,8 +23,8 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk status` | Print active revision, nodes, and workload instance table. |
 | `desk get <kind>` | List `workloads`, `instances`/`pods`, `nodes`, `resources`, `dns`, `events`, `secrets`, `operators`, or `all`. |
 | `desk describe <target>` | Inspect full spec, instances, and events (`workload`, `node/NAME`, `KIND/NAME`). |
-| `desk logs <workload> [--ns NS] [--tail N] [-f]` | Read or stream logs. |
-| `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command or interactive TTY shell inside an instance. |
+| `desk logs <workload> [--ns NS] [--tail N] [-f]` | Read or live-stream (`-f`) local or remote worker logs. |
+| `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command locally or remotely on a worker node (`--server`). |
 | `desk port-forward <workload> <local>[:<remote>]` | Forward a local TCP port to a local or remote workload instance. |
 | `desk scale <workload> <replicas> [--ns NS]` | Scale a running workload immediately. |
 | `desk restart <workload> [--ns NS]` | Gracefully restart a running workload. |
@@ -45,10 +45,10 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 
 | Command | Description |
 | --- | --- |
-| `desk server [--port 7443] [--pg-url URL]` | Run the control plane API server. |
-| `desk agent --server URL --token TOK --name NODE` | Join cluster as a worker node. |
-| `desk ingress --server URL [--acme-domain D]` | Run edge load balancer with optional ACME v2 TLS. |
-| `desk nodes` / `desk dns` / `desk mesh` | Inspect nodes, DNS records, and WireGuard mesh topology. |
+| `desk server [--port 7443] [--node-ttl 30] [--pg-url URL]` | Run the control plane API server. |
+| `desk agent --server URL --token TOK --name NODE [--dns-port P] [--mesh-conf F]` | Join cluster as a worker node with X25519 WireGuard mesh & optional live UDP DNS. |
+| `desk ingress --server URL [--acme-domain D]` | Run edge load balancer (HTTP/1.1, WebSocket, SSE, failover retry, optional ACME v2 TLS). |
+| `desk nodes` / `desk dns` / `desk mesh` / `desk netpol` | Inspect nodes, DNS records, X25519 WireGuard mesh, and L3/L4 network policies (`--nft`). |
 | `desk cordon\|uncordon\|drain <node>` | Manage worker scheduling and draining. |
 | `desk token mint <subject> --token MASTER` | Mint signed per-subject RBAC bearer tokens. |
 | `desk gitops <cluster.dcf> [--once]` | Sync cluster state from a Git repository. |

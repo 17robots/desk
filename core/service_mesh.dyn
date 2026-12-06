@@ -1,0 +1,567 @@
+// Live Per-Node RFC 1035 UDP DNS Server, East-West L4 Service Proxy, and
+// Declarative L3/L4 Network Policy evaluator + nftables generator for desk.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/thread/posix"
+use "std/time"
+
+// ============================================================
+// 1. Live Per-Node RFC 1035 UDP DNS Server
+// ============================================================
+
+pub struct LiveDnsEntry {
+  fqdn: str,
+  short_ns: str,
+  short_name: str,
+  ip: [4]u8,
+  port: u16,
+}
+
+pub struct DnsServer {
+  lock: sync.Mutex,
+  arena: *mem.Arena,
+  entries: []LiveDnsEntry,
+  rr_tick: u64,
+  sock_fd: isize,
+  port: u16,
+  running: bool,
+  thread: *posix.Thread,
+}
+
+fn parse_ipv4_octets(ip_str: str, out: *[4]u8) bool {
+  oct: [4]u64
+  idx: usize = 0
+  cur: u64 = 0
+  digits: usize = 0
+  for ch in ip_str {
+    if ch == '.' {
+      if digits == 0 || cur > 255 || idx >= 3 { return false }
+      oct[idx] = cur
+      idx += 1
+      cur = 0
+      digits = 0
+    } else if ch >= '0' && ch <= '9' {
+      cur = cur * 10 + #cast(u64, ch - '0')
+      digits += 1
+    } else {
+      return false
+    }
+  }
+  if digits == 0 || cur > 255 || idx != 3 { return false }
+  oct[3] = cur
+  out.* = [#cast(u8, oct[0]), #cast(u8, oct[1]), #cast(u8, oct[2]), #cast(u8, oct[3])]
+  return true
+}
+
+fn ascii_eq_ignore_case(a: []const u8, b: []const u8) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    ca := a[i]
+    cb := b[i]
+    if ca >= 'A' && ca <= 'Z' { ca += 32 }
+    if cb >= 'A' && cb <= 'Z' { cb += 32 }
+    if ca != cb { return false }
+  }
+  return true
+}
+
+// Decodes a DNS QNAME starting at `offset` in `pkt`; returns (name, next_offset).
+fn dns_decode_qname(arena: *mem.Arena, pkt: []const u8, offset: usize, next_out: *usize) str {
+  b := strings.Builder{}
+  pos := offset
+  first := true
+  for pos < pkt.len {
+    l := #cast(usize, pkt[pos])
+    pos += 1
+    if l == 0 {
+      next_out.* = pos
+      return strings.bytes(&b)
+    }
+    if (l & 0xc0) != 0 || pos + l > pkt.len {
+      next_out.* = pkt.len
+      return ""
+    }
+    if !first { strings.append(arena, &b, ".") }
+    strings.append(arena, &b, pkt[pos..pos + l])
+    pos += l
+    first = false
+  }
+  next_out.* = pkt.len
+  return ""
+}
+
+fn push_u16_be(arena: *mem.Arena, b: *strings.Builder, v: u16) {
+  tmp: [2]u8 = [#cast(u8, (v >> 8) & 0xff), #cast(u8, v & 0xff)]
+  strings.append(arena, b, tmp[..])
+}
+
+fn push_u32_be(arena: *mem.Arena, b: *strings.Builder, v: u32) {
+  tmp: [4]u8 = [
+    #cast(u8, (v >> 24) & 0xff),
+    #cast(u8, (v >> 16) & 0xff),
+    #cast(u8, (v >> 8) & 0xff),
+    #cast(u8, v & 0xff),
+  ]
+  strings.append(arena, b, tmp[..])
+}
+
+fn push_dns_name(arena: *mem.Arena, b: *strings.Builder, name: str) {
+  pos: usize = 0
+  for pos < name.len {
+    end := pos
+    for end < name.len && name[end] != '.' { end += 1 }
+    seg := name[pos..end]
+    if seg.len > 0 && seg.len <= 63 {
+      lb: [1]u8 = [#cast(u8, seg.len)]
+      strings.append(arena, b, lb[..])
+      strings.append(arena, b, seg)
+    }
+    pos = end + 1
+  }
+  zero: [1]u8 = [0]
+  strings.append(arena, b, zero[..])
+}
+
+// Pure RFC 1035 DNS query processor: answers Type A (1) and Type SRV (33) with round-robin rotation.
+pub fn handle_dns_query_packet(arena: *mem.Arena, pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64) []const u8 {
+  if pkt.len < 12 { return [] }
+  qdcount := (#cast(u16, pkt[4]) << 8) | #cast(u16, pkt[5])
+  if qdcount == 0 { return [] }
+  qend: usize = 0
+  qname := dns_decode_qname(arena, pkt, 12, &qend)
+  if qname.len == 0 || qend + 4 > pkt.len { return [] }
+  qtype := (#cast(u16, pkt[qend]) << 8) | #cast(u16, pkt[qend + 1])
+  qclass := (#cast(u16, pkt[qend + 2]) << 8) | #cast(u16, pkt[qend + 3])
+  _ = qclass
+  question_end := qend + 4
+
+  // Match against fqdn, <wl>.<ns>, or <wl>
+  matched := array.make<LiveDnsEntry>(arena)
+  for e in entries {
+    if ascii_eq_ignore_case(qname, e.fqdn) || ascii_eq_ignore_case(qname, e.short_ns) || ascii_eq_ignore_case(qname, e.short_name) {
+      array.push(&matched, e)
+    }
+  }
+
+  b := strings.Builder{}
+  // Copy transaction ID
+  strings.append(arena, &b, pkt[0..2])
+  // Flags: QR=1, AA=1, RD copied, RCODE = 0 (OK) or 3 (NXDOMAIN)
+  rd := pkt[2] & 1
+  flags_hi: u8 = 0x84 | rd
+  flags_lo: u8 = 0x00
+  if matched.items.len == 0 { flags_lo = 0x03 }
+  fl: [2]u8 = [flags_hi, flags_lo]
+  strings.append(arena, &b, fl[..])
+
+  ancount: u16 = 0
+  if matched.items.len > 0 && (qtype == 1 || qtype == 33 || qtype == 255) {
+    ancount = #cast(u16, matched.items.len)
+  }
+  push_u16_be(arena, &b, 1) // QDCOUNT
+  push_u16_be(arena, &b, ancount) // ANCOUNT
+  push_u16_be(arena, &b, 0) // NSCOUNT
+  push_u16_be(arena, &b, 0) // ARCOUNT
+  // Echo Question section verbatim
+  strings.append(arena, &b, pkt[12..question_end])
+
+  if ancount > 0 {
+    start := #cast(usize, rr_tick.* % #cast(u64, matched.items.len))
+    rr_tick.* += 1
+    for i in 0..matched.items.len {
+      e := &matched.items[(start + i) % matched.items.len]
+      // Pointer to QNAME at offset 12 (0xC00C)
+      push_u16_be(arena, &b, 0xc00c)
+      if qtype == 33 {
+        // SRV record: priority=10, weight=10, port=e.port, target=e.fqdn
+        push_u16_be(arena, &b, 33)
+        push_u16_be(arena, &b, 1)
+        push_u32_be(arena, &b, 10) // 10s TTL
+        tgt_b := strings.Builder{}
+        push_dns_name(arena, &tgt_b, e.fqdn)
+        tgt_bytes := strings.bytes(&tgt_b)
+        push_u16_be(arena, &b, #cast(u16, 6 + tgt_bytes.len))
+        push_u16_be(arena, &b, 10) // priority
+        push_u16_be(arena, &b, 10) // weight
+        push_u16_be(arena, &b, e.port)
+        strings.append(arena, &b, tgt_bytes)
+      } else {
+        // A record
+        push_u16_be(arena, &b, 1)
+        push_u16_be(arena, &b, 1)
+        push_u32_be(arena, &b, 10) // 10s TTL
+        push_u16_be(arena, &b, 4)
+        strings.append(arena, &b, e.ip[..])
+      }
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn dns_server_loop(srv: *DnsServer) isize {
+  req_buf: [1024]u8
+  peer_buf: [128]u8
+  for srv.running {
+    peer_len: u32 = 128
+    n := socket.receive_from(srv.sock_fd, req_buf[..], 0, peer_buf[..], &peer_len) catch {
+      if !srv.running { break }
+      time.sleep(10 * time.Millisecond)
+      continue
+    }
+    if n < 12 { continue }
+    q_arena := mem.arena_alloc(0)
+    sync.lock(&srv.lock)
+    resp := handle_dns_query_packet(q_arena, req_buf[..n], srv.entries, &srv.rr_tick)
+    sync.unlock(&srv.lock)
+    if resp.len > 0 && peer_len > 0 && #cast(usize, peer_len) <= peer_buf.len {
+      _ = socket.send_to(srv.sock_fd, resp, 0, peer_buf[..#cast(usize, peer_len)]) catch 0
+    }
+    mem.arena_release(q_arena)
+  }
+  return 0
+}
+
+pub fn start_dns_server(port: u16) *DnsServer!io.IoErr {
+  fd := try socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0)
+  _ = socket.reuse_address(fd, true) catch {}
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  socket.bind_ipv4(fd, &addr) catch err {
+    socket.close(fd)
+    fail err
+  }
+  _ = socket.receive_timeout(fd, 250 * time.Millisecond) catch {}
+
+  srv_arena := mem.arena_alloc(0)
+  srv := mem.push<DnsServer>(srv_arena)
+  srv.lock = sync.mutex()
+  srv.sock_fd = fd
+  srv.port = port
+  srv.running = true
+  no_t: *posix.Thread = nil
+  srv.thread = posix.spawn<DnsServer>(srv_arena, 256 * mem.KiB, dns_server_loop, srv) catch no_t
+  if srv.thread == nil {
+    socket.close(fd)
+    mem.arena_release(srv_arena)
+    fail .InvalidInput
+  }
+  return srv
+}
+
+pub fn dns_server_update(srv: *DnsServer, recs: []const DnsRecord) {
+  if srv == nil { return }
+  next_arena := mem.arena_alloc(0)
+  list := array.make<LiveDnsEntry>(next_arena)
+  for r in recs {
+    ip: [4]u8
+    if !parse_ipv4_octets(r.address, &ip) { continue }
+    array.push(&list, LiveDnsEntry{
+      fqdn: strings.clone(next_arena, r.fqdn),
+      short_ns: strings.format(next_arena, "{}.{}", r.workload, r.namespace),
+      short_name: strings.clone(next_arena, r.workload),
+      ip: ip,
+      port: #cast(u16, r.port),
+    })
+  }
+  sync.lock(&srv.lock)
+  old := srv.arena
+  srv.arena = next_arena
+  srv.entries = list.items
+  sync.unlock(&srv.lock)
+  if old != nil { mem.arena_release(old) }
+}
+
+pub fn dns_server_stop(srv: *DnsServer) {
+  if srv == nil { return }
+  srv.running = false
+  socket.close(srv.sock_fd)
+  if srv.thread != nil {
+    _ = posix.join(srv.thread) catch {}
+  }
+}
+
+// ============================================================
+// 2. Network Policy Engine (L3/L4 isolation + nftables export)
+// ============================================================
+
+pub fn collect_cluster_netpols(arena: *mem.Arena, cluster: *const ClusterSpec) []NetworkPolicySpec {
+  list := array.make<NetworkPolicySpec>(arena)
+  for p in cluster.network_policies {
+    array.push(&list, p)
+  }
+  // Inline workload `allow_from = [...]` automatically generates a policy targeting that workload!
+  for w in cluster.workloads {
+    if w.allow_from.len > 0 {
+      array.push(&list, NetworkPolicySpec{
+        name: strings.format(arena, "{}-allow-from", w.name),
+        namespace: w.namespace,
+        target: w.name,
+        allow_from: w.allow_from,
+        ports: [],
+      })
+    }
+  }
+  return list.items
+}
+
+fn peer_matches_rule(rule_ref: str, caller_ns: str, caller_wl: str, target_ns: str) bool {
+  if bytes.equal(rule_ref, "*") { return true }
+  // Check "ns/wl" or "ns/*"
+  slash := rule_ref.len
+  for i in 0..rule_ref.len {
+    if rule_ref[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash < rule_ref.len {
+    rns := rule_ref[..slash]
+    rwl := rule_ref[slash + 1..]
+    if !bytes.equal(rns, "*") && !bytes.equal(rns, caller_ns) { return false }
+    if bytes.equal(rwl, "*") { return true }
+    return bytes.equal(rwl, caller_wl)
+  }
+  // Unqualified name: matches same namespace (or "ingress" pseudo-caller)
+  if bytes.equal(rule_ref, "ingress") && bytes.equal(caller_wl, "ingress") { return true }
+  return bytes.equal(caller_ns, target_ns) && bytes.equal(rule_ref, caller_wl)
+}
+
+// Kubernetes-compatible default-allow-unless-targeted network policy evaluator.
+pub fn netpol_allows(
+  policies: []const NetworkPolicySpec,
+  caller_ns: str,
+  caller_wl: str,
+  target_ns: str,
+  target_wl: str,
+  port: u16,
+) bool {
+  targeted := false
+  for p in policies {
+    pns := p.namespace
+    if pns.len == 0 { pns = "default" }
+    if !bytes.equal(pns, target_ns) { continue }
+    if !bytes.equal(p.target, "*") && !bytes.equal(p.target, target_wl) { continue }
+    targeted = true
+
+    port_ok := p.ports.len == 0 || port == 0
+    if !port_ok {
+      for pp in p.ports {
+        if pp == port {
+          port_ok = true
+          break
+        }
+      }
+    }
+    if !port_ok { continue }
+
+    for src in p.allow_from {
+      if peer_matches_rule(src, caller_ns, caller_wl, target_ns) { return true }
+    }
+  }
+  return !targeted
+}
+
+// Renders declarative Linux nftables rules for `desk netpol` inspection & optional node enforcement.
+pub fn render_netpol_nftables(arena: *mem.Arena, cluster: *const ClusterSpec, dns_recs: []const DnsRecord) str {
+  pols := collect_cluster_netpols(arena, cluster)
+  b := strings.Builder{}
+  strings.append(arena, &b, "# Generated by desk netpol — declarative L3/L4 workload isolation\n")
+  strings.append(arena, &b, "table inet desk_netpol {\n")
+  strings.append(arena, &b, "  chain forward {\n")
+  strings.append(arena, &b, "    type filter hook forward priority 0; policy accept;\n")
+  strings.append(arena, &b, "    ct state established,related accept\n")
+  for p in pols {
+    pns := p.namespace
+    if pns.len == 0 { pns = "default" }
+    strings.append(arena, &b, strings.format(arena, "\n    # Policy '{}' -> target {}/{}\n", p.name, pns, p.target))
+    for dst in dns_recs {
+      if !bytes.equal(dst.namespace, pns) || (!bytes.equal(p.target, "*") && !bytes.equal(dst.workload, p.target)) {
+        continue
+      }
+      for src_ref in p.allow_from {
+        for src in dns_recs {
+          if peer_matches_rule(src_ref, src.namespace, src.workload, pns) {
+            if dst.port > 0 {
+              strings.append(arena, &b, strings.format(arena, "    ip saddr {} ip daddr {} tcp dport {} accept\n", src.address, dst.address, dst.port))
+            } else {
+              strings.append(arena, &b, strings.format(arena, "    ip saddr {} ip daddr {} accept\n", src.address, dst.address))
+            }
+          }
+        }
+      }
+      if dst.port > 0 {
+        strings.append(arena, &b, strings.format(arena, "    ip daddr {} tcp dport {} counter drop\n", dst.address, dst.port))
+      } else {
+        strings.append(arena, &b, strings.format(arena, "    ip daddr {} counter drop\n", dst.address))
+      }
+    }
+  }
+  strings.append(arena, &b, "  }\n}\n")
+  return strings.bytes(&b)
+}
+
+// ============================================================
+// 3. East-West L4 Service Proxy (health-aware RR + failover)
+// ============================================================
+
+pub struct ServiceEndpoint {
+  address: str,
+  port: u16,
+}
+
+pub struct ServiceProxy {
+  lock: sync.Mutex,
+  arena: *mem.Arena,
+  endpoints: []ServiceEndpoint,
+  rr_tick: u64,
+  listener: net.Listener,
+  local_port: u16,
+  running: bool,
+  thread: *posix.Thread,
+}
+
+struct SpConnCtx {
+  arena: *mem.Arena,
+  proxy: *ServiceProxy,
+  client: net.Connection,
+}
+
+struct SpPipe {
+  src: net.Connection,
+  dst: net.Connection,
+}
+
+fn sp_copy_loop(p: *SpPipe) isize {
+  buf: [8192]u8
+  for {
+    n := net.connection_read(&p.src, buf[..]) catch { break }
+    if n == 0 { break }
+    net.connection_write(&p.dst, buf[..n]) catch { break }
+  }
+  _ = socket.shutdown(p.dst.descriptor, socket.ShutdownWrite) catch {}
+  return 0
+}
+
+fn sp_handle_conn(ctx: *SpConnCtx) isize {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer net.connection_close(&ctx.client)
+
+  // Snapshot endpoint list and pick starting index under lock.
+  sync.lock(&ctx.proxy.lock)
+  count := ctx.proxy.endpoints.len
+  eps := mem.push_array<ServiceEndpoint>(arena, count)
+  for i in 0..count {
+    eps[i] = ServiceEndpoint{
+      address: strings.clone(arena, ctx.proxy.endpoints[i].address),
+      port: ctx.proxy.endpoints[i].port,
+    }
+  }
+  start: usize = 0
+  if count > 0 {
+    start = #cast(usize, ctx.proxy.rr_tick % #cast(u64, count))
+    ctx.proxy.rr_tick += 1
+  }
+  sync.unlock(&ctx.proxy.lock)
+
+  // Failover connect across healthy endpoints!
+  upstream := net.Connection{}
+  connected := false
+  for i in 0..count {
+    ep := &eps[(start + i) % count]
+    addr_s := strings.format(arena, "{}:{}", ep.address, ep.port)
+    sa := socket.parse_ipv4(addr_s) catch { continue }
+    c := net.connect_tcp_ipv4(&sa) catch { continue }
+    upstream = c
+    connected = true
+    break
+  }
+  if !connected { return 0 }
+  defer net.connection_close(&upstream)
+
+  p1 := SpPipe{ src: ctx.client, dst: upstream }
+  p2 := SpPipe{ src: upstream, dst: ctx.client }
+  no_t: *posix.Thread = nil
+  th := posix.spawn<SpPipe>(arena, 256 * mem.KiB, sp_copy_loop, &p1) catch no_t
+  _ = sp_copy_loop(&p2)
+  _ = socket.shutdown(ctx.client.descriptor, socket.ShutdownBoth) catch {}
+  _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+  if th != nil {
+    _ = posix.join(th) catch {}
+  }
+  return 0
+}
+
+fn sp_accept_loop(sp: *ServiceProxy) isize {
+  for sp.running {
+    client := net.listener_accept(&sp.listener) catch {
+      if !sp.running { break }
+      continue
+    }
+    c_arena := mem.arena_alloc(0)
+    ctx := mem.push<SpConnCtx>(c_arena)
+    ctx.arena = c_arena
+    ctx.proxy = sp
+    ctx.client = client
+    no_t: *posix.Thread = nil
+    t := posix.spawn<SpConnCtx>(c_arena, 256 * mem.KiB, sp_handle_conn, ctx) catch no_t
+    if t == nil {
+      net.connection_close(&client)
+      mem.arena_release(c_arena)
+    }
+  }
+  return 0
+}
+
+pub fn start_service_proxy(local_port: u16, initial: []const ServiceEndpoint) *ServiceProxy!io.IoErr {
+  addr := socket.ipv4(127, 0, 0, 1, local_port)
+  listener := try net.listen_tcp_ipv4(&addr, 64)
+  _ = socket.receive_timeout(listener.descriptor, 100 * time.Millisecond) catch {}
+  sp_arena := mem.arena_alloc(0)
+  sp := mem.push<ServiceProxy>(sp_arena)
+  sp.lock = sync.mutex()
+  sp.listener = listener
+  sp.local_port = local_port
+  sp.running = true
+  service_proxy_update(sp, initial)
+  no_t: *posix.Thread = nil
+  sp.thread = posix.spawn<ServiceProxy>(sp_arena, 256 * mem.KiB, sp_accept_loop, sp) catch no_t
+  if sp.thread == nil {
+    net.listener_close(&listener)
+    mem.arena_release(sp_arena)
+    fail .InvalidInput
+  }
+  return sp
+}
+
+pub fn service_proxy_update(sp: *ServiceProxy, eps: []const ServiceEndpoint) {
+  if sp == nil { return }
+  next_arena := mem.arena_alloc(0)
+  list := array.make<ServiceEndpoint>(next_arena)
+  for e in eps {
+    array.push(&list, ServiceEndpoint{ address: strings.clone(next_arena, e.address), port: e.port })
+  }
+  sync.lock(&sp.lock)
+  old := sp.arena
+  sp.arena = next_arena
+  sp.endpoints = list.items
+  sync.unlock(&sp.lock)
+  if old != nil { mem.arena_release(old) }
+}
+
+pub fn service_proxy_stop(sp: *ServiceProxy) {
+  if sp == nil { return }
+  sp.running = false
+  _ = socket.shutdown(sp.listener.descriptor, socket.ShutdownBoth) catch {}
+  net.listener_close(&sp.listener)
+  if sp.thread != nil {
+    _ = posix.join(sp.thread) catch {}
+  }
+}

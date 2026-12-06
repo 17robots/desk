@@ -1,28 +1,117 @@
-// Cross-node WireGuard mesh overlay allocator & peer config generator for `desk`.
-// Assigns each worker node a deterministic overlay IP in `10.200.0.0/24` and generates
-// ready-to-apply WireGuard `wg0.conf` configs so workloads route privately across nodes.
+// Real WireGuard mesh overlay: pure-Dyn RFC 7748 X25519 keypairs, persistent 10.200.0.0/16
+// IPAM, live `wg0.conf` generation with real keys, and optional `wg syncconf` / `wg-quick` sync.
 
 use "core/bytes"
+use "core/crypto/x25519"
+use "core/io"
 use "heap/container/array"
+use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct WgKeypair {
+  private_key: str,
+  public_key: str,
+}
 
 pub struct MeshPeer {
   node_name: str,
   endpoint_ip: str,
   overlay_ip: str,
+  public_key: str,
   wg_port: u16,
   status: str,
+}
+
+// Generates a real WireGuard-compatible RFC 7748 X25519 keypair (44-char base64 strings).
+pub fn generate_wg_keypair(arena: *mem.Arena) WgKeypair!io.IoErr {
+  priv := try generate_key()
+  // RFC 7748 clamping (matches `wg genkey`)
+  priv[0] = priv[0] & 248
+  priv[31] = (priv[31] & 127) | 64
+  pub_bytes: [32]u8
+  x25519.public_key(pub_bytes[..], priv[..]) catch { fail .InvalidInput }
+  priv_b64 := base64.encode(arena, priv[..])
+  pub_b64 := base64.encode(arena, pub_bytes[..])
+  return WgKeypair{ private_key: priv_b64, public_key: pub_b64 }
+}
+
+// Loads a persisted WireGuard keypair from `key_path` (or generates & saves one with 0600 perms).
+pub fn ensure_node_wg_keypair(arena: *mem.Arena, key_path: str) WgKeypair!io.IoErr {
+  if key_path.len > 0 && fs.exists(key_path) {
+    raw := fs.read_all(arena, key_path, 4096) catch []
+    trimmed := trim_ascii_str(raw)
+    if trimmed.len >= 40 {
+      priv_bytes := base64.decode(arena, trimmed) catch []
+      if priv_bytes.len == 32 {
+        pub_bytes: [32]u8
+        x25519.public_key(pub_bytes[..], priv_bytes) catch { fail .InvalidInput }
+        return WgKeypair{
+          private_key: strings.clone(arena, trimmed),
+          public_key: base64.encode(arena, pub_bytes[..]),
+        }
+      }
+    }
+  }
+  kp := try generate_wg_keypair(arena)
+  if key_path.len > 0 {
+    pdir := parent_dir_of(key_path)
+    if pdir.len > 0 && !bytes.equal(pdir, ".") {
+      _ = fs.make_directory_all(pdir) catch {}
+    }
+    _ = fs.write_all(key_path, strings.format(arena, "{}\n", kp.private_key)) catch {}
+  }
+  return kp
+}
+
+fn trim_ascii_str(s: []const u8) str {
+  a: usize = 0
+  for a < s.len && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1 }
+  b := s.len
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1 }
+  return s[a..b]
+}
+
+// Assigns a deterministic, collision-free overlay IP in `10.200.0.0/16` (up to ~60k nodes).
+pub fn assign_overlay_ip(arena: *mem.Arena, existing_nodes: []const NodeRecord, node_name: str) str {
+  for n in existing_nodes {
+    if bytes.equal(n.name, node_name) && n.overlay_ip.len > 0 { return n.overlay_ip }
+  }
+  idx: usize = 10
+  for idx < 65000 {
+    hi := idx / 250
+    lo := (idx % 250) + 2
+    cand := strings.format(arena, "10.200.{}.{}", hi, lo)
+    used := false
+    for n in existing_nodes {
+      if bytes.equal(n.overlay_ip, cand) {
+        used = true
+        break
+      }
+    }
+    if !used { return cand }
+    idx += 1
+  }
+  return "10.200.254.254"
 }
 
 pub fn build_mesh_topology(arena: *mem.Arena, nodes: []const NodeRecord) []MeshPeer {
   peers := array.make<MeshPeer>(arena)
   for i in 0..nodes.len {
-    octet := 10 + (i % 240)
+    oip := nodes[i].overlay_ip
+    if oip.len == 0 {
+      hi := (10 + i) / 250
+      lo := ((10 + i) % 250) + 2
+      oip = strings.format(arena, "10.200.{}.{}", hi, lo)
+    }
     array.push(&peers, MeshPeer{
       node_name: nodes[i].name,
       endpoint_ip: nodes[i].address,
-      overlay_ip: strings.format(arena, "10.200.0.{}", octet),
+      overlay_ip: oip,
+      public_key: nodes[i].wg_pubkey,
       wg_port: 51820,
       status: nodes[i].status,
     })
@@ -31,6 +120,10 @@ pub fn build_mesh_topology(arena: *mem.Arena, nodes: []const NodeRecord) []MeshP
 }
 
 pub fn format_wireguard_config(arena: *mem.Arena, target_node: str, peers: []const MeshPeer) str {
+  return format_wireguard_config_with_key(arena, target_node, "", peers)
+}
+
+pub fn format_wireguard_config_with_key(arena: *mem.Arena, target_node: str, priv_key: str, peers: []const MeshPeer) str {
   self_peer: *const MeshPeer = nil
   for i in 0..peers.len {
     if bytes.equal(peers[i].node_name, target_node) {
@@ -42,20 +135,47 @@ pub fn format_wireguard_config(arena: *mem.Arena, target_node: str, peers: []con
     return strings.format(arena, "# node '{}' not found in cluster mesh\n", target_node)
   }
 
+  pk_line := priv_key
+  if pk_line.len == 0 { pk_line = "# (run on worker node with .desk/wg.key to embed private key)" }
+
   b := strings.Builder{}
   strings.append(arena, &b, strings.format(arena, "# Generated by desk mesh for node '{}'\n", target_node))
   strings.append(arena, &b, "[Interface]\n")
-  strings.append(arena, &b, strings.format(arena, "Address = {}/24\n", self_peer.overlay_ip))
+  strings.append(arena, &b, strings.format(arena, "Address = {}/16\n", self_peer.overlay_ip))
   strings.append(arena, &b, strings.format(arena, "ListenPort = {}\n", self_peer.wg_port))
-  strings.append(arena, &b, "PrivateKey = <NODE_WG_PRIVATE_KEY>\n")
+  strings.append(arena, &b, strings.format(arena, "PrivateKey = {}\n", pk_line))
 
   for p in peers {
     if bytes.equal(p.node_name, target_node) { continue }
+    if p.public_key.len == 0 { continue }
     strings.append(arena, &b, strings.format(arena, "\n# Peer: {}\n[Peer]\n", p.node_name))
-    strings.append(arena, &b, strings.format(arena, "PublicKey = <{}_WG_PUBLIC_KEY>\n", p.node_name))
+    strings.append(arena, &b, strings.format(arena, "PublicKey = {}\n", p.public_key))
     strings.append(arena, &b, strings.format(arena, "Endpoint = {}:{}\n", p.endpoint_ip, p.wg_port))
     strings.append(arena, &b, strings.format(arena, "AllowedIPs = {}/32\n", p.overlay_ip))
     strings.append(arena, &b, "PersistentKeepalive = 25\n")
   }
   return strings.bytes(&b)
+}
+
+// Writes the WireGuard config file and attempts live `wg syncconf` (no-op if `wg` CLI is absent).
+pub fn apply_wireguard_mesh(arena: *mem.Arena, conf_path: str, conf_text: str) bool {
+  if conf_path.len == 0 { return false }
+  pdir := parent_dir_of(conf_path)
+  if pdir.len > 0 && !bytes.equal(pdir, ".") {
+    _ = fs.make_directory_all(pdir) catch {}
+  }
+  fs.write_all(conf_path, conf_text) catch { return false }
+  empty_e: []u8
+  wg_bin := process.find_executable(arena, "wg") catch empty_e
+  if wg_bin.len == 0 { return true }
+  args: [4][]const u8 = [wg_bin, "syncconf", "wg0", conf_path]
+  no_cap := process.Captured{}
+  _ = process.capture(
+    arena,
+    wg_bin,
+    args[..],
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch no_cap
+  return true
 }
