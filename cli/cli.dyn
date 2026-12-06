@@ -15,7 +15,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.8.0"
+pub const Version: str = "0.9.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -70,6 +70,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "dns") { return cmd_dns(arena, rest) }
   if bytes.equal(cmd, "mesh") { return cmd_mesh(arena, rest) }
   if bytes.equal(cmd, "netpol") { return cmd_netpol(arena, rest) }
+  if bytes.equal(cmd, "snapshot") || bytes.equal(cmd, "snap") { return cmd_snapshot(arena, rest) }
   if bytes.equal(cmd, "ingress") { return cmd_ingress(arena, rest) }
   if bytes.equal(cmd, "cordon") { return cmd_node_maint(arena, "cordon", rest) }
   if bytes.equal(cmd, "uncordon") { return cmd_node_maint(arena, "uncordon", rest) }
@@ -116,8 +117,9 @@ fn print_usage() {
   console.println("  desk nodes    [--server URL --token TOK]                    List registered cluster nodes")
   console.println("  desk dns      [--server URL --token TOK]                    List cluster service discovery DNS")
   console.println("  desk mesh     [config NODE] [--server URL --token TOK]      Inspect WireGuard mesh or emit wg0.conf")
-  console.println("  desk netpol   [cluster.dcf] [--nft] [--server URL]          Inspect L3/L4 network policies & nftables")
-  console.println("  desk ingress  [--port 8080] [--tls-cert C --tls-key K]      Multi-node edge load balancer (HTTP/WS/SSE)")
+  console.println("  desk netpol   [cluster.dcf] [--nft|--apply|--check]         Inspect or enforce L3/L4 nftables policies")
+  console.println("  desk snapshot push|restore <src|s3://b/k> <s3://b/k|dst>    AEAD-encrypted S3 volume/directory snapshots")
+  console.println("  desk ingress  [--port 8080] [--tls-cert C --tls-key K]      Multi-node edge load balancer (TLS hot-reload)")
   console.println("  desk cordon   <node>                                        Mark worker unschedulable for maintenance")
   console.println("  desk uncordon <node>                                        Mark worker schedulable again")
   console.println("  desk drain    <node>                                        Cordon & move workloads off worker")
@@ -145,7 +147,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_bool_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build") || bytes.equal(arg, "--exit-code") || bytes.equal(arg, "--volumes") || bytes.equal(arg, "-v") || bytes.equal(arg, "-i") || bytes.equal(arg, "-t") || bytes.equal(arg, "-it") || bytes.equal(arg, "-ti") || bytes.equal(arg, "--interactive") || bytes.equal(arg, "--tty") || bytes.equal(arg, "--acme-staging") || bytes.equal(arg, "--acme-renew") || bytes.equal(arg, "--nft")
+  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build") || bytes.equal(arg, "--exit-code") || bytes.equal(arg, "--volumes") || bytes.equal(arg, "-v") || bytes.equal(arg, "-i") || bytes.equal(arg, "-t") || bytes.equal(arg, "-it") || bytes.equal(arg, "-ti") || bytes.equal(arg, "--interactive") || bytes.equal(arg, "--tty") || bytes.equal(arg, "--acme-staging") || bytes.equal(arg, "--acme-renew") || bytes.equal(arg, "--nft") || bytes.equal(arg, "--apply") || bytes.equal(arg, "--check") || bytes.equal(arg, "--enforce-netpol")
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -1849,6 +1851,7 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
     dns_port: parse.value<u16>(dns_port_str) catch 0,
     wg_key_path: wg_key_path,
     mesh_conf_path: mesh_conf_path,
+    enforce_netpol: has_flag(args, "--enforce-netpol"),
   }
   core.run_agent(&store, &cfg) catch {
     return 1
@@ -2121,20 +2124,24 @@ fn cmd_ingress(arena: *mem.Arena, args: [][]const u8) i32 {
   tls_cert := find_flag(args, "--tls-cert", "")
   tls_key := find_flag(args, "--tls-key", "")
   acme_domain := find_flag(args, "--acme-domain", "")
+  acme_cfg := core.AcmeConfig{}
+  has_acme := false
   if acme_domain.len > 0 && (tls_cert.len == 0 || tls_key.len == 0) {
     acme_dir_url := find_flag(args, "--acme-directory", core.AcmeLetsEncryptProd)
     if has_flag(args, "--acme-staging") {
       acme_dir_url = core.AcmeLetsEncryptStaging
     }
     http01_p := parse.value<u16>(find_flag(args, "--acme-http-port", "80")) catch 80
-    acme_res := core.acme_obtain_certificate(arena, &core.AcmeConfig{
+    acme_cfg = core.AcmeConfig{
       domain: acme_domain,
       email: find_flag(args, "--acme-email", ""),
       directory_url: acme_dir_url,
       storage_dir: find_flag(args, "--acme-dir", ".desk/acme"),
       http01_port: http01_p,
       force_renew: has_flag(args, "--acme-renew"),
-    })
+    }
+    has_acme = true
+    acme_res := core.acme_obtain_certificate(arena, &acme_cfg)
     if !acme_res.ok {
       console.eprintln("error: ACME certificate provisioning failed: {}", acme_res.error)
       return 1
@@ -2147,11 +2154,75 @@ fn cmd_ingress(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   int_s := find_flag(args, "--interval", "1000")
   poll_ms := parse.value<i64>(int_s) catch 1000
-  core.serve_remote_ingress(tgt.server, tgt.token, port, tls_cert, tls_key, poll_ms) catch {
+  acme_ptr: *const core.AcmeConfig = nil
+  if has_acme { acme_ptr = &acme_cfg }
+  core.serve_remote_ingress_with_acme(tgt.server, tgt.token, port, tls_cert, tls_key, poll_ms, acme_ptr) catch {
     console.eprintln("error: multi-node ingress failed on port {}", port)
     return 1
   }
   return 0
+}
+
+fn cmd_snapshot(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 3 {
+    console.eprintln("usage: desk snapshot push <path|volume> <s3://bucket/key> [--region us-east-1] [--endpoint URL] [--state PATH]")
+    console.eprintln("       desk snapshot restore <s3://bucket/key> <dest-path> [--region us-east-1] [--endpoint URL] [--state PATH]")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < rest.len {
+    if is_bool_flag(rest[i]) {
+      i += 1
+      continue
+    }
+    if bytes.starts_with(rest[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = rest[i]
+    } else if pos1.len == 0 {
+      pos1 = rest[i]
+    }
+    i += 1
+  }
+  if pos0.len == 0 || pos1.len == 0 {
+    console.eprintln("usage: desk snapshot push|restore <arg1> <arg2> [--region us-east-1] [--endpoint URL] [--state PATH]")
+    return 2
+  }
+  region := find_flag(rest, "--region", "")
+  endpoint := find_flag(rest, "--endpoint", "")
+  db_path := resolve_state_path(rest, DefaultStatePath)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  if bytes.equal(sub, "push") {
+    r := core.volume_snapshot_push(arena, &store, pos0, pos1, region, endpoint)
+    if !r.ok {
+      console.eprintln("snapshot push failed: {}", r.error)
+      return 1
+    }
+    console.println("pushed encrypted snapshot -> {} ({} bytes plain -> {} bytes AEAD, sha256={})", r.uri, r.bytes_plain, r.bytes_encrypted, r.sha256)
+    return 0
+  }
+  if bytes.equal(sub, "restore") {
+    r := core.volume_snapshot_restore(arena, &store, pos0, pos1, region, endpoint)
+    if !r.ok {
+      console.eprintln("snapshot restore failed: {}", r.error)
+      return 1
+    }
+    console.println("restored encrypted snapshot {} -> {} ({} bytes, sha256={})", r.uri, pos1, r.bytes_plain, r.sha256)
+    return 0
+  }
+  console.eprintln("error: unknown snapshot action '{}' (expected push or restore)", sub)
+  return 2
 }
 
 fn cmd_node_maint(arena: *mem.Arena, action: str, args: [][]const u8) i32 {

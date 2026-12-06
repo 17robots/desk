@@ -67,6 +67,141 @@ pub fn verify_draw_envelope_bytes(arena: *mem.Arena, raw: []const u8, pub_key_ar
   return ImageVerifyResult{ ok: true, source: "ed25519" }
 }
 
+fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
+  empty_e: []u8
+  user := process.environment(arena, "REGISTRY_USER") catch empty_e
+  pass := process.environment(arena, "REGISTRY_PASSWORD") catch empty_e
+  if user.len > 0 && pass.len > 0 {
+    return base64.encode(arena, strings.format(arena, "{}:{}", user, pass))
+  }
+  paths := array.make<str>(arena)
+  xdg := process.environment(arena, "XDG_RUNTIME_DIR") catch empty_e
+  if xdg.len > 0 { array.push(&paths, strings.format(arena, "{}/containers/auth.json", xdg)) }
+  home := process.environment(arena, "HOME") catch empty_e
+  if home.len > 0 {
+    array.push(&paths, strings.format(arena, "{}/.docker/config.json", home))
+    array.push(&paths, strings.format(arena, "{}/.config/containers/auth.json", home))
+  }
+  for p in paths.items {
+    if !fs.exists(p) { continue }
+    empty_b: []u8
+    raw := fs.read_all(arena, p, 512 * 1024) catch empty_b
+    if raw.len == 0 { continue }
+    cfg := json.parse(arena, raw) catch { continue }
+    auths := json.object_get(cfg, "auths")
+    if !json.is_object(auths) { continue }
+    it := auths.first
+    for it != nil {
+      k := it.key
+      clean_k := k
+      if bytes.starts_with(clean_k, "https://") { clean_k = clean_k[8..] } else if bytes.starts_with(clean_k, "http://") { clean_k = clean_k[7..] }
+      if bytes.ends_with(clean_k, "/v1/") { clean_k = clean_k[..clean_k.len - 4] } else if bytes.ends_with(clean_k, "/") { clean_k = clean_k[..clean_k.len - 1] }
+      matched := bytes.equal(clean_k, registry) || (bytes.equal(registry, "registry-1.docker.io") && bytes.equal(clean_k, "index.docker.io"))
+      if matched && json.is_object(it) {
+        a := json.get<str>(it, "auth") catch ""
+        if a.len > 0 { return a }
+      }
+      it = it.next
+    }
+  }
+  return ""
+}
+
+pub fn oci_extract_challenge_param(arena: *mem.Arena, hdr: []const u8, key: str) str {
+  needle := strings.format(arena, "{}=\"", key)
+  pos := bytes.find(hdr, needle) catch { return "" }
+  start := pos + needle.len
+  end := start
+  for end < hdr.len && hdr[end] != '"' { end += 1 }
+  if end <= start { return "" }
+  return hdr[start..end]
+}
+
+fn oci_resolve_registry_auth(arena: *mem.Arena, curl_bin: str, scheme: str, registry: str, repo: str, actions: str) str {
+  empty_e: []u8
+  direct_tok := process.environment(arena, "REGISTRY_TOKEN") catch empty_e
+  if direct_tok.len > 0 { return strings.format(arena, "Bearer {}", direct_tok) }
+
+  basic_b64 := load_docker_basic_auth(arena, registry)
+
+  probe_url := strings.format(arena, "{}://{}/v2/", scheme, registry)
+  pargs: [5][]const u8 = [curl_bin, "-sS", "-D", "-", "-o"]
+  full_p := array.make<[]const u8>(arena)
+  for a in pargs { array.push(&full_p, a) }
+  array.push(&full_p, "/dev/null")
+  array.push(&full_p, "--max-time")
+  array.push(&full_p, "10")
+  array.push(&full_p, probe_url)
+  pcap := process.capture(
+    arena,
+    curl_bin,
+    full_p.items,
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 32 * 1024, error_limit: 8192 },
+  ) catch {
+    if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+    return ""
+  }
+  out := pcap.output
+  pos: usize = 0
+  challenge: str = ""
+  for pos < out.len {
+    nl := pos
+    for nl < out.len && out[nl] != '\n' { nl += 1 }
+    line := verify_trim(out[pos..nl])
+    pos = nl + 1
+    if bytes.starts_with(line, "WWW-Authenticate:") || bytes.starts_with(line, "www-authenticate:") {
+      challenge = verify_trim(line[17..])
+      break
+    }
+  }
+  if bytes.starts_with(challenge, "Bearer ") || bytes.starts_with(challenge, "bearer ") {
+    realm := oci_extract_challenge_param(arena, challenge, "realm")
+    service := oci_extract_challenge_param(arena, challenge, "service")
+    if realm.len > 0 {
+      scope := strings.format(arena, "repository:{}:{}", repo, actions)
+      sep: str = "?"
+      if bytes.contains(realm, "?") { sep = "&" }
+      tok_url: str = ""
+      if service.len > 0 {
+        tok_url = strings.format(arena, "{}{}service={}&scope={}", realm, sep, service, scope)
+      } else {
+        tok_url = strings.format(arena, "{}{}scope={}", realm, sep, scope)
+      }
+      targs := array.make<[]const u8>(arena)
+      array.push(&targs, curl_bin)
+      array.push(&targs, "-sSf")
+      array.push(&targs, "--max-time")
+      array.push(&targs, "15")
+      if basic_b64.len > 0 {
+        array.push(&targs, "-H")
+        array.push(&targs, strings.format(arena, "Authorization: Basic {}", basic_b64))
+      }
+      array.push(&targs, tok_url)
+      tcap := process.capture(
+        arena,
+        curl_bin,
+        targs.items,
+        process.Options{ group: true },
+        process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 64 * 1024, error_limit: 8192 },
+      ) catch {
+        if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+        return ""
+      }
+      if tcap.exit.finished && tcap.exit.code == 0 {
+        tp := json.parse(arena, tcap.output) catch nil
+        if tp != nil {
+          tok := json.get<str>(tp, "token") catch ""
+          if tok.len == 0 { tok = json.get<str>(tp, "access_token") catch "" }
+          if tok.len > 0 { return strings.format(arena, "Bearer {}", tok) }
+        }
+      }
+    }
+  }
+  if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+  return ""
+}
+
 fn fetch_remote_sig_envelope(arena: *mem.Arena, image_ref: str) []const u8 {
   s := verify_trim(image_ref)
   scheme: str = "https"
@@ -113,11 +248,21 @@ fn fetch_remote_sig_envelope(arena: *mem.Arena, image_ref: str) []const u8 {
   empty_e: []u8
   curl_bin := process.find_executable(arena, "curl") catch empty_e
   if curl_bin.len == 0 { return "" }
+  auth_hdr := oci_resolve_registry_auth(arena, curl_bin, scheme, registry, repo, "pull")
+
   base := strings.format(arena, "{}://{}/v2/{}", scheme, registry, repo)
   man_url := strings.format(arena, "{}/manifests/{}", base, sig_tag)
-  margs: [6][]const u8 = [curl_bin, "-sSf", "--max-time", "15", "-H", "Accept: application/vnd.oci.image.manifest.v1+json"]
   full_m := array.make<[]const u8>(arena)
-  for a in margs { array.push(&full_m, a) }
+  array.push(&full_m, curl_bin)
+  array.push(&full_m, "-sSf")
+  array.push(&full_m, "--max-time")
+  array.push(&full_m, "15")
+  array.push(&full_m, "-H")
+  array.push(&full_m, "Accept: application/vnd.oci.image.manifest.v1+json")
+  if auth_hdr.len > 0 {
+    array.push(&full_m, "-H")
+    array.push(&full_m, strings.format(arena, "Authorization: {}", auth_hdr))
+  }
   array.push(&full_m, man_url)
   mcap := process.capture(
     arena,
@@ -133,11 +278,20 @@ fn fetch_remote_sig_envelope(arena: *mem.Arena, image_ref: str) []const u8 {
   dig := json.get<str>(json.at(layers, 0), "digest") catch ""
   if dig.len == 0 { return "" }
   blob_url := strings.format(arena, "{}/blobs/{}", base, dig)
-  bargs: [5][]const u8 = [curl_bin, "-sSf", "--max-time", "15", blob_url]
+  full_b := array.make<[]const u8>(arena)
+  array.push(&full_b, curl_bin)
+  array.push(&full_b, "-sSf")
+  array.push(&full_b, "--max-time")
+  array.push(&full_b, "15")
+  if auth_hdr.len > 0 {
+    array.push(&full_b, "-H")
+    array.push(&full_b, strings.format(arena, "Authorization: {}", auth_hdr))
+  }
+  array.push(&full_b, blob_url)
   bcap := process.capture(
     arena,
     curl_bin,
-    bargs[..],
+    full_b.items,
     process.Options{ group: true },
     process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 2 * mem.MiB, error_limit: 32 * 1024 },
   ) catch { return "" }

@@ -1331,6 +1331,18 @@ pub fn serve_remote_ingress(
   tls_key: str,
   poll_ms: i64,
 ) !io.IoErr {
+  try serve_remote_ingress_with_acme(server_url, token, listen_port, tls_cert, tls_key, poll_ms, nil)
+}
+
+pub fn serve_remote_ingress_with_acme(
+  server_url: str,
+  token: str,
+  listen_port: u16,
+  tls_cert: str,
+  tls_key: str,
+  poll_ms: i64,
+  acme_cfg: *const AcmeConfig,
+) !io.IoErr {
   bg_arena := mem.arena_alloc(0)
   defer mem.arena_release(bg_arena)
   init_arena := mem.arena_alloc(0)
@@ -1367,25 +1379,76 @@ pub fn serve_remote_ingress(
     }
   }
 
+  // Bind the TLS listener once so live certificate hot-reloads never unbind the port.
+  tls_bind := socket.ipv4(0, 0, 0, 0, listen_port)
+  tls_ln := try net.listen_tcp_ipv4(&tls_bind, 256)
+  defer net.listener_close(&tls_ln)
+
   spawner := posix.spawner()
-  config := evented.default_config()
-  config.spawner = &spawner
-  config.connections_per_worker = 128
-  config.send_size = 16 * mem.KiB
-  config.overflow_send_size = 512 * mem.KiB
-  config.overflow_send_count = 8
+  cur_cert := tls_cert
+  cur_key := tls_key
+  var_gen: u64 = 0
+  var_acme_ticks: u64 = 0
 
-  tls_ctx := try tls.server_config_alloc(bg_arena, tls_cert, tls_key)
-  defer tls.config_release(&tls_ctx)
-  tls_tr := evented_tls.transport(tls_ctx)
-  config.transport = &tls_tr
+  for {
+    var_gen += 1
+    gen_arena := mem.arena_alloc(0)
+    tls_ctx := try tls.server_config_alloc(gen_arena, cur_cert, cur_key)
+    cur_fp := tls_cert_fingerprint(gen_arena, cur_cert, cur_key)
 
-  workers: [4]evented.Worker
-  arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 4 * mem.MiB)
-  defer mem.arena_release(arena)
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 128
+    config.send_size = 16 * mem.KiB
+    config.overflow_send_size = 512 * mem.KiB
+    config.overflow_send_count = 8
+    tls_tr := evented_tls.transport(tls_ctx)
+    config.transport = &tls_tr
 
-  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s))", listen_port, server_url, proxy.routes.len)
-  try evented.serve(arena, workers[..], socket.ipv4(0, 0, 0, 0, listen_port), config, remote_proxy_handler, &proxy)
+    workers: [4]evented.Worker
+    srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 4 * mem.MiB)
+    try evented.start(srv_arena, workers[..], &tls_ln, config, remote_proxy_handler, &proxy)
+    if var_gen == 1 {
+      console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), tls_fp={}, hot-reload=on)", listen_port, server_url, proxy.routes.len, cur_fp)
+    } else {
+      console.println("desk ingress: hot-reloaded TLS certificate (gen={}, tls_fp={})", var_gen, cur_fp)
+    }
+
+    // Watch cert/key files on disk every 2s and run periodic ACME renewal check every 6h.
+    for {
+      time.sleep(2 * time.Second)
+      var_acme_ticks += 1
+      chk_arena := mem.arena_alloc(0)
+      if acme_cfg != nil && acme_cfg.domain.len > 0 && (var_acme_ticks % 10800) == 0 {
+        renew_cfg := acme_cfg.*
+        renew_cfg.force_renew = false
+        ares := acme_obtain_certificate(chk_arena, &renew_cfg)
+        if ares.ok && !ares.reused && ares.cert_path.len > 0 && ares.key_path.len > 0 {
+          console.println("desk acme: renewed certificate for '{}'", acme_cfg.domain)
+        }
+      }
+      next_fp := tls_cert_fingerprint(chk_arena, cur_cert, cur_key)
+      changed := next_fp.len > 0 && !bytes.equal(next_fp, cur_fp)
+      valid_reload := false
+      if changed {
+        // Validate the replacement cert+key pair before restarting workers
+        probe_ctx := tls.server_config_alloc(chk_arena, cur_cert, cur_key) catch {
+          mem.arena_release(chk_arena)
+          continue
+        }
+        tls.config_release(&probe_ctx)
+        valid_reload = true
+      }
+      mem.arena_release(chk_arena)
+      if valid_reload { break }
+    }
+
+    evented.stop(workers[..])
+    _ = evented.join(workers[..]) catch {}
+    tls.config_release(&tls_ctx)
+    mem.arena_release(srv_arena)
+    mem.arena_release(gen_arena)
+  }
 }
 
 // --- Bidirectional TCP port-forwarding (`desk port-forward`) ---

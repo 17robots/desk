@@ -1,0 +1,416 @@
+// S3-backed AEAD-encrypted volume & directory snapshots (`desk snapshot push / restore`).
+// Archives a directory or file (or Podman/Docker named volume), encrypts it with ChaCha20-Poly1305
+// using the cluster master key, and uploads/downloads via pure-Dyn AWS SigV4.
+
+use "core/bytes"
+use aead "core/crypto/chacha20poly1305"
+use "core/crypto/hmac"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct S3ParsedUri {
+  bucket: str,
+  key: str,
+  ok: bool,
+}
+
+pub struct VolSnapshotResult {
+  ok: bool,
+  uri: str,
+  bytes_plain: usize,
+  bytes_encrypted: usize,
+  sha256: str,
+  error: str,
+}
+
+pub fn s3_parse_uri(uri: str) S3ParsedUri {
+  if !bytes.starts_with(uri, "s3://") { return S3ParsedUri{ ok: false } }
+  rest := uri[5..]
+  slash := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash == 0 || slash + 1 >= rest.len { return S3ParsedUri{ ok: false } }
+  return S3ParsedUri{ bucket: rest[..slash], key: rest[slash + 1..], ok: true }
+}
+
+pub fn encrypt_snapshot_bytes(arena: *mem.Arena, key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr {
+  nonce: [12]u8
+  random.fill(nonce[..]) catch { fail .InvalidInput }
+  tag: [16]u8
+  cipher := mem.push_bytes(arena, plain.len)
+  aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+  return strings.format(
+    arena,
+    "desk-snap-v1:{}:{}:{}",
+    base64.encode(arena, nonce[..]),
+    base64.encode(arena, tag[..]),
+    base64.encode(arena, cipher),
+  )
+}
+
+pub fn decrypt_snapshot_bytes(arena: *mem.Arena, key: *const [32]u8, aad: str, envelope: []const u8) []u8!io.IoErr {
+  prefix := "desk-snap-v1:"
+  if !bytes.starts_with(envelope, prefix) { fail .InvalidInput }
+  rest := envelope[prefix.len..]
+  c1 := snap_find_byte(rest, ':')
+  if c1 >= rest.len { fail .InvalidInput }
+  n_b64 := rest[..c1]
+  rest2 := rest[c1 + 1..]
+  c2 := snap_find_byte(rest2, ':')
+  if c2 >= rest2.len { fail .InvalidInput }
+  t_b64 := rest2[..c2]
+  c_b64 := rest2[c2 + 1..]
+
+  nonce := base64.decode(arena, n_b64) catch { fail .InvalidInput }
+  tag := base64.decode(arena, t_b64) catch { fail .InvalidInput }
+  cipher := base64.decode(arena, c_b64) catch { fail .InvalidInput }
+  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+
+  plain := mem.push_bytes(arena, cipher.len)
+  aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+  return plain
+}
+
+fn snap_find_byte(s: []const u8, needle: u8) usize {
+  for i in 0..s.len {
+    if s[i] == needle { return i }
+  }
+  return s.len
+}
+
+fn snap_pad2(arena: *mem.Arena, v: i64) str {
+  if v < 10 { return strings.format(arena, "0{}", v) }
+  return strings.format(arena, "{}", v)
+}
+
+fn snap_pad4(arena: *mem.Arena, v: i64) str {
+  if v < 10 { return strings.format(arena, "000{}", v) }
+  if v < 100 { return strings.format(arena, "00{}", v) }
+  if v < 1000 { return strings.format(arena, "0{}", v) }
+  return strings.format(arena, "{}", v)
+}
+
+fn snap_env_or(arena: *mem.Arena, key: str, fallback: str) str {
+  empty_e: []u8
+  v := process.environment(arena, key) catch empty_e
+  if v.len > 0 { return v }
+  return fallback
+}
+
+fn snap_extract_host(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") { rest = rest[8..] } else if bytes.starts_with(rest, "http://") { rest = rest[7..] }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[..i] }
+  }
+  return rest
+}
+
+fn snap_extract_path(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") { rest = rest[8..] } else if bytes.starts_with(rest, "http://") { rest = rest[7..] }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[i..] }
+  }
+  return "/"
+}
+
+struct S3SnapResp {
+  ok: bool,
+  status: i64,
+  body: []const u8,
+}
+
+fn s3_snap_signed_request(
+  arena: *mem.Arena,
+  method: str,
+  url: str,
+  region: str,
+  body: []const u8,
+) S3SnapResp {
+  empty_e: []u8
+  found_curl := process.find_executable(arena, "curl") catch empty_e
+  curl_bin: str = found_curl
+  if curl_bin.len == 0 { curl_bin = "curl" }
+  ak := snap_env_or(arena, "AWS_ACCESS_KEY_ID", "test")
+  sk := snap_env_or(arena, "AWS_SECRET_ACCESS_KEY", "test")
+  st := snap_env_or(arena, "AWS_SESSION_TOKEN", "")
+  reg := region
+  if reg.len == 0 { reg = snap_env_or(arena, "AWS_REGION", "us-east-1") }
+
+  dt := time.date_time(time.realtime_now(), 0)
+  date_stamp := strings.format(arena, "{}{}{}", snap_pad4(arena, dt.year), snap_pad2(arena, dt.month), snap_pad2(arena, dt.day))
+  amz_date := strings.format(arena, "{}T{}{}{}Z", date_stamp, snap_pad2(arena, dt.hour), snap_pad2(arena, dt.minute), snap_pad2(arena, dt.second))
+
+  host := snap_extract_host(url)
+  canon_uri := snap_extract_path(url)
+  payload_hash := sha256_hex(arena, body)
+  canon_headers := strings.format(arena, "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
+  signed_headers := "host;x-amz-content-sha256;x-amz-date"
+
+  canon_req := strings.format(arena, "{}\n{}\n\n{}\n{}\n{}", method, canon_uri, canon_headers, signed_headers, payload_hash)
+  canon_req_hash := sha256_hex(arena, canon_req)
+  scope := strings.format(arena, "{}/{}/s3/aws4_request", date_stamp, reg)
+  string_to_sign := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, canon_req_hash)
+
+  k_secret := strings.format(arena, "AWS4{}", sk)
+  k_date: [32]u8
+  k_region: [32]u8
+  k_service: [32]u8
+  k_signing: [32]u8
+  sig_bytes: [32]u8
+  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+  _ = hmac.sha256(k_region[..], k_date[..], reg)
+  _ = hmac.sha256(k_service[..], k_region[..], "s3")
+  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+  _ = hmac.sha256(sig_bytes[..], k_signing[..], string_to_sign)
+  sig_hex := hex_encode(arena, sig_bytes[..])
+
+  auth_hdr := strings.format(arena, "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", ak, scope, signed_headers, sig_hex)
+
+  // Write body to a private temp file when uploading so large snapshots never hit argv limits.
+  tmp_body := ""
+  if body.len > 0 {
+    tmp_body = strings.format(arena, "/tmp/desk-snap-upload-{}.enc", time.realtime_now())
+    fs.write_all(tmp_body, body) catch {
+      return S3SnapResp{ ok: false, status: 0, body: "failed to write temp upload file" }
+    }
+  }
+  defer {
+    if tmp_body.len > 0 {
+      _ = fs.remove(tmp_body) catch {}
+    }
+  }
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-w")
+  array.push(&args, "\n__HTTP_STATUS__:%{http_code}")
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "-H")
+  array.push(&args, auth_hdr)
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "x-amz-date: {}", amz_date))
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
+  if st.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "x-amz-security-token: {}", st))
+  }
+  if tmp_body.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, "Content-Type: application/octet-stream")
+    array.push(&args, "--data-binary")
+    array.push(&args, strings.format(arena, "@{}", tmp_body))
+  }
+  array.push(&args, url)
+
+  cap := process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * mem.MiB, error_limit: 64 * 1024 },
+  ) catch {
+    return S3SnapResp{ ok: false, status: 0, body: "curl invocation failed" }
+  }
+  out := cap.output
+  marker := "\n__HTTP_STATUS__:"
+  upos := bytes.find(out, marker) catch {
+    return S3SnapResp{ ok: false, status: 0, body: out }
+  }
+  resp_body := out[..upos]
+  code := parse.value<i64>(out[upos + marker.len..]) catch 0
+  return S3SnapResp{ ok: code >= 200 && code < 300, status: code, body: resp_body }
+}
+
+fn s3_object_url(arena: *mem.Arena, bucket: str, key: str, region: str, endpoint: str) str {
+  if endpoint.len > 0 {
+    ep := endpoint
+    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+    return strings.format(arena, "{}/{}/{}", ep, bucket, key)
+  }
+  reg := region
+  if reg.len == 0 { reg = snap_env_or(arena, "AWS_REGION", "us-east-1") }
+  return strings.format(arena, "https://{}.s3.{}.amazonaws.com/{}", bucket, reg, key)
+}
+
+fn snap_is_dir(arena: *mem.Arena, path: str) bool {
+  _ = fs.list(arena, path) catch { return false }
+  return true
+}
+
+// Archives a local directory, file, or Podman/Docker named volume, encrypts with ChaCha20-Poly1305,
+// and uploads via AWS SigV4 to `s3://<bucket>/<key>`.
+pub fn volume_snapshot_push(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  source: str,
+  s3_uri: str,
+  region: str,
+  endpoint: str,
+) VolSnapshotResult {
+  parsed := s3_parse_uri(s3_uri)
+  if !parsed.ok {
+    return VolSnapshotResult{ ok: false, error: strings.format(arena, "invalid S3 URI '{}' (expected s3://<bucket>/<key>)", s3_uri) }
+  }
+
+  plain: []const u8 = ""
+  tmp_tar := strings.format(arena, "/tmp/desk-snap-{}.tar.gz", time.realtime_now())
+  defer {
+    _ = fs.remove(tmp_tar) catch {}
+  }
+
+  if fs.exists(source) {
+    is_dir := snap_is_dir(arena, source)
+    if is_dir {
+      empty_t: []u8
+      tar_bin := process.find_executable(arena, "tar") catch empty_t
+      if tar_bin.len == 0 {
+        return VolSnapshotResult{ ok: false, error: "tar binary not found on PATH" }
+      }
+      targs: [6][]const u8 = [tar_bin, "-czf", tmp_tar, "-C", source, "."]
+      tcap := process.capture(
+        arena,
+        tar_bin,
+        targs[..],
+        process.Options{ group: true },
+        process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+      ) catch {
+        return VolSnapshotResult{ ok: false, error: "failed to run tar for directory snapshot" }
+      }
+      if !tcap.exit.finished || tcap.exit.code != 0 {
+        return VolSnapshotResult{ ok: false, error: strings.format(arena, "tar archive failed: {}", tcap.errors) }
+      }
+      plain = fs.read_all(arena, tmp_tar, 64 * mem.MiB) catch {
+        return VolSnapshotResult{ ok: false, error: "failed to read compressed snapshot archive" }
+      }
+    } else {
+      plain = fs.read_all(arena, source, 64 * mem.MiB) catch {
+        return VolSnapshotResult{ ok: false, error: strings.format(arena, "cannot read source file '{}'", source) }
+      }
+    }
+  } else {
+    // Attempt named Podman volume export (`podman volume export <name> -o <tmp_tar>`)
+    empty_e: []u8
+    cli := process.find_executable(arena, "podman") catch empty_e
+    if cli.len == 0 {
+      return VolSnapshotResult{ ok: false, error: strings.format(arena, "source '{}' not found on disk (and podman not available for named volume export)", source) }
+    }
+    vargs: [6][]const u8 = [cli, "volume", "export", source, "-o", tmp_tar]
+    vcap := process.capture(
+      arena,
+      cli,
+      vargs[..],
+      process.Options{ group: true },
+      process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      return VolSnapshotResult{ ok: false, error: strings.format(arena, "failed to export volume '{}'", source) }
+    }
+    if !vcap.exit.finished || vcap.exit.code != 0 {
+      return VolSnapshotResult{ ok: false, error: strings.format(arena, "volume export failed for '{}': {}", source, vcap.errors) }
+    }
+    plain = fs.read_all(arena, tmp_tar, 64 * mem.MiB) catch {
+      return VolSnapshotResult{ ok: false, error: "failed to read exported volume archive" }
+    }
+  }
+
+  digest := sha256_hex(arena, plain)
+  enc := encrypt_snapshot_bytes(arena, &store.master_key, s3_uri, plain) catch {
+    return VolSnapshotResult{ ok: false, error: "ChaCha20-Poly1305 snapshot encryption failed" }
+  }
+  url := s3_object_url(arena, parsed.bucket, parsed.key, region, endpoint)
+  resp := s3_snap_signed_request(arena, "PUT", url, region, enc)
+  if !resp.ok {
+    return VolSnapshotResult{ ok: false, error: strings.format(arena, "S3 PUT {} failed (HTTP {}): {}", url, resp.status, resp.body) }
+  }
+  return VolSnapshotResult{
+    ok: true,
+    uri: s3_uri,
+    bytes_plain: plain.len,
+    bytes_encrypted: enc.len,
+    sha256: digest,
+  }
+}
+
+// Downloads an encrypted snapshot from S3 via AWS SigV4, authenticates + decrypts with ChaCha20-Poly1305,
+// and restores to `dest_path` (extracting tar.gz automatically when gzip-compressed).
+pub fn volume_snapshot_restore(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  s3_uri: str,
+  dest_path: str,
+  region: str,
+  endpoint: str,
+) VolSnapshotResult {
+  parsed := s3_parse_uri(s3_uri)
+  if !parsed.ok {
+    return VolSnapshotResult{ ok: false, error: strings.format(arena, "invalid S3 URI '{}' (expected s3://<bucket>/<key>)", s3_uri) }
+  }
+  url := s3_object_url(arena, parsed.bucket, parsed.key, region, endpoint)
+  resp := s3_snap_signed_request(arena, "GET", url, region, "")
+  if !resp.ok {
+    return VolSnapshotResult{ ok: false, error: strings.format(arena, "S3 GET {} failed (HTTP {})", url, resp.status) }
+  }
+  plain := decrypt_snapshot_bytes(arena, &store.master_key, s3_uri, resp.body) catch {
+    return VolSnapshotResult{ ok: false, error: "snapshot AEAD decryption/authentication failed (wrong master key or tampered object)" }
+  }
+  digest := sha256_hex(arena, plain)
+
+  is_gzip := plain.len >= 2 && plain[0] == 0x1F && plain[1] == 0x8B
+  if is_gzip {
+    fs.make_directory_all(dest_path) catch {
+      return VolSnapshotResult{ ok: false, error: strings.format(arena, "cannot create destination directory '{}'", dest_path) }
+    }
+    tmp_tar := strings.format(arena, "/tmp/desk-snap-restore-{}.tar.gz", time.realtime_now())
+    defer {
+      _ = fs.remove(tmp_tar) catch {}
+    }
+    fs.write_all(tmp_tar, plain) catch {
+      return VolSnapshotResult{ ok: false, error: "cannot write temporary archive for extraction" }
+    }
+    empty_t: []u8
+    tar_bin := process.find_executable(arena, "tar") catch empty_t
+    if tar_bin.len == 0 {
+      return VolSnapshotResult{ ok: false, error: "tar binary not found on PATH" }
+    }
+    targs: [5][]const u8 = [tar_bin, "-xzf", tmp_tar, "-C", dest_path]
+    tcap := process.capture(
+      arena,
+      tar_bin,
+      targs[..],
+      process.Options{ group: true },
+      process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      return VolSnapshotResult{ ok: false, error: "failed to run tar extract" }
+    }
+    if !tcap.exit.finished || tcap.exit.code != 0 {
+      return VolSnapshotResult{ ok: false, error: strings.format(arena, "tar extract failed: {}", tcap.errors) }
+    }
+  } else {
+    fs.write_all(dest_path, plain) catch {
+      return VolSnapshotResult{ ok: false, error: strings.format(arena, "cannot write restored file '{}'", dest_path) }
+    }
+  }
+  return VolSnapshotResult{
+    ok: true,
+    uri: s3_uri,
+    bytes_plain: plain.len,
+    bytes_encrypted: resp.body.len,
+    sha256: digest,
+  }
+}
