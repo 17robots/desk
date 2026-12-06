@@ -1,6 +1,6 @@
 # Minimal production OCI container image for `desk` control plane & edge ingress.
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libsqlite3-0 libssl3 \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m -d /var/lib/desk desk
 COPY build/desk /usr/local/bin/desk

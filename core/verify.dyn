@@ -10,8 +10,8 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/net/http"
 use "std/process"
-use "std/time"
 
 pub struct ImageVerifyResult {
   ok: bool,
@@ -117,7 +117,7 @@ pub fn oci_extract_challenge_param(arena: *mem.Arena, hdr: []const u8, key: str)
   return hdr[start..end]
 }
 
-fn oci_resolve_registry_auth(arena: *mem.Arena, curl_bin: str, scheme: str, registry: str, repo: str, actions: str) str {
+fn oci_resolve_registry_auth(arena: *mem.Arena, scheme: str, registry: str, repo: str, actions: str) str {
   empty_e: []u8
   direct_tok := process.environment(arena, "REGISTRY_TOKEN") catch empty_e
   if direct_tok.len > 0 { return strings.format(arena, "Bearer {}", direct_tok) }
@@ -125,24 +125,12 @@ fn oci_resolve_registry_auth(arena: *mem.Arena, curl_bin: str, scheme: str, regi
   basic_b64 := load_docker_basic_auth(arena, registry)
 
   probe_url := strings.format(arena, "{}://{}/v2/", scheme, registry)
-  pargs: [5][]const u8 = [curl_bin, "-sS", "-D", "-", "-o"]
-  full_p := array.make<[]const u8>(arena)
-  for a in pargs { array.push(&full_p, a) }
-  array.push(&full_p, "/dev/null")
-  array.push(&full_p, "--max-time")
-  array.push(&full_p, "10")
-  array.push(&full_p, probe_url)
-  pcap := process.capture(
-    arena,
-    curl_bin,
-    full_p.items,
-    process.Options{ group: true },
-    process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 32 * 1024, error_limit: 8192 },
-  ) catch {
+  empty_hdrs: [0]http.Header
+  presp := native_http_do(arena, "GET", probe_url, empty_hdrs[..], "", true, 10) catch {
     if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
     return ""
   }
-  out := pcap.output
+  out := presp.raw
   pos: usize = 0
   challenge: str = ""
   for pos < out.len {
@@ -150,6 +138,7 @@ fn oci_resolve_registry_auth(arena: *mem.Arena, curl_bin: str, scheme: str, regi
     for nl < out.len && out[nl] != '\n' { nl += 1 }
     line := verify_trim(out[pos..nl])
     pos = nl + 1
+    if line.len == 0 { break }
     if bytes.starts_with(line, "WWW-Authenticate:") || bytes.starts_with(line, "www-authenticate:") {
       challenge = verify_trim(line[17..])
       break
@@ -168,28 +157,16 @@ fn oci_resolve_registry_auth(arena: *mem.Arena, curl_bin: str, scheme: str, regi
       } else {
         tok_url = strings.format(arena, "{}{}scope={}", realm, sep, scope)
       }
-      targs := array.make<[]const u8>(arena)
-      array.push(&targs, curl_bin)
-      array.push(&targs, "-sSf")
-      array.push(&targs, "--max-time")
-      array.push(&targs, "15")
+      thdrs := array.make<http.Header>(arena)
       if basic_b64.len > 0 {
-        array.push(&targs, "-H")
-        array.push(&targs, strings.format(arena, "Authorization: Basic {}", basic_b64))
+        array.push(&thdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Basic {}", basic_b64) })
       }
-      array.push(&targs, tok_url)
-      tcap := process.capture(
-        arena,
-        curl_bin,
-        targs.items,
-        process.Options{ group: true },
-        process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 64 * 1024, error_limit: 8192 },
-      ) catch {
+      tresp := native_http_do(arena, "GET", tok_url, thdrs.items, "", true, 15) catch {
         if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
         return ""
       }
-      if tcap.exit.finished && tcap.exit.code == 0 {
-        tp := json.parse(arena, tcap.output) catch nil
+      if tresp.ok {
+        tp := json.parse(arena, tresp.body) catch nil
         if tp != nil {
           tok := json.get<str>(tp, "token") catch ""
           if tok.len == 0 { tok = json.get<str>(tp, "access_token") catch "" }
@@ -245,58 +222,30 @@ fn fetch_remote_sig_envelope(arena: *mem.Arena, image_ref: str) []const u8 {
   strings.append(arena, &sb, ".sig")
   sig_tag := strings.bytes(&sb)
 
-  empty_e: []u8
-  curl_bin := process.find_executable(arena, "curl") catch empty_e
-  if curl_bin.len == 0 { return "" }
-  auth_hdr := oci_resolve_registry_auth(arena, curl_bin, scheme, registry, repo, "pull")
+  auth_hdr := oci_resolve_registry_auth(arena, scheme, registry, repo, "pull")
 
   base := strings.format(arena, "{}://{}/v2/{}", scheme, registry, repo)
   man_url := strings.format(arena, "{}/manifests/{}", base, sig_tag)
-  full_m := array.make<[]const u8>(arena)
-  array.push(&full_m, curl_bin)
-  array.push(&full_m, "-sSf")
-  array.push(&full_m, "--max-time")
-  array.push(&full_m, "15")
-  array.push(&full_m, "-H")
-  array.push(&full_m, "Accept: application/vnd.oci.image.manifest.v1+json")
+  mhdrs := array.make<http.Header>(arena)
+  array.push(&mhdrs, http.Header{ name: "Accept", value: "application/vnd.oci.image.manifest.v1+json" })
   if auth_hdr.len > 0 {
-    array.push(&full_m, "-H")
-    array.push(&full_m, strings.format(arena, "Authorization: {}", auth_hdr))
+    array.push(&mhdrs, http.Header{ name: "Authorization", value: auth_hdr })
   }
-  array.push(&full_m, man_url)
-  mcap := process.capture(
-    arena,
-    curl_bin,
-    full_m.items,
-    process.Options{ group: true },
-    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 512 * 1024, error_limit: 32 * 1024 },
-  ) catch { return "" }
-  if !mcap.exit.finished || mcap.exit.code != 0 { return "" }
-  mp := json.parse(arena, mcap.output) catch { return "" }
+  mresp := native_http_do(arena, "GET", man_url, mhdrs.items, "", true, 15) catch { return "" }
+  if !mresp.ok { return "" }
+  mp := json.parse(arena, mresp.body) catch { return "" }
   layers := json.object_get(mp, "layers")
   if !json.is_array(layers) || json.count(layers) == 0 { return "" }
   dig := json.get<str>(json.at(layers, 0), "digest") catch ""
   if dig.len == 0 { return "" }
   blob_url := strings.format(arena, "{}/blobs/{}", base, dig)
-  full_b := array.make<[]const u8>(arena)
-  array.push(&full_b, curl_bin)
-  array.push(&full_b, "-sSf")
-  array.push(&full_b, "--max-time")
-  array.push(&full_b, "15")
+  bhdrs := array.make<http.Header>(arena)
   if auth_hdr.len > 0 {
-    array.push(&full_b, "-H")
-    array.push(&full_b, strings.format(arena, "Authorization: {}", auth_hdr))
+    array.push(&bhdrs, http.Header{ name: "Authorization", value: auth_hdr })
   }
-  array.push(&full_b, blob_url)
-  bcap := process.capture(
-    arena,
-    curl_bin,
-    full_b.items,
-    process.Options{ group: true },
-    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 2 * mem.MiB, error_limit: 32 * 1024 },
-  ) catch { return "" }
-  if !bcap.exit.finished || bcap.exit.code != 0 { return "" }
-  return bcap.output
+  bresp := native_http_do(arena, "GET", blob_url, bhdrs.items, "", true, 15) catch { return "" }
+  if !bresp.ok { return "" }
+  return bresp.body
 }
 
 fn envelope_matches_image_ref(arena: *mem.Arena, raw: []const u8, image_ref: str) bool {

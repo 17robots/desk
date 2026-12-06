@@ -6,13 +6,13 @@ use "core/bytes"
 use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use "core/io"
-use "core/parse"
 use "heap/container/array"
 use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 use "std/fs"
+use "std/net/http"
 use "std/process"
 use "std/time"
 
@@ -140,10 +140,6 @@ fn s3_snap_signed_request(
   region: str,
   body: []const u8,
 ) S3SnapResp {
-  empty_e: []u8
-  found_curl := process.find_executable(arena, "curl") catch empty_e
-  curl_bin: str = found_curl
-  if curl_bin.len == 0 { curl_bin = "curl" }
   ak := snap_env_or(arena, "AWS_ACCESS_KEY_ID", "test")
   sk := snap_env_or(arena, "AWS_SECRET_ACCESS_KEY", "test")
   st := snap_env_or(arena, "AWS_SESSION_TOKEN", "")
@@ -178,64 +174,23 @@ fn s3_snap_signed_request(
   _ = hmac.sha256(sig_bytes[..], k_signing[..], string_to_sign)
   sig_hex := hex_encode(arena, sig_bytes[..])
 
-  auth_hdr := strings.format(arena, "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", ak, scope, signed_headers, sig_hex)
+  auth_val := strings.format(arena, "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", ak, scope, signed_headers, sig_hex)
 
-  // Write body to a private temp file when uploading so large snapshots never hit argv limits.
-  tmp_body := ""
-  if body.len > 0 {
-    tmp_body = strings.format(arena, "/tmp/desk-snap-upload-{}.enc", time.realtime_now())
-    fs.write_all(tmp_body, body) catch {
-      return S3SnapResp{ ok: false, status: 0, body: "failed to write temp upload file" }
-    }
-  }
-  defer {
-    if tmp_body.len > 0 {
-      _ = fs.remove(tmp_body) catch {}
-    }
-  }
-
-  args := array.make<[]const u8>(arena)
-  array.push(&args, curl_bin)
-  array.push(&args, "-sS")
-  array.push(&args, "-w")
-  array.push(&args, "\n__HTTP_STATUS__:%{http_code}")
-  array.push(&args, "-X")
-  array.push(&args, method)
-  array.push(&args, "-H")
-  array.push(&args, auth_hdr)
-  array.push(&args, "-H")
-  array.push(&args, strings.format(arena, "x-amz-date: {}", amz_date))
-  array.push(&args, "-H")
-  array.push(&args, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
+  hdrs := array.make<http.Header>(arena)
+  array.push(&hdrs, http.Header{ name: "Authorization", value: auth_val })
+  array.push(&hdrs, http.Header{ name: "x-amz-date", value: amz_date })
+  array.push(&hdrs, http.Header{ name: "x-amz-content-sha256", value: payload_hash })
   if st.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "x-amz-security-token: {}", st))
+    array.push(&hdrs, http.Header{ name: "x-amz-security-token", value: st })
   }
-  if tmp_body.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, "Content-Type: application/octet-stream")
-    array.push(&args, "--data-binary")
-    array.push(&args, strings.format(arena, "@{}", tmp_body))
+  if body.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/octet-stream" })
   }
-  array.push(&args, url)
 
-  cap := process.capture(
-    arena,
-    curl_bin,
-    args.items,
-    process.Options{ group: true },
-    process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * mem.MiB, error_limit: 64 * 1024 },
-  ) catch {
-    return S3SnapResp{ ok: false, status: 0, body: "curl invocation failed" }
+  resp := native_http_do(arena, method, url, hdrs.items, body, true, 120) catch {
+    return S3SnapResp{ ok: false, status: 0, body: "native S3 HTTP request failed" }
   }
-  out := cap.output
-  marker := "\n__HTTP_STATUS__:"
-  upos := bytes.find(out, marker) catch {
-    return S3SnapResp{ ok: false, status: 0, body: out }
-  }
-  resp_body := out[..upos]
-  code := parse.value<i64>(out[upos + marker.len..]) catch 0
-  return S3SnapResp{ ok: code >= 200 && code < 300, status: code, body: resp_body }
+  return S3SnapResp{ ok: resp.ok, status: resp.status, body: resp.body }
 }
 
 fn s3_object_url(arena: *mem.Arena, bucket: str, key: str, region: str, endpoint: str) str {

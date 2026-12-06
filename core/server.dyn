@@ -73,7 +73,7 @@ struct ControlPlane {
   lock: sync.Mutex,
 }
 
-server_routes: [34]http.Route<ControlPlane> = [
+server_routes: [36]http.Route<ControlPlane> = [
   http.get("/ui", cp_web_ui),
   http.get("/ui/", cp_web_ui),
   http.get("/api/v1/health", cp_health),
@@ -86,6 +86,8 @@ server_routes: [34]http.Route<ControlPlane> = [
   http.post("/api/v1/nodes/:name/uncordon", cp_uncordon_node),
   http.post("/api/v1/nodes/:name/drain", cp_drain_node),
   http.post("/api/v1/apply", cp_apply),
+  http.get("/api/v1/manifest", cp_manifest),
+  http.post("/api/v1/diff", cp_diff),
   http.get("/api/v1/status", cp_status),
   http.get("/api/v1/rollout", cp_rollout_status),
   http.get("/api/v1/routes", cp_routes),
@@ -662,6 +664,136 @@ fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: *Clu
     }
     w.spec_hash = short_hash(arena, strings.bytes(&sb))
   }
+}
+
+fn cp_manifest(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  empty_rev := RevisionRecord{}
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  sync.unlock(&cp.lock)
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"note\":{},\"manifest_dcf\":{}}}",
+    rev.id,
+    json.write_string(arena, rev.cluster_name),
+    json.write_string(arena, rev.cluster_hash),
+    json.write_string(arena, rev.note),
+    json.write_string(arena, rev.canonical_dcf),
+  ),
+  )
+}
+
+fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  manifest_dcf := json.get<str>(parsed, "manifest_dcf") catch ""
+  if manifest_dcf.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing manifest_dcf"))
+    return
+  }
+  loaded := parse_cluster_source(arena, manifest_dcf, "preview.dcf")
+  if !loaded.ok {
+    try send_json(res, 400, json_err(arena, loaded.error))
+    return
+  }
+
+  sync.lock(&cp.lock)
+  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  if !expanded.ok {
+    sync.unlock(&cp.lock)
+    try send_json(res, 400, json_err(arena, expanded.error))
+    return
+  }
+  quota_err := check_namespace_quotas(arena, &expanded.cluster)
+  eff_pol := merge_policies(arena, &expanded.cluster.policies, &cp.server_policy)
+  pol_rep := PolicyEvalResult{ ok: true, checked_workloads: expanded.cluster.workloads.len }
+  if eff_pol.enabled {
+    pol_rep = evaluate_cluster_policy(arena, &expanded.cluster, &eff_pol)
+  }
+  empty_rev := RevisionRecord{}
+  cur_rev := latest_revision(arena, cp.store) catch empty_rev
+  sync.unlock(&cp.lock)
+
+  total_replicas: u64 = 0
+  for w in expanded.cluster.workloads {
+    total_replicas += w.replicas
+  }
+
+  changed_s: str = "true"
+  if cur_rev.id > 0 && bytes.equal(cur_rev.cluster_hash, loaded.cluster.cluster_hash) {
+    changed_s = "false"
+  }
+  pol_en_s: str = "false"
+  if eff_pol.enabled { pol_en_s = "true" }
+  pol_ok_s: str = "true"
+  if !pol_rep.ok { pol_ok_s = "false" }
+
+  b := strings.Builder{}
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "{{\"ok\":true,\"cluster\":{},\"current_revision\":{},\"current_hash\":{},\"proposed_hash\":{},\"changed\":{},\"workloads\":{},\"total_replicas\":{},\"quota_error\":{},\"policy_enabled\":{},\"policy_ok\":{},\"checked_workloads\":{},\"policy_violations\":[",
+    json.write_string(arena, loaded.cluster.name),
+    cur_rev.id,
+    json.write_string(arena, cur_rev.cluster_hash),
+    json.write_string(arena, loaded.cluster.cluster_hash),
+    changed_s,
+    expanded.cluster.workloads.len,
+    total_replicas,
+    json.write_string(arena, quota_err),
+    pol_en_s,
+    pol_ok_s,
+    pol_rep.checked_workloads,
+  ),
+  )
+  for i in 0..pol_rep.violations.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    v := &pol_rep.violations[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"rule\":{},\"namespace\":{},\"workload\":{},\"message\":{}}}",
+      json.write_string(arena, v.rule),
+      json.write_string(arena, v.namespace),
+      json.write_string(arena, v.workload),
+      json.write_string(arena, v.message),
+    ),
+    )
+  }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "],\"current_dcf\":{},\"proposed_dcf\":{}}}",
+    json.write_string(arena, cur_rev.canonical_dcf),
+    json.write_string(arena, loaded.cluster.canonical_dcf),
+  ),
+  )
+  try send_json(res, 200, strings.bytes(&b))
 }
 
 fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
