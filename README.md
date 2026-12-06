@@ -66,8 +66,21 @@ desk drain worker-1
 
 ---
 
+## Enterprise Capabilities (v0.14–v0.15)
+
+- **Policy-as-Code Admission Engine**: `policies { ... }` & `desk server --policy` (HTTP 422 + `denied_policy` audit).
+- **Kubernetes YAML & Helm Importer**: `desk import k8s.yaml` and `desk import --helm ./chart -f values.yaml`.
+- **External KMS (`DESK_KMS_KEY`) + `desk secret rewrap`**: Vault Transit, AWS KMS, and GCP Cloud KMS.
+- **Tamper-Evident SHA-256 Audit Chain + SIEM & OTLP**: `desk audit --verify`, `--audit-webhook`, and `--otlp-endpoint`.
+- **Multi-Region Federation, IPv6 Dual-Stack & Rolling Upgrades**: `desk federation rollout`, `desk ingress --bind ::`, and PDB-safe `desk upgrade`.
+- **Embedded Enterprise Web Console**: `desk server --ui` serves a zero-dependency management console at `/ui`.
+- **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/desk/main/scripts/install.sh | bash`
+
 ## Documentation
 
+- **Enterprise Production Guide:** [docs/ENTERPRISE.md](docs/ENTERPRISE.md)
+- **Migrating from Kubernetes & Helm:** [docs/MIGRATING_FROM_KUBERNETES.md](docs/MIGRATING_FROM_KUBERNETES.md)
+- **Benchmarks & Chaos Engineering Proof:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Configuration & CLI Reference:** [docs/CONFIG.md](docs/CONFIG.md)
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Full-Stack Runnable Demo (`dam` + Podman + `desk`):** [examples/fullstack_demo/demo.sh](examples/fullstack_demo/demo.sh)
