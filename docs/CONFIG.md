@@ -234,7 +234,7 @@ rbac {
 }
 ```
 Permissions: `read` | `apply` | `exec` | `admin`.  
-Mint short-lived, revocable per-subject tokens (`dsk2`) with `desk token mint ci-bot --token <master> --ttl 24h`, revoke a token ID immediately with `desk token revoke <jti> --server URL --token <master>`, or test rules as admin with `desk apply cluster.dcf --as auditor-bot`. Secrets are encrypted with per-namespace derived keys (`v2:` envelope) for cryptographic tenant isolation.
+Mint short-lived, revocable per-subject tokens (`dsk2`) with `desk token mint ci-bot --token <master> --ttl 24h`, revoke a token ID immediately with `desk token revoke <jti> --server URL --token <master>`, validate external IdP JWTs (`RS256`/`RS384`/`RS512`, `ES256`, `EdDSA`) with `--oidc-issuer` / `--oidc-jwks-url`, or enforce mutual TLS with `--tls-client-ca ca.pem` (clients set `DESK_TLS_CERT`, `DESK_TLS_KEY`, `DESK_TLS_CA`). Secrets are encrypted with per-namespace derived keys (`v2:` envelope) for cryptographic tenant isolation.
 
 ---
 
@@ -265,9 +265,9 @@ desk ui [--once]                                # Built-in k9s-style terminal da
 desk get <workloads|pods|nodes|resources|dns|events|secrets|operators|all>
 desk describe|logs|exec|port-forward|scale|restart|history|rollback|down
 desk secret set|get|list|rm ...
-desk server [--port 7443] [--tls-cert C --tls-key K] [--pg-url URL] [--node-provider URL ...]
+desk server [--port 7443] [--tls-cert C --tls-key K] [--tls-client-ca CA] [--pg-url URL] [--oidc-issuer URL --oidc-audience AUD --oidc-claim sub]
 desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"] [--enforce-netpol]
-desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--max-conns 4096] [--rate-limit RPS] [--acme-domain D]
+desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--http2] [--http3] [--max-conns 4096] [--rate-limit RPS] [--acme-domain D]
 desk netpol [cluster.dcf] [--nft|--apply|--check] [--server URL]
 desk snapshot push|restore <src|s3://b/k> <s3://b/k|dst> [--region R] [--endpoint URL]
 desk audit [--limit 50] [--json] [--server URL]

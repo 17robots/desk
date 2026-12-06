@@ -46,11 +46,20 @@ struct ControlPlane {
   cloud_cfg: CloudNodeConfig,
   vm_seq: u64,
   ha: HaPostgres,
+  oidc: OidcVerifier,
   metrics_arena: *mem.Arena,
   metrics: array.Array<LiveMetric>,
+  metrics_lock: sync.Mutex,
   exec_arena: *mem.Arena,
   exec_jobs: array.Array<ExecJob>,
   exec_seq: u64,
+  exec_lock: sync.Mutex,
+  rbac_cache_ver: u64,
+  rbac_cache_arena: *mem.Arena,
+  rbac_cache_policy: RbacPolicy,
+  rbac_cache_namespaces: []str,
+  rbac_cache_has_policy: bool,
+  rbac_lock: sync.Mutex,
   pending_rollout_rev: i64,
   prev_healthy_rev: i64,
   rollout_started_at: i64,
@@ -106,26 +115,41 @@ fn json_err(arena: *mem.Arena, msg: str) str {
 }
 
 fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) AuthSubject {
-  if cp.token.len == 0 { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
+  if cp.token.len == 0 && !cp.oidc.enabled { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
   hdr := http.header(req.raw, "Authorization") catch ""
   if !bytes.starts_with(hdr, "Bearer ") { return AuthSubject{ ok: false } }
-  res := verify_bearer_token(arena, cp.token, hdr[7..])
+  presented := hdr[7..]
+  res := verify_bearer_token(arena, cp.token, presented)
+  if !res.ok && res.expires_at == 0 && cp.oidc.enabled {
+    res = oidc_verify_jwt(arena, &cp.oidc, presented)
+  }
   if !res.ok {
     if res.expires_at > 0 && res.subject.len > 0 {
       sync.lock(&cp.lock)
       _ = record_audit(cp.store, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti)) catch {}
       sync.unlock(&cp.lock)
+      if cp.ha.enabled {
+        ha_record_audit(arena, &cp.ha, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti))
+      }
     }
     return res
   }
   if res.jti.len > 0 {
     sync.lock(&cp.lock)
     revoked := is_token_revoked(cp.store, res.jti)
-    if revoked {
-      _ = record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
-    }
     sync.unlock(&cp.lock)
-    if revoked { return AuthSubject{ ok: false, subject: res.subject, jti: res.jti } }
+    if !revoked && cp.ha.enabled {
+      revoked = ha_is_token_revoked(arena, &cp.ha, res.jti)
+    }
+    if revoked {
+      sync.lock(&cp.lock)
+      _ = record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
+      sync.unlock(&cp.lock)
+      if cp.ha.enabled {
+        ha_record_audit(arena, &cp.ha, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti))
+      }
+      return AuthSubject{ ok: false, subject: res.subject, jti: res.jti }
+    }
   }
   return res
 }
@@ -167,6 +191,10 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
   }
   _ = record_audit(cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
   sync.unlock(&cp.lock)
+  if cp.ha.enabled {
+    ha_revoke_token(arena, &cp.ha, jti, actor, reason)
+    ha_record_audit(arena, &cp.ha, actor, "token_revoke", jti, "ok", reason)
+  }
   try send_json(res, 200, strings.format(arena, "{{\"status\":\"revoked\",\"jti\":{}}}", json.write_string(arena, jti)))
 }
 
@@ -180,36 +208,66 @@ fn effective_rbac_subject(auth: *const AuthSubject, req: *const http.Request) st
 }
 
 // Enforces RBAC against the active cluster's policy for read/apply/admin endpoints.
+// Caches the parsed RBAC policy in memory (keyed by assignments_version) so high-QPS API traffic
+// never re-reads SQLite or re-parses DCF manifests on every request.
 fn rbac_allows_cluster_verb(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) bool {
   subj := effective_rbac_subject(auth, req)
   if subj.len == 0 { return auth.is_admin }
+
   sync.lock(&cp.lock)
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, cp.store) catch empty_rev
+  cur_ver := cp.assignments_version
   sync.unlock(&cp.lock)
-  if rev.id == 0 || rev.canonical_dcf.len == 0 {
+
+  sync.lock(&cp.rbac_lock)
+  if cp.rbac_cache_ver != cur_ver {
+    sync.lock(&cp.lock)
+    empty_rev := RevisionRecord{ id: 0 }
+    rev := latest_revision(arena, cp.store) catch empty_rev
+    sync.unlock(&cp.lock)
+    next_a := mem.arena_alloc(0)
+    has_pol := false
+    pol := RbacPolicy{}
+    ns_list := array.make<str>(next_a)
+    if rev.id > 0 && rev.canonical_dcf.len > 0 {
+      loaded := parse_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
+      if loaded.ok && loaded.cluster.rbac.roles.len > 0 {
+        has_pol = true
+        pol = loaded.cluster.rbac
+        for ns in loaded.cluster.namespaces {
+          array.push(&ns_list, ns)
+        }
+        for w in loaded.cluster.workloads {
+          array.push(&ns_list, w.namespace)
+        }
+      }
+    }
+    old_a := cp.rbac_cache_arena
+    cp.rbac_cache_arena = next_a
+    cp.rbac_cache_policy = pol
+    cp.rbac_cache_namespaces = ns_list.items
+    cp.rbac_cache_has_policy = has_pol
+    cp.rbac_cache_ver = cur_ver
+    if old_a != nil { mem.arena_release(old_a) }
+  }
+  if !cp.rbac_cache_has_policy {
+    sync.unlock(&cp.rbac_lock)
     if auth.is_admin { return true }
     sync.lock(&cp.lock)
     _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", "no cluster RBAC policy") catch {}
     sync.unlock(&cp.lock)
     return false
   }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "rbac.dcf")
-  if !loaded.ok || loaded.cluster.rbac.roles.len == 0 {
-    if auth.is_admin { return true }
-    sync.lock(&cp.lock)
-    _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", "no RBAC roles configured") catch {}
-    sync.unlock(&cp.lock)
-    return false
+  allowed := rbac_allows(&cp.rbac_cache_policy, subj, "*", verb)
+  if !allowed {
+    for ns in cp.rbac_cache_namespaces {
+      if rbac_allows(&cp.rbac_cache_policy, subj, ns, verb) {
+        allowed = true
+        break
+      }
+    }
   }
-  // Check if subject holds `verb` on at least one cluster namespace (or `*`).
-  if rbac_allows(&loaded.cluster.rbac, subj, "*", verb) { return true }
-  for ns in loaded.cluster.namespaces {
-    if rbac_allows(&loaded.cluster.rbac, subj, ns, verb) { return true }
-  }
-  for w in loaded.cluster.workloads {
-    if rbac_allows(&loaded.cluster.rbac, subj, w.namespace, verb) { return true }
-  }
+  sync.unlock(&cp.rbac_lock)
+  if allowed { return true }
   sync.lock(&cp.lock)
   _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", strings.format(arena, "missing permission '{}'", verb)) catch {}
   sync.unlock(&cp.lock)
@@ -217,6 +275,8 @@ fn rbac_allows_cluster_verb(arena: *mem.Arena, cp: *ControlPlane, auth: *const A
 }
 
 fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
+  sync.lock(&cp.metrics_lock)
+  defer sync.unlock(&cp.metrics_lock)
   for i in 0..cp.metrics.items.len {
     if bytes.equal(cp.metrics.items[i].instance_id, iid) {
       cp.metrics.items[i].cpu_pct = cpu
@@ -358,6 +418,9 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 500, json_err(arena, "failed to register node"))
     return
   }
+  if cp.ha.enabled {
+    ha_upsert_node(arena, &cp.ha, &node)
+  }
   cp.assignments_version += 1
   _ = record_event(cp.store, "system", name, "node_join", strings.format(arena, "node {} ({}, overlay {}) joined", name, address, overlay_ip)) catch {}
   console.println("desk server: node '{}' ({}, overlay {}) joined ({}m CPU, {} bytes RAM)", name, address, overlay_ip, cpu_total, mem_total)
@@ -426,10 +489,11 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   }
   store_commit(cp.store)
 
-  // Collect any pending remote `desk exec` jobs targeted at this worker node!
+  // Collect any pending remote `desk exec` jobs targeted at this worker node under dedicated exec_lock.
   exec_b := strings.Builder{}
   strings.append(arena, &exec_b, "[")
   exec_n: usize = 0
+  sync.lock(&cp.exec_lock)
   for i in 0..cp.exec_jobs.items.len {
     j := &cp.exec_jobs.items[i]
     if !j.done && !j.dispatched && bytes.equal(j.node_name, node_name) {
@@ -444,6 +508,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       exec_n += 1
     }
   }
+  sync.unlock(&cp.exec_lock)
   strings.append(arena, &exec_b, "]")
   pending_execs_json := strings.bytes(&exec_b)
 
@@ -738,7 +803,18 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     cp.last_rollout_state = "complete"
   }
   if cp.ha.enabled {
+    ns_lock_key := loaded.cluster.name
+    if loaded.cluster.workloads.len > 0 && loaded.cluster.workloads[0].namespace.len > 0 {
+      ns_lock_key = loaded.cluster.workloads[0].namespace
+    }
+    _ = ha_ns_lock(arena, &cp.ha, ns_lock_key)
     ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf, #cast(i64, cp.assignments_version))
+    cur_asgns := list_assignments(arena, cp.store) catch []
+    for ca in cur_asgns {
+      ha_upsert_assignment(arena, &cp.ha, &ca)
+    }
+    ha_record_audit(arena, &cp.ha, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len))
+    ha_ns_unlock(arena, &cp.ha, ns_lock_key)
   }
   sync.unlock(&cp.lock)
 
@@ -1426,6 +1502,8 @@ fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane)
   nodes := list_nodes(arena, cp.store) catch []
   assignments := list_assignments(arena, cp.store) catch []
   revs := list_revisions(arena, cp.store, 1000) catch []
+  sync.unlock(&cp.lock)
+  sync.lock(&cp.metrics_lock)
   metrics_snap := mem.push_array<LiveMetric>(arena, cp.metrics.items.len)
   for i in 0..cp.metrics.items.len {
     m := &cp.metrics.items[i]
@@ -1439,7 +1517,7 @@ fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane)
       updated_at: m.updated_at,
     }
   }
-  sync.unlock(&cp.lock)
+  sync.unlock(&cp.metrics_lock)
 
   ready_n: usize = 0
   cordoned_n: usize = 0
@@ -1505,6 +1583,7 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
     total_cpu: u32 = 0
     total_mem: u64 = 0
     cnt: u32 = 0
+    sync.lock(&cp.metrics_lock)
     for m in cp.metrics.items {
       if (now - m.updated_at) > 15 { continue }
       if bytes.equal(m.namespace, w.namespace) && bytes.equal(m.workload, w.name) {
@@ -1513,6 +1592,7 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
         cnt += 1
       }
     }
+    sync.unlock(&cp.metrics_lock)
     if cnt == 0 { continue }
     avg_cpu := total_cpu / cnt
     avg_mem := #cast(u32, total_mem / cnt)
@@ -1762,8 +1842,16 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     }
   }
   _ = record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
+  cipher_for_ha: str = ""
+  if cp.ha.enabled {
+    cipher_for_ha = get_secret_ciphertext(arena, cp.store, ns, name) catch ""
+  }
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
+  if cp.ha.enabled && cipher_for_ha.len > 0 {
+    ha_put_secret_ciphertext(arena, &cp.ha, ns, name, cipher_for_ha)
+    ha_record_audit(arena, &cp.ha, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated))
+  }
   try send_json(res, 200, strings.format(arena, "{{\"stored\":true,\"namespace\":{},\"name\":{},\"reloaded\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated))
 }
 
@@ -1790,6 +1878,10 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
   _ = record_audit(cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
+  if cp.ha.enabled {
+    ha_delete_secret(arena, &cp.ha, ns, name)
+    ha_record_audit(arena, &cp.ha, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "")
+  }
   try send_json(res, 200, strings.format(arena, "{{\"deleted\":true,\"namespace\":{},\"name\":{}}}", json.write_string(arena, ns), json.write_string(arena, name)))
 }
 
@@ -2075,7 +2167,18 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   store_commit(cp.store)
   cp.assignments_version += 1
   if cp.ha.enabled {
+    ns_lock_key := loaded.cluster.name
+    if loaded.cluster.workloads.len > 0 && loaded.cluster.workloads[0].namespace.len > 0 {
+      ns_lock_key = loaded.cluster.workloads[0].namespace
+    }
+    _ = ha_ns_lock(arena, &cp.ha, ns_lock_key)
     ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf, #cast(i64, cp.assignments_version))
+    cur_asgns := list_assignments(arena, cp.store) catch []
+    for ca in cur_asgns {
+      ha_upsert_assignment(arena, &cp.ha, &ca)
+    }
+    ha_record_audit(arena, &cp.ha, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", new_rev, sched.placements.len))
+    ha_ns_unlock(arena, &cp.ha, ns_lock_key)
   }
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"revision\":{},\"rolled_back_to\":{},\"placements\":{}}}", new_rev, rev_num, sched.placements.len))
@@ -2096,7 +2199,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   ns := http.param(req, "ns") catch "default"
   wl := http.param(req, "workload") catch ""
 
-  sync.lock(&cp.lock)
+  sync.lock(&cp.metrics_lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"logs\":[")
   cnt: usize = 0
@@ -2116,7 +2219,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     )
     cnt += 1
   }
-  sync.unlock(&cp.lock)
+  sync.unlock(&cp.metrics_lock)
   strings.append(arena, &b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
@@ -2167,6 +2270,9 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
 
+  sync.unlock(&cp.lock)
+
+  sync.lock(&cp.exec_lock)
   cp.exec_seq += 1
   req_id := strings.format(cp.exec_arena, "exec-{}", cp.exec_seq)
   cmd_list := array.make<str>(cp.exec_arena)
@@ -2189,7 +2295,7 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
     created_at: now_unix_secs(),
   })
   req_id_out := strings.clone(arena, req_id)
-  sync.unlock(&cp.lock)
+  sync.unlock(&cp.exec_lock)
 
   // Return immediately so evented server workers never block! Clients poll GET /api/v1/exec/result/:id.
   try send_json(
@@ -2218,7 +2324,7 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     try send_json(res, 400, json_err(arena, "missing exec req_id"))
     return
   }
-  sync.lock(&cp.lock)
+  sync.lock(&cp.exec_lock)
   for i in 0..cp.exec_jobs.items.len {
     if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
       j := &cp.exec_jobs.items[i]
@@ -2227,7 +2333,7 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       out := strings.clone(arena, j.output)
       node_s := strings.clone(arena, j.node_name)
       iid_s := strings.clone(arena, j.instance_id)
-      sync.unlock(&cp.lock)
+      sync.unlock(&cp.exec_lock)
       done_s: str = "false"
       if done { done_s = "true" }
       try send_json(
@@ -2247,7 +2353,7 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       return
     }
   }
-  sync.unlock(&cp.lock)
+  sync.unlock(&cp.exec_lock)
   try send_json(res, 404, json_err(arena, "exec job not found"))
 }
 
@@ -2269,7 +2375,7 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
     try send_json(res, 400, json_err(arena, "missing req_id"))
     return
   }
-  sync.lock(&cp.lock)
+  sync.lock(&cp.exec_lock)
   found := false
   for i in 0..cp.exec_jobs.items.len {
     if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
@@ -2280,12 +2386,13 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
       break
     }
   }
-  sync.unlock(&cp.lock)
+  sync.unlock(&cp.exec_lock)
   try send_json(res, 200, strings.format(arena, "{{\"ok\":{}}}", found))
 }
 
 fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
-  // Compact live metrics arena (prune entries stale >10 min so heartbeat log_tail clones never leak RAM).
+  // Compact live metrics arena under dedicated metrics_lock.
+  sync.lock(&cp.metrics_lock)
   if cp.metrics.items.len > 0 {
     next_ma := mem.arena_alloc(0)
     next_m := array.make<LiveMetric>(next_ma)
@@ -2310,8 +2417,10 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
     cp.metrics = next_m
     if old_ma != nil { mem.arena_release(old_ma) }
   }
+  sync.unlock(&cp.metrics_lock)
 
-  // Compact exec jobs arena (prune completed/stale exec jobs older than 5 min).
+  // Compact exec jobs arena under dedicated exec_lock.
+  sync.lock(&cp.exec_lock)
   if cp.exec_jobs.items.len > 0 {
     next_ea := mem.arena_alloc(0)
     next_e := array.make<ExecJob>(next_ea)
@@ -2340,6 +2449,7 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
     cp.exec_jobs = next_e
     if old_ea != nil { mem.arena_release(old_ea) }
   }
+  sync.unlock(&cp.exec_lock)
 }
 
 fn cp_health_loop(cp: *ControlPlane) isize {
@@ -2412,10 +2522,30 @@ pub fn serve_control_plane_opts(
     assignments_version: 1,
     cloud_cfg: cloud_cfg.*,
     ha: ha_init(tok_arena, cloud_cfg.pg_url),
+    oidc: oidc_verifier_init(
+      tok_arena,
+      OidcConfig{
+      issuer: cloud_cfg.oidc_issuer,
+      jwks_url: cloud_cfg.oidc_jwks_url,
+      audience: cloud_cfg.oidc_audience,
+      subject_claim: cloud_cfg.oidc_claim,
+    },
+    ),
     metrics_arena: metrics_arena,
     metrics: array.make<LiveMetric>(metrics_arena),
+    metrics_lock: sync.mutex(),
     exec_arena: exec_arena,
     exec_jobs: array.make<ExecJob>(exec_arena),
+    exec_lock: sync.mutex(),
+    rbac_lock: sync.mutex(),
+    lock: sync.mutex(),
+  }
+  defer oidc_verifier_release(&cp.oidc)
+  defer {
+    if cp.rbac_cache_arena != nil { mem.arena_release(cp.rbac_cache_arena) }
+  }
+  if cp.oidc.enabled {
+    console.println("desk server: OIDC/JWKS auth enabled (issuer='{}', jwks='{}', claim='{}')", cp.oidc.cfg.issuer, cp.oidc.cfg.jwks_url, cp.oidc.cfg.subject_claim)
   }
   if cp.ha.enabled {
     _ = ha_elect_leader(tok_arena, &cp.ha)
@@ -2437,5 +2567,5 @@ pub fn serve_control_plane_opts(
   config.upload_size = 2 * mem.MiB
   config.upload_count = 8
 
-  try serve_control_plane_listener(tok_arena, config, port, token, tls_cert, tls_key, &router)
+  try serve_control_plane_listener(tok_arena, config, port, token, tls_cert, tls_key, cloud_cfg.tls_client_ca, &router)
 }

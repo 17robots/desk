@@ -24,6 +24,197 @@ pub struct IngressEdgeOptions {
   tls_dir: str,
   max_conns: u32,
   rate_limit_rps: u32,
+  http2: bool,
+  http3: bool,
+}
+
+const UpstreamPoolCap: usize = 256
+const UpstreamIdleTtlMs: i64 = 30000
+
+struct UpstreamPoolSlot {
+  occupied: bool,
+  host_buf: [64]u8,
+  host_len: usize,
+  port: u16,
+  conn: net.Connection,
+  idle_since_ms: i64,
+}
+
+pub struct UpstreamConnPool {
+  slots: [UpstreamPoolCap]UpstreamPoolSlot,
+  hits: u64,
+  misses: u64,
+  lock: sync.Mutex,
+}
+
+pub fn upstream_pool_init(pool: *UpstreamConnPool) {
+  pool.hits = 0
+  pool.misses = 0
+  pool.lock = sync.mutex()
+}
+
+pub fn upstream_pool_acquire(
+  pool: *UpstreamConnPool,
+  arena: *mem.Arena,
+  host: str,
+  port: u16,
+  from_pool_out: *bool,
+) net.Connection!io.IoErr {
+  now := now_unix_ms()
+  if pool != nil && host.len <= 64 {
+    sync.lock(&pool.lock)
+    for i in 0..UpstreamPoolCap {
+      s := &pool.slots[i]
+      if !s.occupied { continue }
+      if now - s.idle_since_ms > UpstreamIdleTtlMs {
+        net.connection_close(&s.conn)
+        s.occupied = false
+        continue
+      }
+      if s.port == port && s.host_len == host.len && bytes.equal(s.host_buf[..s.host_len], host) {
+        c := s.conn
+        s.occupied = false
+        pool.hits += 1
+        sync.unlock(&pool.lock)
+        from_pool_out.* = true
+        return c
+      }
+    }
+    pool.misses += 1
+    sync.unlock(&pool.lock)
+  }
+  from_pool_out.* = false
+  return try connect_tcp_host_ipv4(arena, host, port)
+}
+
+pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn_in: net.Connection) {
+  conn := conn_in
+  if pool == nil || host.len == 0 || host.len > 64 {
+    net.connection_close(&conn)
+    return
+  }
+  now := now_unix_ms()
+  sync.lock(&pool.lock)
+  free_idx: usize = UpstreamPoolCap
+  for i in 0..UpstreamPoolCap {
+    s := &pool.slots[i]
+    if !s.occupied {
+      if free_idx == UpstreamPoolCap { free_idx = i }
+    } else if now - s.idle_since_ms > UpstreamIdleTtlMs {
+      net.connection_close(&s.conn)
+      s.occupied = false
+      if free_idx == UpstreamPoolCap { free_idx = i }
+    }
+  }
+  if free_idx < UpstreamPoolCap {
+    s := &pool.slots[free_idx]
+    s.occupied = true
+    for k in 0..host.len { s.host_buf[k] = host[k] }
+    s.host_len = host.len
+    s.port = port
+    s.conn = conn
+    s.idle_since_ms = now
+    sync.unlock(&pool.lock)
+    return
+  }
+  sync.unlock(&pool.lock)
+  net.connection_close(&conn)
+}
+
+pub fn upstream_pool_close_all(pool: *UpstreamConnPool) {
+  if pool == nil { return }
+  sync.lock(&pool.lock)
+  for i in 0..UpstreamPoolCap {
+    if pool.slots[i].occupied {
+      net.connection_close(&pool.slots[i].conn)
+      pool.slots[i].occupied = false
+    }
+  }
+  sync.unlock(&pool.lock)
+}
+
+struct UpstreamRespMeta {
+  ok: bool,
+  status: u16,
+  has_content_length: bool,
+  content_length: usize,
+  is_chunked: bool,
+  is_sse: bool,
+  keep_alive: bool,
+}
+
+fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamRespMeta {
+  if hdr_bytes.len < 12 { return UpstreamRespMeta{ ok: false } }
+  line_end: usize = 0
+  for line_end + 1 < hdr_bytes.len {
+    if hdr_bytes[line_end] == '\r' && hdr_bytes[line_end + 1] == '\n' { break }
+    line_end += 1
+  }
+  status_line := hdr_bytes[..line_end]
+  is_http10 := bytes.starts_with(status_line, "HTTP/1.0")
+  sp1: usize = status_line.len
+  for i in 0..status_line.len {
+    if status_line[i] == ' ' {
+      sp1 = i
+      break
+    }
+  }
+  status: u16 = 200
+  if sp1 + 4 <= status_line.len {
+    status = parse.value<u16>(status_line[sp1 + 1..sp1 + 4]) catch 200
+  }
+
+  has_cl := false
+  cl: usize = 0
+  chunked := false
+  sse := false
+  conn_close := is_http10
+  conn_ka := false
+
+  pos := line_end + 2
+  for pos < hdr_bytes.len {
+    le := pos
+    for le + 1 < hdr_bytes.len {
+      if hdr_bytes[le] == '\r' && hdr_bytes[le + 1] == '\n' { break }
+      le += 1
+    }
+    line := hdr_bytes[pos..le]
+    pos = le + 2
+    if line.len == 0 { break }
+    colon: usize = line.len
+    for i in 0..line.len {
+      if line[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < line.len {
+      name := trim_ascii(line[..colon])
+      val := trim_ascii(line[colon + 1..])
+      if ascii_eq_icase(name, "Content-Length") {
+        cl = parse.value<usize>(val) catch 0
+        has_cl = true
+      } else if ascii_eq_icase(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
+        chunked = true
+      } else if ascii_eq_icase(name, "Content-Type") && ascii_contains_icase(val, "text/event-stream") {
+        sse = true
+      } else if ascii_eq_icase(name, "Connection") {
+        if ascii_contains_icase(val, "close") { conn_close = true }
+        if ascii_contains_icase(val, "keep-alive") { conn_ka = true }
+      }
+    }
+  }
+  no_body := status == 204 || status == 304 || (status >= 100 && status < 200) || bytes.equal(req_method, "HEAD")
+  can_ka := !sse && (!conn_close || (is_http10 && conn_ka)) && (has_cl || chunked || no_body)
+  return UpstreamRespMeta{
+    ok: true,
+    status: status,
+    has_content_length: has_cl,
+    content_length: cl,
+    is_chunked: chunked,
+    is_sse: sse,
+    keep_alive: can_ka,
+  }
 }
 
 const RateBucketCount: usize = 2048
@@ -771,7 +962,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   }
 }
 
-fn build_forwarded_headers_proto(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str) []const u8 {
+fn build_forwarded_headers_proto_ka(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 {
   hdrs := raw[..parsed.hdr_end - 2]
   b := strings.Builder{}
   line_end: usize = 0
@@ -807,11 +998,19 @@ fn build_forwarded_headers_proto(arena: *mem.Arena, raw: []const u8, parsed: *co
     strings.append(arena, &b, "\r\n")
   }
   if !parsed.is_upgrade {
-    strings.append(arena, &b, "Connection: close\r\n")
+    if keep_alive {
+      strings.append(arena, &b, "Connection: keep-alive\r\n")
+    } else {
+      strings.append(arena, &b, "Connection: close\r\n")
+    }
   }
   strings.append(arena, &b, strings.format(arena, "X-Forwarded-Proto: {}\r\n", proto))
   strings.append(arena, &b, strings.format(arena, "X-Forwarded-Host: {}\r\n\r\n", parsed.host))
   return strings.bytes(&b)
+}
+
+fn build_forwarded_headers_proto(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str) []const u8 {
+  return build_forwarded_headers_proto_ka(arena, raw, parsed, proto, false)
 }
 
 fn proxy_stream_to_endpoints(
@@ -822,6 +1021,19 @@ fn proxy_stream_to_endpoints(
   endpoints: []const RemoteEndpoint,
   wl_ns: str,
   wl_name: str,
+) {
+  proxy_stream_to_endpoints_pooled(arena, client, raw_req, parsed, endpoints, wl_ns, wl_name, nil)
+}
+
+fn proxy_stream_to_endpoints_pooled(
+  arena: *mem.Arena,
+  client: *net.Connection,
+  raw_req: []const u8,
+  parsed: *const ParsedRawHttpReq,
+  endpoints: []const RemoteEndpoint,
+  wl_ns: str,
+  wl_name: str,
+  pool: *UpstreamConnPool,
 ) {
   if endpoints.len == 0 {
     write_http_response(
@@ -835,78 +1047,183 @@ fn proxy_stream_to_endpoints(
     return
   }
 
-  // Automatic failover connect across healthy endpoints in round-robin order.
+  use_pool := pool != nil && !parsed.is_upgrade
+  body_already := raw_req[parsed.hdr_end..]
+  can_retry := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
+  fwd_hdrs := build_forwarded_headers_proto_ka(arena, raw_req, parsed, "http", use_pool)
+
+  chosen_host: str = ""
+  chosen_port: u16 = 0
   upstream := net.Connection{}
-  connected := false
-  for ep in endpoints {
-    c := connect_tcp_host_ipv4(arena, ep.address, ep.port) catch { continue }
-    upstream = c
-    connected = true
+  from_pool := false
+  resp_buf := mem.push_array<u8>(arena, 16384)
+  resp_total: usize = 0
+  resp_hdr_end: usize = 0
+
+  for attempt in 0..2 {
+    connected := false
+    for ep in endpoints {
+      if attempt == 0 && use_pool {
+        c := upstream_pool_acquire(pool, arena, ep.address, ep.port, &from_pool) catch { continue }
+        upstream = c
+        chosen_host = ep.address
+        chosen_port = ep.port
+        connected = true
+        break
+      } else {
+        from_pool = false
+        c := connect_tcp_host_ipv4(arena, ep.address, ep.port) catch { continue }
+        upstream = c
+        chosen_host = ep.address
+        chosen_port = ep.port
+        connected = true
+        break
+      }
+    }
+    if !connected {
+      write_http_response(
+        arena,
+        client,
+        502,
+        "Bad Gateway",
+        "text/plain",
+        strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
+      )
+      return
+    }
+
+    write_ok := true
+    write_all_conn(&upstream, fwd_hdrs) catch { write_ok = false }
+    if write_ok && body_already.len > 0 {
+      write_all_conn(&upstream, body_already) catch { write_ok = false }
+    }
+    if !write_ok {
+      net.connection_close(&upstream)
+      if from_pool && can_retry && attempt == 0 { continue }
+      write_http_response(arena, client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
+      return
+    }
+
+    if parsed.is_upgrade {
+      defer net.connection_close(&upstream)
+      p_c2u := PfPipe{ src: client, dst: &upstream }
+      p_u2c := PfPipe{ src: &upstream, dst: client }
+      no_t: *posix.Thread = nil
+      th := posix.spawn<PfPipe>(arena, 256 * mem.KiB, pf_copy_loop, &p_c2u) catch no_t
+      _ = pf_copy_loop(&p_u2c)
+      _ = socket.shutdown(client.descriptor, socket.ShutdownBoth) catch {}
+      _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+      if th != nil {
+        _ = posix.join(th) catch {}
+      }
+      return
+    }
+
+    // Forward remaining HTTP/1.1 request body (chunked or fixed Content-Length).
+    if parsed.is_chunked {
+      matcher := ChunkTailMatcher{}
+      done := chunk_tail_feed(&matcher, body_already)
+      tmp: [16384]u8
+      for !done {
+        n := net.connection_read(client, tmp[..]) catch 0
+        if n == 0 { break }
+        write_all_conn(&upstream, tmp[..n]) catch {
+          net.connection_close(&upstream)
+          return
+        }
+        done = chunk_tail_feed(&matcher, tmp[..n])
+      }
+    } else if parsed.content_length > body_already.len {
+      rem := parsed.content_length - body_already.len
+      tmp: [16384]u8
+      for rem > 0 {
+        want := rem
+        if want > tmp.len { want = tmp.len }
+        n := net.connection_read(client, tmp[..want]) catch 0
+        if n == 0 { break }
+        write_all_conn(&upstream, tmp[..n]) catch {
+          net.connection_close(&upstream)
+          return
+        }
+        rem -= n
+      }
+    }
+
+    // Read response headers to determine exact framing for keep-alive pooling.
+    resp_total = 0
+    resp_hdr_end = 0
+    for resp_total < resp_buf.len {
+      n := net.connection_read(&upstream, resp_buf[resp_total..]) catch 0
+      if n == 0 { break }
+      resp_total += n
+      resp_hdr_end = find_header_end(resp_buf[..resp_total])
+      if resp_hdr_end > 0 { break }
+    }
+    if resp_total == 0 && from_pool && can_retry && attempt == 0 {
+      net.connection_close(&upstream)
+      continue
+    }
     break
   }
-  if !connected {
-    write_http_response(
-      arena,
-      client,
-      502,
-      "Bad Gateway",
-      "text/plain",
-      strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
-    )
+
+  if resp_total == 0 {
+    net.connection_close(&upstream)
     return
   }
+
+  // Forward initial response bytes to client.
+  write_all_conn(client, resp_buf[..resp_total]) catch {
+    net.connection_close(&upstream)
+    return
+  }
+
+  meta := UpstreamRespMeta{ ok: false }
+  if resp_hdr_end > 0 {
+    meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+  }
+
+  if use_pool && meta.ok && meta.keep_alive {
+    body_sent := resp_total - resp_hdr_end
+    if meta.is_chunked {
+      cm := ChunkTailMatcher{}
+      done := chunk_tail_feed(&cm, resp_buf[resp_hdr_end..resp_total])
+      buf: [16384]u8
+      for !done {
+        n := net.connection_read(&upstream, buf[..]) catch 0
+        if n == 0 {
+          net.connection_close(&upstream)
+          return
+        }
+        write_all_conn(client, buf[..n]) catch {
+          net.connection_close(&upstream)
+          return
+        }
+        done = chunk_tail_feed(&cm, buf[..n])
+      }
+    } else if meta.has_content_length && meta.content_length > body_sent {
+      rem := meta.content_length - body_sent
+      buf: [16384]u8
+      for rem > 0 {
+        want := rem
+        if want > buf.len { want = buf.len }
+        n := net.connection_read(&upstream, buf[..want]) catch 0
+        if n == 0 {
+          net.connection_close(&upstream)
+          return
+        }
+        write_all_conn(client, buf[..n]) catch {
+          net.connection_close(&upstream)
+          return
+        }
+        rem -= n
+      }
+    }
+    upstream_pool_release(pool, chosen_host, chosen_port, upstream)
+    return
+  }
+
+  // Non-keep-alive or SSE: stream until upstream EOF and close.
   defer net.connection_close(&upstream)
-
-  fwd_hdrs := build_forwarded_headers_proto(arena, raw_req, parsed, "http")
-  write_all_conn(&upstream, fwd_hdrs) catch {
-    write_http_response(arena, client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
-    return
-  }
-  body_already := raw_req[parsed.hdr_end..]
-  if body_already.len > 0 {
-    write_all_conn(&upstream, body_already) catch { return }
-  }
-
-  if parsed.is_upgrade {
-    // Full-duplex WebSocket / HTTP Upgrade bidirectional tunnel (zero frame buffering).
-    p_c2u := PfPipe{ src: client, dst: &upstream }
-    p_u2c := PfPipe{ src: &upstream, dst: client }
-    no_t: *posix.Thread = nil
-    th := posix.spawn<PfPipe>(arena, 256 * mem.KiB, pf_copy_loop, &p_c2u) catch no_t
-    _ = pf_copy_loop(&p_u2c)
-    _ = socket.shutdown(client.descriptor, socket.ShutdownBoth) catch {}
-    _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
-    if th != nil {
-      _ = posix.join(th) catch {}
-    }
-    return
-  }
-
-  // Forward remaining HTTP/1.1 request body (chunked or fixed Content-Length).
-  if parsed.is_chunked {
-    matcher := ChunkTailMatcher{}
-    done := chunk_tail_feed(&matcher, body_already)
-    tmp: [16384]u8
-    for !done {
-      n := net.connection_read(client, tmp[..]) catch 0
-      if n == 0 { break }
-      write_all_conn(&upstream, tmp[..n]) catch { return }
-      done = chunk_tail_feed(&matcher, tmp[..n])
-    }
-  } else if parsed.content_length > body_already.len {
-    rem := parsed.content_length - body_already.len
-    tmp: [16384]u8
-    for rem > 0 {
-      want := rem
-      if want > tmp.len { want = tmp.len }
-      n := net.connection_read(client, tmp[..want]) catch 0
-      if n == 0 { break }
-      write_all_conn(&upstream, tmp[..n]) catch { return }
-      rem -= n
-    }
-  }
-
-  // Stream upstream HTTP / SSE response directly to client without buffering.
   buf: [16384]u8
   for {
     n := net.connection_read(&upstream, buf[..]) catch 0
@@ -1171,6 +1488,7 @@ struct RemoteIngressProxy {
   max_conns: u32,
   active_conns: atomic.AtomicU32,
   rate_limiter: EdgeRateLimiter,
+  upstream_pool: UpstreamConnPool,
   lock: sync.Mutex,
 }
 
@@ -1391,13 +1709,17 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) isize {
     rc := ctx.proxy.routes.len
     cn := strings.clone(arena, ctx.proxy.cluster_name)
     sync.unlock(&ctx.proxy.lock)
+    sync.lock(&ctx.proxy.upstream_pool.lock)
+    ph := ctx.proxy.upstream_pool.hits
+    pm := ctx.proxy.upstream_pool.misses
+    sync.unlock(&ctx.proxy.upstream_pool.lock)
     write_http_response(
       arena,
       &ctx.client,
       200,
       "OK",
       "application/json",
-      strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node\",\"cluster\":{},\"routes\":{}}}\n", json.write_string(arena, cn), rc),
+      strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node\",\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n", json.write_string(arena, cn), rc, ph, pm),
     )
     return 0
   }
@@ -1420,7 +1742,7 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) isize {
   if parsed.is_upgrade {
     _ = socket.receive_timeout(ctx.client.descriptor, 0) catch {}
   }
-  proxy_stream_to_endpoints(arena, &ctx.client, buf[..total], &parsed, eps, wl_ns, wl_name)
+  proxy_stream_to_endpoints_pooled(arena, &ctx.client, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
   return 0
 }
 
@@ -1467,10 +1789,14 @@ pub fn serve_remote_ingress_full(
   max_c: u32 = 4096
   rps: u32 = 0
   tls_dir: str = ""
+  want_h2 := false
+  want_h3 := false
   if edge_opts != nil {
     if edge_opts.max_conns > 0 { max_c = edge_opts.max_conns }
     rps = edge_opts.rate_limit_rps
     tls_dir = edge_opts.tls_dir
+    want_h2 = edge_opts.http2
+    want_h3 = edge_opts.http3
   }
 
   proxy := RemoteIngressProxy{
@@ -1484,16 +1810,23 @@ pub fn serve_remote_ingress_full(
     max_conns: max_c,
   }
   edge_rate_limiter_init(&proxy.rate_limiter, rps)
+  upstream_pool_init(&proxy.upstream_pool)
+  defer upstream_pool_close_all(&proxy.upstream_pool)
   no_t: *posix.Thread = nil
   _ = posix.spawn<RemoteIngressProxy>(bg_arena, 512 * mem.KiB, remote_ingress_poll_loop, &proxy) catch no_t
 
   has_tls := (tls_cert.len > 0 && tls_key.len > 0) || tls_dir.len > 0
+  if has_tls && (want_h2 || want_h3) {
+    try serve_remote_ingress_evented_h2(&proxy, bg_arena, server_url, listen_port, tls_cert, tls_key, tls_dir, want_h3, acme_cfg)
+    return
+  }
+
   bind_addr := socket.ipv4(0, 0, 0, 0, listen_port)
   ln := try net.listen_tcp_ipv4(&bind_addr, 256)
   defer net.listener_close(&ln)
 
   if !has_tls {
-    console.println("desk ingress listening on http://0.0.0.0:{} (polling {} -> {} route(s), HTTP/1.1 + WebSocket + SSE, max_conns={}, rate_limit={}/s)", listen_port, server_url, proxy.routes.len, max_c, rps)
+    console.println("desk ingress listening on http://0.0.0.0:{} (polling {} -> {} route(s), HTTP/1.1 + WebSocket + SSE + keepalive-pool, max_conns={}, rate_limit={}/s)", listen_port, server_url, proxy.routes.len, max_c, rps)
     for {
       client := try net.listener_accept(&ln)
       cur := atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)

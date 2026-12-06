@@ -10,6 +10,7 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
 use "std/net"
 use "std/net/http"
 use "std/net/socket"
@@ -116,16 +117,15 @@ pub fn cp_request_as(
     return RemoteResponse{ ok: false, error: strings.format(arena, "invalid server URL '{}' (expected http(s)://host:port)", server_url) }
   }
   addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
-  sock_addr := socket.parse_ipv4(addr_str) catch {
-    return RemoteResponse{ ok: false, error: strings.format(arena, "cannot parse server address '{}'", addr_str) }
-  }
-  conn := net.connect_tcp_ipv4(&sock_addr) catch {
+  conn := connect_tcp_host_ipv4(arena, ep.host, ep.port) catch {
     return RemoteResponse{ ok: false, error: strings.format(arena, "failed to connect to desk server at {}", server_url) }
   }
   defer net.connection_close(&conn)
 
   hdrs := array.make<http.Header>(arena)
-  array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
+  if token.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
+  }
   array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
   if subject.len > 0 {
     array.push(&hdrs, http.Header{ name: "X-Desk-Subject", value: subject })
@@ -143,25 +143,40 @@ pub fn cp_request_as(
   resp := http.ClientResponse{}
   if ep.tls {
     empty_env: []u8
-    insec_env := process.environment(arena, "DESK_TLS_INSECURE") catch empty_env
-    skip_verify := bytes.equal(insec_env, "1") || bytes.equal(ep.host, "127.0.0.1") || bytes.equal(ep.host, "localhost")
-    roots: []const []const u8
-    if !skip_verify {
-      roots = tls13.load_system_roots(arena) catch []
+    cli_cert := process.environment(arena, "DESK_TLS_CERT") catch empty_env
+    cli_key := process.environment(arena, "DESK_TLS_KEY") catch empty_env
+    cli_ca := process.environment(arena, "DESK_TLS_CA") catch empty_env
+    if cli_cert.len > 0 && cli_key.len > 0 {
+      resp = tls_mtls_http_do(arena, &conn, ep.host, cli_cert, cli_key, cli_ca, req) catch {
+        return RemoteResponse{ ok: false, error: strings.format(arena, "mTLS HTTPS {} {} failed", method, target) }
+      }
+    } else {
+      insec_env := process.environment(arena, "DESK_TLS_INSECURE") catch empty_env
+      skip_verify := bytes.equal(insec_env, "1") || bytes.equal(ep.host, "127.0.0.1") || bytes.equal(ep.host, "localhost")
+      roots: []const []const u8
+      if cli_ca.len > 0 {
+        ca_pem := fs.read_all(arena, cli_ca, 2 * mem.MiB) catch empty_env
+        if ca_pem.len > 0 {
+          roots = tls13.load_pem_roots(arena, ca_pem) catch []
+          skip_verify = false
+        }
+      } else if !skip_verify {
+        roots = tls13.load_system_roots(arena) catch []
+      }
+      tls_cfg := tls13.ClientConfig{
+        hostname: ep.host,
+        anchors: roots,
+        now_unix: now_unix_secs(),
+        insecure_skip_verify: skip_verify,
+      }
+      sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
+        return RemoteResponse{ ok: false, error: strings.format(arena, "TLS handshake failed with {}", server_url) }
+      }
+      resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch {
+        return RemoteResponse{ ok: false, error: strings.format(arena, "HTTPS {} {} failed", method, target) }
+      }
+      _ = tls13.close_notify(sess) catch {}
     }
-    tls_cfg := tls13.ClientConfig{
-      hostname: ep.host,
-      anchors: roots,
-      now_unix: now_unix_secs(),
-      insecure_skip_verify: skip_verify,
-    }
-    sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
-      return RemoteResponse{ ok: false, error: strings.format(arena, "TLS handshake failed with {}", server_url) }
-    }
-    resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch {
-      return RemoteResponse{ ok: false, error: strings.format(arena, "HTTPS {} {} failed", method, target) }
-    }
-    _ = tls13.close_notify(sess) catch {}
   } else {
     resp = http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
       return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed", method, target) }

@@ -3,6 +3,7 @@
 
 use "core/bytes"
 use "core/crypto/ed25519"
+use "core/crypto/p256"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -1247,4 +1248,94 @@ fn test_v011_multitenant_isolation_quotas_tokens_and_edge() {
   cm := ChunkTailMatcher{}
   testing.expect(!chunk_tail_feed(&cm, "5\r\nhello\r\n"), "chunk 1 not done")
   testing.expect(chunk_tail_feed(&cm, "0\r\n\r\n"), "terminating 0-chunk detected")
+}
+
+fn test_v012_oidc_jwt_pg_advisory_locks_and_keepalive_pool() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Per-namespace PostgreSQL advisory locks & PG URL hostname parsing
+  ka := namespace_advisory_lock_id("tenant-a")
+  kb := namespace_advisory_lock_id("tenant-b")
+  testing.expect(ka != kb, "distinct tenant namespaces derive distinct PG advisory locks")
+  testing.expect(ka == namespace_advisory_lock_id("tenant-a"), "PG advisory lock key is deterministic")
+  pg := parse_pg_url("postgresql://desk:secret@pg-primary.internal:5433/desk_prod?sslmode=disable")
+  testing.expect(pg.ok && bytes.equal(pg.host, "pg-primary.internal") && pg.port == 5433 && bytes.equal(pg.database, "desk_prod"), "PG URL hostname parsed")
+
+  // 2. OIDC / JWKS EdDSA (Ed25519) + ES256 (ECDSA P-256) JWT verification
+  now := now_unix_secs()
+  ed_seed: [32]u8
+  for i in 0..32 { ed_seed[i] = #cast(u8, i + 7) }
+  ed_pub: [32]u8
+  ed25519.public_key(ed_pub[..], ed_seed[..]) catch {
+    testing.expect(false, "ed25519 keygen")
+    return
+  }
+
+  p256_priv: [32]u8
+  for i in 0..32 { p256_priv[i] = #cast(u8, i + 19) }
+  p256_pub: [65]u8
+  p256.public_key(p256_pub[..], p256_priv[..]) catch {
+    testing.expect(false, "p256 keygen")
+    return
+  }
+
+  jwks_json := strings.format(
+    arena,
+    "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ed-k1\",\"x\":\"{}\"}},{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"ec-k1\",\"x\":\"{}\",\"y\":\"{}\"}}]}}",
+    base64url_encode(arena, ed_pub[..]),
+    base64url_encode(arena, p256_pub[1..33]),
+    base64url_encode(arena, p256_pub[33..65]),
+  )
+  keys := parse_jwks_json(arena, jwks_json)
+  testing.expect(keys.len == 2, "parsed 2 JWKs from JWKS JSON")
+
+  oidc_cfg := OidcConfig{
+    issuer: "https://idp.example.com",
+    audience: "desk-api",
+    subject_claim: "email",
+  }
+
+  // EdDSA valid JWT
+  ed_hdr := base64url_encode(arena, "{\"alg\":\"EdDSA\",\"kid\":\"ed-k1\",\"typ\":\"JWT\"}")
+  ed_pay := base64url_encode(arena, strings.format(arena, "{{\"iss\":\"https://idp.example.com\",\"aud\":[\"desk-api\",\"other\"],\"sub\":\"u-1\",\"email\":\"alice@tenant-a.io\",\"jti\":\"jti-ed-1\",\"exp\":{}}}", now + 600))
+  ed_input := strings.format(arena, "{}.{}", ed_hdr, ed_pay)
+  ed_sig: [64]u8
+  ed25519.sign(ed_sig[..], ed_input, ed_seed[..]) catch {
+    testing.expect(false, "ed25519 sign")
+    return
+  }
+  ed_jwt := strings.format(arena, "{}.{}", ed_input, base64url_encode(arena, ed_sig[..]))
+  res_ed := verify_jwt_with_keys(arena, ed_jwt, &oidc_cfg, keys, now)
+  testing.expect(res_ed.ok && bytes.equal(res_ed.subject, "alice@tenant-a.io") && bytes.equal(res_ed.jti, "jti-ed-1"), "valid EdDSA JWT verifies and maps email claim")
+
+  // ES256 valid JWT
+  ec_hdr := base64url_encode(arena, "{\"alg\":\"ES256\",\"kid\":\"ec-k1\",\"typ\":\"JWT\"}")
+  ec_pay := base64url_encode(arena, strings.format(arena, "{{\"iss\":\"https://idp.example.com\",\"aud\":\"desk-api\",\"sub\":\"bob-svc\",\"jti\":\"jti-ec-1\",\"exp\":{}}}", now + 600))
+  ec_input := strings.format(arena, "{}.{}", ec_hdr, ec_pay)
+  ec_sig: [64]u8
+  p256.sign(ec_sig[..], ec_input, p256_priv[..]) catch {
+    testing.expect(false, "p256 sign")
+    return
+  }
+  ec_jwt := strings.format(arena, "{}.{}", ec_input, base64url_encode(arena, ec_sig[..]))
+  res_ec := verify_jwt_with_keys(arena, ec_jwt, &oidc_cfg, keys, now)
+  testing.expect(res_ec.ok && bytes.equal(res_ec.subject, "bob-svc"), "valid ES256 JWT falls back to sub when email absent")
+
+  // Tampered, expired, and wrong-audience JWTs rejected
+  bad_aud_cfg := OidcConfig{ issuer: "https://idp.example.com", audience: "wrong-aud", subject_claim: "email" }
+  testing.expect(!verify_jwt_with_keys(arena, ed_jwt, &bad_aud_cfg, keys, now).ok, "wrong audience rejected")
+  testing.expect(!verify_jwt_with_keys(arena, ed_jwt, &oidc_cfg, keys, now + 1200).ok, "expired JWT rejected")
+  tampered := strings.format(arena, "{}X", ed_jwt)
+  testing.expect(!verify_jwt_with_keys(arena, tampered, &oidc_cfg, keys, now).ok, "tampered signature rejected")
+
+  // 3. Upstream HTTP/1.1 keep-alive response framing parser
+  m_cl := parse_upstream_resp_meta("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n", "GET")
+  testing.expect(m_cl.ok && m_cl.keep_alive && m_cl.has_content_length && m_cl.content_length == 42, "HTTP/1.1 Content-Length allows keep-alive")
+  m_ch := parse_upstream_resp_meta("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "GET")
+  testing.expect(m_ch.ok && m_ch.keep_alive && m_ch.is_chunked, "HTTP/1.1 chunked allows keep-alive")
+  m_sse := parse_upstream_resp_meta("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n", "GET")
+  testing.expect(m_sse.ok && m_sse.is_sse && !m_sse.keep_alive, "SSE disables keep-alive pool reuse")
+  m_close := parse_upstream_resp_meta("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n", "GET")
+  testing.expect(m_close.ok && !m_close.keep_alive, "Connection: close disables keep-alive pool reuse")
 }
