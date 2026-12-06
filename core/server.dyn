@@ -39,10 +39,15 @@ struct ControlPlane {
   ha: HaPostgres,
   metrics_arena: *mem.Arena,
   metrics: array.Array<LiveMetric>,
+  pending_rollout_rev: i64,
+  prev_healthy_rev: i64,
+  rollout_started_at: i64,
+  rollout_timeout_secs: i64,
+  last_rollout_state: str,
   lock: sync.Mutex,
 }
 
-server_routes: [24]http.Route<ControlPlane> = [
+server_routes: [25]http.Route<ControlPlane> = [
   http.get("/api/v1/health", cp_health),
   http.get("/metrics", cp_metrics),
   http.get("/api/v1/nodes", cp_list_nodes),
@@ -53,6 +58,7 @@ server_routes: [24]http.Route<ControlPlane> = [
   http.post("/api/v1/nodes/:name/drain", cp_drain_node),
   http.post("/api/v1/apply", cp_apply),
   http.get("/api/v1/status", cp_status),
+  http.get("/api/v1/rollout", cp_rollout_status),
   http.get("/api/v1/routes", cp_routes),
   http.get("/api/v1/dns", cp_dns),
   http.get("/api/v1/mesh", cp_mesh),
@@ -486,6 +492,10 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     return
   }
 
+  // Snapshot previous revision before persisting so multi-node rollout guard can auto-rollback on probe timeout.
+  empty_prev := RevisionRecord{ id: 0 }
+  prev_rev := latest_revision(arena, cp.store) catch empty_prev
+
   // Persist all assignments, DNS records, custom resources, and revision in a single atomic transaction.
   store_begin(cp.store)
   _ = clear_custom_resources(cp.store) catch {}
@@ -521,6 +531,24 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
   store_commit(cp.store)
   cp.assignments_version += 1
+  if prev_rev.id > 0 && !bytes.equal(prev_rev.cluster_hash, loaded.cluster.cluster_hash) && sched.placements.len > 0 {
+    max_to: i64 = 30
+    for w in expanded.cluster.workloads {
+      s := #cast(i64, w.rollout.ready_timeout_ns / 1000000000)
+      if s > max_to { max_to = s }
+    }
+    if max_to < 5 { max_to = 5 }
+    if max_to > 600 { max_to = 600 }
+    cp.pending_rollout_rev = rev_id
+    if cp.prev_healthy_rev == 0 { cp.prev_healthy_rev = prev_rev.id }
+    cp.rollout_started_at = now
+    cp.rollout_timeout_secs = max_to
+    cp.last_rollout_state = "progressing"
+  } else if prev_rev.id == 0 {
+    cp.pending_rollout_rev = 0
+    cp.prev_healthy_rev = rev_id
+    cp.last_rollout_state = "complete"
+  }
   if cp.ha.enabled {
     ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf, #cast(i64, cp.assignments_version))
   }
@@ -559,6 +587,131 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   strings.append(arena, &b, "]}")
   console.println("desk server: applied '{}' rev {} ({} placement(s))", loaded.cluster.name, rev_id, sched.placements.len)
   try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
+    return
+  }
+  sync.lock(&cp.lock)
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  assignments := list_assignments(arena, cp.store) catch []
+  ready: usize = 0
+  for a in assignments {
+    if a.healthy || bytes.equal(a.status, "completed") { ready += 1 }
+  }
+  st := cp.last_rollout_state
+  if st.len == 0 { st = "idle" }
+  pend := cp.pending_rollout_rev
+  prev_ok := cp.prev_healthy_rev
+  elapsed: i64 = 0
+  if pend > 0 { elapsed = now_unix_secs() - cp.rollout_started_at }
+  to_s := cp.rollout_timeout_secs
+  sync.unlock(&cp.lock)
+
+  body := strings.format(
+    arena,
+    "{{\"state\":{},\"current_revision\":{},\"pending_revision\":{},\"prev_healthy_revision\":{},\"ready\":{},\"total\":{},\"elapsed_secs\":{},\"timeout_secs\":{}}}",
+    json.write_string(arena, st),
+    rev.id,
+    pend,
+    prev_ok,
+    ready,
+    assignments.len,
+    elapsed,
+    to_s,
+  )
+  try send_json(res, 200, body)
+}
+
+fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
+  if cp.pending_rollout_rev == 0 { return }
+  assignments := list_assignments(arena, cp.store) catch []
+  if assignments.len == 0 { return }
+  ready: usize = 0
+  for a in assignments {
+    if a.healthy || bytes.equal(a.status, "completed") { ready += 1 }
+  }
+  if ready == assignments.len {
+    cp.prev_healthy_rev = cp.pending_rollout_rev
+    cp.pending_rollout_rev = 0
+    cp.last_rollout_state = "complete"
+    _ = record_event(cp.store, "system", "rollout", "rollout", strings.format(arena, "rev {} healthy ({}/{} ready)", cp.prev_healthy_rev, ready, assignments.len)) catch {}
+    return
+  }
+  now := now_unix_secs()
+  if (now - cp.rollout_started_at) < cp.rollout_timeout_secs { return }
+
+  // Rollout timed out with unhealthy replicas — automatically roll back to previous healthy revision!
+  target_rev := cp.prev_healthy_rev
+  failed_rev := cp.pending_rollout_rev
+  cp.pending_rollout_rev = 0
+  if target_rev <= 0 {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  rev := get_revision(arena, cp.store, target_rev) catch {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  loaded := parse_cluster_source(arena, rev.canonical_dcf, "auto_rollback.dcf")
+  if !loaded.ok {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  if !expanded.ok {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  nodes := list_nodes(arena, cp.store) catch []
+  sched := schedule_cluster(arena, &expanded.cluster, nodes, now, cp.cloud_cfg.node_ttl_secs)
+  if !sched.ok {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  store_begin(cp.store)
+  _ = delete_all_assignments(cp.store) catch {}
+  for p in sched.placements {
+    a := AssignmentRecord{
+      instance_id: p.instance_id,
+      node_name: p.node_name,
+      namespace: p.namespace,
+      workload: p.workload,
+      replica_index: #cast(i64, p.replica_index),
+      spec_hash: p.spec_hash,
+      workload_dcf: p.workload_dcf,
+      status: "scheduled",
+      healthy: false,
+      port: p.port,
+      updated_at: now,
+    }
+    _ = upsert_assignment(cp.store, &a) catch {}
+  }
+  _ = clear_dns_records(cp.store) catch {}
+  dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
+  for d in dns_recs {
+    _ = upsert_dns_record(cp.store, &d) catch {}
+  }
+  note := strings.format(arena, "auto-rollback to rev {} (rev {} failed readiness timeout)", target_rev, failed_rev)
+  _ = save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
+  _ = record_event(cp.store, "system", "rollout", "auto-rollback", note) catch {}
+  store_commit(cp.store)
+  cp.assignments_version += 1
+  cp.last_rollout_state = "rolled_back"
+  if cp.ha.enabled {
+    ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf, #cast(i64, cp.assignments_version))
+  }
+  console.eprintln("desk server: {}", note)
 }
 
 fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -1563,6 +1716,7 @@ fn cp_health_loop(cp: *ControlPlane) isize {
       }
     }
     if is_leader {
+      cp_check_rollout_locked(tick_arena, cp)
       healed := heal_failed_nodes_once(tick_arena, cp.store, cp.cloud_cfg.node_ttl_secs)
       if healed > 0 {
         cp.assignments_version += 1

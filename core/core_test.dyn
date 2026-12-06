@@ -484,3 +484,85 @@ fn test_job_mode_completes_and_is_idempotent() {
   testing.expect(r2.ok, r2.error)
   testing.expect(!r2.plan.has_changes && r2.started == 0, "completed job is idempotent on re-apply")
 }
+
+fn test_acme_p256_jwk_pem_and_csr() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  priv: [32]u8
+  pub_k: [65]u8
+  testing.expect(generate_p256_keypair(priv[..], pub_k[..]), "P-256 keypair generated")
+  testing.expect(pub_k[0] == 0x04, "uncompressed SEC1 pubkey prefix")
+
+  pem := encode_p256_sec1_pem(arena, priv[..], pub_k[..])
+  testing.expect(bytes.starts_with(pem, "-----BEGIN EC PRIVATE KEY-----"), "SEC1 PEM header")
+  testing.expect(bytes.contains(pem, "-----END EC PRIVATE KEY-----"), "SEC1 PEM footer")
+
+  thumb := p256_jwk_thumbprint(arena, pub_k[..])
+  testing.expect(thumb.len == 43, "SHA-256 base64url thumbprint is 43 chars")
+
+  csr := build_p256_csr_der(arena, "app.example.com", priv[..], pub_k[..]) catch {
+    testing.expect(false, "build_p256_csr_der failed")
+    return
+  }
+  testing.expect(csr.len > 150 && csr[0] == 0x30, "valid DER SEQUENCE PKCS#10 CSR")
+  testing.expect(bytes.contains(csr, "app.example.com"), "CSR contains domain CN & SAN")
+}
+
+fn test_multinode_rollout_auto_rollback() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+
+  now := now_unix_secs()
+  _ = upsert_node(&store, &NodeRecord{
+    name: "w1",
+    address: "10.0.0.1",
+    cpu_total: 4000,
+    mem_total: 4294967296,
+    status: "ready",
+    last_heartbeat: now,
+    joined_at: now,
+  }) catch {}
+
+  v1_dcf := "name = roll\nworkloads = [{ name = api, namespace = app, runtime = process, replicas = 1, cmd = [/bin/true] }]\n"
+  v2_dcf := "name = roll\nworkloads = [{ name = api, namespace = app, runtime = process, replicas = 1, cmd = [/bin/false] }]\n"
+  r1 := save_revision(&store, "roll", "h1", v1_dcf, "v1") catch 0
+  r2 := save_revision(&store, "roll", "h2", v2_dcf, "v2") catch 0
+  _ = upsert_assignment(&store, &AssignmentRecord{
+    instance_id: "inst-v2",
+    node_name: "w1",
+    namespace: "app",
+    workload: "api",
+    replica_index: 0,
+    spec_hash: "h2",
+    status: "running",
+    healthy: false,
+    updated_at: now,
+  }) catch {}
+
+  cp := ControlPlane{
+    store: &store,
+    assignments_version: 2,
+    cloud_cfg: CloudNodeConfig{ node_ttl_secs: 30 },
+    pending_rollout_rev: r2,
+    prev_healthy_rev: r1,
+    rollout_started_at: now - 60,
+    rollout_timeout_secs: 10,
+    last_rollout_state: "progressing",
+  }
+  cp_check_rollout_locked(arena, &cp)
+  testing.expect(bytes.equal(cp.last_rollout_state, "rolled_back"), "timed-out unhealthy rollout auto-rolled back")
+  testing.expect(cp.pending_rollout_rev == 0, "pending_rollout_rev cleared")
+  testing.expect(cp.assignments_version == 3, "assignments_version incremented on rollback")
+  latest := latest_revision(arena, &store) catch {
+    testing.expect(false, "latest_revision")
+    return
+  }
+  testing.expect(bytes.contains(latest.note, "auto-rollback"), "rollback revision persisted with auto-rollback note")
+}

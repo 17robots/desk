@@ -690,3 +690,71 @@ pub fn serve_remote_ingress(
   console.println("desk ingress listening on {}://0.0.0.0:{} (polling {} -> {} route(s))", scheme, listen_port, server_url, proxy.routes.len)
   try evented.serve(arena, workers[..], socket.ipv4(0, 0, 0, 0, listen_port), config, remote_proxy_handler, &proxy)
 }
+
+// --- Bidirectional TCP port-forwarding (`desk port-forward`) ---
+
+struct PfPipe {
+  src: *net.Connection,
+  dst: *net.Connection,
+}
+
+fn pf_copy_loop(p: *PfPipe) isize {
+  buf: [16384]u8
+  for {
+    n := net.connection_read(p.src, buf[..]) catch 0
+    if n == 0 { break }
+    _ = net.connection_write(p.dst, buf[..n]) catch { break }
+  }
+  return 0
+}
+
+struct PfConnCtx {
+  client: net.Connection,
+  target_host: str,
+  target_port: u16,
+  arena: *mem.Arena,
+}
+
+fn pf_handle_conn(ctx: *PfConnCtx) isize {
+  defer {
+    net.connection_close(&ctx.client)
+    mem.arena_release(ctx.arena)
+  }
+  upstream := connect_tcp_host_ipv4(ctx.arena, ctx.target_host, ctx.target_port) catch {
+    return 1
+  }
+  defer net.connection_close(&upstream)
+
+  p1 := PfPipe{ src: &ctx.client, dst: &upstream }
+  p2 := PfPipe{ src: &upstream, dst: &ctx.client }
+  no_t: *posix.Thread = nil
+  th := posix.spawn<PfPipe>(ctx.arena, 256 * mem.KiB, pf_copy_loop, &p1) catch no_t
+  _ = pf_copy_loop(&p2)
+  if th != nil {
+    _ = posix.join(th) catch {}
+  }
+  return 0
+}
+
+pub fn run_port_forward(local_port: u16, target_host: str, target_port: u16) !io.IoErr {
+  bind_addr := socket.ipv4(127, 0, 0, 1, local_port)
+  ln := try net.listen_tcp_ipv4(&bind_addr, 32)
+  defer net.listener_close(&ln)
+  console.println("Forwarding 127.0.0.1:{} -> {}:{} (Ctrl+C to stop)...", local_port, target_host, target_port)
+  for {
+    client := try net.listener_accept(&ln)
+    ca := mem.arena_alloc(0)
+    ctx := mem.push<PfConnCtx>(ca)
+    ctx.* = PfConnCtx{
+      client: client,
+      target_host: strings.clone(ca, target_host),
+      target_port: target_port,
+      arena: ca,
+    }
+    no_t: *posix.Thread = nil
+    th := posix.spawn<PfConnCtx>(ca, 256 * mem.KiB, pf_handle_conn, ctx) catch no_t
+    if th == nil {
+      _ = pf_handle_conn(ctx)
+    }
+  }
+}

@@ -1,0 +1,706 @@
+// Pure-Dyn RFC 8555 ACME v2 HTTP-01 client for automatic Let's Encrypt HTTPS in `desk ingress`.
+// Uses core/crypto/p256 (ES256), core/crypto/sha256, std/crypto/random, and std/net/tls13.
+
+use "core/bytes"
+use "core/crypto/p256"
+use "core/crypto/sha256"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/crypto/random"
+use "std/fs"
+use "std/net"
+use netdns "std/net/dns"
+use "std/net/http"
+use "std/net/socket"
+use "std/net/tls13"
+use "std/sync"
+use "std/thread/posix"
+use "std/time"
+
+pub const AcmeLetsEncryptProd: str = "https://acme-v02.api.letsencrypt.org/directory"
+pub const AcmeLetsEncryptStaging: str = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+pub struct AcmeConfig {
+  domain: str,
+  email: str,
+  directory_url: str,
+  storage_dir: str,
+  http01_port: u16,
+  force_renew: bool,
+}
+
+pub struct AcmeCertResult {
+  ok: bool,
+  cert_path: str,
+  key_path: str,
+  reused: bool,
+  error: str,
+}
+
+pub fn base64url_encode(arena: *mem.Arena, data: []const u8) str {
+  if data.len == 0 { return "" }
+  buf := mem.push_bytes(arena, base64.encoded_len(data.len))
+  enc := base64.encode_to(buf, data)
+  end := enc.len
+  for end > 0 && enc[end - 1] == '=' { end -= 1 }
+  out := mem.push_bytes(arena, end)
+  for i in 0..end {
+    c := enc[i]
+    if c == '+' {
+      out[i] = '-'
+    } else if c == '/' {
+      out[i] = '_'
+    } else {
+      out[i] = c
+    }
+  }
+  return out
+}
+
+fn pem_encode(arena: *mem.Arena, label: str, der: []const u8) str {
+  b64_buf := mem.push_bytes(arena, base64.encoded_len(der.len))
+  b64 := base64.encode_to(b64_buf, der)
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "-----BEGIN {}-----\n", label))
+  pos: usize = 0
+  for pos < b64.len {
+    end := pos + 64
+    if end > b64.len { end = b64.len }
+    strings.append(arena, &b, b64[pos..end])
+    strings.append(arena, &b, "\n")
+    pos = end
+  }
+  strings.append(arena, &b, strings.format(arena, "-----END {}-----\n", label))
+  return strings.bytes(&b)
+}
+
+// --- Minimal ASN.1 DER encoder for P-256 keys & PKCS#10 CSR ---
+
+fn der_tlv(arena: *mem.Arena, tag: u8, content: []const u8) []u8 {
+  len_bytes: usize = 1
+  if content.len >= 128 && content.len < 256 {
+    len_bytes = 2
+  } else if content.len >= 256 && content.len < 65536 {
+    len_bytes = 3
+  } else if content.len >= 65536 {
+    len_bytes = 4
+  }
+  out := mem.push_bytes(arena, 1 + len_bytes + content.len)
+  out[0] = tag
+  pos: usize = 1
+  if content.len < 128 {
+    out[pos] = #cast(u8, content.len)
+    pos += 1
+  } else if content.len < 256 {
+    out[pos] = 0x81
+    out[pos + 1] = #cast(u8, content.len)
+    pos += 2
+  } else if content.len < 65536 {
+    out[pos] = 0x82
+    out[pos + 1] = #cast(u8, (content.len >> 8) & 0xFF)
+    out[pos + 2] = #cast(u8, content.len & 0xFF)
+    pos += 3
+  } else {
+    out[pos] = 0x83
+    out[pos + 1] = #cast(u8, (content.len >> 16) & 0xFF)
+    out[pos + 2] = #cast(u8, (content.len >> 8) & 0xFF)
+    out[pos + 3] = #cast(u8, content.len & 0xFF)
+    pos += 4
+  }
+  for i in 0..content.len {
+    out[pos + i] = content[i]
+  }
+  return out
+}
+
+fn der_concat(arena: *mem.Arena, parts: []const []const u8) []u8 {
+  total: usize = 0
+  for p in parts { total += p.len }
+  out := mem.push_bytes(arena, total)
+  pos: usize = 0
+  for p in parts {
+    for b in p {
+      out[pos] = b
+      pos += 1
+    }
+  }
+  return out
+}
+
+fn der_uint_be(arena: *mem.Arena, raw: []const u8) []u8 {
+  start: usize = 0
+  for start + 1 < raw.len && raw[start] == 0 { start += 1 }
+  trimmed := raw[start..]
+  if trimmed.len > 0 && (trimmed[0] & 0x80) != 0 {
+    padded := mem.push_bytes(arena, trimmed.len + 1)
+    padded[0] = 0
+    for i in 0..trimmed.len { padded[i + 1] = trimmed[i] }
+    return der_tlv(arena, 0x02, padded)
+  }
+  return der_tlv(arena, 0x02, trimmed)
+}
+
+fn der_bit_string(arena: *mem.Arena, raw: []const u8) []u8 {
+  buf := mem.push_bytes(arena, raw.len + 1)
+  buf[0] = 0x00 // 0 unused bits
+  for i in 0..raw.len { buf[i + 1] = raw[i] }
+  return der_tlv(arena, 0x03, buf)
+}
+
+// Encodes a 32-byte P-256 private scalar + 65-byte uncompressed pubkey into SEC1 EC PRIVATE KEY PEM.
+pub fn encode_p256_sec1_pem(arena: *mem.Arena, priv32: []const u8, pub65: []const u8) str {
+  ver_bytes: [1]u8 = [1]
+  ver := der_tlv(arena, 0x02, ver_bytes[..])
+  priv_oct := der_tlv(arena, 0x04, priv32)
+  // OID 1.2.840.10045.3.1.7 (prime256v1)
+  oid_p256_bytes: [8]u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+  oid_p256 := der_tlv(arena, 0x06, oid_p256_bytes[..])
+  ctx0 := der_tlv(arena, 0xA0, oid_p256)
+  pub_bits := der_bit_string(arena, pub65)
+  ctx1 := der_tlv(arena, 0xA1, pub_bits)
+  parts: [4][]const u8 = [ver, priv_oct, ctx0, ctx1]
+  seq := der_tlv(arena, 0x30, der_concat(arena, parts[..]))
+  return pem_encode(arena, "EC PRIVATE KEY", seq)
+}
+
+// Builds a DER-encoded PKCS#10 Certificate Signing Request for `domain` (CN + SAN dNSName) signed with P-256 ES256.
+pub fn build_p256_csr_der(arena: *mem.Arena, domain: str, priv32: []const u8, pub65: []const u8) []u8!io.IoErr {
+  // version = INTEGER 0
+  v0: [1]u8 = [0]
+  ver := der_tlv(arena, 0x02, v0[..])
+
+  // subject = SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String domain } } }
+  oid_cn_b: [3]u8 = [0x55, 0x04, 0x03]
+  oid_cn := der_tlv(arena, 0x06, oid_cn_b[..])
+  cn_val := der_tlv(arena, 0x0C, domain)
+  cn_parts: [2][]const u8 = [oid_cn, cn_val]
+  atv := der_tlv(arena, 0x30, der_concat(arena, cn_parts[..]))
+  rdn := der_tlv(arena, 0x31, atv)
+  subject := der_tlv(arena, 0x30, rdn)
+
+  // subjectPKInfo = SEQUENCE { SEQUENCE { id-ecPublicKey, prime256v1 }, BIT STRING pub65 }
+  oid_ec_b: [7]u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+  oid_p256_b: [8]u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+  alg_parts: [2][]const u8 = [der_tlv(arena, 0x06, oid_ec_b[..]), der_tlv(arena, 0x06, oid_p256_b[..])]
+  spki_parts: [2][]const u8 = [der_tlv(arena, 0x30, der_concat(arena, alg_parts[..])), der_bit_string(arena, pub65)]
+  spki := der_tlv(arena, 0x30, der_concat(arena, spki_parts[..]))
+
+  // attributes [0] { extensionRequest { subjectAltName { [2] domain } } }
+  san_dns := der_tlv(arena, 0x82, domain)
+  san_seq := der_tlv(arena, 0x30, san_dns)
+  oid_san_b: [3]u8 = [0x55, 0x1D, 0x11]
+  ext_parts: [2][]const u8 = [der_tlv(arena, 0x06, oid_san_b[..]), der_tlv(arena, 0x04, san_seq)]
+  ext := der_tlv(arena, 0x30, der_concat(arena, ext_parts[..]))
+  exts := der_tlv(arena, 0x30, ext)
+  exts_set := der_tlv(arena, 0x31, exts)
+  oid_extreq_b: [9]u8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E]
+  attr_parts: [2][]const u8 = [der_tlv(arena, 0x06, oid_extreq_b[..]), exts_set]
+  attr := der_tlv(arena, 0x30, der_concat(arena, attr_parts[..]))
+  attrs := der_tlv(arena, 0xA0, attr)
+
+  cri_parts: [4][]const u8 = [ver, subject, spki, attrs]
+  cri := der_tlv(arena, 0x30, der_concat(arena, cri_parts[..]))
+
+  // Sign SHA-256(cri) with P-256 ECDSA and encode signature as DER SEQUENCE { INTEGER r, INTEGER s }
+  digest: [32]u8
+  _ = sha256.sum(digest[..], cri)
+  sig64: [64]u8
+  p256.sign_hash(sig64[..], digest[..], priv32) catch { fail .InvalidInput }
+  rs_parts: [2][]const u8 = [der_uint_be(arena, sig64[..32]), der_uint_be(arena, sig64[32..64])]
+  sig_der := der_tlv(arena, 0x30, der_concat(arena, rs_parts[..]))
+
+  // ecdsa-with-SHA256 = 1.2.840.10045.4.3.2
+  oid_ecdsa_sha256_b: [8]u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+  sig_alg := der_tlv(arena, 0x30, der_tlv(arena, 0x06, oid_ecdsa_sha256_b[..]))
+  csr_parts: [3][]const u8 = [cri, sig_alg, der_bit_string(arena, sig_der)]
+  return der_tlv(arena, 0x30, der_concat(arena, csr_parts[..]))
+}
+
+pub fn generate_p256_keypair(priv32: []u8, pub65: []u8) bool {
+  for _ in 0..16 {
+    random.fill(priv32) catch { return false }
+    ok := true
+    p256.public_key(pub65, priv32) catch { ok = false }
+    if ok { return true }
+  }
+  return false
+}
+
+// RFC 7638 canonical JWK JSON + SHA-256 base64url thumbprint for P-256 public key.
+pub fn p256_jwk_json(arena: *mem.Arena, pub65: []const u8) str {
+  x_b64 := base64url_encode(arena, pub65[1..33])
+  y_b64 := base64url_encode(arena, pub65[33..65])
+  return strings.format(arena, "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}", x_b64, y_b64)
+}
+
+pub fn p256_jwk_thumbprint(arena: *mem.Arena, pub65: []const u8) str {
+  jwk := p256_jwk_json(arena, pub65)
+  digest: [32]u8
+  _ = sha256.sum(digest[..], jwk)
+  return base64url_encode(arena, digest[..])
+}
+
+// --- Minimal HTTP/HTTPS client with Replay-Nonce & Location headers ---
+
+struct AcmeHttpResp {
+  ok: bool,
+  status: u16,
+  body: str,
+  nonce: str,
+  location: str,
+  error: str,
+}
+
+fn acme_parse_url(url: str, is_https: *bool, host: *str, port: *u16, path: *str) bool {
+  rest := url
+  if bytes.starts_with(rest, "https://") {
+    is_https.* = true
+    rest = rest[8..]
+    port.* = 443
+  } else if bytes.starts_with(rest, "http://") {
+    is_https.* = false
+    rest = rest[7..]
+    port.* = 80
+  } else {
+    return false
+  }
+  slash := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  hp := rest[..slash]
+  if slash < rest.len {
+    path.* = rest[slash..]
+  } else {
+    path.* = "/"
+  }
+  colon := hp.len
+  for i in 0..hp.len {
+    if hp[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  if colon < hp.len {
+    host.* = hp[..colon]
+    port.* = parse.value<u16>(hp[colon + 1..]) catch port.*
+  } else {
+    host.* = hp
+  }
+  return host.*.len > 0
+}
+
+fn connect_tcp_host_ipv4(arena: *mem.Arena, host: str, port: u16) net.Connection!io.IoErr {
+  if bytes.equal(host, "localhost") {
+    sa := socket.ipv4(127, 0, 0, 1, port)
+    return try net.connect_tcp_ipv4(&sa)
+  }
+  addr_str := strings.format(arena, "{}:{}", host, port)
+  parsed_ok := true
+  sa := socket.parse_ipv4(addr_str) catch {
+    parsed_ok = false
+    break socket.ipv4(0, 0, 0, 0, port)
+  }
+  if parsed_ok { return try net.connect_tcp_ipv4(&sa) }
+  dns1 := socket.ipv4(1, 1, 1, 1, 53)
+  addrs := netdns.resolve_ipv4(arena, host, &dns1, 5 * time.Second) catch []
+  if addrs.len == 0 {
+    dns2 := socket.ipv4(8, 8, 8, 8, 53)
+    addrs = netdns.resolve_ipv4(arena, host, &dns2, 5 * time.Second) catch []
+  }
+  if addrs.len == 0 { fail .NotFound }
+  resolved := socket.ipv4(addrs[0].a, addrs[0].b, addrs[0].c, addrs[0].d, port)
+  return try net.connect_tcp_ipv4(&resolved)
+}
+
+fn acme_http_do(arena: *mem.Arena, method: str, url: str, body: str, content_type: str) AcmeHttpResp {
+  is_https := false
+  host: str = ""
+  port: u16 = 80
+  path: str = "/"
+  if !acme_parse_url(url, &is_https, &host, &port, &path) {
+    return AcmeHttpResp{ ok: false, error: strings.format(arena, "invalid ACME URL '{}'", url) }
+  }
+  conn := connect_tcp_host_ipv4(arena, host, port) catch {
+    return AcmeHttpResp{ ok: false, error: strings.format(arena, "cannot connect to ACME server {}:{}", host, port) }
+  }
+  defer net.connection_close(&conn)
+
+  hdrs := array.make<http.Header>(arena)
+  if content_type.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: content_type })
+  }
+  array.push(&hdrs, http.Header{ name: "User-Agent", value: "desk-acme/0.2" })
+
+  host_hdr := host
+  if (is_https && port != 443) || (!is_https && port != 80) {
+    host_hdr = strings.format(arena, "{}:{}", host, port)
+  }
+  req := http.ClientRequest{
+    method: method,
+    target: path,
+    host: host_hdr,
+    headers: hdrs.items,
+    body: body,
+  }
+
+  resp := http.ClientResponse{}
+  if is_https {
+    roots := tls13.load_system_roots(arena) catch []
+    tls_cfg := tls13.ClientConfig{
+      hostname: host,
+      anchors: roots,
+      now_unix: now_unix_secs(),
+      insecure_skip_verify: roots.len == 0,
+    }
+    sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
+      return AcmeHttpResp{ ok: false, error: strings.format(arena, "TLS handshake failed with {}", host) }
+    }
+    resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch {
+      return AcmeHttpResp{ ok: false, error: strings.format(arena, "ACME HTTPS {} {} failed", method, url) }
+    }
+    _ = tls13.close_notify(sess) catch {}
+  } else {
+    resp = http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
+      return AcmeHttpResp{ ok: false, error: strings.format(arena, "ACME HTTP {} {} failed", method, url) }
+    }
+  }
+
+  nonce := http.client_header(&resp, "Replay-Nonce") catch ""
+  loc := http.client_header(&resp, "Location") catch ""
+  return AcmeHttpResp{
+    ok: resp.status >= 200 && resp.status < 300,
+    status: resp.status,
+    body: resp.body,
+    nonce: nonce,
+    location: loc,
+    error: strings.format(arena, "ACME HTTP {}: {}", resp.status, trim_ascii(resp.body)),
+  }
+}
+
+fn acme_jws_post(
+  arena: *mem.Arena,
+  url: str,
+  payload: str,
+  nonce: *str,
+  kid: str,
+  acct_priv: []const u8,
+  acct_pub: []const u8,
+) AcmeHttpResp {
+  prot_json: str = ""
+  if kid.len > 0 {
+    prot_json = strings.format(
+      arena,
+      "{{\"alg\":\"ES256\",\"kid\":{},\"nonce\":{},\"url\":{}}}",
+      json.write_string(arena, kid),
+      json.write_string(arena, nonce.*),
+      json.write_string(arena, url),
+    )
+  } else {
+    prot_json = strings.format(
+      arena,
+      "{{\"alg\":\"ES256\",\"jwk\":{},\"nonce\":{},\"url\":{}}}",
+      p256_jwk_json(arena, acct_pub),
+      json.write_string(arena, nonce.*),
+      json.write_string(arena, url),
+    )
+  }
+  prot_b64 := base64url_encode(arena, prot_json)
+  pay_b64 := base64url_encode(arena, payload)
+  signing_input := strings.format(arena, "{}.{}", prot_b64, pay_b64)
+  digest: [32]u8
+  _ = sha256.sum(digest[..], signing_input)
+  sig64: [64]u8
+  p256.sign_hash(sig64[..], digest[..], acct_priv) catch {
+    return AcmeHttpResp{ ok: false, error: "ES256 signing failed" }
+  }
+  sig_b64 := base64url_encode(arena, sig64[..])
+  jws_body := strings.format(
+    arena,
+    "{{\"protected\":\"{}\",\"payload\":\"{}\",\"signature\":\"{}\"}}",
+    prot_b64,
+    pay_b64,
+    sig_b64,
+  )
+  resp := acme_http_do(arena, "POST", url, jws_body, "application/jose+json")
+  if resp.nonce.len > 0 { nonce.* = resp.nonce }
+  return resp
+}
+
+// --- Built-in temporary HTTP-01 challenge responder ---
+
+struct Http01ChallengeCtx {
+  port: u16,
+  token: str,
+  key_auth: str,
+  stop_flag: bool,
+  lock: sync.Mutex,
+}
+
+fn http01_server_entry(ctx: *Http01ChallengeCtx) isize {
+  bind_addr := socket.ipv4(0, 0, 0, 0, ctx.port)
+  ln := net.listen_tcp_ipv4(&bind_addr, 16) catch { return 1 }
+  defer net.listener_close(&ln)
+  expected_path := strings.format(mem.arena_alloc(0), "/.well-known/acme-challenge/{}", ctx.token)
+  for {
+    sync.lock(&ctx.lock)
+    stopped := ctx.stop_flag
+    sync.unlock(&ctx.lock)
+    if stopped { break }
+
+    conn := net.listener_accept(&ln) catch { break }
+    a := mem.arena_alloc(0)
+    buf: [2048]u8
+    n := net.connection_read(&conn, buf[..]) catch 0
+    if n > 0 {
+      req_txt := buf[..n]
+      if bytes.contains(req_txt, expected_path) {
+        resp := strings.format(
+          a,
+          "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+          ctx.key_auth.len,
+          ctx.key_auth,
+        )
+        _ = net.connection_write(&conn, resp) catch {}
+      } else {
+        _ = net.connection_write(&conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found") catch {}
+      }
+    }
+    net.connection_close(&conn)
+    mem.arena_release(a)
+  }
+  return 0
+}
+
+// Obtains (or reuses cached) TLS certificate & P-256 key via ACME v2 HTTP-01.
+pub fn acme_obtain_certificate(arena: *mem.Arena, cfg: *const AcmeConfig) AcmeCertResult {
+  if cfg.domain.len == 0 { return AcmeCertResult{ ok: false, error: "ACME domain is required" } }
+  dir_path := cfg.storage_dir
+  if dir_path.len == 0 { dir_path = ".desk/acme" }
+  _ = fs.make_directory_all(dir_path) catch {}
+
+  cert_path := strings.format(arena, "{}/{}.crt.pem", dir_path, cfg.domain)
+  key_path := strings.format(arena, "{}/{}.key.pem", dir_path, cfg.domain)
+  if !cfg.force_renew && fs.exists(cert_path) && fs.exists(key_path) {
+    return AcmeCertResult{ ok: true, cert_path: cert_path, key_path: key_path, reused: true }
+  }
+
+  dir_url := cfg.directory_url
+  if dir_url.len == 0 { dir_url = AcmeLetsEncryptProd }
+
+  // 1. Fetch ACME directory
+  dir_resp := acme_http_do(arena, "GET", dir_url, "", "")
+  if !dir_resp.ok {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME directory fetch failed: {}", dir_resp.error) }
+  }
+  dir_json := json.parse(arena, dir_resp.body) catch {
+    return AcmeCertResult{ ok: false, error: "invalid JSON from ACME directory" }
+  }
+  new_nonce_url := json.get<str>(dir_json, "newNonce") catch ""
+  new_acct_url := json.get<str>(dir_json, "newAccount") catch ""
+  new_order_url := json.get<str>(dir_json, "newOrder") catch ""
+  if new_nonce_url.len == 0 || new_acct_url.len == 0 || new_order_url.len == 0 {
+    return AcmeCertResult{ ok: false, error: "ACME directory missing required endpoints" }
+  }
+
+  // 2. Fetch initial Replay-Nonce
+  nonce_resp := acme_http_do(arena, "HEAD", new_nonce_url, "", "")
+  nonce := nonce_resp.nonce
+  if nonce.len == 0 {
+    nonce_get := acme_http_do(arena, "GET", new_nonce_url, "", "")
+    nonce = nonce_get.nonce
+  }
+  if nonce.len == 0 {
+    return AcmeCertResult{ ok: false, error: "ACME server did not return a Replay-Nonce" }
+  }
+
+  // 3. Generate account key & register account
+  acct_priv: [32]u8
+  acct_pub: [65]u8
+  if !generate_p256_keypair(acct_priv[..], acct_pub[..]) {
+    return AcmeCertResult{ ok: false, error: "failed to generate ACME account keypair" }
+  }
+  acct_payload := "{\"termsOfServiceAgreed\":true}"
+  if cfg.email.len > 0 {
+    acct_payload = strings.format(arena, "{{\"termsOfServiceAgreed\":true,\"contact\":[\"mailto:{}\"]}}", cfg.email)
+  }
+  acct_resp := acme_jws_post(arena, new_acct_url, acct_payload, &nonce, "", acct_priv[..], acct_pub[..])
+  if !acct_resp.ok || acct_resp.location.len == 0 {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME account registration failed: {}", acct_resp.error) }
+  }
+  kid := acct_resp.location
+
+  // 4. Create new order for domain
+  order_payload := strings.format(arena, "{{\"identifiers\":[{{\"type\":\"dns\",\"value\":{}}}]}}", json.write_string(arena, cfg.domain))
+  order_resp := acme_jws_post(arena, new_order_url, order_payload, &nonce, kid, acct_priv[..], acct_pub[..])
+  if !order_resp.ok {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME newOrder failed: {}", order_resp.error) }
+  }
+  order_url := order_resp.location
+  order_json := json.parse(arena, order_resp.body) catch {
+    return AcmeCertResult{ ok: false, error: "invalid JSON in ACME order response" }
+  }
+  finalize_url := json.get<str>(order_json, "finalize") catch ""
+  authzs := json.object_get(order_json, "authorizations")
+  authz_url: str = ""
+  if json.is_array(authzs) && authzs.first != nil && json.is_string(authzs.first) {
+    authz_url = authzs.first.text
+  }
+  if finalize_url.len == 0 || authz_url.len == 0 {
+    return AcmeCertResult{ ok: false, error: "ACME order missing finalize or authorization URL" }
+  }
+
+  // 5. Fetch HTTP-01 challenge token
+  authz_resp := acme_jws_post(arena, authz_url, "", &nonce, kid, acct_priv[..], acct_pub[..])
+  if !authz_resp.ok {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME authorization fetch failed: {}", authz_resp.error) }
+  }
+  authz_json := json.parse(arena, authz_resp.body) catch {
+    return AcmeCertResult{ ok: false, error: "invalid JSON in ACME authorization" }
+  }
+  ch_url: str = ""
+  ch_token: str = ""
+  ch_arr := json.object_get(authz_json, "challenges")
+  if json.is_array(ch_arr) {
+    it := ch_arr.first
+    for it != nil {
+      if json.is_object(it) {
+        ct := json.get<str>(it, "type") catch ""
+        if bytes.equal(ct, "http-01") {
+          ch_url = json.get<str>(it, "url") catch ""
+          ch_token = json.get<str>(it, "token") catch ""
+          break
+        }
+      }
+      it = it.next
+    }
+  }
+  if ch_url.len == 0 || ch_token.len == 0 {
+    return AcmeCertResult{ ok: false, error: "ACME authorization did not offer an http-01 challenge" }
+  }
+
+  // 6. Start HTTP-01 responder and trigger challenge validation
+  thumb := p256_jwk_thumbprint(arena, acct_pub[..])
+  key_auth := strings.format(arena, "{}.{}", ch_token, thumb)
+  http01_port := cfg.http01_port
+  if http01_port == 0 { http01_port = 80 }
+  hctx := Http01ChallengeCtx{
+    port: http01_port,
+    token: ch_token,
+    key_auth: key_auth,
+    stop_flag: false,
+  }
+  no_t: *posix.Thread = nil
+  hth := posix.spawn<Http01ChallengeCtx>(arena, 256 * mem.KiB, http01_server_entry, &hctx) catch no_t
+  time.sleep(100 * time.Millisecond)
+
+  trig_resp := acme_jws_post(arena, ch_url, "{}", &nonce, kid, acct_priv[..], acct_pub[..])
+  if !trig_resp.ok {
+    sync.lock(&hctx.lock)
+    hctx.stop_flag = true
+    sync.unlock(&hctx.lock)
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME challenge trigger failed: {}", trig_resp.error) }
+  }
+
+  // 7. Poll authorization until valid
+  authz_valid := false
+  for _ in 0..30 {
+    poll_resp := acme_jws_post(arena, authz_url, "", &nonce, kid, acct_priv[..], acct_pub[..])
+    if poll_resp.ok {
+      pj := json.parse(arena, poll_resp.body) catch {
+        time.sleep(1 * time.Second)
+        continue
+      }
+      st := json.get<str>(pj, "status") catch ""
+      if bytes.equal(st, "valid") {
+        authz_valid = true
+        break
+      }
+      if bytes.equal(st, "invalid") { break }
+    }
+    time.sleep(1 * time.Second)
+  }
+
+  // Stop HTTP-01 responder cleanly
+  sync.lock(&hctx.lock)
+  hctx.stop_flag = true
+  sync.unlock(&hctx.lock)
+  // Poke local listener so accept() returns immediately
+  wake_addr := socket.ipv4(127, 0, 0, 1, http01_port)
+  wconn := net.connect_tcp_ipv4(&wake_addr) catch {
+    if hth != nil {
+      _ = posix.join(hth) catch {}
+    }
+    break net.Connection{}
+  }
+  net.connection_close(&wconn)
+  if hth != nil {
+    _ = posix.join(hth) catch {}
+  }
+
+  if !authz_valid {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME HTTP-01 authorization failed for '{}'", cfg.domain) }
+  }
+
+  // 8. Generate domain P-256 keypair + PKCS#10 CSR and finalize order
+  dom_priv: [32]u8
+  dom_pub: [65]u8
+  if !generate_p256_keypair(dom_priv[..], dom_pub[..]) {
+    return AcmeCertResult{ ok: false, error: "failed to generate domain keypair" }
+  }
+  csr_der := build_p256_csr_der(arena, cfg.domain, dom_priv[..], dom_pub[..]) catch {
+    return AcmeCertResult{ ok: false, error: "failed to build PKCS#10 CSR" }
+  }
+  fin_payload := strings.format(arena, "{{\"csr\":\"{}\"}}", base64url_encode(arena, csr_der))
+  fin_resp := acme_jws_post(arena, finalize_url, fin_payload, &nonce, kid, acct_priv[..], acct_pub[..])
+  if !fin_resp.ok {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "ACME finalize failed: {}", fin_resp.error) }
+  }
+
+  cert_url: str = ""
+  fj := json.parse(arena, fin_resp.body) catch nil
+  if fj != nil {
+    cert_url = json.get<str>(fj, "certificate") catch ""
+  }
+  if cert_url.len == 0 && order_url.len > 0 {
+    for _ in 0..20 {
+      time.sleep(1 * time.Second)
+      op := acme_jws_post(arena, order_url, "", &nonce, kid, acct_priv[..], acct_pub[..])
+      if op.ok {
+        oj := json.parse(arena, op.body) catch { continue }
+        cu := json.get<str>(oj, "certificate") catch ""
+        if cu.len > 0 {
+          cert_url = cu
+          break
+        }
+      }
+    }
+  }
+  if cert_url.len == 0 {
+    return AcmeCertResult{ ok: false, error: "ACME order finalized without certificate URL" }
+  }
+
+  // 9. Download issued PEM certificate chain & write cert + key files
+  cert_resp := acme_jws_post(arena, cert_url, "", &nonce, kid, acct_priv[..], acct_pub[..])
+  if !cert_resp.ok || cert_resp.body.len == 0 {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "failed to download ACME certificate: {}", cert_resp.error) }
+  }
+  key_pem := encode_p256_sec1_pem(arena, dom_priv[..], dom_pub[..])
+  fs.write_all(key_path, key_pem) catch {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "failed to write '{}'", key_path) }
+  }
+  fs.write_all(cert_path, cert_resp.body) catch {
+    return AcmeCertResult{ ok: false, error: strings.format(arena, "failed to write '{}'", cert_path) }
+  }
+  console.println("desk acme: issued certificate for '{}' -> {} (key {})", cfg.domain, cert_path, key_path)
+  return AcmeCertResult{ ok: true, cert_path: cert_path, key_path: key_path, reused: false }
+}
