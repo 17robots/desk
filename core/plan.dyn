@@ -35,6 +35,123 @@ pub struct Plan {
   unchanged: usize,
 }
 
+fn resolve_dep_ref(arena: *mem.Arena, default_ns: str, dep: str, out_ns: *str, out_name: *str, explicit_ns: *bool) {
+  ns := default_ns
+  rest := dep
+  slash := dep.len
+  for i in 0..dep.len {
+    if dep[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  explicit_ns.* = slash < dep.len
+  if slash < dep.len {
+    ns = dep[..slash]
+    rest = dep[slash + 1..]
+  }
+  if bytes.starts_with(rest, "postgres.") && rest.len > 9 {
+    out_ns.* = ns
+    out_name.* = strings.format(arena, "pg-{}", rest[9..])
+    return
+  }
+  if bytes.starts_with(rest, "redis.") && rest.len > 6 {
+    out_ns.* = ns
+    out_name.* = strings.format(arena, "redis-{}", rest[6..])
+    return
+  }
+  out_ns.* = ns
+  out_name.* = rest
+}
+
+fn find_wl_index(workloads: []const WorkloadSpec, ns: str, name: str, explicit_ns: bool) isize {
+  for i in 0..workloads.len {
+    if bytes.equal(workloads[i].namespace, ns) && bytes.equal(workloads[i].name, name) {
+      return #cast(isize, i)
+    }
+  }
+  if !explicit_ns {
+    for i in 0..workloads.len {
+      if bytes.equal(workloads[i].name, name) { return #cast(isize, i) }
+    }
+  }
+  return -1
+}
+
+// Topologically orders workloads by explicit `depends_on` and implicit `bind` references
+// (e.g. `pg-main` -> `migrator` -> `api` -> `web`), preserving manifest order on ties.
+fn order_workloads_by_deps(arena: *mem.Arena, workloads: []const WorkloadSpec) []usize {
+  n := workloads.len
+  order := mem.push_array<usize>(arena, n)
+  if n <= 1 {
+    for i in 0..n { order[i] = i }
+    return order
+  }
+  // adj[dep * n + target] = true means `dep` must start before `target`
+  adj := mem.push_array<bool>(arena, n * n)
+  indeg := mem.push_array<usize>(arena, n)
+  for i in 0..n {
+    w := &workloads[i]
+    for dep in w.depends_on {
+      dns: str = ""
+      dname: str = ""
+      exp_ns := false
+      resolve_dep_ref(arena, w.namespace, dep, &dns, &dname, &exp_ns)
+      di := find_wl_index(workloads, dns, dname, exp_ns)
+      if di >= 0 && #cast(usize, di) != i {
+        u := #cast(usize, di)
+        if !adj[u * n + i] {
+          adj[u * n + i] = true
+          indeg[i] += 1
+        }
+      }
+    }
+    for b in w.bind {
+      dns: str = ""
+      dname: str = ""
+      exp_ns := false
+      resolve_dep_ref(arena, w.namespace, b, &dns, &dname, &exp_ns)
+      di := find_wl_index(workloads, dns, dname, exp_ns)
+      if di >= 0 && #cast(usize, di) != i {
+        u := #cast(usize, di)
+        if !adj[u * n + i] {
+          adj[u * n + i] = true
+          indeg[i] += 1
+        }
+      }
+    }
+  }
+  emitted := mem.push_array<bool>(arena, n)
+  out_n: usize = 0
+  for _ in 0..n {
+    picked: isize = -1
+    for i in 0..n {
+      if !emitted[i] && indeg[i] == 0 {
+        picked = #cast(isize, i)
+        break
+      }
+    }
+    if picked < 0 { break }
+    u := #cast(usize, picked)
+    emitted[u] = true
+    order[out_n] = u
+    out_n += 1
+    for v in 0..n {
+      if adj[u * n + v] && indeg[v] > 0 {
+        indeg[v] -= 1
+      }
+    }
+  }
+  // Append any remaining nodes (in case of a cycle) in original order
+  for i in 0..n {
+    if !emitted[i] {
+      order[out_n] = i
+      out_n += 1
+    }
+  }
+  return order
+}
+
 pub fn build_plan(arena: *mem.Arena, cluster: *const ClusterSpec, current: []const InstanceRecord) Plan {
   actions := array.make<WorkloadAction>(arena)
   creates: usize = 0
@@ -43,8 +160,10 @@ pub fn build_plan(arena: *mem.Arena, cluster: *const ClusterSpec, current: []con
   deletes: usize = 0
   unchanged: usize = 0
 
-  // 1. Evaluate every desired workload in the cluster manifest.
-  for w in cluster.workloads {
+  // 1. Evaluate every desired workload in topological dependency order (`depends_on` + `bind`).
+  wl_order := order_workloads_by_deps(arena, cluster.workloads)
+  for wi in wl_order {
+    w := cluster.workloads[wi]
     running_count: u32 = 0
     matching_hash_count: u32 = 0
     old_hash: str = ""

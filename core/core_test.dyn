@@ -578,3 +578,83 @@ fn test_zero_duplication_image_and_network_from_env() {
   testing.expect(bytes.equal(loaded.cluster.workloads[0].network, "app_net"), "network derives OCI_NETWORK")
   testing.expect(bytes.equal(loaded.cluster.oci_network, "app_net"), "cluster oci_network inherits OCI_NETWORK")
 }
+
+fn test_depends_on_topological_plan_ordering() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Declare workloads in reverse order; build_plan must emit pg-main -> migrator -> api -> web.
+  src := "name = dep-order\nworkloads = [\n  { name = web, namespace = app, runtime = process, cmd = [/bin/true], depends_on = [\"api\"] }\n  { name = api, namespace = app, runtime = process, cmd = [/bin/true], depends_on = [\"migrator\", \"postgres.main\"] }\n  { name = migrator, namespace = app, mode = job, runtime = process, cmd = [/bin/true], depends_on = [\"postgres.main\"] }\n  { name = pg-main, namespace = data, runtime = process, cmd = [/bin/true] }\n]\n"
+  loaded := parse_cluster_source(arena, src, "deps.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  empty_actual: []InstanceRecord
+  plan := build_plan(arena, &loaded.cluster, empty_actual)
+  testing.expect(plan.actions.len == 4, "4 start actions planned")
+  testing.expect(bytes.equal(plan.actions[0].name, "pg-main"), "pg-main starts first")
+  testing.expect(bytes.equal(plan.actions[1].name, "migrator"), "migrator runs second")
+  testing.expect(bytes.equal(plan.actions[2].name, "api"), "api starts third")
+  testing.expect(bytes.equal(plan.actions[3].name, "web"), "web starts fourth")
+}
+
+fn test_builtin_redis_operator_and_bind() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = redis-test\nworkloads = [\n  { name = api, namespace = app, runtime = process, cmd = [/bin/true], bind = [\"data/redis.cache\"] }\n]\nresources = [\n  { kind = redis, name = cache, namespace = data, spec { version = \"7\", port = 6379, runtime = process, cmd = [/bin/true] } }\n]\n"
+  loaded := parse_cluster_source(arena, src, "redis.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  expanded := expand_cluster_resources(arena, &store, &loaded.cluster)
+  testing.expect(expanded.ok, expanded.error)
+  testing.expect(expanded.cluster.workloads.len == 2, "api + generated redis-cache workloads")
+  // Verify bind injected REDIS_HOST, REDIS_PORT, and secrets.REDIS_PASSWORD onto api
+  has_host := false
+  has_port := false
+  for e in expanded.cluster.workloads[0].env {
+    if bytes.equal(e.key, "REDIS_HOST") && bytes.equal(e.value, "redis-cache") { has_host = true }
+    if bytes.equal(e.key, "REDIS_PORT") && bytes.equal(e.value, "6379") { has_port = true }
+  }
+  testing.expect(has_host, "bind injected REDIS_HOST")
+  testing.expect(has_port, "bind injected REDIS_PORT")
+  has_sec := false
+  for s in expanded.cluster.workloads[0].secrets {
+    if bytes.equal(s.key, "REDIS_PASSWORD") && bytes.equal(s.value, "redis-cache-password") { has_sec = true }
+  }
+  testing.expect(has_sec, "bind injected REDIS_PASSWORD secret")
+
+  // And plan must order redis-cache before api via bind dependency!
+  empty_actual: []InstanceRecord
+  plan := build_plan(arena, &expanded.cluster, empty_actual)
+  testing.expect(plan.actions.len == 2, "2 actions planned")
+  testing.expect(bytes.equal(plan.actions[0].name, "redis-cache"), "redis-cache starts before bound api")
+  testing.expect(bytes.equal(plan.actions[1].name, "api"), "api starts after redis-cache")
+}
+
+fn test_inline_extend_in_workload_block() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  tmp_dir := "/tmp/desk_test_inline_extend"
+  _ = fs.make_directory_all(tmp_dir) catch {}
+  base_path := strings.format(arena, "{}/base_api.dcf", tmp_dir)
+  cluster_path := strings.format(arena, "{}/cluster.dcf", tmp_dir)
+  _ = fs.write_all(base_path, "name = api\nnamespace = app\nruntime = process\ncmd = [/bin/true]\nreplicas = 1\n") catch {}
+  _ = fs.write_all(cluster_path, "name = ext-test\nworkloads = [\n  {\n    extend \"./base_api.dcf\"\n    replicas = 3\n  }\n]\n") catch {}
+  defer {
+    _ = fs.remove(base_path) catch {}
+    _ = fs.remove(cluster_path) catch {}
+    _ = fs.remove_directory(tmp_dir) catch {}
+  }
+
+  loaded := load_cluster_file(arena, cluster_path)
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.cluster.workloads.len == 1, "1 workload loaded via inline extend")
+  testing.expect(bytes.equal(loaded.cluster.workloads[0].name, "api"), "inherited name from base_api.dcf")
+  testing.expect(loaded.cluster.workloads[0].replicas == 3, "overrode replicas to 3")
+}

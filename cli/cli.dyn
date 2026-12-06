@@ -13,7 +13,7 @@ use "std/process"
 use core "../core"
 use schemas "../schemas"
 
-pub const Version: str = "0.3.1"
+pub const Version: str = "0.4.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -91,7 +91,7 @@ fn print_usage() {
   console.println("  desk port-forward <workload> <local>[:<remote>]             Forward local TCP port to workload instance")
   console.println("  desk rollout  status [--server URL --token TOK]             Inspect cluster rollout & auto-rollback state")
   console.println("  desk context  list|set|use|current                          Manage cluster contexts (~/.desk/config.dcf)")
-  console.println("  desk operator list|register|rm                              Manage CRD/Operator plugins")
+  console.println("  desk operator list|register|rm|init                         Manage or scaffold CRD/Operator plugins")
   console.println("  desk gitops   <cluster.dcf> [--once]                        Sync cluster state from Git repo")
   console.println("  desk pkg      add|install|list                              Manage reusable DCF packages (desk.lock)")
   console.println("  desk validate <cluster.dcf>                                 Validate manifest against DCF schemas")
@@ -653,6 +653,7 @@ fn cmd_operator(arena: *mem.Arena, args: [][]const u8) i32 {
     }
     defer core.close_store(&store)
     console.println("postgres  [builtin]  (embedded CRD schema)")
+    console.println("redis     [builtin]  (embedded CRD schema)")
     ops := core.list_operators(arena, &store) catch []
     for op in ops {
       console.println("{}  [{}]  endpoint={}", op.kind, op.mode, op.endpoint)
@@ -662,12 +663,6 @@ fn cmd_operator(arena: *mem.Arena, args: [][]const u8) i32 {
 
   sub := args[0]
   rest := args[1..]
-  db_path := resolve_state_path(rest, "")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
-    return 1
-  }
-  defer core.close_store(&store)
 
   // Collect positional args
   pos0: str = ""
@@ -685,6 +680,67 @@ fn cmd_operator(arena: *mem.Arena, args: [][]const u8) i32 {
     }
     i += 1
   }
+
+  if bytes.equal(sub, "init") {
+    if pos0.len == 0 {
+      console.eprintln("usage: desk operator init <kind> [dir]")
+      return 2
+    }
+    kind := pos0
+    out_dir := pos1
+    if out_dir.len == 0 {
+      out_dir = strings.format(arena, "desk-operator-{}", kind)
+    }
+    if fs.exists(out_dir) {
+      console.eprintln("error: '{}' already exists", out_dir)
+      return 1
+    }
+    fs.make_directory_all(out_dir) catch {
+      console.eprintln("error: cannot create directory '{}'", out_dir)
+      return 1
+    }
+    dyn_dcf := strings.format(arena, "name = desk-operator-{}\n", kind)
+    fs.write_all(strings.format(arena, "{}/dyn.dcf", out_dir), dyn_dcf) catch {
+      console.eprintln("error: failed to write dyn.dcf")
+      return 1
+    }
+    main_dyn := strings.format(
+      arena,
+      "// desk-operator-{}: Pure-Dyn HTTP CRD Operator for `desk`.\n// Build:    dyn build . --output desk-operator-{}\n// Run:      ./desk-operator-{} --port 17920\n// Register: desk operator register {} http://127.0.0.1:17920\n\nuse \"core/bytes\"\nuse \"core/io\"\nuse \"core/parse\"\nuse json \"heap/encoding/json\"\nuse \"heap/mem\"\nuse \"heap/strings\"\nuse \"std/console\"\nuse \"std/net/http\"\nuse \"std/net/http/evented\"\nuse \"std/net/socket\"\nuse \"std/process\"\nuse \"std/thread/posix\"\n\nconst CrdSchema: str = \"image: string = \\\"docker.io/library/alpine:3.20\\\"\\nport: u16 = 8080 min 1\\nreplicas: u32 = 1 min 1\\n\"\n\nstruct OperatorApp {{\n  kind: str,\n}}\n\nop_routes: [2]http.Route<OperatorApp> = [\n  http.get(\"/schema\", handle_schema),\n  http.post(\"/reconcile\", handle_reconcile),\n]\n\nfn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *OperatorApp) !io.IoErr {{\n  try http.respond(res, \"{{\\\"error\\\":\\\"not found\\\"}}\", http.ResponseOptions{{ status: 404, content_type: \"application/json\" }})\n}}\n\nfn handle_schema(res: *http.Response, _req: *const http.Request, _app: *OperatorApp) !io.IoErr {{\n  try http.respond(res, CrdSchema, http.ResponseOptions{{ status: 200, content_type: \"text/plain\" }})\n}}\n\nfn handle_reconcile(res: *http.Response, req: *const http.Request, app: *OperatorApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try http.respond(res, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\", http.ResponseOptions{{ status: 400, content_type: \"application/json\" }})\n    return\n  }}\n  name := json.get<str>(parsed, \"name\") catch \"default\"\n  ns := json.get<str>(parsed, \"namespace\") catch \"default\"\n  wl_dcf := strings.format(\n    arena,\n    \"name = \\\"{{}}-{{}}\\\"\\nnamespace = \\\"{{}}\\\"\\nruntime = process\\ncmd = [/bin/sh, \\\"-c\\\", \\\"echo {{}}-{{}}-ready && sleep 3600\\\"]\\nreplicas = 1\\n\",\n    app.kind,\n    name,\n    ns,\n    app.kind,\n    name,\n  )\n  msg := strings.format(arena, \"reconciled {{}}/{{}}\", app.kind, name)\n  body := strings.format(\n    arena,\n    \"{{{{\\\"phase\\\":\\\"Ready\\\",\\\"message\\\":{{}},\\\"workloads\\\":[{{}}],\\\"secrets\\\":[]}}}}\",\n    json.write_string(arena, msg),\n    json.write_string(arena, wl_dcf),\n  )\n  try http.respond(res, body, http.ResponseOptions{{ status: 200, content_type: \"application/json\" }})\n}}\n\nfn dispatch_op(res: *http.Response, req: *const http.Request, router: *http.Router<OperatorApp>) !io.IoErr {{\n  try http.dispatch(router, res, req)\n}}\n\nfn main() i32 {{\n  program := process.start()\n  port: u16 = 17920\n  i: usize = 1\n  for i < program.args.len {{\n    if bytes.equal(program.args[i], \"--port\") && i + 1 < program.args.len {{\n      port = parse.value<u16>(program.args[i + 1]) catch 17920\n      i += 2\n      continue\n    }}\n    i += 1\n  }}\n\n  app := OperatorApp{{ kind: \"{}\" }}\n  spawner := posix.spawner()\n  router := http.router(op_routes[..], &app)\n  router.fallback = handle_fallback\n\n  config := evented.default_config()\n  config.spawner = &spawner\n  config.connections_per_worker = 16\n  config.send_size = 16 * mem.KiB\n  config.overflow_send_size = 256 * mem.KiB\n  config.overflow_send_count = config.connections_per_worker\n\n  workers: [1]evented.Worker\n  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)\n  defer mem.arena_release(srv_arena)\n\n  console.println(\"desk-operator-{} listening on http://127.0.0.1:{{}}\", port)\n  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_op, &router) catch {{\n    console.eprintln(\"error: operator server failed\")\n    return 1\n  }}\n  return 0\n}}\n",
+      kind,
+      kind,
+      kind,
+      kind,
+      kind,
+      kind,
+    )
+    fs.write_all(strings.format(arena, "{}/main.dyn", out_dir), main_dyn) catch {
+      console.eprintln("error: failed to write main.dyn")
+      return 1
+    }
+    readme := strings.format(
+      arena,
+      "# desk-operator-{}\n\nCustom HTTP CRD operator for `desk` managing `kind = {}` resources.\n\n## Build & Run\n\n```bash\ncd {}\ndyn build . --output desk-operator-{}\n./desk-operator-{} --port 17920\n```\n\n## Register with Desk\n\n```bash\ndesk operator register {} http://127.0.0.1:17920\n```\n\nThen declare `resources = [{{ kind = {}, name = my-{}, namespace = data, spec {{ ... }} }}]` in your `cluster.dcf`.\n",
+      kind,
+      kind,
+      out_dir,
+      kind,
+      kind,
+      kind,
+      kind,
+      kind,
+    )
+    fs.write_all(strings.format(arena, "{}/README.md", out_dir), readme) catch {}
+    console.println("scaffolded desk operator '{}' in '{}' (run: cd {} && dyn build . --output desk-operator-{})", kind, out_dir, out_dir, kind)
+    return 0
+  }
+
+  db_path := resolve_state_path(rest, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
 
   if bytes.equal(sub, "register") {
     if pos0.len == 0 || pos1.len == 0 {
@@ -1726,6 +1782,8 @@ fn install_desk_schemas(arena: *mem.Arena) str {
   op_dir := strings.format(arena, "{}/operators", dir)
   _ = fs.make_directory_all(op_dir) catch {}
   _ = fs.write_all(strings.format(arena, "{}/postgres.schema.dcf", op_dir), core.PostgresCrdSchema) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/redis.schema.dcf", op_dir), core.RedisCrdSchema) catch {}
+  if home.len > 0 { return "~/.desk/schemas/cluster.schema.dcf" }
   return strings.format(arena, "{}/cluster.schema.dcf", dir)
 }
 

@@ -12,6 +12,8 @@ use dcf "../deps/dcf"
 
 pub const PostgresCrdSchema: []const u8 = "version: string = \"16\" min 1\nreplicas: u32 = 1 min 1 max 9\nstorage: size = 10GB min 100MiB\nport: u16 = 5432 min 1\ndatabase: string = app min 1\nuser: string = app min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\nbackups?: { retention: duration = 7d min 1h }\n"
 
+pub const RedisCrdSchema: []const u8 = "version: string = \"7-alpine\" min 1\nreplicas: u32 = 1 min 1 max 9\nmemory: size = 256MiB min 16MiB\nport: u16 = 6379 min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\n"
+
 pub struct OperatorReconcileResult {
   emitted_workloads: []WorkloadSpec,
   resources: []CustomResourceRecord,
@@ -56,6 +58,21 @@ pub fn reconcile_custom_resources(
       for w in pg.emitted_workloads { array.push(&emitted, w) }
       for r in pg.resources { array.push(&records, r) }
       continue
+    }
+    if bytes.equal(res.kind, "redis") {
+      has_custom_redis := true
+      empty_op := OperatorRecord{}
+      _ = get_operator(arena, store, "redis") catch {
+        has_custom_redis = false
+        break empty_op
+      }
+      if !has_custom_redis {
+        rd := reconcile_builtin_redis(arena, store, &res, cluster.oci_network)
+        if !rd.ok { return rd }
+        for w in rd.emitted_workloads { array.push(&emitted, w) }
+        for r in rd.resources { array.push(&records, r) }
+        continue
+      }
     }
 
     // Look up registered out-of-process HTTP operator for `res.kind`.
@@ -175,6 +192,16 @@ fn apply_workload_bindings(
         if !kv_has_key(envs.items, "DB_NAME") { array.push(&envs, KvPair{ key: "DB_NAME", value: db_name }) }
         if !kv_has_key(envs.items, "DB_USER") { array.push(&envs, KvPair{ key: "DB_USER", value: pg_user }) }
         if !kv_has_key(secs.items, "DB_PASSWORD") { array.push(&secs, KvPair{ key: "DB_PASSWORD", value: sec_name }) }
+        mutated = true
+      } else if bytes.equal(rkind, "redis") {
+        problem: dcf.Problem
+        raw := dcf.parse_tree(arena, res.spec_dcf, &problem) catch { continue }
+        port := val_u16(dcf.get(raw, "port"), 6379)
+        host := strings.format(arena, "redis-{}", res.name)
+        sec_name := strings.format(arena, "redis-{}-password", res.name)
+        if !kv_has_key(envs.items, "REDIS_HOST") { array.push(&envs, KvPair{ key: "REDIS_HOST", value: host }) }
+        if !kv_has_key(envs.items, "REDIS_PORT") { array.push(&envs, KvPair{ key: "REDIS_PORT", value: strings.format(arena, "{}", port) }) }
+        if !kv_has_key(secs.items, "REDIS_PASSWORD") { array.push(&secs, KvPair{ key: "REDIS_PASSWORD", value: sec_name }) }
         mutated = true
       } else {
         // Generic / Crossplane CRD binding: attach every stored secret named `<res.name>-<key>`
@@ -335,6 +362,97 @@ fn reconcile_builtin_postgres(arena: *mem.Arena, store: *const StateStore, res: 
     updated_at: now_unix_secs(),
   }
 
+  return OperatorReconcileResult{ emitted_workloads: emitted, resources: recs, ok: true }
+}
+
+fn reconcile_builtin_redis(arena: *mem.Arena, store: *const StateStore, res: *const ResourceSpec, oci_network: str) OperatorReconcileResult {
+  problem: dcf.Problem
+  crd_schema := dcf.schema(arena, RedisCrdSchema, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: "internal redis CRD schema error" }
+  }
+  raw := dcf.parse_tree(arena, res.spec_dcf, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "redis/{}: invalid spec DCF: {}", res.name, dcf.describe(arena, &problem)) }
+  }
+  problems := dcf.check_all(arena, raw, crd_schema)
+  if problems.len > 0 {
+    return OperatorReconcileResult{
+      ok: false,
+      error: strings.format(arena, "redis/{}: CRD validation failed: {}", res.name, dcf.describe(arena, &problems[0])),
+    }
+  }
+  resolved := dcf.resolve(arena, raw, crd_schema, &problem) catch {
+    return OperatorReconcileResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+
+  ver := val_str(dcf.get(resolved, "version"), "7-alpine")
+  replicas := val_u32(dcf.get(resolved, "replicas"), 1)
+  mem_bytes := val_u64(dcf.get(resolved, "memory"), 256 * 1024 * 1024)
+  port := val_u16(dcf.get(resolved, "port"), 6379)
+  rt_str := val_str(dcf.get(resolved, "runtime"), "oci")
+  custom_cmd := decode_string_list(arena, dcf.get(resolved, "cmd"))
+
+  sec_name := strings.format(arena, "redis-{}-password", res.name)
+  existing_sec := get_secret(arena, store, res.namespace, sec_name) catch ""
+  if existing_sec.len == 0 {
+    raw_k := generate_key() catch {
+      return OperatorReconcileResult{ ok: false, error: "failed to generate redis password" }
+    }
+    pw := hex_encode(arena, raw_k[..16])
+    _ = put_secret(arena, store, res.namespace, sec_name, pw) catch {}
+  }
+
+  child_name := strings.format(arena, "redis-{}", res.name)
+  wl_dcf := strings.Builder{}
+  strings.append(arena, &wl_dcf, strings.format(arena, "name = \"{}\"\n", child_name))
+  strings.append(arena, &wl_dcf, strings.format(arena, "namespace = \"{}\"\n", res.namespace))
+  strings.append(arena, &wl_dcf, strings.format(arena, "runtime = {}\n", rt_str))
+  if bytes.equal(rt_str, "oci") {
+    strings.append(arena, &wl_dcf, strings.format(arena, "image = \"redis:{}\"\n", ver))
+    if oci_network.len > 0 {
+      strings.append(arena, &wl_dcf, strings.format(arena, "network = \"{}\"\n", oci_network))
+    }
+    strings.append(arena, &wl_dcf, "cmd = [\"/bin/sh\", \"-c\", \"exec redis-server --appendonly yes --requirepass \\\"$REDIS_PASSWORD\\\"\"]\n")
+  } else {
+    if custom_cmd.len == 0 {
+      return OperatorReconcileResult{
+        ok: false,
+        error: strings.format(arena, "redis/{}: runtime = process requires spec.cmd", res.name),
+      }
+    }
+    strings.append(arena, &wl_dcf, "cmd = [")
+    for i in 0..custom_cmd.len {
+      if i > 0 { strings.append(arena, &wl_dcf, ", ") }
+      strings.append(arena, &wl_dcf, strings.format(arena, "\"{}\"", custom_cmd[i]))
+    }
+    strings.append(arena, &wl_dcf, "]\n")
+  }
+  strings.append(arena, &wl_dcf, strings.format(arena, "replicas = {}\n", replicas))
+  strings.append(arena, &wl_dcf, strings.format(arena, "resources {{ memory = {}B }}\n", mem_bytes))
+  strings.append(arena, &wl_dcf, strings.format(arena, "ports {{ redis = {} }}\n", port))
+  strings.append(arena, &wl_dcf, strings.format(arena, "secrets {{ REDIS_PASSWORD = \"{}\" }}\n", sec_name))
+  if bytes.equal(rt_str, "oci") {
+    strings.append(arena, &wl_dcf, strings.format(arena, "health {{ kind = tcp, port = {}, interval = 3s, timeout = 2s }}\n", port))
+  }
+
+  parsed_wl := parse_workload_source(arena, strings.bytes(&wl_dcf))
+  if !parsed_wl.ok {
+    return OperatorReconcileResult{ ok: false, error: strings.format(arena, "redis/{} child workload error: {}", res.name, parsed_wl.error) }
+  }
+
+  emitted := mem.push_array<WorkloadSpec>(arena, 1)
+  emitted[0] = parsed_wl.workload
+
+  recs := mem.push_array<CustomResourceRecord>(arena, 1)
+  recs[0] = CustomResourceRecord{
+    namespace: res.namespace,
+    kind: "redis",
+    name: res.name,
+    spec_dcf: dcf.format_value(arena, resolved),
+    phase: "Ready",
+    message: strings.format(arena, "managed workload {}/{} (redis {}, secret {})", res.namespace, child_name, ver, sec_name),
+    children_dcf: strings.format(arena, "{}/{}", res.namespace, child_name),
+    updated_at: now_unix_secs(),
+  }
   return OperatorReconcileResult{ emitted_workloads: emitted, resources: recs, ok: true }
 }
 
