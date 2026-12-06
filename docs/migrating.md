@@ -17,10 +17,10 @@ desk dev cluster.dcf
 | Docker Compose | Desk |
 | --- | --- |
 | `docker-compose.yml` | `cluster.dcf` (`//@schema $desk/cluster`) |
-| `services.<name>` | `workloads = [{ name = <name>, ... }]` |
+| `services.<name>` | `workloads { <name> { ... } }` (keyed map, or ordered list `[...]`) |
 | `build: ./app` | `draw = "./draw/app.dcf"` (auto-rebuilds on save in `desk dev`) |
-| `depends_on` + `condition: service_healthy` | `depends_on = [...]` + `health { ... }` (topological ordering + job completion wait) |
-| `postgres` container + manual env vars | Built-in `resources = [{ kind = postgres, ... }]` + `bind = ["postgres.main"]` |
+| `depends_on` + `condition: service_healthy` | `depends_on = ...` + `health = "/health"` (or full `HttpProbe`/`TcpProbe`/`ExecProbe` table) |
+| `postgres` container + manual env vars | Built-in `resources { "postgres.main" { ... } }` + `bind = "postgres.main"` |
 | `.env` files with plaintext secrets | `desk secret set` (AEAD-encrypted) + `secrets { KEY = "name" }` |
 | `docker compose up` / `watch` | `desk apply cluster.dcf` / `desk dev cluster.dcf` |
 | `docker compose down -v` | `desk down --volumes` |
@@ -58,30 +58,25 @@ services:
 ```dcf
 //@schema $desk/cluster
 name = my-app
-provider = local
+namespace = app
 
-resources = [
-  {
-    kind = postgres
-    name = main
-    namespace = app
-    spec { version = "16", database = app, user = app, storage = 1GiB }
-  }
-]
+resources {
+  "postgres.main" { version = "16", database = app, user = app, storage = 1GiB }
+}
 
-workloads = [
-  {
-    name = api
-    namespace = app
-    runtime = oci
+workloads {
+  api {
     draw = "./draw/api.dcf"
-    bind = ["postgres.main"]
-    depends_on = ["postgres.main"]
-    ports { http = 8080 }
-    ingress { host = localhost, path = /, port = 8080 }
+    port = 8080
+    bind = "postgres.main"
+    depends_on = "postgres.main"
+    health = "/health"
+    ingress = "localhost"
   }
-]
+}
 ```
+
+Need custom probe timings, multi-port maps, or persistent volume options? Every shorthand expands smoothly into its full typed table (`health { kind = http, path = "/health", interval = 2s, unhealthy_after = 5 }`, `ports { http = 8080, metrics = 9090 }`, `ingress { host = ..., tls = true }`) — and keyed `workloads { api { ... } }` lets `prod.dcf` simply `extend ./base.dcf` and override `workloads { api { replicas = 3 } }` cleanly.
 
 ## From Kubernetes, Helm & Kustomize
 

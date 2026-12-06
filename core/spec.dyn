@@ -310,6 +310,11 @@ fn val_bool(v: *const dcf.Value, fallback: bool) bool {
 }
 
 fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String {
+    list := array.make<str>(arena)
+    array.push(&list, v.text)
+    return list.items
+  }
   if dcf.kind(v) != .List { return [] }
   list := array.make<str>(arena)
   item := v.first
@@ -320,6 +325,79 @@ fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
     item = item.next
   }
   return list.items
+}
+
+fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
+  list := array.make<str>(arena)
+  for ch in raw {
+    if ch == '|' || ch == '&' || ch == ';' || ch == '>' || ch == '<' || ch == '$' || ch == '`' || ch == '\n' {
+      array.push(&list, "sh")
+      array.push(&list, "-c")
+      array.push(&list, raw)
+      return list.items
+    }
+  }
+  i: usize = 0
+  for i < raw.len {
+    for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    if i >= raw.len { break }
+    b := strings.Builder{}
+    for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
+      if raw[i] == '"' || raw[i] == '\'' {
+        q := raw[i]
+        i += 1
+        for i < raw.len && raw[i] != q {
+          if raw[i] == '\\' && q == '"' && i + 1 < raw.len { i += 1 }
+          ch_arr: [1]u8 = [raw[i]]
+          strings.append(arena, &b, ch_arr[..])
+          i += 1
+        }
+        if i < raw.len && raw[i] == q { i += 1 }
+      } else {
+        ch_arr: [1]u8 = [raw[i]]
+        strings.append(arena, &b, ch_arr[..])
+        i += 1
+      }
+    }
+    tok := strings.bytes(&b)
+    if tok.len > 0 { array.push(&list, tok) }
+  }
+  return list.items
+}
+
+fn decode_cmd_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String { return split_cmd_string(arena, v.text) }
+  return decode_string_list(arena, v)
+}
+
+fn parse_u16_str(s: str) u16 {
+  if s.len == 0 { return 0 }
+  acc: u64 = 0
+  for ch in s {
+    if ch < '0' || ch > '9' { return 0 }
+    acc = acc * 10 + #cast(u64, ch - '0')
+    if acc > 65535 { return 0 }
+  }
+  return #cast(u16, acc)
+}
+
+fn parse_size_str(s: str) u64 {
+  if s.len == 0 { return 1024 * 1024 * 1024 }
+  i: usize = 0
+  acc: u64 = 0
+  for i < s.len && s[i] >= '0' && s[i] <= '9' {
+    acc = acc * 10 + #cast(u64, s[i] - '0')
+    i += 1
+  }
+  if i == 0 { return 1024 * 1024 * 1024 }
+  unit := s[i..]
+  if bytes.equal(unit, "GiB") || bytes.equal(unit, "G") { return acc * 1024 * 1024 * 1024 }
+  if bytes.equal(unit, "GB") { return acc * 1000 * 1000 * 1000 }
+  if bytes.equal(unit, "MiB") || bytes.equal(unit, "M") { return acc * 1024 * 1024 }
+  if bytes.equal(unit, "MB") { return acc * 1000 * 1000 }
+  if bytes.equal(unit, "KiB") || bytes.equal(unit, "K") { return acc * 1024 }
+  if bytes.equal(unit, "KB") { return acc * 1000 }
+  return acc
 }
 
 fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
@@ -335,17 +413,52 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
   return list.items
 }
 
-fn decode_ports(arena: *mem.Arena, v: *const dcf.Value) []PortMapping {
-  if dcf.kind(v) != .Table { return [] }
+fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf.Value) []PortMapping {
   list := array.make<PortMapping>(arena)
-  child := v.first
-  for child != nil {
-    if dcf.kind(child) == .Integer && !child.negative {
-      array.push(&list, PortMapping{ name: child.key, port: #cast(u16, child.magnitude) })
+  if dcf.kind(port_v) == .Integer && !port_v.negative && port_v.magnitude <= 65535 {
+    array.push(&list, PortMapping{ name: "http", port: #cast(u16, port_v.magnitude) })
+  }
+  if dcf.kind(ports_v) == .Integer && !ports_v.negative && ports_v.magnitude <= 65535 {
+    array.push(&list, PortMapping{ name: "http", port: #cast(u16, ports_v.magnitude) })
+  } else if dcf.kind(ports_v) == .Table {
+    child := ports_v.first
+    for child != nil {
+      if dcf.kind(child) == .Integer && !child.negative {
+        array.push(&list, PortMapping{ name: child.key, port: #cast(u16, child.magnitude) })
+      }
+      child = child.next
     }
-    child = child.next
   }
   return list.items
+}
+
+fn parse_volume_shorthand(raw: str) VolumeSpec {
+  // Formats:
+  //   "/tmp/cache"                    -> ephemeral
+  //   "./data:/var/lib/data[:ro|rw]"  -> host
+  //   "pgdata:/var/lib/pg[:10GiB]"    -> persistent
+  c1 := raw.len
+  c2 := raw.len
+  for i in 0..raw.len {
+    if raw[i] == ':' {
+      if c1 == raw.len {
+        c1 = i
+      } else {
+        c2 = i
+        break
+      }
+    }
+  }
+  if c1 == raw.len { return VolumeSpec{ kind: "ephemeral", mount: raw } }
+  p0 := raw[..c1]
+  p1 := raw[c1 + 1..c2]
+  p2: str = ""
+  if c2 < raw.len { p2 = raw[c2 + 1..] }
+  is_host := (p0.len > 0 && (p0[0] == '.' || p0[0] == '/')) || bytes.equal(p2, "ro") || bytes.equal(p2, "rw")
+  if is_host {
+    return VolumeSpec{ kind: "host", source: p0, mount: p1, readonly: bytes.equal(p2, "ro") }
+  }
+  return VolumeSpec{ kind: "persistent", name: p0, mount: p1, size_bytes: parse_size_str(p2) }
 }
 
 fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value) []VolumeSpec {
@@ -353,7 +466,9 @@ fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value) []VolumeSpec {
   list := array.make<VolumeSpec>(arena)
   item := v.first
   for item != nil {
-    if dcf.kind(item) == .Table {
+    if dcf.kind(item) == .String && item.text.len > 0 {
+      array.push(&list, parse_volume_shorthand(item.text))
+    } else if dcf.kind(item) == .Table {
       array.push(&list, VolumeSpec{
         kind: val_str(dcf.get(item, "kind"), "ephemeral"),
         name: val_str(dcf.get(item, "name"), ""),
@@ -368,7 +483,82 @@ fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value) []VolumeSpec {
   return list.items
 }
 
-fn decode_probe(arena: *mem.Arena, v: *const dcf.Value) ProbeSpec {
+fn parse_probe_shorthand(arena: *mem.Arena, raw: str, default_port: u16) ProbeSpec {
+  spec := ProbeSpec{
+    kind: .None,
+    path: "/",
+    port: default_port,
+    interval_ns: 5000000000,
+    timeout_ns: 2000000000,
+    unhealthy_after: 3,
+  }
+  if bytes.starts_with(raw, "http://") || bytes.starts_with(raw, "https://") {
+    rest := raw[7..]
+    if bytes.starts_with(raw, "https://") { rest = raw[8..] }
+    slash := rest.len
+    for i in 0..rest.len {
+      if rest[i] == '/' {
+        slash = i
+        break
+      }
+    }
+    addr := rest[..slash]
+    if slash < rest.len { spec.path = rest[slash..] }
+    colon := addr.len
+    for i in 0..addr.len {
+      if addr[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < addr.len {
+      p := parse_u16_str(addr[colon + 1..])
+      if p > 0 { spec.port = p }
+    }
+    spec.kind = .Http
+    return spec
+  }
+  if raw.len > 0 && raw[0] == '/' {
+    spec.kind = .Http
+    spec.path = raw
+    return spec
+  }
+  if bytes.starts_with(raw, "tcp://") {
+    rest := raw[6..]
+    colon := rest.len
+    for i in 0..rest.len {
+      if rest[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    pstr := rest
+    if colon < rest.len { pstr = rest[colon + 1..] }
+    p := parse_u16_str(pstr)
+    if p > 0 { spec.port = p }
+    spec.kind = .Tcp
+    return spec
+  }
+  if bytes.starts_with(raw, "tcp:") {
+    p := parse_u16_str(raw[4..])
+    if p > 0 { spec.port = p }
+    spec.kind = .Tcp
+    return spec
+  }
+  if bytes.starts_with(raw, "exec:") {
+    spec.kind = .Exec
+    spec.cmd = split_cmd_string(arena, raw[5..])
+    return spec
+  }
+  spec.kind = .Exec
+  spec.cmd = split_cmd_string(arena, raw)
+  return spec
+}
+
+fn decode_probe(arena: *mem.Arena, v: *const dcf.Value, default_port: u16) ProbeSpec {
+  if dcf.kind(v) == .String && v.text.len > 0 {
+    return parse_probe_shorthand(arena, v.text, default_port)
+  }
   if dcf.kind(v) != .Table { return ProbeSpec{ kind: .None } }
   kind_str := val_str(dcf.get(v, "kind"), "")
   kind := ProbeKind.None
@@ -379,11 +569,13 @@ fn decode_probe(arena: *mem.Arena, v: *const dcf.Value) ProbeSpec {
   } else if bytes.equal(kind_str, "exec") {
     kind = .Exec
   }
+  p := val_u16(dcf.get(v, "port"), default_port)
+  if p == 0 { p = default_port }
   return ProbeSpec{
     kind: kind,
     path: val_str(dcf.get(v, "path"), "/"),
-    port: val_u16(dcf.get(v, "port"), 0),
-    cmd: decode_string_list(arena, dcf.get(v, "cmd")),
+    port: p,
+    cmd: decode_cmd_list(arena, dcf.get(v, "cmd")),
     interval_ns: val_u64(dcf.get(v, "interval"), 5000000000),
     timeout_ns: val_u64(dcf.get(v, "timeout"), 2000000000),
     unhealthy_after: val_u32(dcf.get(v, "unhealthy_after"), 3),
@@ -418,7 +610,7 @@ fn decode_schedules(arena: *mem.Arena, v: *const dcf.Value) []ScheduleSpec {
       array.push(&list, ScheduleSpec{
         name: val_str(dcf.get(item, "name"), ""),
         cron: val_str(dcf.get(item, "cron"), ""),
-        cmd: decode_string_list(arena, dcf.get(item, "cmd")),
+        cmd: decode_cmd_list(arena, dcf.get(item, "cmd")),
       })
     }
     item = item.next
@@ -426,13 +618,53 @@ fn decode_schedules(arena: *mem.Arena, v: *const dcf.Value) []ScheduleSpec {
   return list.items
 }
 
-fn decode_ingress(v: *const dcf.Value) IngressSpec {
+fn parse_ingress_shorthand(raw: str, default_port: u16) IngressSpec {
+  use_tls := false
+  s := raw
+  if bytes.starts_with(s, "https://") {
+    use_tls = true
+    s = s[8..]
+  } else if bytes.starts_with(s, "http://") {
+    s = s[7..]
+  }
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  hp := s[..slash]
+  path: str = "/"
+  if slash < s.len { path = s[slash..] }
+  colon := hp.len
+  for i in 0..hp.len {
+    if hp[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  host := hp[..colon]
+  port := default_port
+  if colon < hp.len {
+    p := parse_u16_str(hp[colon + 1..])
+    if p > 0 { port = p }
+  }
+  return IngressSpec{ enabled: true, host: host, path: path, port: port, tls: use_tls }
+}
+
+fn decode_ingress(v: *const dcf.Value, default_port: u16) IngressSpec {
+  if dcf.kind(v) == .String && v.text.len > 0 {
+    return parse_ingress_shorthand(v.text, default_port)
+  }
   if dcf.kind(v) != .Table { return IngressSpec{ enabled: false } }
+  p := val_u16(dcf.get(v, "port"), default_port)
+  if p == 0 { p = default_port }
   return IngressSpec{
     enabled: true,
     host: val_str(dcf.get(v, "host"), "localhost"),
     path: val_str(dcf.get(v, "path"), "/"),
-    port: val_u16(dcf.get(v, "port"), 0),
+    port: p,
     tls: val_bool(dcf.get(v, "tls"), false),
   }
 }
@@ -504,6 +736,219 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
   return short_hash(arena, strings.bytes(&b))
 }
 
+fn is_reserved_cr_key(k: []const u8) bool {
+  return bytes.equal(k, "kind") || bytes.equal(k, "name") || bytes.equal(k, "namespace") || bytes.equal(k, "spec")
+}
+
+fn clone_shallow_val(arena: *mem.Arena, src: *const dcf.Value) *dcf.Value {
+  copy := mem.push<dcf.Value>(arena)
+  copy.* = src.*
+  copy.next = nil
+  return copy
+}
+
+fn build_cr_spec_dcf(arena: *mem.Arena, item: *const dcf.Value) str {
+  explicit := dcf.get(item, "spec")
+  has_flat := false
+  c := item.first
+  for c != nil {
+    if c.key.len > 0 && !is_reserved_cr_key(c.key) {
+      has_flat = true
+      break
+    }
+    c = c.next
+  }
+  if !has_flat {
+    if dcf.is_missing(explicit) { return "{}" }
+    return dcf.format_value(arena, explicit)
+  }
+  tbl := mem.push<dcf.Value>(arena)
+  tbl.kind = .Table
+  tbl.line = item.line
+  tbl.column = item.column
+  if dcf.kind(explicit) == .Table {
+    m := explicit.first
+    for m != nil {
+      copy := clone_shallow_val(arena, m)
+      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+      tbl.last = copy
+      tbl.count += 1
+      m = m.next
+    }
+  }
+  c = item.first
+  for c != nil {
+    if c.key.len > 0 && !is_reserved_cr_key(c.key) {
+      copy := clone_shallow_val(arena, c)
+      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+      tbl.last = copy
+      tbl.count += 1
+    }
+    c = c.next
+  }
+  return dcf.format_value(arena, tbl)
+}
+
+fn push_unique_ns(list: *array.Array<str>, ns: str) {
+  if ns.len == 0 { return }
+  for existing in list.items {
+    if bytes.equal(existing, ns) { return }
+  }
+  array.push(list, ns)
+}
+
+fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name: str, default_ns: str, cluster: *ClusterSpec, workloads_list: *array.Array<WorkloadSpec>) str {
+  rt_str := val_str(dcf.get(item, "runtime"), "oci")
+  rt := RuntimeKind.Oci
+  if bytes.equal(rt_str, "process") { rt = .Process }
+
+  res_val := dcf.get(item, "resources")
+  cpu_mc: u32 = 500
+  mem_bytes: u64 = 256 * 1024 * 1024
+  if dcf.kind(res_val) == .Table {
+    cpu_mc = val_u32(dcf.get(res_val, "cpu_millicores"), 500)
+    mem_bytes = val_u64(dcf.get(res_val, "memory"), 256 * 1024 * 1024)
+  }
+
+  scale_val := dcf.get(item, "scale")
+  sc := ScaleSpec{ enabled: false, min: 1, max: 10, target_cpu: 70 }
+  if dcf.kind(scale_val) == .Table {
+    sc.enabled = true
+    sc.min = val_u32(dcf.get(scale_val, "min"), 1)
+    sc.max = val_u32(dcf.get(scale_val, "max"), 10)
+    sc.target_cpu = #cast(u8, val_u32(dcf.get(scale_val, "target_cpu"), 70))
+  }
+
+  wl_net := val_str(dcf.get(item, "network"), "")
+  if wl_net.len == 0 { wl_net = cluster.oci_network }
+
+  sec_val := dcf.get(item, "security")
+  sec_spec := SecuritySpec{}
+  if dcf.kind(sec_val) == .Table {
+    sec_spec = SecuritySpec{
+      run_as_non_root: val_bool(dcf.get(sec_val, "run_as_non_root"), false),
+      read_only_rootfs: val_bool(dcf.get(sec_val, "read_only_rootfs"), false),
+      drop_caps: decode_string_list(arena, dcf.get(sec_val, "drop_caps")),
+    }
+  }
+
+  wname := val_str(dcf.get(item, "name"), default_name)
+  if wname.len == 0 { return "workload entry is missing required 'name' field" }
+  wns := val_str(dcf.get(item, "namespace"), default_ns)
+  if wns.len == 0 { wns = "default" }
+
+  wports := decode_ports(arena, dcf.get(item, "port"), dcf.get(item, "ports"))
+  primary_port: u16 = 0
+  if wports.len > 0 { primary_port = wports[0].port }
+
+  w := WorkloadSpec{
+    name: wname,
+    namespace: wns,
+    runtime: rt,
+    mode: val_str(dcf.get(item, "mode"), "service"),
+    image: val_str(dcf.get(item, "image"), ""),
+    draw_recipe: val_str(dcf.get(item, "draw"), ""),
+    cmd: decode_cmd_list(arena, dcf.get(item, "cmd")),
+    init_cmd: decode_cmd_list(arena, dcf.get(item, "init_cmd")),
+    workdir: val_str(dcf.get(item, "workdir"), ""),
+    network: wl_net,
+    replicas: val_u32(dcf.get(item, "replicas"), 1),
+    cpu_millicores: cpu_mc,
+    memory_bytes: mem_bytes,
+    ports: wports,
+    env: decode_kv_map(arena, dcf.get(item, "env")),
+    secrets: decode_kv_map(arena, dcf.get(item, "secrets")),
+    bind: decode_string_list(arena, dcf.get(item, "bind")),
+    depends_on: decode_string_list(arena, dcf.get(item, "depends_on")),
+    security: sec_spec,
+    volumes: decode_volumes(arena, dcf.get(item, "volumes")),
+    health: decode_probe(arena, dcf.get(item, "health"), primary_port),
+    scale: sc,
+    rollout: decode_rollout(arena, dcf.get(item, "rollout")),
+    schedules: decode_schedules(arena, dcf.get(item, "schedules")),
+    ingress: decode_ingress(dcf.get(item, "ingress"), primary_port),
+    labels: decode_kv_map(arena, dcf.get(item, "labels")),
+    canonical_dcf: dcf.format_value(arena, item),
+  }
+
+  // Zero-duplication handoff: derive OCI `image` from draw-emitted `env` (`IMAGE_DIGEST` when pushed, else `IMAGE`)
+  // and `network` from dam-emitted `env` (`OCI_NETWORK`) when omitted on the workload.
+  if w.runtime == .Oci && w.image.len == 0 {
+    env_img: str = ""
+    env_dig: str = ""
+    env_pushed := false
+    for kv in w.env {
+      if bytes.equal(kv.key, "IMAGE") { env_img = kv.value }
+      if bytes.equal(kv.key, "IMAGE_DIGEST") { env_dig = kv.value }
+      if bytes.equal(kv.key, "PUSHED") && bytes.equal(kv.value, "true") { env_pushed = true }
+    }
+    if env_pushed && env_dig.len > 0 {
+      w.image = env_dig
+    } else if env_img.len > 0 {
+      w.image = env_img
+    }
+  }
+  if w.network.len == 0 {
+    for kv in w.env {
+      if bytes.equal(kv.key, "OCI_NETWORK") && kv.value.len > 0 {
+        w.network = kv.value
+        if cluster.oci_network.len == 0 { cluster.oci_network = kv.value }
+        break
+      }
+    }
+  }
+
+  // Semantic checks beyond structural DCF schema:
+  if w.runtime == .Oci && w.image.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = oci requires an 'image' field", w.namespace, w.name)
+  }
+  if w.runtime == .Process && w.cmd.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = process requires a non-empty 'cmd' list", w.namespace, w.name)
+  }
+
+  // Check duplicate (namespace, name):
+  for existing in workloads_list.items {
+    if bytes.equal(existing.namespace, w.namespace) && bytes.equal(existing.name, w.name) {
+      return strings.format(arena, "duplicate workload '{}/{}'", w.namespace, w.name)
+    }
+  }
+
+  w.spec_hash = compute_workload_template_hash(arena, &w)
+  array.push(workloads_list, w)
+  return ""
+}
+
+fn decode_resource_item(arena: *mem.Arena, item: *const dcf.Value, map_key: str, default_ns: str, res_list: *array.Array<ResourceSpec>) str {
+  key_kind: str = ""
+  key_name: str = map_key
+  if map_key.len > 0 {
+    for i in 0..map_key.len {
+      if map_key[i] == '.' && i > 0 && i + 1 < map_key.len {
+        key_kind = map_key[..i]
+        key_name = map_key[i + 1..]
+        break
+      }
+    }
+  }
+  rkind := val_str(dcf.get(item, "kind"), key_kind)
+  rname := val_str(dcf.get(item, "name"), key_name)
+  rns := val_str(dcf.get(item, "namespace"), default_ns)
+  if rns.len == 0 { rns = "default" }
+  if rkind.len == 0 {
+    return strings.format(arena, "resource '{}': missing required 'kind' field (or use \"<kind>.<name>\" map key)", rname)
+  }
+  if rname.len == 0 {
+    return strings.format(arena, "resource of kind '{}': missing required 'name' field", rkind)
+  }
+  array.push(res_list, ResourceSpec{
+    kind: rkind,
+    name: rname,
+    namespace: rns,
+    spec_dcf: build_cr_spec_dcf(arena, item),
+  })
+  return ""
+}
+
 fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   canonical := dcf.format_value(arena, root)
   cluster := ClusterSpec{
@@ -518,10 +963,22 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     cluster_hash: short_hash(arena, canonical),
   }
 
+  default_ns := val_str(dcf.get(root, "namespace"), "default")
+  if default_ns.len == 0 { default_ns = "default" }
+
   state_val := dcf.get(root, "state")
-  if dcf.kind(state_val) == .Table {
+  if dcf.kind(state_val) == .String && state_val.text.len > 0 {
+    if bytes.starts_with(state_val.text, "postgres://") || bytes.starts_with(state_val.text, "postgresql://") {
+      cluster.state_driver = "postgres"
+      cluster.state_url = state_val.text
+    } else {
+      cluster.state_driver = "sqlite"
+      cluster.state_path = state_val.text
+    }
+  } else if dcf.kind(state_val) == .Table {
     cluster.state_driver = val_str(dcf.get(state_val, "driver"), "sqlite")
     cluster.state_path = val_str(dcf.get(state_val, "path"), ".desk/state.db")
+    cluster.state_url = val_str(dcf.get(state_val, "url"), "")
   }
 
   net_val := dcf.get(root, "network")
@@ -532,7 +989,13 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     cluster.mesh = val_bool(dcf.get(net_val, "mesh"), false)
   }
 
-  cluster.namespaces = decode_string_list(arena, dcf.get(root, "namespaces"))
+  ns_list := array.make<str>(arena)
+  for ns in decode_string_list(arena, dcf.get(root, "namespaces")) {
+    push_unique_ns(&ns_list, ns)
+  }
+  if !bytes.equal(default_ns, "default") {
+    push_unique_ns(&ns_list, default_ns)
+  }
   cluster.rbac = decode_rbac_policy(arena, dcf.get(root, "rbac"))
 
   workloads_list := array.make<WorkloadSpec>(arena)
@@ -540,125 +1003,22 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   if dcf.kind(w_node) == .List {
     item := w_node.first
     for item != nil {
-      rt_str := val_str(dcf.get(item, "runtime"), "oci")
-      rt := RuntimeKind.Oci
-      if bytes.equal(rt_str, "process") { rt = .Process }
-
-      res_val := dcf.get(item, "resources")
-      cpu_mc: u32 = 500
-      mem_bytes: u64 = 256 * 1024 * 1024
-      if dcf.kind(res_val) == .Table {
-        cpu_mc = val_u32(dcf.get(res_val, "cpu_millicores"), 500)
-        mem_bytes = val_u64(dcf.get(res_val, "memory"), 256 * 1024 * 1024)
-      }
-
-      scale_val := dcf.get(item, "scale")
-      sc := ScaleSpec{ enabled: false, min: 1, max: 10, target_cpu: 70 }
-      if dcf.kind(scale_val) == .Table {
-        sc.enabled = true
-        sc.min = val_u32(dcf.get(scale_val, "min"), 1)
-        sc.max = val_u32(dcf.get(scale_val, "max"), 10)
-        sc.target_cpu = #cast(u8, val_u32(dcf.get(scale_val, "target_cpu"), 70))
-      }
-
-      wl_net := val_str(dcf.get(item, "network"), "")
-      if wl_net.len == 0 { wl_net = cluster.oci_network }
-
-      sec_val := dcf.get(item, "security")
-      sec_spec := SecuritySpec{}
-      if dcf.kind(sec_val) == .Table {
-        sec_spec = SecuritySpec{
-          run_as_non_root: val_bool(dcf.get(sec_val, "run_as_non_root"), false),
-          read_only_rootfs: val_bool(dcf.get(sec_val, "read_only_rootfs"), false),
-          drop_caps: decode_string_list(arena, dcf.get(sec_val, "drop_caps")),
-        }
-      }
-
-      w := WorkloadSpec{
-        name: val_str(dcf.get(item, "name"), ""),
-        namespace: val_str(dcf.get(item, "namespace"), "default"),
-        runtime: rt,
-        mode: val_str(dcf.get(item, "mode"), "service"),
-        image: val_str(dcf.get(item, "image"), ""),
-        draw_recipe: val_str(dcf.get(item, "draw"), ""),
-        cmd: decode_string_list(arena, dcf.get(item, "cmd")),
-        init_cmd: decode_string_list(arena, dcf.get(item, "init_cmd")),
-        workdir: val_str(dcf.get(item, "workdir"), ""),
-        network: wl_net,
-        replicas: val_u32(dcf.get(item, "replicas"), 1),
-        cpu_millicores: cpu_mc,
-        memory_bytes: mem_bytes,
-        ports: decode_ports(arena, dcf.get(item, "ports")),
-        env: decode_kv_map(arena, dcf.get(item, "env")),
-        secrets: decode_kv_map(arena, dcf.get(item, "secrets")),
-        bind: decode_string_list(arena, dcf.get(item, "bind")),
-        depends_on: decode_string_list(arena, dcf.get(item, "depends_on")),
-        security: sec_spec,
-        volumes: decode_volumes(arena, dcf.get(item, "volumes")),
-        health: decode_probe(arena, dcf.get(item, "health")),
-        scale: sc,
-        rollout: decode_rollout(arena, dcf.get(item, "rollout")),
-        schedules: decode_schedules(arena, dcf.get(item, "schedules")),
-        ingress: decode_ingress(dcf.get(item, "ingress")),
-        labels: decode_kv_map(arena, dcf.get(item, "labels")),
-        canonical_dcf: dcf.format_value(arena, item),
-      }
-
-      // Zero-duplication handoff: derive OCI `image` from draw-emitted `env` (`IMAGE_DIGEST` when pushed, else `IMAGE`)
-      // and `network` from dam-emitted `env` (`OCI_NETWORK`) when omitted on the workload.
-      if w.runtime == .Oci && w.image.len == 0 {
-        env_img: str = ""
-        env_dig: str = ""
-        env_pushed := false
-        for kv in w.env {
-          if bytes.equal(kv.key, "IMAGE") { env_img = kv.value }
-          if bytes.equal(kv.key, "IMAGE_DIGEST") { env_dig = kv.value }
-          if bytes.equal(kv.key, "PUSHED") && bytes.equal(kv.value, "true") { env_pushed = true }
-        }
-        if env_pushed && env_dig.len > 0 {
-          w.image = env_dig
-        } else if env_img.len > 0 {
-          w.image = env_img
-        }
-      }
-      if w.network.len == 0 {
-        for kv in w.env {
-          if bytes.equal(kv.key, "OCI_NETWORK") && kv.value.len > 0 {
-            w.network = kv.value
-            if cluster.oci_network.len == 0 { cluster.oci_network = kv.value }
-            break
-          }
-        }
-      }
-
-      // Semantic checks beyond structural DCF schema:
-      if w.runtime == .Oci && w.image.len == 0 {
-        return LoadResult{
-          ok: false,
-          error: strings.format(arena, "workload '{}/{}': runtime = oci requires an 'image' field", w.namespace, w.name),
-        }
-      }
-      if w.runtime == .Process && w.cmd.len == 0 {
-        return LoadResult{
-          ok: false,
-          error: strings.format(arena, "workload '{}/{}': runtime = process requires a non-empty 'cmd' list", w.namespace, w.name),
-        }
-      }
-
-      // Check duplicate (namespace, name):
-      for existing in workloads_list.items {
-        if bytes.equal(existing.namespace, w.namespace) && bytes.equal(existing.name, w.name) {
-          return LoadResult{
-            ok: false,
-            error: strings.format(arena, "duplicate workload '{}/{}'", w.namespace, w.name),
-          }
-        }
-      }
-
-      w.spec_hash = compute_workload_template_hash(arena, &w)
-      array.push(&workloads_list, w)
+      err := decode_workload_item(arena, item, "", default_ns, &cluster, &workloads_list)
+      if err.len > 0 { return LoadResult{ ok: false, error: err } }
       item = item.next
     }
+  } else if dcf.kind(w_node) == .Table {
+    item := w_node.first
+    for item != nil {
+      if dcf.kind(item) == .Table && item.key.len > 0 {
+        err := decode_workload_item(arena, item, item.key, default_ns, &cluster, &workloads_list)
+        if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      }
+      item = item.next
+    }
+  }
+  for w in workloads_list.items {
+    if !bytes.equal(w.namespace, "default") { push_unique_ns(&ns_list, w.namespace) }
   }
   cluster.workloads = workloads_list.items
 
@@ -667,16 +1027,25 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   if dcf.kind(r_node) == .List {
     item := r_node.first
     for item != nil {
-      array.push(&res_list, ResourceSpec{
-        kind: val_str(dcf.get(item, "kind"), ""),
-        name: val_str(dcf.get(item, "name"), ""),
-        namespace: val_str(dcf.get(item, "namespace"), "default"),
-        spec_dcf: dcf.format_value(arena, dcf.get(item, "spec")),
-      })
+      err := decode_resource_item(arena, item, "", default_ns, &res_list)
+      if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      item = item.next
+    }
+  } else if dcf.kind(r_node) == .Table {
+    item := r_node.first
+    for item != nil {
+      if dcf.kind(item) == .Table && item.key.len > 0 {
+        err := decode_resource_item(arena, item, item.key, default_ns, &res_list)
+        if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      }
       item = item.next
     }
   }
+  for r in res_list.items {
+    if !bytes.equal(r.namespace, "default") { push_unique_ns(&ns_list, r.namespace) }
+  }
   cluster.resources = res_list.items
+  cluster.namespaces = ns_list.items
 
   git_val := dcf.get(root, "gitops")
   if dcf.kind(git_val) == .Table {
@@ -690,10 +1059,6 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   }
 
   cluster.infra_path = val_str(dcf.get(root, "infra"), "")
-  st_val2 := dcf.get(root, "state")
-  if dcf.kind(st_val2) == .Table {
-    cluster.state_url = val_str(dcf.get(st_val2, "url"), "")
-  }
   return LoadResult{ cluster: cluster, ok: true }
 }
 
