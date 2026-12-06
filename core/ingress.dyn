@@ -145,6 +145,114 @@ fn fingerprint_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, mani
   return short_hash(arena, strings.bytes(&b))
 }
 
+fn extract_quoted_field_value(line: []const u8, key: []const u8) []const u8 {
+  t := trim_ascii(line)
+  if !bytes.starts_with(t, key) { return "" }
+  rest := trim_ascii(t[key.len..])
+  if rest.len == 0 || rest[0] != '=' { return "" }
+  val := trim_ascii(rest[1..])
+  if val.len >= 2 && val[0] == '"' {
+    end: usize = 1
+    for end < val.len && val[end] != '"' { end += 1 }
+    if end > 1 && end < val.len { return val[1..end] }
+  }
+  return ""
+}
+
+// Pre-bootstraps `infra = "..."` (via `dam apply`) and `draw = "..."` (via `draw build`)
+// BEFORE parsing `cluster.dcf`, eliminating chicken-and-egg failures when `cluster.dcf`
+// imports `./generated/image.dcf` or `./generated/infra_env.dcf` via `use`.
+pub fn pre_bootstrap_cluster_file(arena: *mem.Arena, manifest_path: str, run_infra: bool, run_draw: bool) bool {
+  if !run_infra && !run_draw { return true }
+  raw := fs.read_all(arena, manifest_path, 4 * mem.MiB) catch { return true }
+  base_dir := dir_of(manifest_path)
+
+  infra_path: str = ""
+  draw_paths := array.make<str>(arena)
+  pos: usize = 0
+  for pos < raw.len {
+    nl := pos
+    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+    line := raw[pos..nl]
+    pos = nl + 1
+    iv := extract_quoted_field_value(line, "infra")
+    if iv.len > 0 && infra_path.len == 0 {
+      infra_path = join_path(arena, base_dir, iv)
+    }
+    dv := extract_quoted_field_value(line, "draw")
+    if dv.len > 0 {
+      resolved := join_path(arena, base_dir, dv)
+      dup := false
+      for ex in draw_paths.items {
+        if bytes.equal(ex, resolved) {
+          dup = true
+          break
+        }
+      }
+      if !dup { array.push(&draw_paths, resolved) }
+    }
+  }
+
+  if run_infra && infra_path.len > 0 {
+    empty_e: []u8
+    dam_bin := process.find_executable(arena, "dam") catch empty_e
+    if dam_bin.len == 0 {
+      console.eprintln("desk: bootstrap needs `dam` in PATH for infra '{}'", infra_path)
+      return false
+    }
+    idir := dir_of(infra_path)
+    ifile := basename_of(infra_path)
+    console.println("desk: bootstrapping infra via `dam apply {}`...", infra_path)
+    dargs: [3][]const u8 = [dam_bin, "apply", ifile]
+    cap := process.capture(
+      arena,
+      dam_bin,
+      dargs[..],
+      process.Options{ environment: inherit_base_env(arena), directory: idir, group: true },
+      process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1 * mem.MiB, error_limit: 256 * 1024 },
+    ) catch {
+      console.eprintln("desk: failed to invoke `dam apply {}`", infra_path)
+      return false
+    }
+    if cap.output.len > 0 { console.print("{}", cap.output) }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      console.eprintln("desk: `dam apply {}` failed: {}", infra_path, trim_ascii(cap.errors))
+      return false
+    }
+  }
+
+  if run_draw && draw_paths.items.len > 0 {
+    empty_e: []u8
+    draw_bin := process.find_executable(arena, "draw") catch empty_e
+    if draw_bin.len == 0 {
+      console.eprintln("desk: bootstrap needs `draw` in PATH for recipe(s)")
+      return false
+    }
+    for rpath in draw_paths.items {
+      rdir := dir_of(rpath)
+      rfile := basename_of(rpath)
+      console.println("desk: bootstrapping image via `draw build {}`...", rpath)
+      bargs: [3][]const u8 = [draw_bin, "build", rfile]
+      cap := process.capture(
+        arena,
+        draw_bin,
+        bargs[..],
+        process.Options{ environment: inherit_base_env(arena), directory: rdir, group: true },
+        process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1 * mem.MiB, error_limit: 512 * 1024 },
+      ) catch {
+        console.eprintln("desk: failed to invoke `draw build {}`", rpath)
+        return false
+      }
+      if cap.output.len > 0 { console.print("{}", cap.output) }
+      if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+        console.eprintln("desk: `draw build {}` failed: {}", rpath, trim_ascii(cap.errors))
+        return false
+      }
+    }
+  }
+  return true
+}
+
 // Runs `draw build` for every unique `workloads[].draw` recipe declared in the cluster.
 pub fn build_cluster_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) bool {
   recipes := collect_unique_draw_recipes(arena, cluster, manifest_path)
