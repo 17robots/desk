@@ -59,10 +59,11 @@ struct ControlPlane {
   rollout_started_at: i64,
   rollout_timeout_secs: i64,
   last_rollout_state: str,
+  last_autoscale_at: i64,
   lock: sync.Mutex,
 }
 
-server_routes: [29]http.Route<ControlPlane> = [
+server_routes: [30]http.Route<ControlPlane> = [
   http.get("/api/v1/health", cp_health),
   http.get("/metrics", cp_metrics),
   http.get("/api/v1/nodes", cp_list_nodes),
@@ -81,6 +82,7 @@ server_routes: [29]http.Route<ControlPlane> = [
   http.get("/api/v1/netpol", cp_netpol),
   http.get("/api/v1/resources", cp_resources),
   http.get("/api/v1/events", cp_events),
+  http.get("/api/v1/audit", cp_audit),
   http.post("/api/v1/down", cp_down),
   http.get("/api/v1/secrets", cp_list_secrets),
   http.post("/api/v1/secrets", cp_put_secret),
@@ -631,6 +633,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   }
 
   rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
+  _ = record_audit(cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len)) catch {}
   store_commit(cp.store)
   cp.assignments_version += 1
   if prev_rev.id > 0 && !bytes.equal(prev_rev.cluster_hash, loaded.cluster.cluster_hash) && sched.placements.len > 0 {
@@ -978,6 +981,77 @@ fn cp_events(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
   try send_json(res, 200, strings.bytes(&b))
 }
 
+fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  recs := list_audit_records(arena, cp.store, 100) catch []
+  sync.unlock(&cp.lock)
+  b := strings.Builder{}
+  strings.append(arena, &b, "{\"audit\":[")
+  for i in 0..recs.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    r := &recs[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{}}}",
+      r.id,
+      json.write_string(arena, r.subject),
+      json.write_string(arena, r.action),
+      json.write_string(arena, r.target),
+      json.write_string(arena, r.outcome),
+      json.write_string(arena, r.detail),
+      r.created_at,
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+// Evaluates Pod Disruption Budgets (`min_available`) before draining `draining_node`.
+// Returns an empty string if safe to drain, or a clear human-readable violation message.
+pub fn check_disruption_budget(
+  arena: *mem.Arena,
+  cluster: *const ClusterSpec,
+  assignments: []const AssignmentRecord,
+  draining_node: str,
+) str {
+  for w in cluster.workloads {
+    if w.min_available == 0 { continue }
+    on_draining: u32 = 0
+    surviving_healthy: u32 = 0
+    for a in assignments {
+      if bytes.equal(a.namespace, w.namespace) && bytes.equal(a.workload, w.name) {
+        if bytes.equal(a.node_name, draining_node) {
+          on_draining += 1
+        } else if bytes.equal(a.status, "running") && a.healthy {
+          surviving_healthy += 1
+        }
+      }
+    }
+    if on_draining > 0 && surviving_healthy < w.min_available {
+      return strings.format(
+        arena,
+        "disruption budget violated for {}/{}: draining '{}' leaves {} healthy replica(s), below min_available={} (use --force to override)",
+        w.namespace,
+        w.name,
+        draining_node,
+        surviving_healthy,
+        w.min_available,
+      )
+    }
+  }
+  return ""
+}
+
 fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -995,6 +1069,7 @@ fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   store_begin(cp.store)
   _ = delete_all_assignments(cp.store) catch {}
   _ = clear_dns_records(cp.store) catch {}
+  _ = record_audit(cp.store, auth.subject, "down", "cluster", "ok", strings.format(arena, "cleared={}", existing.len)) catch {}
   store_commit(cp.store)
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
@@ -1022,6 +1097,7 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
   sync.lock(&cp.lock)
   _ = set_node_status(cp.store, node_name, "cordoned") catch {}
   _ = record_event(cp.store, "system", node_name, "node_cordon", strings.format(arena, "cordoned node '{}'", node_name)) catch {}
+  _ = record_audit(cp.store, auth.subject, "cordon", node_name, "ok", "status=cordoned") catch {}
   sync.unlock(&cp.lock)
   console.println("desk server: cordoned node '{}'", node_name)
   try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\"}}", json.write_string(arena, node_name)))
@@ -1047,6 +1123,7 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
   sync.lock(&cp.lock)
   _ = set_node_status(cp.store, node_name, "ready") catch {}
   _ = record_event(cp.store, "system", node_name, "node_uncordon", strings.format(arena, "uncordoned node '{}'", node_name)) catch {}
+  _ = record_audit(cp.store, auth.subject, "uncordon", node_name, "ok", "status=ready") catch {}
   sync.unlock(&cp.lock)
   console.println("desk server: uncordoned node '{}'", node_name)
   try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"ready\"}}", json.write_string(arena, node_name)))
@@ -1069,13 +1146,19 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 400, json_err(arena, "missing node name"))
     return
   }
+  force_drain := bytes.contains(req.target, "force=1") || bytes.contains(req.target, "force=true")
+  if !force_drain && req.body.len > 0 {
+    bp := json.parse(arena, req.body) catch nil
+    if bp != nil { force_drain = json.get<bool>(bp, "force") catch false }
+  }
 
   sync.lock(&cp.lock)
-  _ = set_node_status(cp.store, node_name, "cordoned") catch {}
   empty_rev := RevisionRecord{ id: 0 }
   rev := latest_revision(arena, cp.store) catch empty_rev
   if rev.id == 0 || rev.canonical_dcf.len == 0 {
+    _ = set_node_status(cp.store, node_name, "cordoned") catch {}
     _ = record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' (no active revision)", node_name)) catch {}
+    _ = record_audit(cp.store, auth.subject, "drain", node_name, "ok", "moved=0") catch {}
     sync.unlock(&cp.lock)
     try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\",\"moved\":0}}", json.write_string(arena, node_name)))
     return
@@ -1092,6 +1175,17 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 500, json_err(arena, expanded.error))
     return
   }
+  if !force_drain {
+    cur_assigns := list_assignments(arena, cp.store) catch []
+    pdb_err := check_disruption_budget(arena, &expanded.cluster, cur_assigns, node_name)
+    if pdb_err.len > 0 {
+      _ = record_audit(cp.store, auth.subject, "drain", node_name, "denied_pdb", pdb_err) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 409, json_err(arena, pdb_err))
+      return
+    }
+  }
+  _ = set_node_status(cp.store, node_name, "cordoned") catch {}
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
   now := now_unix_secs()
@@ -1128,6 +1222,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     _ = upsert_dns_record(cp.store, &d) catch {}
   }
   _ = record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
+  _ = record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
   store_commit(cp.store)
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
@@ -1321,28 +1416,39 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
   updated_dcf := rev.canonical_dcf
   for w in loaded.cluster.workloads {
     if !w.scale.enabled || bytes.equal(w.mode, "daemon") || bytes.equal(w.mode, "job") { continue }
+    cd := w.scale.cooldown_secs
+    if cd <= 0 { cd = 30 }
+    if cp.last_autoscale_at > 0 && (now - cp.last_autoscale_at) < cd { continue }
     total_cpu: u32 = 0
+    total_mem: u64 = 0
     cnt: u32 = 0
     for m in cp.metrics.items {
       if (now - m.updated_at) > 15 { continue }
       if bytes.equal(m.namespace, w.namespace) && bytes.equal(m.workload, w.name) {
         total_cpu += m.cpu_pct
+        total_mem += m.mem_mib
         cnt += 1
       }
     }
     if cnt == 0 { continue }
     avg_cpu := total_cpu / cnt
+    avg_mem := #cast(u32, total_mem / cnt)
     target := #cast(u32, w.scale.target_cpu)
     if target == 0 { target = 70 }
+    mem_t := w.scale.target_memory_mib
+    scale_up := avg_cpu > target || (mem_t > 0 && avg_mem > mem_t)
+    scale_down := avg_cpu < target / 2 && (mem_t == 0 || avg_mem < mem_t / 2)
     desired := w.replicas
-    if avg_cpu > target && w.replicas < w.scale.max {
+    if scale_up && w.replicas < w.scale.max {
       desired = w.replicas + 1
-    } else if avg_cpu < target / 2 && w.replicas > w.scale.min {
+    } else if scale_down && w.replicas > w.scale.min {
       desired = w.replicas - 1
     }
     if desired != w.replicas {
       updated_dcf = rewrite_workload_replicas_dcf(arena, &loaded.cluster, w.namespace, w.name, desired)
-      _ = record_event(cp.store, w.namespace, w.name, "autoscale", strings.format(arena, "cluster autoscale avg_cpu={}% target={}% ({} -> {})", avg_cpu, target, w.replicas, desired)) catch {}
+      _ = record_event(cp.store, w.namespace, w.name, "autoscale", strings.format(arena, "cluster autoscale avg_cpu={}% avg_mem={}MiB ({} -> {})", avg_cpu, avg_mem, w.replicas, desired)) catch {}
+      _ = record_audit(cp.store, "system:hpa", "autoscale", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", strings.format(arena, "{}->{} cpu={}% mem={}MiB", w.replicas, desired, avg_cpu, avg_mem)) catch {}
+      cp.last_autoscale_at = now
       changed += 1
       break
     }
@@ -1572,6 +1678,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       }
     }
   }
+  _ = record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"stored\":true,\"namespace\":{},\"name\":{},\"reloaded\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated))
@@ -1597,6 +1704,7 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
   }
   sync.lock(&cp.lock)
   _ = delete_secret(cp.store, ns, name) catch {}
+  _ = record_audit(cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"deleted\":true,\"namespace\":{},\"name\":{}}}", json.write_string(arena, ns), json.write_string(arena, name)))

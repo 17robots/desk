@@ -1103,3 +1103,40 @@ fn test_v09_oci_bearer_and_encrypted_s3_snapshots() {
   acfg := AgentConfig{ server_url: "http://127.0.0.1:7443", node_name: "w1", enforce_netpol: true }
   testing.expect(acfg.enforce_netpol, "enforce_netpol enabled")
 }
+
+fn test_v010_hpa_cooldown_pdb_and_audit_log() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Scale target_memory_mib + cooldown + min_available (Pod Disruption Budget) decoding
+  src := "name = v010-cluster\nworkloads {\n  api {\n    runtime = process\n    cmd = \"echo ok\"\n    replicas = 3\n    min_available = 2\n    scale { min = 2, max = 8, target_cpu = 75, target_memory_mib = 512, cooldown = 45s }\n  }\n}\n"
+  loaded := parse_cluster_source(arena, src, "v010.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  w := &loaded.cluster.workloads[0]
+  testing.expect(w.min_available == 2, "min_available decoded")
+  testing.expect(w.scale.enabled && w.scale.target_memory_mib == 512 && w.scale.cooldown_secs == 45, "scale target_memory_mib + cooldown decoded")
+
+  // 2. Disruption budget blocks draining node-1 when 2 of 3 healthy replicas live on node-1 (leaving 1 < min_available=2)
+  assigns: [3]AssignmentRecord = [
+    AssignmentRecord{ instance_id: "api-0", node_name: "node-1", namespace: "default", workload: "api", status: "running", healthy: true },
+    AssignmentRecord{ instance_id: "api-1", node_name: "node-1", namespace: "default", workload: "api", status: "running", healthy: true },
+    AssignmentRecord{ instance_id: "api-2", node_name: "node-2", namespace: "default", workload: "api", status: "running", healthy: true },
+  ]
+  pdb_block := check_disruption_budget(arena, &loaded.cluster, assigns[..], "node-1")
+  testing.expect(pdb_block.len > 0 && bytes.contains(pdb_block, "min_available=2"), "PDB must block draining node-1")
+  pdb_ok := check_disruption_budget(arena, &loaded.cluster, assigns[..], "node-2")
+  testing.expect(pdb_ok.len == 0, "PDB must allow draining node-2 (2 healthy remain on node-1)")
+
+  // 3. Immutable RBAC audit_log roundtrip
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  record_audit(&store, "ci-bot", "apply", "v010-cluster", "ok", "rev=1") catch {
+    testing.expect(false, "record_audit failed")
+    return
+  }
+  recs := list_audit_records(arena, &store, 10) catch []
+  testing.expect(recs.len == 1 && bytes.equal(recs[0].subject, "ci-bot") && bytes.equal(recs[0].action, "apply"), "audit record persisted and queried")
+}

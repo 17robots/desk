@@ -118,3 +118,13 @@ CREATE TABLE IF NOT EXISTS custom_resources (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (namespace, kind, name)
 );
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  subject TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
