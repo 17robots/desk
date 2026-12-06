@@ -65,8 +65,8 @@ if echo "$MESH_OUT" | grep -qi "PLACEHOLDER"; then
   echo "FAIL: mesh output contained placeholder!" >&2
   exit 1
 fi
-for _ in $(seq 1 30); do
-  [[ -s "$TMP/wg-node1.conf" ]] && break
+for _ in $(seq 1 40); do
+  if [[ -s "$TMP/wg-node1.conf" ]] && grep -q "PublicKey = " "$TMP/wg-node1.conf"; then break; fi
   sleep 0.15
 done
 grep -q "PrivateKey = " "$TMP/wg-node1.conf"
