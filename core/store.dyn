@@ -60,6 +60,16 @@ pub struct AuditRecord {
   outcome: str,
   detail: str,
   created_at: i64,
+  prev_hash: str,
+  entry_hash: str,
+}
+
+pub struct AuditVerifyResult {
+  ok: bool,
+  checked: usize,
+  head_hash: str,
+  broken_id: i64,
+  error: str,
 }
 
 pub struct StateStore {
@@ -67,6 +77,7 @@ pub struct StateStore {
   db_path: str,
   state_dir: str,
   master_key: [32]u8,
+  audit_webhook_url: str,
   open: bool,
 }
 
@@ -110,9 +121,15 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
   m2 := "ALTER TABLE nodes ADD COLUMN overlay_ip TEXT NOT NULL DEFAULT '';"
   m2_buf := mem.push_bytes(arena, m2.len + 1)
   _ = sq.execute(db, m2, m2_buf) catch {}
-  m3 := "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL);"
+  m3 := "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
   m3_buf := mem.push_bytes(arena, m3.len + 1)
   _ = sq.execute(db, m3, m3_buf) catch {}
+  m4 := "ALTER TABLE audit_log ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';"
+  m4_buf := mem.push_bytes(arena, m4.len + 1)
+  _ = sq.execute(db, m4, m4_buf) catch {}
+  m5 := "ALTER TABLE audit_log ADD COLUMN entry_hash TEXT NOT NULL DEFAULT '';"
+  m5_buf := mem.push_bytes(arena, m5.len + 1)
+  _ = sq.execute(db, m5, m5_buf) catch {}
   key := try ensure_master_key(arena, state_dir)
   return StateStore{
     db: db,
@@ -410,27 +427,73 @@ pub fn list_events(arena: *mem.Arena, store: *const StateStore, limit: i64) []Ev
   return rows.items
 }
 
-pub fn record_audit(store: *const StateStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
-    "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+pub fn compute_audit_hash(
+  arena: *mem.Arena,
+  prev_hash: str,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+) str {
+  canon := strings.format(
+    arena,
+    "{}|{}|{}|{}|{}|{}|{}",
+    prev_hash,
+    subject,
+    action,
+    target,
+    outcome,
+    detail,
+    created_at,
   )
-  defer sq.finalize(&prep.statement)
+  return sha256_hex(arena, canon)
+}
+
+pub fn record_audit(store: *const StateStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  prev_hash: str = "genesis"
+  {
+    q := try sq.prepare(store.db, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+    defer sq.finalize(&q.statement)
+    if try sq.next(&q.statement) {
+      h := sq.text(scratch, &q.statement, 0)
+      if h.len > 0 { prev_hash = h }
+    }
+  }
+
   subj := subject
   if subj.len == 0 { subj = "admin" }
+  ts := now_unix_secs()
+  entry_hash := compute_audit_hash(scratch, prev_hash, subj, action, target, outcome, detail, ts)
+
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  )
+  defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, subj)
   try sq.bind_text(&prep.statement, 2, action)
   try sq.bind_text(&prep.statement, 3, target)
   try sq.bind_text(&prep.statement, 4, outcome)
   try sq.bind_text(&prep.statement, 5, detail)
-  try sq.bind_i64(&prep.statement, 6, now_unix_secs())
+  try sq.bind_i64(&prep.statement, 6, ts)
+  try sq.bind_text(&prep.statement, 7, prev_hash)
+  try sq.bind_text(&prep.statement, 8, entry_hash)
   _ = try sq.step(&prep.statement)
+
+  if store.audit_webhook_url.len > 0 {
+    dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
+  }
 }
 
 pub fn list_audit_records(arena: *mem.Arena, store: *const StateStore, limit: i64) []AuditRecord!io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "SELECT id, subject, action, target, outcome, detail, created_at FROM audit_log ORDER BY id DESC LIMIT ?",
+    "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?",
   )
   defer sq.finalize(&prep.statement)
   lim := limit
@@ -446,9 +509,68 @@ pub fn list_audit_records(arena: *mem.Arena, store: *const StateStore, limit: i6
       outcome: sq.text(arena, &prep.statement, 4),
       detail: sq.text(arena, &prep.statement, 5),
       created_at: sq.integer(&prep.statement, 6),
+      prev_hash: sq.text(arena, &prep.statement, 7),
+      entry_hash: sq.text(arena, &prep.statement, 8),
     })
   }
   return rows.items
+}
+
+// Verifies the cryptographic SHA-256 hash chain across every audit_log row in ascending ID order.
+// Detects modified fields, inserted rows, or deleted middle rows.
+pub fn verify_audit_chain(arena: *mem.Arena, store: *const StateStore) AuditVerifyResult {
+  prep := sq.prepare(
+    store.db,
+    "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC",
+  ) catch {
+    return AuditVerifyResult{ ok: false, error: "failed to query audit_log" }
+  }
+  defer sq.finalize(&prep.statement)
+
+  expected_prev: str = "genesis"
+  checked: usize = 0
+  for {
+    has_row := sq.next(&prep.statement) catch {
+      return AuditVerifyResult{ ok: false, checked: checked, error: "sqlite error iterating audit_log" }
+    }
+    if !has_row { break }
+    id := sq.integer(&prep.statement, 0)
+    subj := sq.text(arena, &prep.statement, 1)
+    act := sq.text(arena, &prep.statement, 2)
+    tgt := sq.text(arena, &prep.statement, 3)
+    out := sq.text(arena, &prep.statement, 4)
+    det := sq.text(arena, &prep.statement, 5)
+    ts := sq.integer(&prep.statement, 6)
+    p_hash := sq.text(arena, &prep.statement, 7)
+    e_hash := sq.text(arena, &prep.statement, 8)
+
+    if !bytes.equal(p_hash, expected_prev) {
+      return AuditVerifyResult{
+        ok: false,
+        checked: checked,
+        head_hash: expected_prev,
+        broken_id: id,
+        error: strings.format(arena, "audit chain broken at id={}: prev_hash mismatch (expected '{}', got '{}')", id, expected_prev, p_hash),
+      }
+    }
+    recomputed := compute_audit_hash(arena, p_hash, subj, act, tgt, out, det, ts)
+    if !bytes.equal(e_hash, recomputed) {
+      return AuditVerifyResult{
+        ok: false,
+        checked: checked,
+        head_hash: expected_prev,
+        broken_id: id,
+        error: strings.format(arena, "audit entry tampered at id={}: entry_hash mismatch (expected '{}', got '{}')", id, recomputed, e_hash),
+      }
+    }
+    expected_prev = e_hash
+    checked += 1
+  }
+  return AuditVerifyResult{
+    ok: true,
+    checked: checked,
+    head_hash: expected_prev,
+  }
 }
 
 pub fn revoke_token(store: *const StateStore, jti: str, revoked_by: str, reason: str) !io.IoErr {

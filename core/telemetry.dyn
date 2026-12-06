@@ -1,0 +1,165 @@
+// Enterprise Telemetry & SIEM Integration for `desk server`:
+// - Async SIEM Webhook delivery (`--audit-webhook URL` / `DESK_AUDIT_WEBHOOK`) for tamper-evident audit events
+//   (compatible with Splunk HEC, Datadog, Elastic, Cribl, Sentinel).
+// - Periodic OTLP/HTTP JSON Metrics push (`--otlp-endpoint URL` / `DESK_OTLP_ENDPOINT`) emitting standard
+//   OpenTelemetry `ExportMetricsServiceRequest` (`resourceMetrics`) payloads.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+
+struct WebhookJob {
+  arena: *mem.Arena,
+  url: str,
+  auth_header: str,
+  payload: str,
+}
+
+fn telemetry_http_post_sync(arena: *mem.Arena, url: str, auth_header: str, payload: str) bool {
+  empty_e: []u8
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 { return false }
+
+  argv := array.make<[]const u8>(arena)
+  array.push(&argv, curl_bin)
+  array.push(&argv, "-sSf")
+  array.push(&argv, "-X")
+  array.push(&argv, "POST")
+  array.push(&argv, "--max-time")
+  array.push(&argv, "8")
+  array.push(&argv, "-H")
+  array.push(&argv, "Content-Type: application/json")
+  if auth_header.len > 0 {
+    array.push(&argv, "-H")
+    array.push(&argv, strings.format(arena, "Authorization: {}", auth_header))
+  }
+  array.push(&argv, "--data-raw")
+  array.push(&argv, payload)
+  array.push(&argv, url)
+
+  cap := process.capture(
+    arena,
+    curl_bin,
+    argv.items,
+    process.Options{ environment: kms_inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 16 * 1024, error_limit: 16 * 1024 },
+  ) catch { return false }
+  return !cap.timed_out && cap.exit.finished && cap.exit.code == 0
+}
+
+fn webhook_worker(job: *WebhookJob) isize {
+  _ = telemetry_http_post_sync(job.arena, job.url, job.auth_header, job.payload)
+  a := job.arena
+  mem.arena_release(a)
+  return 0
+}
+
+// Formats an audit event as SIEM-ready JSON (including hash-chain links `prev_hash` & `entry_hash`)
+// and dispatches it asynchronously in a detached thread so control-plane API latency is unaffected.
+pub fn dispatch_audit_webhook(
+  webhook_url: str,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+  prev_hash: str,
+  entry_hash: str,
+) {
+  if webhook_url.len == 0 { return }
+  a := mem.arena_alloc(0)
+  empty_e: []u8
+  auth := trim_ascii(process.environment(a, "DESK_AUDIT_WEBHOOK_AUTH") catch empty_e)
+  payload := strings.format(
+    a,
+    "{{\"source\":\"desk\",\"event_type\":\"audit\",\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
+    json.write_string(a, subject),
+    json.write_string(a, action),
+    json.write_string(a, target),
+    json.write_string(a, outcome),
+    json.write_string(a, detail),
+    created_at,
+    json.write_string(a, prev_hash),
+    json.write_string(a, entry_hash),
+  )
+  job := mem.push<WebhookJob>(a)
+  job.* = WebhookJob{
+    arena: a,
+    url: strings.clone(a, webhook_url),
+    auth_header: auth,
+    payload: payload,
+  }
+  no_t: *posix.Thread = nil
+  t := posix.spawn<WebhookJob>(a, 256 * mem.KiB, webhook_worker, job) catch no_t
+  if t == nil {
+    mem.arena_release(a)
+  }
+}
+
+fn otlp_gauge(arena: *mem.Arena, name: str, now_ns: i64, val: i64) str {
+  return strings.format(
+    arena,
+    "{{\"name\":{},\"gauge\":{{\"dataPoints\":[{{\"timeUnixNano\":\"{}\",\"asInt\":\"{}\"}}]}}}}",
+    json.write_string(arena, name),
+    now_ns,
+    val,
+  )
+}
+
+pub fn build_otlp_metrics_json(
+  arena: *mem.Arena,
+  cluster_name: str,
+  nodes_total: usize,
+  nodes_ready: usize,
+  assignments_total: usize,
+  assignments_healthy: usize,
+  revision_id: i64,
+) str {
+  now_ns := time.realtime_now().seconds * 1000000000
+  cname := cluster_name
+  if cname.len == 0 { cname = "desk" }
+  m1 := otlp_gauge(arena, "desk.nodes.total", now_ns, #cast(i64, nodes_total))
+  m2 := otlp_gauge(arena, "desk.nodes.ready", now_ns, #cast(i64, nodes_ready))
+  m3 := otlp_gauge(arena, "desk.assignments.total", now_ns, #cast(i64, assignments_total))
+  m4 := otlp_gauge(arena, "desk.assignments.healthy", now_ns, #cast(i64, assignments_healthy))
+  m5 := otlp_gauge(arena, "desk.cluster.revision", now_ns, revision_id)
+  return strings.format(
+    arena,
+    "{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"desk-control-plane\"}}}},{{\"key\":\"cluster.name\",\"value\":{{\"stringValue\":{}}}}}]}},\"scopeMetrics\":[{{\"scope\":{{\"name\":\"desk.server\",\"version\":\"0.14.0\"}},\"metrics\":[{},{},{},{},{}]}}]}}]}}",
+    json.write_string(arena, cname),
+    m1,
+    m2,
+    m3,
+    m4,
+    m5,
+  )
+}
+
+pub fn push_otlp_metrics(
+  arena: *mem.Arena,
+  otlp_endpoint: str,
+  cluster_name: str,
+  nodes_total: usize,
+  nodes_ready: usize,
+  assignments_total: usize,
+  assignments_healthy: usize,
+  revision_id: i64,
+) bool {
+  if otlp_endpoint.len == 0 { return false }
+  ep := otlp_endpoint
+  for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+  url := ep
+  if !bytes.ends_with(url, "/v1/metrics") {
+    url = strings.format(arena, "{}/v1/metrics", ep)
+  }
+  empty_e: []u8
+  auth := trim_ascii(process.environment(arena, "DESK_OTLP_AUTH") catch empty_e)
+  payload := build_otlp_metrics_json(arena, cluster_name, nodes_total, nodes_ready, assignments_total, assignments_healthy, revision_id)
+  return telemetry_http_post_sync(arena, url, auth, payload)
+}

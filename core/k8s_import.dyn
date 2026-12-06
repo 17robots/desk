@@ -1,0 +1,882 @@
+// Pure-Dyn Kubernetes YAML & Helm Chart Importer for `desk import`.
+// Converts multi-document Kubernetes manifests (Deployment, StatefulSet, DaemonSet, Job, CronJob,
+// Service, Ingress, ConfigMap, Secret) — or rendered Helm charts (`helm template`) — into clean,
+// schema-valid `cluster.dcf`.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct K8sImportResult {
+  ok: bool,
+  dcf: str,
+  workloads_count: usize,
+  services_count: usize,
+  ingresses_count: usize,
+  configmaps_count: usize,
+  secrets_count: usize,
+  error: str,
+}
+
+struct K8sEnvVar {
+  key: str,
+  value: str,
+  is_secret: bool,
+  secret_name: str,
+}
+
+struct K8sIngressRoute {
+  target_service: str,
+  host: str,
+  path: str,
+  port: u16,
+  tls: bool,
+}
+
+struct K8sServicePort {
+  service_name: str,
+  selector_app: str,
+  port: u16,
+  target_port: u16,
+}
+
+struct K8sConfigMap {
+  name: str,
+  entries: array.Array<KvPair>,
+}
+
+struct K8sWorkload {
+  kind: str, // Deployment | StatefulSet | DaemonSet | Job | CronJob
+  name: str,
+  namespace: str,
+  image: str,
+  replicas: u32,
+  cron_schedule: str,
+  cmd: array.Array<str>,
+  ports: array.Array<u16>,
+  env: array.Array<K8sEnvVar>,
+  labels: array.Array<KvPair>,
+  cpu_millicores: u32,
+  memory_str: str,
+  health_path: str,
+  health_port: u16,
+  run_as_non_root: bool,
+  read_only_rootfs: bool,
+  ingress_host: str,
+  ingress_path: str,
+  ingress_port: u16,
+  ingress_tls: bool,
+}
+
+fn k8s_strip_quotes(s: []const u8) []const u8 {
+  t := trim_ascii(s)
+  if t.len >= 2 && ((t[0] == '"' && t[t.len - 1] == '"') || (t[0] == '\'' && t[t.len - 1] == '\'')) {
+    return t[1..t.len - 1]
+  }
+  return t
+}
+
+fn k8s_strip_comment(line: []const u8) []const u8 {
+  in_sq := false
+  in_dq := false
+  for i in 0..line.len {
+    c := line[i]
+    if c == '\'' && !in_dq { in_sq = !in_sq }
+    if c == '"' && !in_sq { in_dq = !in_dq }
+    if c == '#' && !in_sq && !in_dq {
+      if i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t' {
+        return line[..i]
+      }
+    }
+  }
+  return line
+}
+
+fn k8s_indent_of(line: []const u8) usize {
+  n: usize = 0
+  for n < line.len && line[n] == ' ' { n += 1 }
+  return n
+}
+
+struct K8sKv {
+  key: str,
+  val: str,
+  ok: bool,
+}
+
+fn k8s_split_kv(line: []const u8) K8sKv {
+  colon := line.len
+  for i in 0..line.len {
+    if line[i] == ':' {
+      if i + 1 == line.len || line[i + 1] == ' ' || line[i + 1] == '\t' {
+        colon = i
+        break
+      }
+    }
+  }
+  if colon >= line.len { return K8sKv{ ok: false } }
+  k := k8s_strip_quotes(line[..colon])
+  v := k8s_strip_quotes(line[colon + 1..])
+  return K8sKv{ key: k, val: v, ok: true }
+}
+
+fn k8s_parse_cpu_millicores(raw: str) u32 {
+  s := trim_ascii(raw)
+  if s.len == 0 { return 0 }
+  if bytes.ends_with(s, "m") {
+    v := parse.value<u32>(s[..s.len - 1]) catch 0
+    if v > 0 && v < 10 { return 10 }
+    return v
+  }
+  // Core units (e.g. "1", "2", "0.5")
+  dot := find_byte(s, '.')
+  if dot < s.len {
+    whole := parse.value<u32>(s[..dot]) catch 0
+    frac_s := s[dot + 1..]
+    frac: u32 = 0
+    if frac_s.len == 1 {
+      frac = (parse.value<u32>(frac_s) catch 0) * 100
+    } else if frac_s.len == 2 {
+      frac = (parse.value<u32>(frac_s) catch 0) * 10
+    } else if frac_s.len >= 3 {
+      frac = parse.value<u32>(frac_s[..3]) catch 0
+    }
+    res := whole * 1000 + frac
+    if res > 0 && res < 10 { return 10 }
+    return res
+  }
+  cores := parse.value<u32>(s) catch 0
+  return cores * 1000
+}
+
+fn k8s_normalize_memory(arena: *mem.Arena, raw: str) str {
+  s := trim_ascii(raw)
+  if s.len == 0 { return "" }
+  if bytes.ends_with(s, "Mi") { return strings.format(arena, "{}MiB", s[..s.len - 2]) }
+  if bytes.ends_with(s, "Gi") { return strings.format(arena, "{}GiB", s[..s.len - 2]) }
+  if bytes.ends_with(s, "Ki") {
+    kib := parse.value<u64>(s[..s.len - 2]) catch 0
+    mib := kib / 1024
+    if mib < 4 { mib = 4 }
+    return strings.format(arena, "{}MiB", mib)
+  }
+  if bytes.ends_with(s, "M") { return strings.format(arena, "{}MiB", s[..s.len - 1]) }
+  if bytes.ends_with(s, "G") { return strings.format(arena, "{}GiB", s[..s.len - 1]) }
+  if bytes.ends_with(s, "MiB") || bytes.ends_with(s, "GiB") { return s }
+  return ""
+}
+
+fn k8s_safe_ident(arena: *mem.Arena, raw: str) str {
+  if raw.len == 0 { return "app" }
+  b := strings.Builder{}
+  for c in raw {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    if ok {
+      one: [1]u8 = [c]
+      strings.append(arena, &b, one[..])
+    } else {
+      strings.append(arena, &b, "-")
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn k8s_needs_quote(s: str) bool {
+  if s.len == 0 { return true }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    if !ok { return true }
+  }
+  return s[0] >= '0' && s[0] <= '9'
+}
+
+pub fn is_k8s_yaml(src: []const u8) bool {
+  return bytes.contains(src, "apiVersion:") && bytes.contains(src, "kind:")
+}
+
+fn parse_k8s_doc(
+  arena: *mem.Arena,
+  doc: []const u8,
+  workloads: *array.Array<K8sWorkload>,
+  services: *array.Array<K8sServicePort>,
+  ingresses: *array.Array<K8sIngressRoute>,
+  configmaps: *array.Array<K8sConfigMap>,
+  secret_names: *array.Array<str>,
+) {
+  lines := array.make<[]const u8>(arena)
+  pos: usize = 0
+  for pos < doc.len {
+    nl := pos
+    for nl < doc.len && doc[nl] != '\n' { nl += 1 }
+    line := k8s_strip_comment(doc[pos..nl])
+    if trim_ascii(line).len > 0 {
+      array.push(&lines, line)
+    }
+    pos = nl + 1
+  }
+  if lines.items.len == 0 { return }
+
+  kind: str = ""
+  name: str = ""
+  namespace: str = ""
+  in_metadata := false
+  meta_indent: usize = 0
+
+  // First pass: find top-level kind & metadata.name / metadata.namespace
+  for ln in lines.items {
+    ind := k8s_indent_of(ln)
+    trimmed := trim_ascii(ln)
+    if ind == 0 {
+      in_metadata = false
+      kv := k8s_split_kv(trimmed)
+      k := kv.key
+      v := kv.val
+      ok := kv.ok
+      if ok {
+        if bytes.equal(k, "kind") { kind = v }
+        if bytes.equal(k, "metadata") {
+          in_metadata = true
+          meta_indent = 0
+        }
+      }
+      continue
+    }
+    if in_metadata {
+      if meta_indent == 0 { meta_indent = ind }
+      if ind == meta_indent {
+        kv := k8s_split_kv(trimmed)
+      k := kv.key
+      v := kv.val
+      ok := kv.ok
+        if ok {
+          if bytes.equal(k, "name") && name.len == 0 { name = v }
+          if bytes.equal(k, "namespace") && namespace.len == 0 { namespace = v }
+        }
+      }
+    }
+  }
+
+  if kind.len == 0 || name.len == 0 { return }
+
+  if bytes.equal(kind, "Secret") {
+    array.push(secret_names, name)
+    return
+  }
+
+  if bytes.equal(kind, "ConfigMap") {
+    cm := K8sConfigMap{ name: name, entries: array.make<KvPair>(arena) }
+    in_data := false
+    data_indent: usize = 0
+    for ln in lines.items {
+      ind := k8s_indent_of(ln)
+      trimmed := trim_ascii(ln)
+      if ind == 0 {
+        in_data = bytes.starts_with(trimmed, "data:")
+        data_indent = 0
+        continue
+      }
+      if in_data {
+        if data_indent == 0 { data_indent = ind }
+        if ind == data_indent {
+          kv := k8s_split_kv(trimmed)
+      k := kv.key
+      v := kv.val
+      ok := kv.ok
+          if ok && k.len > 0 {
+            array.push(&cm.entries, KvPair{ key: k, value: v })
+          }
+        }
+      }
+    }
+    array.push(configmaps, cm)
+    return
+  }
+
+  if bytes.equal(kind, "Service") {
+    sp := K8sServicePort{ service_name: name }
+    in_sel := false
+    sel_ind: usize = 0
+    for ln in lines.items {
+      ind := k8s_indent_of(ln)
+      trimmed := trim_ascii(ln)
+      if bytes.starts_with(trimmed, "- ") { trimmed = trim_ascii(trimmed[2..]) }
+      kv := k8s_split_kv(trimmed)
+      k := kv.key
+      v := kv.val
+      ok := kv.ok
+      if !ok { continue }
+      if bytes.equal(k, "selector") {
+        in_sel = true
+        sel_ind = ind
+        continue
+      }
+      if in_sel && ind <= sel_ind { in_sel = false }
+      if in_sel && (bytes.equal(k, "app") || bytes.equal(k, "app.kubernetes.io/name") || bytes.equal(k, "name")) {
+        sp.selector_app = v
+      }
+      if bytes.equal(k, "port") && sp.port == 0 {
+        sp.port = parse.value<u16>(v) catch 0
+      }
+      if bytes.equal(k, "targetPort") && sp.target_port == 0 {
+        sp.target_port = parse.value<u16>(v) catch 0
+      }
+    }
+    if sp.target_port == 0 { sp.target_port = sp.port }
+    array.push(services, sp)
+    return
+  }
+
+  if bytes.equal(kind, "Ingress") {
+    cur_host: str = ""
+    cur_path: str = "/"
+    has_tls := false
+    in_service := false
+    svc_ind: usize = 0
+    svc_name: str = ""
+    svc_port: u16 = 0
+    for ln in lines.items {
+      ind := k8s_indent_of(ln)
+      trimmed := trim_ascii(ln)
+      if bytes.starts_with(trimmed, "- ") { trimmed = trim_ascii(trimmed[2..]) }
+      kv := k8s_split_kv(trimmed)
+      k := kv.key
+      v := kv.val
+      ok := kv.ok
+      if !ok { continue }
+      if bytes.equal(k, "tls") { has_tls = true }
+      if bytes.equal(k, "host") && v.len > 0 { cur_host = v }
+      if bytes.equal(k, "path") && v.len > 0 { cur_path = v }
+      if bytes.equal(k, "service") {
+        in_service = true
+        svc_ind = ind
+        svc_name = ""
+        svc_port = 0
+        continue
+      }
+      if bytes.equal(k, "serviceName") && v.len > 0 {
+        svc_name = v
+      }
+      if bytes.equal(k, "servicePort") && v.len > 0 {
+        svc_port = parse.value<u16>(v) catch 0
+      }
+      if in_service {
+        if ind <= svc_ind {
+          if svc_name.len > 0 && cur_host.len > 0 {
+            array.push(ingresses, K8sIngressRoute{
+              target_service: svc_name,
+              host: cur_host,
+              path: cur_path,
+              port: svc_port,
+              tls: has_tls,
+            })
+          }
+          in_service = false
+        } else {
+          if bytes.equal(k, "name") && svc_name.len == 0 { svc_name = v }
+          if bytes.equal(k, "number") && svc_port == 0 { svc_port = parse.value<u16>(v) catch 0 }
+        }
+      }
+    }
+    if svc_name.len > 0 && cur_host.len > 0 {
+      array.push(ingresses, K8sIngressRoute{
+        target_service: svc_name,
+        host: cur_host,
+        path: cur_path,
+        port: svc_port,
+        tls: has_tls,
+      })
+    }
+    return
+  }
+
+  is_wl := bytes.equal(kind, "Deployment") || bytes.equal(kind, "StatefulSet") || bytes.equal(kind, "DaemonSet") || bytes.equal(kind, "Job") || bytes.equal(kind, "CronJob")
+  if !is_wl { return }
+
+  wl := K8sWorkload{
+    kind: kind,
+    name: name,
+    namespace: namespace,
+    replicas: 1,
+    cmd: array.make<str>(arena),
+    ports: array.make<u16>(arena),
+    env: array.make<K8sEnvVar>(arena),
+    labels: array.make<KvPair>(arena),
+  }
+
+  in_env := false
+  env_ind: usize = 0
+  cur_env_key: str = ""
+  in_secret_ref := false
+  in_cm_ref := false
+  in_cmd := false
+  cmd_ind: usize = 0
+  in_probe := false
+  probe_ind: usize = 0
+  in_labels := false
+  labels_ind: usize = 0
+  in_containers := false
+
+  for ln in lines.items {
+    ind := k8s_indent_of(ln)
+    trimmed := trim_ascii(ln)
+    is_list_item := bytes.starts_with(trimmed, "- ")
+    body := trimmed
+    if is_list_item { body = trim_ascii(trimmed[2..]) }
+
+    // Command/args list items
+    if in_cmd {
+      if ind > cmd_ind && is_list_item {
+        val := k8s_strip_quotes(body)
+        if val.len > 0 { array.push(&wl.cmd, val) }
+        continue
+      }
+      if ind <= cmd_ind { in_cmd = false }
+    }
+
+    kv := k8s_split_kv(body)
+    k := kv.key
+    v := kv.val
+    ok := kv.ok
+    if !ok { continue }
+
+    if in_env && ind <= env_ind && !is_list_item {
+      in_env = false
+      in_secret_ref = false
+      in_cm_ref = false
+    }
+    if in_probe && ind <= probe_ind { in_probe = false }
+    if in_labels && ind <= labels_ind { in_labels = false }
+
+    if bytes.equal(k, "labels") && !in_containers {
+      in_labels = true
+      labels_ind = ind
+      continue
+    }
+    if in_labels && ind > labels_ind && v.len > 0 {
+      array.push(&wl.labels, KvPair{ key: k, value: v })
+      continue
+    }
+
+    if bytes.equal(k, "containers") {
+      in_containers = true
+      continue
+    }
+    if bytes.equal(k, "replicas") && !in_containers {
+      r := parse.value<u32>(v) catch 1
+      wl.replicas = r
+      continue
+    }
+    if bytes.equal(k, "schedule") && bytes.equal(kind, "CronJob") && v.len > 0 {
+      wl.cron_schedule = v
+      continue
+    }
+    if bytes.equal(k, "image") && wl.image.len == 0 && v.len > 0 {
+      wl.image = v
+      continue
+    }
+    if bytes.equal(k, "containerPort") && v.len > 0 {
+      p := parse.value<u16>(v) catch 0
+      if p > 0 { array.push(&wl.ports, p) }
+      continue
+    }
+    if bytes.equal(k, "command") || bytes.equal(k, "args") {
+      if bytes.starts_with(v, "[") && bytes.ends_with(v, "]") {
+        inner := v[1..v.len - 1]
+        p: usize = 0
+        for p < inner.len {
+          c := p
+          for c < inner.len && inner[c] != ',' { c += 1 }
+          tok := k8s_strip_quotes(inner[p..c])
+          if tok.len > 0 { array.push(&wl.cmd, tok) }
+          p = c + 1
+        }
+      } else {
+        in_cmd = true
+        cmd_ind = ind
+      }
+      continue
+    }
+    if bytes.equal(k, "env") {
+      in_env = true
+      env_ind = ind
+      cur_env_key = ""
+      in_secret_ref = false
+      in_cm_ref = false
+      continue
+    }
+    if in_env {
+      if bytes.equal(k, "name") && is_list_item {
+        cur_env_key = v
+        in_secret_ref = false
+        in_cm_ref = false
+        continue
+      }
+      if bytes.equal(k, "value") && cur_env_key.len > 0 {
+        array.push(&wl.env, K8sEnvVar{ key: cur_env_key, value: v })
+        cur_env_key = ""
+        continue
+      }
+      if bytes.equal(k, "secretKeyRef") {
+        in_secret_ref = true
+        in_cm_ref = false
+        continue
+      }
+      if bytes.equal(k, "configMapKeyRef") {
+        in_cm_ref = true
+        in_secret_ref = false
+        continue
+      }
+      if in_secret_ref && bytes.equal(k, "name") && cur_env_key.len > 0 {
+        array.push(&wl.env, K8sEnvVar{ key: cur_env_key, is_secret: true, secret_name: v })
+        continue
+      }
+      if in_secret_ref && bytes.equal(k, "key") && wl.env.items.len > 0 {
+        last := &wl.env.items[wl.env.items.len - 1]
+        if last.is_secret {
+          last.secret_name = strings.format(arena, "{}_{}", last.secret_name, v)
+        }
+        continue
+      }
+      if in_cm_ref && bytes.equal(k, "name") && cur_env_key.len > 0 {
+        array.push(&wl.env, K8sEnvVar{ key: cur_env_key, value: strings.format(arena, "__CM__:{}", v) })
+        continue
+      }
+      if in_cm_ref && bytes.equal(k, "key") && wl.env.items.len > 0 {
+        last := &wl.env.items[wl.env.items.len - 1]
+        if bytes.starts_with(last.value, "__CM__:") {
+          last.value = strings.format(arena, "{}:{}", last.value, v)
+        }
+        continue
+      }
+      continue
+    }
+
+    if bytes.equal(k, "cpu") && wl.cpu_millicores == 0 {
+      wl.cpu_millicores = k8s_parse_cpu_millicores(v)
+      continue
+    }
+    if bytes.equal(k, "memory") && wl.memory_str.len == 0 {
+      wl.memory_str = k8s_normalize_memory(arena, v)
+      continue
+    }
+    if bytes.equal(k, "readinessProbe") || bytes.equal(k, "livenessProbe") {
+      in_probe = true
+      probe_ind = ind
+      continue
+    }
+    if in_probe {
+      if bytes.equal(k, "path") && wl.health_path.len == 0 { wl.health_path = v }
+      if bytes.equal(k, "port") && wl.health_port == 0 { wl.health_port = parse.value<u16>(v) catch 0 }
+      continue
+    }
+    if bytes.equal(k, "runAsNonRoot") && bytes.equal(v, "true") {
+      wl.run_as_non_root = true
+      continue
+    }
+    if bytes.equal(k, "readOnlyRootFilesystem") && bytes.equal(v, "true") {
+      wl.read_only_rootfs = true
+      continue
+    }
+  }
+
+  if wl.image.len > 0 {
+    array.push(workloads, wl)
+  }
+}
+
+pub fn import_k8s_yaml_source(arena: *mem.Arena, src: []const u8, default_cluster_name: str) K8sImportResult {
+  workloads := array.make<K8sWorkload>(arena)
+  services := array.make<K8sServicePort>(arena)
+  ingresses := array.make<K8sIngressRoute>(arena)
+  configmaps := array.make<K8sConfigMap>(arena)
+  secret_names := array.make<str>(arena)
+
+  // Split multi-document YAML on `---` separator lines
+  doc_start: usize = 0
+  pos: usize = 0
+  for pos < src.len {
+    nl := pos
+    for nl < src.len && src[nl] != '\n' { nl += 1 }
+    line := trim_ascii(src[pos..nl])
+    if bytes.equal(line, "---") || bytes.equal(line, "...") {
+      if pos > doc_start {
+        parse_k8s_doc(arena, src[doc_start..pos], &workloads, &services, &ingresses, &configmaps, &secret_names)
+      }
+      doc_start = nl + 1
+    }
+    pos = nl + 1
+  }
+  if doc_start < src.len {
+    parse_k8s_doc(arena, src[doc_start..], &workloads, &services, &ingresses, &configmaps, &secret_names)
+  }
+
+  if workloads.items.len == 0 {
+    return K8sImportResult{ ok: false, error: "no Kubernetes workloads (Deployment, StatefulSet, DaemonSet, Job, CronJob) found in YAML" }
+  }
+
+  // Resolve ConfigMap env refs, Service ports, and Ingress routes onto target workloads
+  for wi in 0..workloads.items.len {
+    w := &workloads.items[wi]
+    for ei in 0..w.env.items.len {
+      ev := &w.env.items[ei]
+      if bytes.starts_with(ev.value, "__CM__:") {
+        rest := ev.value[7..]
+        col := find_byte(rest, ':')
+        if col < rest.len {
+          cm_name := rest[..col]
+          cm_key := rest[col + 1..]
+          for cm in configmaps.items {
+            if bytes.equal(cm.name, cm_name) {
+              for pair in cm.entries.items {
+                if bytes.equal(pair.key, cm_key) {
+                  ev.value = pair.value
+                  break
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Match Services targeting this workload
+    for s in services.items {
+      matches := bytes.equal(s.service_name, w.name) || bytes.equal(s.selector_app, w.name)
+      if matches && w.ports.items.len == 0 && s.target_port > 0 {
+        array.push(&w.ports, s.target_port)
+      }
+    }
+
+    // Match Ingresses targeting this workload (directly or via Service)
+    for ing in ingresses.items {
+      matches := bytes.equal(ing.target_service, w.name)
+      if !matches {
+        for s in services.items {
+          if bytes.equal(s.service_name, ing.target_service) && bytes.equal(s.selector_app, w.name) {
+            matches = true
+            break
+          }
+        }
+      }
+      if matches && w.ingress_host.len == 0 {
+        w.ingress_host = ing.host
+        w.ingress_path = ing.path
+        w.ingress_port = ing.port
+        if w.ingress_port == 0 && w.ports.items.len > 0 { w.ingress_port = w.ports.items[0] }
+        w.ingress_tls = ing.tls
+      }
+    }
+  }
+
+  cname := k8s_safe_ident(arena, default_cluster_name)
+  b := strings.Builder{}
+  strings.append(arena, &b, "//@schema $desk/cluster\n")
+  strings.append(arena, &b, "// Imported from Kubernetes YAML by `desk import`\n")
+  if secret_names.items.len > 0 {
+    strings.append(arena, &b, "// Note: create cluster secrets before applying: ")
+    for i in 0..secret_names.items.len {
+      if i > 0 { strings.append(arena, &b, ", ") }
+      strings.append(arena, &b, secret_names.items[i])
+    }
+    strings.append(arena, &b, "\n")
+  }
+  strings.append(arena, &b, strings.format(arena, "name = {}\n", cname))
+  strings.append(arena, &b, "provider = local\n\nworkloads {\n")
+
+  for wi in 0..workloads.items.len {
+    w := &workloads.items[wi]
+    wkey := k8s_safe_ident(arena, w.name)
+    if k8s_needs_quote(wkey) {
+      strings.append(arena, &b, strings.format(arena, "  {} {{\n", json.write_string(arena, wkey)))
+    } else {
+      strings.append(arena, &b, strings.format(arena, "  {} {{\n", wkey))
+    }
+    if w.namespace.len > 0 && !bytes.equal(w.namespace, "default") {
+      strings.append(arena, &b, strings.format(arena, "    namespace = {}\n", json.write_string(arena, w.namespace)))
+    }
+    if bytes.equal(w.kind, "DaemonSet") {
+      strings.append(arena, &b, "    mode = daemon\n")
+    } else if bytes.equal(w.kind, "Job") {
+      strings.append(arena, &b, "    mode = job\n")
+    }
+    strings.append(arena, &b, strings.format(arena, "    image = {}\n", json.write_string(arena, w.image)))
+    if w.replicas != 1 && !bytes.equal(w.kind, "DaemonSet") && !bytes.equal(w.kind, "Job") {
+      strings.append(arena, &b, strings.format(arena, "    replicas = {}\n", w.replicas))
+    }
+    if w.cmd.items.len > 0 {
+      strings.append(arena, &b, "    cmd = [")
+      for ci in 0..w.cmd.items.len {
+        if ci > 0 { strings.append(arena, &b, ", ") }
+        strings.append(arena, &b, json.write_string(arena, w.cmd.items[ci]))
+      }
+      strings.append(arena, &b, "]\n")
+    }
+    if w.ports.items.len == 1 {
+      strings.append(arena, &b, strings.format(arena, "    port = {}\n", w.ports.items[0]))
+    } else if w.ports.items.len > 1 {
+      strings.append(arena, &b, "    ports {\n")
+      for pi in 0..w.ports.items.len {
+        strings.append(arena, &b, strings.format(arena, "      p{} = {}\n", pi, w.ports.items[pi]))
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if w.cpu_millicores > 0 || w.memory_str.len > 0 {
+      strings.append(arena, &b, "    resources {\n")
+      if w.cpu_millicores > 0 {
+        strings.append(arena, &b, strings.format(arena, "      cpu_millicores = {}\n", w.cpu_millicores))
+      }
+      if w.memory_str.len > 0 {
+        strings.append(arena, &b, strings.format(arena, "      memory = {}\n", w.memory_str))
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if w.run_as_non_root || w.read_only_rootfs {
+      strings.append(arena, &b, "    security {\n")
+      if w.run_as_non_root { strings.append(arena, &b, "      run_as_non_root = true\n") }
+      if w.read_only_rootfs { strings.append(arena, &b, "      read_only_rootfs = true\n") }
+      strings.append(arena, &b, "    }\n")
+    }
+    if w.health_path.len > 0 {
+      if w.health_port > 0 {
+        strings.append(arena, &b, strings.format(arena, "    health = {}\n", json.write_string(arena, strings.format(arena, "http://:{}{}", w.health_port, w.health_path))))
+      } else {
+        strings.append(arena, &b, strings.format(arena, "    health = {}\n", json.write_string(arena, w.health_path)))
+      }
+    }
+    if w.ingress_host.len > 0 {
+      strings.append(arena, &b, "    ingress {\n")
+      strings.append(arena, &b, strings.format(arena, "      host = {}\n", json.write_string(arena, w.ingress_host)))
+      if w.ingress_path.len > 0 {
+        strings.append(arena, &b, strings.format(arena, "      path = {}\n", json.write_string(arena, w.ingress_path)))
+      }
+      if w.ingress_port > 0 {
+        strings.append(arena, &b, strings.format(arena, "      port = {}\n", w.ingress_port))
+      }
+      if w.ingress_tls {
+        strings.append(arena, &b, "      tls = true\n")
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if bytes.equal(w.kind, "CronJob") && w.cron_schedule.len > 0 {
+      sched_cmd: str = "/bin/sh"
+      if w.cmd.items.len > 0 { sched_cmd = w.cmd.items[0] }
+      strings.append(arena, &b, "    schedules = [{\n")
+      strings.append(arena, &b, strings.format(arena, "      name = {}\n", json.write_string(arena, w.name)))
+      strings.append(arena, &b, strings.format(arena, "      cron = {}\n", json.write_string(arena, w.cron_schedule)))
+      strings.append(arena, &b, strings.format(arena, "      cmd = {}\n", json.write_string(arena, sched_cmd)))
+      strings.append(arena, &b, "    }]\n")
+    }
+
+    // Separate plain env vs secret refs
+    has_env := false
+    has_sec := false
+    for ev in w.env.items {
+      if ev.is_secret { has_sec = true } else { has_env = true }
+    }
+    if has_env {
+      strings.append(arena, &b, "    env {\n")
+      for ev in w.env.items {
+        if ev.is_secret { continue }
+        if k8s_needs_quote(ev.key) {
+          strings.append(arena, &b, strings.format(arena, "      {} = {}\n", json.write_string(arena, ev.key), json.write_string(arena, ev.value)))
+        } else {
+          strings.append(arena, &b, strings.format(arena, "      {} = {}\n", ev.key, json.write_string(arena, ev.value)))
+        }
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if has_sec {
+      strings.append(arena, &b, "    secrets {\n")
+      for ev in w.env.items {
+        if !ev.is_secret { continue }
+        if k8s_needs_quote(ev.key) {
+          strings.append(arena, &b, strings.format(arena, "      {} = {}\n", json.write_string(arena, ev.key), json.write_string(arena, ev.secret_name)))
+        } else {
+          strings.append(arena, &b, strings.format(arena, "      {} = {}\n", ev.key, json.write_string(arena, ev.secret_name)))
+        }
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if w.labels.items.len > 0 {
+      strings.append(arena, &b, "    labels {\n")
+      for lb in w.labels.items {
+        if k8s_needs_quote(lb.key) {
+          strings.append(arena, &b, strings.format(arena, "      {} = {}\n", json.write_string(arena, lb.key), json.write_string(arena, lb.value)))
+        } else {
+          strings.append(arena, &b, strings.format(arena, "      {} = {}\n", lb.key, json.write_string(arena, lb.value)))
+        }
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    strings.append(arena, &b, "  }\n")
+  }
+  strings.append(arena, &b, "}\n")
+
+  return K8sImportResult{
+    ok: true,
+    dcf: strings.bytes(&b),
+    workloads_count: workloads.items.len,
+    services_count: services.items.len,
+    ingresses_count: ingresses.items.len,
+    configmaps_count: configmaps.items.len,
+    secrets_count: secret_names.items.len,
+  }
+}
+
+pub fn import_k8s_yaml_file(arena: *mem.Arena, path: str, default_cluster_name: str) K8sImportResult {
+  raw := fs.read_all(arena, path, 16 * mem.MiB) catch {
+    return K8sImportResult{ ok: false, error: strings.format(arena, "cannot read Kubernetes YAML file '{}'", path) }
+  }
+  return import_k8s_yaml_source(arena, raw, default_cluster_name)
+}
+
+// Renders a Helm chart via `helm template <release> <chart> [-f values.yaml] [--set k=v]`
+// and converts the rendered multi-document Kubernetes YAML directly into `cluster.dcf`.
+pub fn import_helm_chart(
+  arena: *mem.Arena,
+  chart_ref: str,
+  release_name: str,
+  values_files: []const str,
+  set_args: []const str,
+) K8sImportResult {
+  empty_e: []u8
+  helm_bin := process.find_executable(arena, "helm") catch empty_e
+  if helm_bin.len == 0 {
+    return K8sImportResult{ ok: false, error: "helm binary not found in PATH (install helm or render with `helm template > k8s.yaml` and run `desk import k8s.yaml`)" }
+  }
+  rel := release_name
+  if rel.len == 0 { rel = "app" }
+  argv := array.make<[]const u8>(arena)
+  array.push(&argv, helm_bin)
+  array.push(&argv, "template")
+  array.push(&argv, rel)
+  array.push(&argv, chart_ref)
+  for vf in values_files {
+    array.push(&argv, "-f")
+    array.push(&argv, vf)
+  }
+  for sv in set_args {
+    array.push(&argv, "--set")
+    array.push(&argv, sv)
+  }
+  cap := process.capture(
+    arena,
+    helm_bin,
+    argv.items,
+    process.Options{ environment: kms_inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 16 * mem.MiB, error_limit: 256 * 1024 },
+  ) catch {
+    return K8sImportResult{ ok: false, error: "failed to execute `helm template`" }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    return K8sImportResult{ ok: false, error: strings.format(arena, "helm template failed: {}", trim_ascii(cap.errors)) }
+  }
+  return import_k8s_yaml_source(arena, cap.output, rel)
+}

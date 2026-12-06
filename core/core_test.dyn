@@ -1387,3 +1387,61 @@ fn test_v013_proxy_protocol_xff_and_acme_auto_filtering() {
   k_p2 := parse_master_key_env(arena, "shared-cluster-passphrase")
   testing.expect(bytes.equal(k_p1[..], k_p2[..]), "passphrase DESK_MASTER_KEY derives deterministically across HA replicas")
 }
+
+fn test_v014_policy_k8s_import_audit_chain_kms_otlp() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Policy-as-Code admission engine (embedded cluster policies + external server policy merge)
+  bad_cluster_src := "name = pol-bad\npolicies {\n  require_read_only_rootfs = true\n  require_non_root = true\n  require_sandbox = true\n  require_signed_images = true\n  require_slsa_provenance = true\n  allowed_registries = [\"ghcr.io/17robots/\"]\n  required_labels = [\"owner\"]\n  max_replicas_per_workload = 4\n}\nworkloads {\n  web {\n    image = \"docker.io/library/nginx:latest\"\n    replicas = 6\n  }\n}\n"
+  bad_c := parse_cluster_source(arena, bad_cluster_src, "bad.dcf")
+  testing.expect(bad_c.ok && bad_c.cluster.policies.enabled, bad_c.error)
+  rep_bad := evaluate_cluster_policy(arena, &bad_c.cluster, &bad_c.cluster.policies)
+  testing.expect(!rep_bad.ok && rep_bad.violations.len == 8, "expected all 8 policy guardrails to trigger")
+
+  good_cluster_src := "name = pol-good\nverify_key = \"/etc/desk/pub.key\"\npolicies {\n  require_read_only_rootfs = true\n  require_non_root = true\n  require_sandbox = true\n  require_signed_images = true\n  require_slsa_provenance = true\n  allowed_registries = [\"ghcr.io/17robots/\"]\n  required_labels = [\"owner\"]\n  max_replicas_per_workload = 4\n}\nworkloads {\n  web {\n    image = \"ghcr.io/17robots/web@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n    replicas = 2\n    security {\n      read_only_rootfs = true\n      run_as_non_root = true\n      sandbox = gvisor\n    }\n    labels {\n      owner = \"platform\"\n    }\n  }\n}\n"
+  good_c := parse_cluster_source(arena, good_cluster_src, "good.dcf")
+  testing.expect(good_c.ok, good_c.error)
+  rep_good := evaluate_cluster_policy(arena, &good_c.cluster, &good_c.cluster.policies)
+  testing.expect(rep_good.ok && rep_good.violations.len == 0, format_policy_violations(arena, &rep_good))
+
+  // 2. Multi-document Kubernetes YAML importer -> roundtrips cleanly through desk schema validation!
+  k8s_yaml := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: api-cfg\ndata:\n  LOG_LEVEL: info\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: prod\n  labels:\n    app: api\n    tier: backend\nspec:\n  replicas: 3\n  template:\n    spec:\n      containers:\n        - name: api\n          image: ghcr.io/acme/api:v2\n          ports:\n            - containerPort: 8080\n          env:\n            - name: ENV\n              value: production\n            - name: LOG_LEVEL\n              valueFrom:\n                configMapKeyRef:\n                  name: api-cfg\n                  key: LOG_LEVEL\n            - name: DB_PASS\n              valueFrom:\n                secretKeyRef:\n                  name: db-creds\n                  key: password\n          resources:\n            limits:\n              cpu: \"500m\"\n              memory: \"512Mi\"\n          readinessProbe:\n            httpGet:\n              path: /healthz\n              port: 8080\n          securityContext:\n            runAsNonRoot: true\n            readOnlyRootFilesystem: true\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: api-svc\nspec:\n  selector:\n    app: api\n  ports:\n    - port: 80\n      targetPort: 8080\n---\napiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: api-ing\nspec:\n  tls:\n    - hosts:\n        - api.acme.io\n  rules:\n    - host: api.acme.io\n      http:\n        paths:\n          - path: /v1\n            backend:\n              service:\n                name: api-svc\n                port:\n                  number: 8080\n"
+  testing.expect(is_k8s_yaml(k8s_yaml), "K8s YAML auto-detected")
+  imp := import_k8s_yaml_source(arena, k8s_yaml, "acme-prod")
+  testing.expect(imp.ok && imp.workloads_count == 1 && imp.services_count == 1 && imp.ingresses_count == 1 && imp.configmaps_count == 1 && imp.secrets_count == 1, imp.error)
+  // Strip `//@schema $desk/cluster\n` line and validate directly against built-in cluster schema!
+  nl := find_byte(imp.dcf, '\n')
+  parsed_k8s := parse_cluster_source(arena, imp.dcf[nl + 1..], "imported-k8s.dcf")
+  testing.expect(parsed_k8s.ok, parsed_k8s.error)
+  testing.expect(parsed_k8s.cluster.workloads.len == 1, "1 workload imported")
+  w0 := &parsed_k8s.cluster.workloads[0]
+  testing.expect(w0.replicas == 3 && bytes.equal(w0.namespace, "prod"), "replicas and namespace preserved")
+  testing.expect(w0.security.run_as_non_root && w0.security.read_only_rootfs, "securityContext preserved")
+  testing.expect(w0.ingress.enabled && bytes.equal(w0.ingress.host, "api.acme.io") && w0.ingress.tls, "Ingress host+TLS wired via Service selector")
+
+  // 3. Tamper-evident hash-chained audit log verification & tamper detection
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  _ = record_audit(&store, "alice", "apply", "prod", "ok", "rev=1") catch {}
+  _ = record_audit(&store, "bob", "scale", "prod/api", "ok", "3->5") catch {}
+  _ = record_audit(&store, "carol", "secret_set", "prod/db", "ok", "reloaded=1") catch {}
+  vr_ok := verify_audit_chain(arena, &store)
+  testing.expect(vr_ok.ok && vr_ok.checked == 3 && vr_ok.head_hash.len == 64, vr_ok.error)
+
+  // Tamper directly in SQLite on row 2 -> verify_audit_chain MUST catch it!
+  t_sql := "UPDATE audit_log SET detail = '3->99' WHERE id = 2;"
+  t_buf := mem.push_bytes(arena, t_sql.len + 1)
+  _ = sq.execute(store.db, t_sql, t_buf) catch {}
+  vr_bad := verify_audit_chain(arena, &store)
+  testing.expect(!vr_bad.ok && vr_bad.broken_id == 2, "tampered audit log row 2 must be detected")
+
+  // 4. OTLP JSON metrics payload & Vault KMS URI parsing
+  otlp := build_otlp_metrics_json(arena, "prod-us", 4, 4, 12, 12, 7)
+  testing.expect(bytes.contains(otlp, "\"resourceMetrics\"") && bytes.contains(otlp, "\"desk.nodes.ready\""), "valid OTLP resourceMetrics JSON")
+  vk := parse_vault_kms_uri(arena, "vault://127.0.0.1:8200/v1/transit/keys/desk-kek")
+  testing.expect(vk.ok && bytes.equal(vk.base_url, "http://127.0.0.1:8200") && bytes.equal(vk.key_name, "desk-kek"), "Vault KMS URI parsed")
+}

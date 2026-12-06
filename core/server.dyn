@@ -12,6 +12,7 @@ use "heap/strings"
 use "std/console"
 use "std/net/http"
 use "std/net/http/evented"
+use "std/process"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
@@ -47,6 +48,8 @@ struct ControlPlane {
   vm_seq: u64,
   ha: HaPostgres,
   oidc: OidcVerifier,
+  server_policy: PolicySpec,
+  otlp_endpoint: str,
   metrics_arena: *mem.Arena,
   metrics: array.Array<LiveMetric>,
   metrics_lock: sync.Mutex,
@@ -69,7 +72,7 @@ struct ControlPlane {
   lock: sync.Mutex,
 }
 
-server_routes: [31]http.Route<ControlPlane> = [
+server_routes: [32]http.Route<ControlPlane> = [
   http.get("/api/v1/health", cp_health),
   http.get("/metrics", cp_metrics),
   http.get("/api/v1/nodes", cp_list_nodes),
@@ -89,6 +92,7 @@ server_routes: [31]http.Route<ControlPlane> = [
   http.get("/api/v1/resources", cp_resources),
   http.get("/api/v1/events", cp_events),
   http.get("/api/v1/audit", cp_audit),
+  http.get("/api/v1/audit/verify", cp_audit_verify),
   http.post("/api/v1/tokens/revoke", cp_revoke_token),
   http.post("/api/v1/down", cp_down),
   http.get("/api/v1/secrets", cp_list_secrets),
@@ -703,6 +707,23 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     return
   }
 
+  eff_pol := merge_policies(arena, &expanded.cluster.policies, &cp.server_policy)
+  if eff_pol.enabled {
+    pol_rep := evaluate_cluster_policy(arena, &expanded.cluster, &eff_pol)
+    if !pol_rep.ok {
+      pol_err := format_policy_violations(arena, &pol_rep)
+      actor := subj
+      if actor.len == 0 { actor = auth.subject }
+      _ = record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_policy", pol_err) catch {}
+      if cp.ha.enabled {
+        ha_record_audit(arena, &cp.ha, actor, "apply", loaded.cluster.name, "denied_policy", pol_err)
+      }
+      sync.unlock(&cp.lock)
+      try send_json(res, 422, json_err(arena, strings.format(arena, "policy admission denied: {}", pol_err)))
+      return
+    }
+  }
+
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
   now := now_unix_secs()
@@ -1160,7 +1181,7 @@ fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       &b,
       strings.format(
       arena,
-      "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{}}}",
+      "{{\"id\":{},\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
       r.id,
       json.write_string(arena, r.subject),
       json.write_string(arena, r.action),
@@ -1168,11 +1189,39 @@ fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       json.write_string(arena, r.outcome),
       json.write_string(arena, r.detail),
       r.created_at,
+      json.write_string(arena, r.prev_hash),
+      json.write_string(arena, r.entry_hash),
     ),
     )
   }
   strings.append(arena, &b, "]}")
   try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_audit_verify(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  if !check_auth(req, cp) {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&cp.lock)
+  vr := verify_audit_chain(arena, cp.store)
+  sync.unlock(&cp.lock)
+  ok_s: str = "false"
+  if vr.ok { ok_s = "true" }
+  body := strings.format(
+    arena,
+    "{{\"ok\":{},\"checked\":{},\"head_hash\":{},\"broken_id\":{},\"error\":{}}}",
+    ok_s,
+    vr.checked,
+    json.write_string(arena, vr.head_hash),
+    vr.broken_id,
+    json.write_string(arena, vr.error),
+  )
+  status: u16 = 200
+  if !vr.ok { status = 409 }
+  try send_json(res, status, body)
 }
 
 // Evaluates Pod Disruption Budgets (`min_available`) before draining `draining_node`.
@@ -2484,6 +2533,25 @@ fn cp_health_loop(cp: *ControlPlane) isize {
           console.println("desk server: cluster autoscaler adjusted {} workload(s)", scaled)
         }
       }
+      if cp.otlp_endpoint.len > 0 && (tick == 2 || tick % 15 == 0) {
+        nodes := list_nodes(tick_arena, cp.store) catch []
+        ready_n: usize = 0
+        for n in nodes {
+          if bytes.equal(n.status, "ready") { ready_n += 1 }
+        }
+        assigns := list_assignments(tick_arena, cp.store) catch []
+        healthy_a: usize = 0
+        for a in assigns {
+          if a.healthy { healthy_a += 1 }
+        }
+        empty_rev := RevisionRecord{}
+        rev := latest_revision(tick_arena, cp.store) catch empty_rev
+        otlp_ep := cp.otlp_endpoint
+        sync.unlock(&cp.lock)
+        _ = push_otlp_metrics(tick_arena, otlp_ep, rev.cluster_name, nodes.len, ready_n, assigns.len, healthy_a, rev.id)
+        mem.arena_release(tick_arena)
+        continue
+      }
     }
     sync.unlock(&cp.lock)
     mem.arena_release(tick_arena)
@@ -2512,6 +2580,34 @@ pub fn serve_control_plane_opts(
   defer mem.arena_release(tok_arena)
   token := try ensure_cluster_token(tok_arena, store, override_token)
 
+  empty_e: []u8
+  pol_path := cloud_cfg.policy_file
+  if pol_path.len == 0 { pol_path = trim_ascii(process.environment(tok_arena, "DESK_POLICY_FILE") catch empty_e) }
+  srv_pol := PolicySpec{}
+  if pol_path.len > 0 {
+    pl := load_policy_file(tok_arena, pol_path)
+    if !pl.ok {
+      console.eprintln("desk server: failed to load policy file '{}': {}", pol_path, pl.error)
+      fail .InvalidInput
+    }
+    srv_pol = pl.policy
+    console.println("desk server: Policy-as-Code admission guardrails active (file='{}')", pol_path)
+  }
+
+  wh_url := cloud_cfg.audit_webhook
+  if wh_url.len == 0 { wh_url = trim_ascii(process.environment(tok_arena, "DESK_AUDIT_WEBHOOK") catch empty_e) }
+  if wh_url.len > 0 {
+    store.audit_webhook_url = wh_url
+    console.println("desk server: SIEM audit webhook enabled -> {}", wh_url)
+  }
+  defer { store.audit_webhook_url = "" }
+
+  otlp_ep := cloud_cfg.otlp_endpoint
+  if otlp_ep.len == 0 { otlp_ep = trim_ascii(process.environment(tok_arena, "DESK_OTLP_ENDPOINT") catch empty_e) }
+  if otlp_ep.len > 0 {
+    console.println("desk server: OTLP/HTTP metrics export enabled -> {}", otlp_ep)
+  }
+
   metrics_arena := mem.arena_alloc(0)
   defer mem.arena_release(metrics_arena)
   exec_arena := mem.arena_alloc(0)
@@ -2531,6 +2627,8 @@ pub fn serve_control_plane_opts(
       subject_claim: cloud_cfg.oidc_claim,
     },
     ),
+    server_policy: srv_pol,
+    otlp_endpoint: otlp_ep,
     metrics_arena: metrics_arena,
     metrics: array.make<LiveMetric>(metrics_arena),
     metrics_lock: sync.mutex(),

@@ -1,0 +1,360 @@
+// Built-in Policy-as-Code Admission Engine for desk (`policies { ... }` in cluster.dcf and `--policy <file.dcf>`).
+// Enforces enterprise security, supply-chain, registry, sandbox, label, and replica guardrails
+// before `desk apply` or Control Plane `POST /api/v1/apply`.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+
+pub struct PolicySpec {
+  enabled: bool,
+  require_read_only_rootfs: bool,
+  require_non_root: bool,
+  require_no_new_privileges: bool,
+  require_sandbox: bool,
+  allowed_sandboxes: []str,
+  require_signed_images: bool,
+  require_slsa_provenance: bool,
+  allowed_registries: []str,
+  required_labels: []str,
+  max_replicas_per_workload: u32,
+  forbid_host_network: bool,
+}
+
+pub struct PolicyLoadResult {
+  policy: PolicySpec,
+  ok: bool,
+  error: str,
+}
+
+pub struct PolicyViolation {
+  rule: str,
+  namespace: str,
+  workload: str,
+  message: str,
+}
+
+pub struct PolicyEvalResult {
+  ok: bool,
+  checked_workloads: usize,
+  violations: []PolicyViolation,
+}
+
+fn pol_bool_field(tbl: *const dcf.Value, key: str) bool {
+  v := dcf.get(tbl, key)
+  if !dcf.is_missing(v) && dcf.kind(v) == .Bool { return v.boolean }
+  return false
+}
+
+fn pol_u32_field(tbl: *const dcf.Value, key: str) u32 {
+  v := dcf.get(tbl, key)
+  if !dcf.is_missing(v) && dcf.kind(v) == .Integer && !v.negative {
+    return #cast(u32, v.magnitude)
+  }
+  return 0
+}
+
+fn pol_str_list_field(arena: *mem.Arena, tbl: *const dcf.Value, key: str) []str {
+  out := array.make<str>(arena)
+  v := dcf.get(tbl, key)
+  if dcf.is_missing(v) { return out.items }
+  if dcf.kind(v) == .String && v.text.len > 0 {
+    array.push(&out, v.text)
+    return out.items
+  }
+  if dcf.kind(v) == .List {
+    c := v.first
+    for c != nil {
+      if dcf.kind(c) == .String && c.text.len > 0 {
+        array.push(&out, c.text)
+      }
+      c = c.next
+    }
+  }
+  return out.items
+}
+
+pub fn parse_policy_spec_node(arena: *mem.Arena, node: *const dcf.Value) PolicySpec {
+  if node == nil || dcf.is_missing(node) || dcf.kind(node) != .Table {
+    return PolicySpec{}
+  }
+  // Support both top-level fields and nested `policies { ... }` block
+  tbl := node
+  inner := dcf.get(node, "policies")
+  if !dcf.is_missing(inner) && dcf.kind(inner) == .Table {
+    tbl = inner
+  }
+  p := PolicySpec{
+    require_read_only_rootfs: pol_bool_field(tbl, "require_read_only_rootfs"),
+    require_non_root: pol_bool_field(tbl, "require_non_root"),
+    require_no_new_privileges: pol_bool_field(tbl, "require_no_new_privileges"),
+    require_sandbox: pol_bool_field(tbl, "require_sandbox"),
+    allowed_sandboxes: pol_str_list_field(arena, tbl, "allowed_sandboxes"),
+    require_signed_images: pol_bool_field(tbl, "require_signed_images"),
+    require_slsa_provenance: pol_bool_field(tbl, "require_slsa_provenance"),
+    allowed_registries: pol_str_list_field(arena, tbl, "allowed_registries"),
+    required_labels: pol_str_list_field(arena, tbl, "required_labels"),
+    max_replicas_per_workload: pol_u32_field(tbl, "max_replicas_per_workload"),
+    forbid_host_network: pol_bool_field(tbl, "forbid_host_network"),
+  }
+  p.enabled = p.require_read_only_rootfs || p.require_non_root || p.require_no_new_privileges || p.require_sandbox || p.allowed_sandboxes.len > 0 || p.require_signed_images || p.require_slsa_provenance || p.allowed_registries.len > 0 || p.required_labels.len > 0 || p.max_replicas_per_workload > 0 || p.forbid_host_network
+  return p
+}
+
+pub fn parse_policy_source(arena: *mem.Arena, src: []const u8, source_name: str) PolicyLoadResult {
+  problem: dcf.Problem
+  _ = problem
+  tree := dcf.parse_tree(arena, src, &problem) catch {
+    return PolicyLoadResult{ ok: false, error: strings.format(arena, "invalid DCF in policy file '{}'", source_name) }
+  }
+  if tree == nil || dcf.kind(tree) != .Table {
+    return PolicyLoadResult{ ok: false, error: strings.format(arena, "policy file '{}' root must be a table", source_name) }
+  }
+  return PolicyLoadResult{ policy: parse_policy_spec_node(arena, tree), ok: true }
+}
+
+pub fn load_policy_file(arena: *mem.Arena, path: str) PolicyLoadResult {
+  raw := fs.read_all(arena, path, 2 * mem.MiB) catch {
+    return PolicyLoadResult{ ok: false, error: strings.format(arena, "cannot read policy file '{}'", path) }
+  }
+  return parse_policy_source(arena, raw, path)
+}
+
+fn concat_str_lists(arena: *mem.Arena, a: []const str, b: []const str) []str {
+  if a.len == 0 {
+    out := array.make<str>(arena)
+    for x in b { array.push(&out, strings.clone(arena, x)) }
+    return out.items
+  }
+  if b.len == 0 {
+    out := array.make<str>(arena)
+    for x in a { array.push(&out, strings.clone(arena, x)) }
+    return out.items
+  }
+  out := array.make<str>(arena)
+  for x in a { array.push(&out, strings.clone(arena, x)) }
+  for y in b { array.push(&out, strings.clone(arena, y)) }
+  return out.items
+}
+
+// Merges cluster-level policies with control-plane/CLI enforced policies (strictest guardrail wins).
+pub fn merge_policies(arena: *mem.Arena, base: *const PolicySpec, extra: *const PolicySpec) PolicySpec {
+  max_r := base.max_replicas_per_workload
+  if extra.max_replicas_per_workload > 0 {
+    if max_r == 0 || extra.max_replicas_per_workload < max_r {
+      max_r = extra.max_replicas_per_workload
+    }
+  }
+  // For allowed_registries / allowed_sandboxes, server-level `extra` takes precedence if set.
+  regs := base.allowed_registries
+  if extra.allowed_registries.len > 0 { regs = extra.allowed_registries }
+  sboxes := base.allowed_sandboxes
+  if extra.allowed_sandboxes.len > 0 { sboxes = extra.allowed_sandboxes }
+
+  m := PolicySpec{
+    require_read_only_rootfs: base.require_read_only_rootfs || extra.require_read_only_rootfs,
+    require_non_root: base.require_non_root || extra.require_non_root,
+    require_no_new_privileges: base.require_no_new_privileges || extra.require_no_new_privileges,
+    require_sandbox: base.require_sandbox || extra.require_sandbox,
+    allowed_sandboxes: sboxes,
+    require_signed_images: base.require_signed_images || extra.require_signed_images,
+    require_slsa_provenance: base.require_slsa_provenance || extra.require_slsa_provenance,
+    allowed_registries: regs,
+    required_labels: concat_str_lists(arena, base.required_labels, extra.required_labels),
+    max_replicas_per_workload: max_r,
+    forbid_host_network: base.forbid_host_network || extra.forbid_host_network,
+  }
+  m.enabled = base.enabled || extra.enabled
+  return m
+}
+
+fn has_label_key(labels: []const KvPair, key: str) bool {
+  for kv in labels {
+    if bytes.equal(kv.key, key) && kv.value.len > 0 { return true }
+  }
+  return false
+}
+
+fn str_in_slice_pol(list: []const str, needle: str) bool {
+  for s in list {
+    if bytes.equal(s, needle) { return true }
+  }
+  return false
+}
+
+fn image_matches_allowed_registries(image: str, allowed: []const str) bool {
+  if allowed.len == 0 { return true }
+  for pref in allowed {
+    if bytes.starts_with(image, pref) { return true }
+  }
+  return false
+}
+
+pub fn evaluate_cluster_policy(arena: *mem.Arena, cluster: *const ClusterSpec, pol: *const PolicySpec) PolicyEvalResult {
+  if !pol.enabled {
+    return PolicyEvalResult{ ok: true, checked_workloads: cluster.workloads.len }
+  }
+  vlist := array.make<PolicyViolation>(arena)
+
+  for wi in 0..cluster.workloads.len {
+    w := &cluster.workloads[wi]
+    ns := w.namespace
+    if ns.len == 0 { ns = "default" }
+
+    if pol.require_read_only_rootfs && !w.security.read_only_rootfs {
+      array.push(&vlist, PolicyViolation{
+        rule: "require_read_only_rootfs",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format(arena, "workload '{}/{}' must set security.read_only_rootfs = true", ns, w.name),
+      })
+    }
+
+    if pol.require_non_root && !w.security.run_as_non_root {
+      array.push(&vlist, PolicyViolation{
+        rule: "require_non_root",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format(arena, "workload '{}/{}' must set security.run_as_non_root = true", ns, w.name),
+      })
+    }
+
+    if pol.require_no_new_privileges && !w.security.no_new_privileges {
+      array.push(&vlist, PolicyViolation{
+        rule: "require_no_new_privileges",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format(arena, "workload '{}/{}' must set security.no_new_privileges = true", ns, w.name),
+      })
+    }
+
+    sb := w.security.sandbox
+    if pol.require_sandbox && (sb.len == 0 || bytes.equal(sb, "none")) {
+      array.push(&vlist, PolicyViolation{
+        rule: "require_sandbox",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format(arena, "workload '{}/{}' must declare an isolated security.sandbox (gvisor, kata, or firecracker)", ns, w.name),
+      })
+    }
+
+    if pol.allowed_sandboxes.len > 0 && sb.len > 0 && !bytes.equal(sb, "none") {
+      if !str_in_slice_pol(pol.allowed_sandboxes, sb) {
+        array.push(&vlist, PolicyViolation{
+          rule: "allowed_sandboxes",
+          namespace: ns,
+          workload: w.name,
+          message: strings.format(arena, "workload '{}/{}' sandbox '{}' is not in allowed_sandboxes", ns, w.name, sb),
+        })
+      }
+    }
+
+    if pol.forbid_host_network && bytes.equal(w.network, "host") {
+      array.push(&vlist, PolicyViolation{
+        rule: "forbid_host_network",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format(arena, "workload '{}/{}' cannot use host networking", ns, w.name),
+      })
+    }
+
+    if pol.max_replicas_per_workload > 0 && w.replicas > pol.max_replicas_per_workload {
+      array.push(&vlist, PolicyViolation{
+        rule: "max_replicas_per_workload",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format(arena, "workload '{}/{}' replicas ({}) exceeds max_replicas_per_workload ({})", ns, w.name, w.replicas, pol.max_replicas_per_workload),
+      })
+    }
+
+    if w.runtime == .Oci {
+      has_verify_key := w.verify_key.len > 0 || cluster.verify_key.len > 0
+      has_digest := bytes.contains(w.image, "@sha256:")
+      if pol.require_signed_images && !has_verify_key {
+        array.push(&vlist, PolicyViolation{
+          rule: "require_signed_images",
+          namespace: ns,
+          workload: w.name,
+          message: strings.format(arena, "OCI workload '{}/{}' ({}) must configure verify_key for Ed25519 signature verification", ns, w.name, w.image),
+        })
+      }
+      if pol.require_slsa_provenance && (!has_verify_key || !has_digest) {
+        array.push(&vlist, PolicyViolation{
+          rule: "require_slsa_provenance",
+          namespace: ns,
+          workload: w.name,
+          message: strings.format(arena, "OCI workload '{}/{}' ({}) requires both verify_key and an immutable @sha256: digest for SLSA v1.0 provenance", ns, w.name, w.image),
+        })
+      }
+      if pol.allowed_registries.len > 0 && !image_matches_allowed_registries(w.image, pol.allowed_registries) {
+        array.push(&vlist, PolicyViolation{
+          rule: "allowed_registries",
+          namespace: ns,
+          workload: w.name,
+          message: strings.format(arena, "OCI workload '{}/{}' image '{}' is not from an allowed registry", ns, w.name, w.image),
+        })
+      }
+    }
+
+    for req_lbl in pol.required_labels {
+      if !has_label_key(w.labels, req_lbl) {
+        array.push(&vlist, PolicyViolation{
+          rule: "required_labels",
+          namespace: ns,
+          workload: w.name,
+          message: strings.format(arena, "workload '{}/{}' is missing required label '{}'", ns, w.name, req_lbl),
+        })
+      }
+    }
+  }
+
+  return PolicyEvalResult{
+    ok: vlist.items.len == 0,
+    checked_workloads: cluster.workloads.len,
+    violations: vlist.items,
+  }
+}
+
+pub fn format_policy_violations(arena: *mem.Arena, rep: *const PolicyEvalResult) str {
+  if rep.ok { return "" }
+  b := strings.Builder{}
+  for i in 0..rep.violations.len {
+    if i > 0 { strings.append(arena, &b, "; ") }
+    v := &rep.violations[i]
+    strings.append(arena, &b, strings.format(arena, "[{}] {}", v.rule, v.message))
+  }
+  return strings.bytes(&b)
+}
+
+pub fn format_policy_report_json(arena: *mem.Arena, rep: *const PolicyEvalResult) str {
+  b := strings.Builder{}
+  ok_s: str = "true"
+  if !rep.ok { ok_s = "false" }
+  strings.append(
+    arena,
+    &b,
+    strings.format(arena, "{{\"ok\":{},\"checked_workloads\":{},\"violations\":[", ok_s, rep.checked_workloads),
+  )
+  for i in 0..rep.violations.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    v := &rep.violations[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"rule\":{},\"namespace\":{},\"workload\":{},\"message\":{}}}",
+      json.write_string(arena, v.rule),
+      json.write_string(arena, v.namespace),
+      json.write_string(arena, v.workload),
+      json.write_string(arena, v.message),
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}\n")
+  return strings.bytes(&b)
+}
