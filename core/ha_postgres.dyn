@@ -24,8 +24,10 @@ pub struct PgUrl {
   user: str,
   password: str,
   host: str,
+  sni_host: str,
   port: u16,
   database: str,
+  sslmode: str,
   ok: bool,
 }
 
@@ -34,6 +36,7 @@ struct PgPoolSlot {
   in_use: bool,
   conn: net.Connection,
   client: pgdb.Client,
+  tls_sess: *PgTlsSession,
 }
 
 pub struct HaPostgres {
@@ -42,6 +45,7 @@ pub struct HaPostgres {
   pg_url: str,
   conn: net.Connection,
   client: pgdb.Client,
+  tls_sess: *PgTlsSession,
   connected: bool,
   schema_ready: bool,
   last_synced_ver: i64,
@@ -51,6 +55,33 @@ pub struct HaPostgres {
   pool_hits: u64,
   pool_dials: u64,
   pool_lock: sync.Mutex,
+}
+
+fn pg_query_param(query: str, key: str) str {
+  pos: usize = 0
+  for pos < query.len {
+    amp := pos
+    for amp < query.len && query[amp] != '&' { amp += 1 }
+    pair := query[pos..amp]
+    eq := pair.len
+    for i in 0..pair.len {
+      if pair[i] == '=' {
+        eq = i
+        break
+      }
+    }
+    if eq < pair.len && bytes.equal(pair[..eq], key) { return pair[eq + 1..] }
+    pos = amp + 1
+  }
+  return ""
+}
+
+fn pg_wants_tls(sslmode: str) bool {
+  return bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full") || bytes.equal(sslmode, "prefer")
+}
+
+fn pg_verify_tls_cert(sslmode: str) bool {
+  return bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
 }
 
 pub fn parse_pg_url(url: str) PgUrl {
@@ -69,6 +100,10 @@ pub fn parse_pg_url(url: str) PgUrl {
       q = i
       break
     }
+  }
+  sslmode: str = ""
+  if q + 1 < rest.len {
+    sslmode = pg_query_param(rest[q + 1..], "sslmode")
   }
   rest = rest[..q]
 
@@ -118,8 +153,10 @@ pub fn parse_pg_url(url: str) PgUrl {
       break
     }
   }
-  host := authority[..colon]
+  sni_host := authority[..colon]
+  host := sni_host
   if host.len == 0 || bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  if sni_host.len == 0 { sni_host = "localhost" }
   port: u16 = 5432
   if colon + 1 < authority.len {
     port = parse.value<u16>(authority[colon + 1..]) catch 5432
@@ -128,8 +165,10 @@ pub fn parse_pg_url(url: str) PgUrl {
     user: user,
     password: pass,
     host: host,
+    sni_host: sni_host,
     port: port,
     database: db,
+    sslmode: sslmode,
     ok: true,
   }
 }
@@ -162,22 +201,58 @@ pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
 
 const PgInitSchemaSql: str = "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL);"
 
+fn pg_close_slot_conn(slot: *PgPoolSlot) {
+  if slot.connected {
+    _ = pgdb.terminate(&slot.client) catch {}
+  }
+  if slot.tls_sess != nil {
+    pg_tls_close(slot.tls_sess)
+    slot.tls_sess = nil
+  }
+  if slot.connected {
+    net.connection_close(&slot.conn)
+    slot.connected = false
+  }
+}
+
 fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
   parsed := parse_pg_url(pg_url)
   if !parsed.ok { return false }
   conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
   slot.conn = conn
-  slot.client = pgdb.client(net.connection_reader(&slot.conn), net.connection_writer(&slot.conn))
+  slot.tls_sess = nil
+  if pg_wants_tls(parsed.sslmode) {
+    sess := pg_tls_connect(&slot.conn, parsed.sni_host, pg_verify_tls_cert(parsed.sslmode)) catch {
+      net.connection_close(&slot.conn)
+      return false
+    }
+    slot.tls_sess = sess
+    slot.client = pgdb.client(pg_tls_reader(sess), pg_tls_writer(sess))
+  } else {
+    slot.client = pgdb.client(net.connection_reader(&slot.conn), net.connection_writer(&slot.conn))
+  }
   pgdb.startup(&slot.client, arena, parsed.user, parsed.database, parsed.password) catch {
+    if slot.tls_sess != nil {
+      pg_tls_close(slot.tls_sess)
+      slot.tls_sess = nil
+    }
     net.connection_close(&slot.conn)
     return false
   }
   if init_schema {
     res := pgdb.query(&slot.client, arena, PgInitSchemaSql) catch {
+      if slot.tls_sess != nil {
+        pg_tls_close(slot.tls_sess)
+        slot.tls_sess = nil
+      }
       net.connection_close(&slot.conn)
       return false
     }
     if res.has_error {
+      if slot.tls_sess != nil {
+        pg_tls_close(slot.tls_sess)
+        slot.tls_sess = nil
+      }
       net.connection_close(&slot.conn)
       return false
     }
@@ -235,12 +310,8 @@ fn ha_pool_acquire(arena: *mem.Arena, ha: *HaPostgres) usize {
 fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
   if idx >= PgPoolSize { return }
   if !healthy {
-    if ha.pool[idx].connected {
-      _ = pgdb.terminate(&ha.pool[idx].client) catch {}
-      net.connection_close(&ha.pool[idx].conn)
-    }
+    pg_close_slot_conn(&ha.pool[idx])
     sync.lock(&ha.pool_lock)
-    ha.pool[idx].connected = false
     ha.pool[idx].in_use = false
     sync.unlock(&ha.pool_lock)
     return
@@ -253,6 +324,10 @@ fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
 fn ha_disconnect_locked(ha: *HaPostgres) {
   if ha.connected {
     _ = pgdb.terminate(&ha.client) catch {}
+    if ha.tls_sess != nil {
+      pg_tls_close(ha.tls_sess)
+      ha.tls_sess = nil
+    }
     net.connection_close(&ha.conn)
     ha.connected = false
     ha.is_leader = false
@@ -269,16 +344,38 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   }
   conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
   ha.conn = conn
-  ha.client = pgdb.client(net.connection_reader(&ha.conn), net.connection_writer(&ha.conn))
+  ha.tls_sess = nil
+  if pg_wants_tls(parsed.sslmode) {
+    sess := pg_tls_connect(&ha.conn, parsed.sni_host, pg_verify_tls_cert(parsed.sslmode)) catch {
+      net.connection_close(&ha.conn)
+      return false
+    }
+    ha.tls_sess = sess
+    ha.client = pgdb.client(pg_tls_reader(sess), pg_tls_writer(sess))
+  } else {
+    ha.client = pgdb.client(net.connection_reader(&ha.conn), net.connection_writer(&ha.conn))
+  }
   pgdb.startup(&ha.client, arena, parsed.user, parsed.database, parsed.password) catch {
+    if ha.tls_sess != nil {
+      pg_tls_close(ha.tls_sess)
+      ha.tls_sess = nil
+    }
     net.connection_close(&ha.conn)
     return false
   }
   res := pgdb.query(&ha.client, arena, PgInitSchemaSql) catch {
+    if ha.tls_sess != nil {
+      pg_tls_close(ha.tls_sess)
+      ha.tls_sess = nil
+    }
     net.connection_close(&ha.conn)
     return false
   }
   if res.has_error {
+    if ha.tls_sess != nil {
+      pg_tls_close(ha.tls_sess)
+      ha.tls_sess = nil
+    }
     net.connection_close(&ha.conn)
     return false
   }
@@ -302,9 +399,7 @@ pub fn ha_disconnect(ha: *HaPostgres) {
   sync.lock(&ha.pool_lock)
   for i in 0..PgPoolSize {
     if ha.pool[i].connected && !ha.pool[i].in_use {
-      _ = pgdb.terminate(&ha.pool[i].client) catch {}
-      net.connection_close(&ha.pool[i].conn)
-      ha.pool[i].connected = false
+      pg_close_slot_conn(&ha.pool[i])
     }
   }
   sync.unlock(&ha.pool_lock)

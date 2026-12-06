@@ -265,7 +265,7 @@ desk ui [--once]                                # Built-in k9s-style terminal da
 desk get <workloads|pods|nodes|resources|dns|events|secrets|operators|all>
 desk describe|logs|exec|port-forward|scale|restart|history|rollback|down
 desk secret set|get|list|rm ...
-desk server [--port 7443] [--tls-cert C --tls-key K] [--tls-client-ca CA] [--pg-url URL] [--oidc-issuer URL --oidc-audience AUD --oidc-claim sub]
+desk server [--bind 127.0.0.1] [--port 7443] [--tls-cert C --tls-key K] [--tls-client-ca CA] [--pg-url URL] [--oidc-issuer URL --oidc-audience AUD --oidc-claim sub]
 desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"] [--enforce-netpol]
 desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--http2] [--http3] [--trust-proxy] [--proxy-protocol] [--acme-auto] [--max-conns 4096] [--rate-limit RPS] [--acme-domain D]
 desk netpol [cluster.dcf] [--nft|--apply|--check] [--server URL]
