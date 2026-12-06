@@ -17,68 +17,62 @@ Instead of Helm templates or Kustomize patches, put shared workload defaults in 
 ```dcf
 //@schema $desk/cluster
 name = prod-app
+namespace = app
 provider = aws
 
-workloads = [
-  {
+workloads {
+  api {
     extend "./base/api.dcf"
     replicas = 3
-    resources {
-      cpu_millicores = 500
-      memory = 512MiB
-    }
-    security {
-      read_only_rootfs = true
-    }
+    resources { cpu_millicores = 500, memory = 512MiB }
+    security { read_only_rootfs = true }
     env {
       use "../generated/prod/infra.dcf"
       use "../generated/prod/api.dcf"
     }
   }
-]
+}
 ```
 
-Nested blocks (`env`, `secrets`, `security`, `rollout`) deep-merge cleanly with the base file while scalar fields (`replicas`) override.
+Nested blocks (`env`, `secrets`, `security`, `rollout`) deep-merge cleanly with the base file while scalar fields (`replicas`) override. And because `workloads` is a keyed map, an environment overlay can also `extend ./dev.dcf` at the cluster level and override just `workloads { api { replicas = 3 } }`.
 
 ## Deterministic Ordering (`depends_on`)
 
 Declare startup dependencies between workloads and operator-managed resources:
 
 ```dcf
-workloads = [
-  {
-    name = migrator
-    namespace = app
+name = my-app
+namespace = app
+
+workloads {
+  migrator {
     mode = job
-    runtime = oci
-    bind = ["postgres.main"]
-    depends_on = ["postgres.main"]
+    bind = "postgres.main"
+    depends_on = "postgres.main"
   }
-  {
-    name = api
-    namespace = app
-    runtime = oci
-    bind = ["postgres.main"]
+  api {
+    port = 8080
+    bind = "postgres.main"
     depends_on = ["postgres.main", "migrator"]
+    health = "/healthz"
   }
-  {
-    name = web
-    namespace = app
-    runtime = oci
-    depends_on = ["api"]
+  web {
+    port = 3000
+    depends_on = "api"
+    ingress = "localhost"
   }
-]
+}
 ```
 
 Desk topologically sorts `build_plan` over both `depends_on` and `bind`. Before advancing to the next workload, Desk waits for upstream health probes (e.g. `pg_isready`) and waits for `mode = job` workloads to exit `0` (`completed`).
 
 ## Health Probes
 
-Desk supports three readiness probe kinds:
+Desk supports three readiness probe kinds — write a concise string shorthand or expand into a full typed table whenever you need custom timings:
 
-- **`http`**: `GET` request against `path` and `port` expecting `2xx`/`3xx`.
-- **`tcp`**: TCP connect check against `port`.
-- **`exec`**: Runs a command (inside the container for `runtime = oci`, or on the host for `runtime = process`) and requires exit code `0`.
+- **`http`**: `health = "/healthz"` (inherits primary port), `"http://:8080/healthz"`, or `{ kind = http, path = ..., port = ..., interval = 2s }`
+- **`tcp`**: `health = "tcp:5432"` or `{ kind = tcp, port = 5432, interval = 2s }`
+- **`exec`**: `health = "exec:pg_isready -U pulse -d pulsedb"` or full table:
 
 ```dcf
 health {

@@ -26,21 +26,18 @@ This creates a typed manifest referencing `//@schema $desk/cluster`:
 ```dcf
 //@schema $desk/cluster
 name = my-app
-provider = local
+namespace = app
 
 network {
   ingress_port = 8080
 }
 
-workloads = [
-  {
-    name = web
-    namespace = app
+workloads {
+  web {
     runtime = process
-    cmd = [/bin/sh, "-c", "echo hello-from-desk && sleep 3600"]
-    replicas = 1
+    cmd = "echo hello-from-desk && sleep 3600"
   }
-]
+}
 ```
 
 Validate, preview the plan, and apply:

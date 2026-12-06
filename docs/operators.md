@@ -7,42 +7,32 @@ Desk includes built-in operators for stateful data services and a simple HTTP pr
 Declare a managed PostgreSQL instance in `resources`:
 
 ```dcf
-resources = [
-  {
-    kind = postgres
-    name = main
-    namespace = app
-    spec {
-      version = "16"
-      database = pulsedb
-      user = pulse
-      storage = 1GiB
-      port = 5432
-    }
+resources {
+  "postgres.main" {
+    version = "16"
+    database = pulsedb
+    user = pulse
+    storage = 1GiB
+    port = 5432
   }
-]
+}
 ```
 
 The built-in operator automatically:
-1. Validates `spec` against `$desk/operators/postgres`.
+1. Validates the spec against `$desk/operators/postgres`.
 2. Generates and stores an AEAD-encrypted password secret (`pg-main-password`).
 3. Emits a `pg-main` workload with a cluster-scoped persistent volume (`pg-<cluster>-main`) and an OCI `exec` readiness probe running `pg_isready`.
 
 ## Built-in Redis Operator
 
 ```dcf
-resources = [
-  {
-    kind = redis
-    name = cache
-    namespace = app
-    spec {
-      version = "7-alpine"
-      memory = 256MiB
-      port = 6379
-    }
+resources {
+  "redis.cache" {
+    version = "7-alpine"
+    memory = 256MiB
+    port = 6379
   }
-]
+}
 ```
 
 Automatically provisions `redis-cache-password` (AEAD encrypted), runs Redis with `--requirepass` and `--maxmemory`, and exposes TCP readiness checks. Registering an external HTTP operator named `redis` overrides the built-in operator seamlessly.
@@ -52,18 +42,15 @@ Automatically provisions `redis-cache-password` (AEAD encrypted), runs Redis wit
 Workloads connect to custom resources with `bind`:
 
 ```dcf
-workloads = [
-  {
-    name = api
-    namespace = app
-    runtime = oci
+workloads {
+  api {
     bind = ["postgres.main", "data/redis.cache"]
     secrets {
-      SIGNING_KEY = "api_signing_key"
+      SIGNING_KEY = api_signing_key
       SHARED_KEY = "ops/shared_token"
     }
   }
-]
+}
 ```
 
 - `bind = ["postgres.main"]` injects `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and decrypted `DB_PASSWORD`, and adds an implicit startup dependency on `pg-main`.

@@ -106,17 +106,18 @@ Instead of `values-prod.yaml` + Go templates (`{{ .Values.replicas }}`), inherit
 ```dcf
 //@schema $desk/cluster
 name = prod-cluster
+namespace = app
 provider = aws
 
-workloads = [
-  {
+workloads {
+  api {
     extend "./base/api.dcf"
     replicas = 3
     resources { cpu_millicores = 500, memory = 512MiB }
     security { read_only_rootfs = true }
     scale { min = 3, max = 10, target_cpu = 60 }
   }
-]
+}
 ```
 
 ## From HashiCorp Nomad
@@ -161,18 +162,15 @@ job "api" {
 ```dcf
 //@schema $desk/cluster
 name = prod
+namespace = app
 provider = aws
 
-workloads = [
-  {
-    name = api
-    namespace = app
-    runtime = oci
-    mode = service
+workloads {
+  api {
     image = "ghcr.io/acme/api:v1"
     replicas = 3
-    ports { http = 8080 }
+    port = 8080
     resources { cpu_millicores = 500, memory = 512MiB }
   }
-]
+}
 ```

@@ -15,7 +15,7 @@ desk schemas
 
 Then put `//@schema` on line 1 of any manifest (or run `desk init` / `desk import`, which adds it automatically):
 ```dcf
-//@schema /home/mdray/.desk/schemas/cluster.schema.dcf
+//@schema $desk/cluster
 ```
 
 ---
@@ -23,16 +23,12 @@ Then put `//@schema` on line 1 of any manifest (or run `desk init` / `desk impor
 ## 2. Top-Level `cluster.dcf` Reference
 
 ```dcf
-//@schema /home/mdray/.desk/schemas/cluster.schema.dcf
+//@schema $desk/cluster
 name = my-cluster          // required: cluster identifier
+namespace = app            // optional default namespace for workloads & resources (auto-registered)
 provider = local           // local | aws | gcp (default: local)
 infra = "./infra.dcf"      // optional: path to a dam stack (only invoked with --with-infra)
-
-state {
-  driver = sqlite          // sqlite | postgres (default: sqlite)
-  path = ".desk/state.db"  // SQLite state path (auto-discovered upward like .git/)
-  // url = "postgres://..." // optional HA Postgres URL (or pass --pg-url to `desk server`)
-}
+state = ".desk/state.db"   // SQLite path or postgres:// URL (or full `state { driver, path, url }`)
 
 network {
   ingress_port = 8080      // default local ingress port for `desk dev`
@@ -41,29 +37,26 @@ network {
   oci_network = my_net     // shared Podman/Docker network for all OCI workloads & CRDs
 }
 
-namespaces = [default, app, data]
-
 rbac { ... }               // see Section 5
-resources = [ ... ]        // see Section 4 (CRDs / Operators)
-workloads = [ ... ]        // see Section 3
+resources { ... }          // keyed map (or list `[ ... ]`) — see Section 4
+workloads { ... }          // keyed map (or list `[ ... ]`) — see Section 3
 gitops { ... }             // see Section 6
 ```
 
 ---
 
-## 3. Workload Reference (`workloads = [ ... ]`)
+## 3. Workload Reference (`workloads { <name> { ... } }`)
 
-Every workload can live inline inside `workloads = [...]` or in its own `.dcf` file imported with `use` / customized with `extend`.
+Declare workloads as a keyed map (`workloads { api { ... } }`, where the key sets `name`) or an ordered list (`workloads = [...]`), inline or inherited via `extend "./base/api.dcf"`. Every shorthand expands to a full structured table whenever you need finer control:
 
 ```dcf
-name = api                 // required: unique within namespace
-namespace = app            // default: default
+// Inside `workloads { api { ... } }` (name & namespace inherited automatically):
 runtime = oci              // oci | process (default: oci)
 mode = service             // service | daemon (1 per node) | job (run once, no restart loop)
 
-image = "localhost/api:v1" // required when runtime = oci
-cmd = [/bin/sh, "-c", "..."]      // required when runtime = process; optional override for oci
-init_cmd = [/bin/sh, "-c", "..."] // optional pre-start hook (e.g. DB migrations)
+image = "localhost/api:v1" // required when runtime = oci (or derived from env.IMAGE)
+cmd = "bun run server.ts"  // string or argv list (required for process; optional override for oci)
+init_cmd = "./migrate.sh"  // optional pre-start hook (string or argv list)
 workdir = "/app"
 network = my_net           // optional override for cluster.network.oci_network
 replicas = 2               // 0..1000 (ignored when mode = daemon)
@@ -73,9 +66,7 @@ resources {
   memory = 128MiB          // default: 256MiB (min 4MiB); units: B, KiB, MiB, GiB, KB, MB, GB
 }
 
-ports {
-  http = 8080              // named container/service ports
-}
+port = 8080                // single port shorthand, OR `ports { http = 8080, metrics = 9090 }`
 
 env {
   APP_ENV = "prod"
@@ -83,15 +74,16 @@ env {
 }
 
 secrets {
-  JWT_SECRET = jwt_secret         // ENV_NAME = secret_name (stored AEAD-encrypted via `desk secret set`)
+  JWT_SECRET = jwt_secret         // ENV_NAME = secret_name (or "other_ns/secret_name")
 }
 
-bind = ["postgres.main"]          // auto-injects DB_HOST, DB_PORT, DB_NAME, DB_USER + secrets.DB_PASSWORD!
+bind = "postgres.main"            // single ref or list: ["postgres.main", "data/redis.cache"]
+depends_on = ["postgres.main", "migrator"]
 
 volumes = [
-  { kind = persistent, name = app_data, mount = /data, size = 1GiB }
-  { kind = host, source = ./config, mount = /etc/app, readonly = true }
-  { kind = ephemeral, mount = /tmp/scratch, size = 64MiB }
+  "app_data:/data:1GiB"           // persistent volume shorthand (or full { kind = persistent, ... })
+  "./config:/etc/app:ro"          // host bind mount shorthand (or full { kind = host, ... })
+  "/tmp/scratch"                  // ephemeral volume shorthand (or full { kind = ephemeral, ... })
 ]
 
 security {
@@ -100,11 +92,11 @@ security {
   drop_caps = [ALL]               // --cap-drop ALL
 }
 
+// Shorthand: `health = "/healthz"`, `"tcp:5432"`, `"exec:..."`, or full table for custom timings:
 health {
   kind = http                     // http | tcp | exec
   path = /healthz                 // http only
-  port = 8080                     // http / tcp
-  // cmd = [/bin/true]            // exec only
+  port = 8080                     // optional: inherits primary port when omitted
   interval = 2s                   // units: ms, s, m, h, d
   timeout = 1s
   unhealthy_after = 3
@@ -125,13 +117,14 @@ rollout {
 }
 
 schedules = [
-  { name = nightly-cleanup, cron = "0 3 * * *", cmd = [/bin/sh, "-c", "./cleanup.sh"] }
+  { name = nightly-cleanup, cron = "0 3 * * *", cmd = "./cleanup.sh" }
 ]
 
+// Shorthand: `ingress = "api.example.com"` or `"https://api.example.com/v1"` (inherits primary port)
 ingress {
   host = api.example.com          // or localhost / "*"
   path = /                        // longest-prefix match (e.g. /api vs /api/pay)
-  port = 8080
+  port = 8080                     // optional: inherits primary port when omitted
   tls = false
 }
 
@@ -144,63 +137,56 @@ labels {
 Instead of Helm templates or Kustomize YAML patches, DCF has native composition:
 
 - **`base/api.dcf`**: shared workload definition.
-- **`overlays/prod_api.dcf`**:
+- **`deploy/prod.dcf`**:
   ```dcf
-  extend "../base/api.dcf"
-
-  replicas = 4
-  scale { min = 4, max = 12, target_cpu = 65 }
+  workloads {
+    api {
+      extend "./base/api.dcf"
+      replicas = 4
+      scale { min = 4, max = 12, target_cpu = 65 }
+    }
+  }
   ```
-- **`cluster.dcf`**:
-  ```dcf
-  workloads = [
-    use "./overlays/prod_api.dcf"
-  ]
-  ```
-Inspect the final merged manifest anytime with `desk resolve cluster.dcf`.
+Inspect the final merged manifest anytime with `desk resolve deploy/prod.dcf`.
 
 ---
 
-## 4. Custom Resources / Operators (`resources = [ ... ]`)
+## 4. Custom Resources / Operators (`resources { "<kind>.<name>" { ... } }`)
 
-### Built-in `postgres` Operator
+### Built-in `postgres` & `redis` Operators
 ```dcf
-resources = [
-  {
-    kind = postgres
-    name = main
-    namespace = app
-    spec {
-      version = "16"
-      replicas = 1
-      storage = 10GB
-      port = 5432
-      database = appdb
-      user = postgres
-    }
+resources {
+  "postgres.main" {
+    version = "16"
+    replicas = 1
+    storage = 10GB
+    port = 5432
+    database = appdb
+    user = postgres
   }
-]
+  "redis.cache" {
+    version = "7-alpine"
+    memory = 256MiB
+    port = 6379
+  }
+}
 ```
-Automatically provisions a `pg-main` container with persistent volume `pg-data-main`, TCP health probe, `oci_network` inheritance, and an AEAD-encrypted random password secret `pg-main-password`. Any workload with `bind = ["postgres.main"]` receives all connection env vars & secret automatically.
+Automatically provisions a `pg-main` container with cluster-scoped persistent volume `pg-<cluster>-main`, OCI `exec` `pg_isready` health probe, `oci_network` inheritance, and an AEAD-encrypted random password secret `pg-main-password`. Any workload with `bind = "postgres.main"` receives all connection env vars & secret automatically.
 
 ### External HTTP & Cloud CRDs (`dam-operator-bridge`)
 Register any HTTP operator (including `dam-operator-bridge` for AWS/GCP/Cloudflare):
 ```bash
 desk operator register aws.s3_bucket http://127.0.0.1:18990
 ```
-Then declare it directly in `resources = [...]`:
+Then declare it directly in `resources` (flat properties or explicit `spec { ... }`):
 ```dcf
-resources = [
-  {
+resources {
+  uploads {
     kind = aws.s3_bucket
-    name = uploads
-    namespace = app
-    spec {
-      bucket = "my-app-uploads"
-      region = "us-east-1"
-    }
+    bucket = "my-app-uploads"
+    region = us-east-1
   }
-]
+}
 ```
 Outputs are stored as encrypted secrets (`uploads-bucket`, `uploads-arn`) and can be consumed via `secrets { ... }` or `bind = ["aws.s3_bucket.uploads"]`.
 
