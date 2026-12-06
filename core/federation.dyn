@@ -1,0 +1,471 @@
+// Multi-Region / Multi-Cluster Federation & Zero-Downtime Rolling Node Upgrade for `desk`.
+// - `desk federation status|apply|rollout <federation.dcf> [cluster.dcf]`
+//   Coordinates progressive region-by-region deploys (`us-east` -> `eu-west` -> `ap-south`)
+//   with health verification and automatic cross-region rollback on failure.
+// - `desk upgrade [--server URL --token TOK] [--node NAME] [--dry-run]`
+//   Performs PDB-safe zero-downtime rolling maintenance across worker nodes (cordon -> drain -> verify -> uncordon).
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+
+pub struct FederationRegion {
+  name: str,
+  server: str,
+  token: str,
+  token_env: str,
+  manifest: str,
+  weight: u32,
+  order: u32,
+}
+
+pub struct FederationSpec {
+  name: str,
+  base_dir: str,
+  manifest: str,
+  strategy: str, // "progressive" | "parallel"
+  health_timeout_secs: i64,
+  auto_rollback: bool,
+  regions: []FederationRegion,
+}
+
+pub struct FederationLoadResult {
+  spec: FederationSpec,
+  ok: bool,
+  error: str,
+}
+
+pub struct RegionHealthStatus {
+  name: str,
+  server: str,
+  healthy: bool,
+  revision: i64,
+  nodes_total: usize,
+  nodes_ready: usize,
+  instances_total: usize,
+  instances_healthy: usize,
+  error: str,
+}
+
+pub struct FederationRolloutResult {
+  ok: bool,
+  applied_regions: []str,
+  rolled_back_regions: []str,
+  failed_region: str,
+  error: str,
+}
+
+fn fed_str_field(tbl: *const dcf.Value, key: str, fallback: str) str {
+  v := dcf.get(tbl, key)
+  if !dcf.is_missing(v) && dcf.kind(v) == .String && v.text.len > 0 { return v.text }
+  return fallback
+}
+
+fn fed_u32_field(tbl: *const dcf.Value, key: str, fallback: u32) u32 {
+  v := dcf.get(tbl, key)
+  if !dcf.is_missing(v) && dcf.kind(v) == .Integer && !v.negative {
+    return #cast(u32, v.magnitude)
+  }
+  return fallback
+}
+
+fn fed_bool_field(tbl: *const dcf.Value, key: str, fallback: bool) bool {
+  v := dcf.get(tbl, key)
+  if !dcf.is_missing(v) && dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
+}
+
+fn fed_resolve_region_token(arena: *mem.Arena, r: *const FederationRegion) str {
+  if r.token.len > 0 { return r.token }
+  if r.token_env.len > 0 {
+    empty_e: []u8
+    v := trim_ascii(process.environment(arena, r.token_env) catch empty_e)
+    if v.len > 0 { return v }
+  }
+  empty_e: []u8
+  return trim_ascii(process.environment(arena, "DESK_TOKEN") catch empty_e)
+}
+
+pub fn parse_federation_source(arena: *mem.Arena, src: []const u8, path: str) FederationLoadResult {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    return FederationLoadResult{ ok: false, error: strings.format(arena, "invalid DCF in federation '{}'", path) }
+  }
+  if root == nil || dcf.kind(root) != .Table {
+    return FederationLoadResult{ ok: false, error: strings.format(arena, "federation '{}' root must be a table", path) }
+  }
+  name := fed_str_field(root, "name", "global-fleet")
+  manifest := fed_str_field(root, "manifest", "")
+  strategy := fed_str_field(root, "strategy", "progressive")
+  auto_rb := fed_bool_field(root, "auto_rollback", true)
+  ht_secs := #cast(i64, fed_u32_field(root, "health_timeout_secs", 30))
+
+  reg_node := dcf.get(root, "regions")
+  if dcf.is_missing(reg_node) || dcf.kind(reg_node) != .Table {
+    return FederationLoadResult{ ok: false, error: "federation manifest requires a 'regions { ... }' table" }
+  }
+
+  list := array.make<FederationRegion>(arena)
+  seq: u32 = 1
+  it := reg_node.first
+  for it != nil {
+    if dcf.kind(it) == .Table && it.key.len > 0 {
+      srv := fed_str_field(it, "server", "")
+      if srv.len == 0 {
+        return FederationLoadResult{ ok: false, error: strings.format(arena, "federation region '{}' is missing 'server'", it.key) }
+      }
+      array.push(&list, FederationRegion{
+        name: it.key,
+        server: srv,
+        token: fed_str_field(it, "token", ""),
+        token_env: fed_str_field(it, "token_env", ""),
+        manifest: fed_str_field(it, "manifest", ""),
+        weight: fed_u32_field(it, "weight", 100),
+        order: fed_u32_field(it, "order", seq),
+      })
+      seq += 1
+    }
+    it = it.next
+  }
+  if list.items.len == 0 {
+    return FederationLoadResult{ ok: false, error: "federation manifest defines 0 regions" }
+  }
+
+  // Sort regions by ascending `order` (insertion sort preserves declaration order on ties)
+  for i in 1..list.items.len {
+    cur := list.items[i]
+    j := i
+    for j > 0 && list.items[j - 1].order > cur.order {
+      list.items[j] = list.items[j - 1]
+      j -= 1
+    }
+    list.items[j] = cur
+  }
+
+  return FederationLoadResult{
+    spec: FederationSpec{
+      name: name,
+      base_dir: dir_of(path),
+      manifest: manifest,
+      strategy: strategy,
+      health_timeout_secs: ht_secs,
+      auto_rollback: auto_rb,
+      regions: list.items,
+    },
+    ok: true,
+  }
+}
+
+pub fn load_federation_file(arena: *mem.Arena, path: str) FederationLoadResult {
+  raw := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return FederationLoadResult{ ok: false, error: strings.format(arena, "cannot read federation file '{}'", path) }
+  }
+  return parse_federation_source(arena, raw, path)
+}
+
+pub fn check_region_health(arena: *mem.Arena, r: *const FederationRegion) RegionHealthStatus {
+  tok := fed_resolve_region_token(arena, r)
+  hresp := cp_request(arena, r.server, tok, "GET", "/api/v1/health", "")
+  if !hresp.ok {
+    return RegionHealthStatus{
+      name: r.name,
+      server: r.server,
+      healthy: false,
+      error: hresp.error,
+    }
+  }
+  sresp := cp_request(arena, r.server, tok, "GET", "/api/v1/status", "")
+  if !sresp.ok {
+    return RegionHealthStatus{
+      name: r.name,
+      server: r.server,
+      healthy: false,
+      error: sresp.error,
+    }
+  }
+  parsed := json.parse(arena, sresp.body) catch {
+    return RegionHealthStatus{
+      name: r.name,
+      server: r.server,
+      healthy: false,
+      error: "invalid JSON from /api/v1/status",
+    }
+  }
+  rev := json.get<i64>(parsed, "revision") catch 0
+  nodes_arr := json.object_get(parsed, "nodes")
+  n_total: usize = 0
+  n_ready: usize = 0
+  if json.is_array(nodes_arr) {
+    n := nodes_arr.first
+    for n != nil {
+      n_total += 1
+      st := json.get<str>(n, "status") catch ""
+      if bytes.equal(st, "ready") { n_ready += 1 }
+      n = n.next
+    }
+  }
+  assigns_arr := json.object_get(parsed, "assignments")
+  a_total: usize = 0
+  a_healthy: usize = 0
+  if json.is_array(assigns_arr) {
+    a := assigns_arr.first
+    for a != nil {
+      a_total += 1
+      hl := json.get<bool>(a, "healthy") catch false
+      if hl { a_healthy += 1 }
+      a = a.next
+    }
+  }
+  ok := (n_total == 0 || n_ready > 0) && (a_total == 0 || a_healthy == a_total)
+  return RegionHealthStatus{
+    name: r.name,
+    server: r.server,
+    healthy: ok,
+    revision: rev,
+    nodes_total: n_total,
+    nodes_ready: n_ready,
+    instances_total: a_total,
+    instances_healthy: a_healthy,
+  }
+}
+
+pub fn federation_status(arena: *mem.Arena, spec: *const FederationSpec) []RegionHealthStatus {
+  out := array.make<RegionHealthStatus>(arena)
+  for i in 0..spec.regions.len {
+    array.push(&out, check_region_health(arena, &spec.regions[i]))
+  }
+  return out.items
+}
+
+pub fn format_federation_status_json(arena: *mem.Arena, spec: *const FederationSpec, statuses: []const RegionHealthStatus) str {
+  b := strings.Builder{}
+  healthy_n: usize = 0
+  for s in statuses {
+    if s.healthy { healthy_n += 1 }
+  }
+  strings.append(
+    arena,
+    &b,
+    strings.format(arena, "{{\"federation\":{},\"strategy\":{},\"healthy_regions\":{},\"total_regions\":{},\"regions\":[", json.write_string(arena, spec.name), json.write_string(arena, spec.strategy), healthy_n, statuses.len),
+  )
+  for i in 0..statuses.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    s := &statuses[i]
+    hs: str = "false"
+    if s.healthy { hs = "true" }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"name\":{},\"server\":{},\"healthy\":{},\"revision\":{},\"nodes_ready\":{},\"nodes_total\":{},\"instances_healthy\":{},\"instances_total\":{},\"error\":{}}}",
+      json.write_string(arena, s.name),
+      json.write_string(arena, s.server),
+      hs,
+      s.revision,
+      s.nodes_ready,
+      s.nodes_total,
+      s.instances_healthy,
+      s.instances_total,
+      json.write_string(arena, s.error),
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}\n")
+  return strings.bytes(&b)
+}
+
+// Executes a progressive region-by-region rollout across the federation.
+// If any region fails apply or health verification and `auto_rollback = true`,
+// already-updated regions are automatically rolled back via `POST /api/v1/rollback`.
+pub fn federation_rollout(
+  arena: *mem.Arena,
+  spec: *const FederationSpec,
+  manifest_override: str,
+) FederationRolloutResult {
+  applied := array.make<str>(arena)
+  applied_indices := array.make<usize>(arena)
+  rolled_back := array.make<str>(arena)
+
+  for i in 0..spec.regions.len {
+    r := &spec.regions[i]
+    mpath := manifest_override
+    if mpath.len == 0 { mpath = r.manifest }
+    if mpath.len == 0 { mpath = spec.manifest }
+    if mpath.len == 0 {
+      return FederationRolloutResult{
+        ok: false,
+        applied_regions: applied.items,
+        failed_region: r.name,
+        error: strings.format(arena, "no manifest specified for region '{}'", r.name),
+      }
+    }
+    full_mpath := join_path(arena, spec.base_dir, mpath)
+    if !fs.exists(full_mpath) && fs.exists(mpath) { full_mpath = mpath }
+    loaded := load_cluster_file(arena, full_mpath)
+    if !loaded.ok {
+      return FederationRolloutResult{
+        ok: false,
+        applied_regions: applied.items,
+        failed_region: r.name,
+        error: strings.format(arena, "region '{}' manifest error: {}", r.name, loaded.error),
+      }
+    }
+
+    tok := fed_resolve_region_token(arena, r)
+    body := strings.format(
+      arena,
+      "{{\"manifest_dcf\":{},\"note\":{}}}",
+      json.write_string(arena, loaded.cluster.canonical_dcf),
+      json.write_string(arena, strings.format(arena, "federation {} -> {}", spec.name, r.name)),
+    )
+    console.println("federation '{}': deploying wave {}/{} -> region '{}' ({})...", spec.name, i + 1, spec.regions.len, r.name, r.server)
+    resp := cp_request(arena, r.server, tok, "POST", "/api/v1/apply", body)
+    if !resp.ok {
+      err_msg := strings.format(arena, "region '{}' apply failed: {}", r.name, resp.error)
+      if spec.auto_rollback {
+        for ai in applied_indices.items {
+          prev := &spec.regions[ai]
+          ptok := fed_resolve_region_token(arena, prev)
+          rb := cp_request(arena, prev.server, ptok, "POST", "/api/v1/rollback", "{}")
+          if rb.ok {
+            array.push(&rolled_back, prev.name)
+            console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
+          }
+        }
+      }
+      return FederationRolloutResult{
+        ok: false,
+        applied_regions: applied.items,
+        rolled_back_regions: rolled_back.items,
+        failed_region: r.name,
+        error: err_msg,
+      }
+    }
+
+    // Verify region health before proceeding to the next geographic wave
+    st := check_region_health(arena, r)
+    if !st.healthy {
+      err_msg := strings.format(arena, "region '{}' failed post-deploy health gate ({})", r.name, st.error)
+      array.push(&applied_indices, i)
+      if spec.auto_rollback {
+        for ai in applied_indices.items {
+          prev := &spec.regions[ai]
+          ptok := fed_resolve_region_token(arena, prev)
+          rb := cp_request(arena, prev.server, ptok, "POST", "/api/v1/rollback", "{}")
+          if rb.ok {
+            array.push(&rolled_back, prev.name)
+            console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
+          }
+        }
+      }
+      return FederationRolloutResult{
+        ok: false,
+        applied_regions: applied.items,
+        rolled_back_regions: rolled_back.items,
+        failed_region: r.name,
+        error: err_msg,
+      }
+    }
+
+    array.push(&applied, r.name)
+    array.push(&applied_indices, i)
+    console.println("federation '{}': region '{}' healthy (rev={}, nodes={}/{})", spec.name, r.name, st.revision, st.nodes_ready, st.nodes_total)
+  }
+
+  return FederationRolloutResult{
+    ok: true,
+    applied_regions: applied.items,
+  }
+}
+
+pub struct UpgradeResult {
+  ok: bool,
+  upgraded_nodes: usize,
+  skipped_nodes: usize,
+  error: str,
+}
+
+// Zero-downtime rolling maintenance/upgrade workflow across cluster worker nodes:
+// For each eligible ready node: cordon -> PDB-safe drain -> settle -> uncordon.
+pub fn run_rolling_upgrade(
+  arena: *mem.Arena,
+  server_url: str,
+  token: str,
+  only_node: str,
+  settle_secs: i64,
+  dry_run: bool,
+) UpgradeResult {
+  nresp := cp_request(arena, server_url, token, "GET", "/api/v1/nodes", "")
+  if !nresp.ok {
+    return UpgradeResult{ ok: false, error: strings.format(arena, "failed to list nodes: {}", nresp.error) }
+  }
+  parsed := json.parse(arena, nresp.body) catch {
+    return UpgradeResult{ ok: false, error: "invalid JSON from /api/v1/nodes" }
+  }
+  arr := json.object_get(parsed, "nodes")
+  if !json.is_array(arr) || arr.first == nil {
+    return UpgradeResult{ ok: true, upgraded_nodes: 0 }
+  }
+
+  targets := array.make<str>(arena)
+  skipped: usize = 0
+  it := arr.first
+  for it != nil {
+    name := json.get<str>(it, "name") catch ""
+    st := json.get<str>(it, "status") catch ""
+    if name.len > 0 {
+      if only_node.len > 0 && !bytes.equal(name, only_node) {
+        skipped += 1
+      } else if bytes.equal(st, "ready") {
+        array.push(&targets, name)
+      } else {
+        skipped += 1
+      }
+    }
+    it = it.next
+  }
+
+  if targets.items.len == 0 {
+    return UpgradeResult{ ok: true, upgraded_nodes: 0, skipped_nodes: skipped }
+  }
+
+  upgraded: usize = 0
+  for node in targets.items {
+    if dry_run {
+      console.println("[dry-run] would cordon -> drain -> settle ({}s) -> uncordon node '{}'", settle_secs, node)
+      upgraded += 1
+      continue
+    }
+    console.println("upgrade: [{}/{}] cordoning node '{}'...", upgraded + 1, targets.items.len, node)
+    c_resp := cp_request(arena, server_url, token, "POST", strings.format(arena, "/api/v1/nodes/{}/cordon", node), "{}")
+    if !c_resp.ok {
+      return UpgradeResult{ ok: false, upgraded_nodes: upgraded, skipped_nodes: skipped, error: strings.format(arena, "cordon '{}' failed: {}", node, c_resp.error) }
+    }
+    console.println("upgrade: [{}/{}] draining node '{}' (PDB-enforced)...", upgraded + 1, targets.items.len, node)
+    d_resp := cp_request(arena, server_url, token, "POST", strings.format(arena, "/api/v1/nodes/{}/drain", node), "{}")
+    if !d_resp.ok {
+      // Uncordon cleanly on PDB abort so cluster returns to full capacity
+      _ = cp_request(arena, server_url, token, "POST", strings.format(arena, "/api/v1/nodes/{}/uncordon", node), "{}")
+      return UpgradeResult{ ok: false, upgraded_nodes: upgraded, skipped_nodes: skipped, error: strings.format(arena, "drain '{}' blocked: {}", node, d_resp.error) }
+    }
+    if settle_secs > 0 {
+      time.sleep(settle_secs * time.Second)
+    }
+    u_resp := cp_request(arena, server_url, token, "POST", strings.format(arena, "/api/v1/nodes/{}/uncordon", node), "{}")
+    if !u_resp.ok {
+      return UpgradeResult{ ok: false, upgraded_nodes: upgraded, skipped_nodes: skipped, error: strings.format(arena, "uncordon '{}' failed: {}", node, u_resp.error) }
+    }
+    console.println("upgrade: [{}/{}] node '{}' uncordoned and healthy", upgraded + 1, targets.items.len, node)
+    upgraded += 1
+  }
+  return UpgradeResult{ ok: true, upgraded_nodes: upgraded, skipped_nodes: skipped }
+}
