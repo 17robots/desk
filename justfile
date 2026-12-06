@@ -37,9 +37,17 @@ release:
     mkdir -p build
     {{dyn}} build . --release --output build/desk
 
+# Install release binary & DCF schemas for dcf lsp into ~/.local/bin and ~/.desk/schemas
+install: release
+    mkdir -p ~/.local/bin
+    install -m 755 build/desk ~/.local/bin/desk
+    ~/.local/bin/desk schemas
+
 # Format all Dyn sources
 fmt:
-    {{dyn}} fmt main.dyn core cli
+    {{dyn}} fmt main.dyn
+    {{dyn}} fmt core
+    {{dyn}} fmt cli
 
 # Run full verification suite (schemas, unit tests, build, single-node, multi-node & phase3 smoke tests)
 verify: test build

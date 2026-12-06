@@ -27,6 +27,8 @@ pub struct InstanceView {
   healthy: bool,
   port: i64,
   pid: i64,
+  cpu_pct: u32,
+  mem_mib: u64,
   log_path: str,
 }
 
@@ -57,8 +59,27 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
   events := list_events(arena, store, 50) catch []
   secrets := list_secrets(arena, store) catch []
 
+  // Collect OCI metrics in a single batched `<cli> stats --no-stream` call instead of N calls.
+  oci_cids := array.make<str>(arena)
+  oci_map := mem.push_array<isize>(arena, insts.len)
+  for i in 0..insts.len {
+    oci_map[i] = -1
+    if bytes.equal(insts[i].runtime, "oci") && bytes.equal(insts[i].status, "running") && insts[i].container_id.len > 0 {
+      oci_map[i] = #cast(isize, oci_cids.items.len)
+      array.push(&oci_cids, insts[i].container_id)
+    }
+  }
+  oci_metrics := collect_oci_metrics_batch(arena, oci_cids.items)
+
   views := array.make<InstanceView>(arena)
-  for inst in insts {
+  for i in 0..insts.len {
+    inst := &insts[i]
+    m := InstanceMetrics{}
+    if oci_map[i] >= 0 {
+      m = oci_metrics[#cast(usize, oci_map[i])]
+    } else if bytes.equal(inst.status, "running") {
+      m = collect_instance_metrics(arena, inst)
+    }
     array.push(&views, InstanceView{
       id: inst.id,
       namespace: inst.namespace,
@@ -69,6 +90,8 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
       healthy: inst.healthy,
       port: inst.port,
       pid: inst.pid,
+      cpu_pct: m.cpu_pct,
+      mem_mib: m.mem_mib,
       log_path: inst.log_path,
     })
   }
@@ -83,7 +106,8 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
       for w in src_cluster.workloads {
         ready_n: u32 = 0
         for iv in views.items {
-          if bytes.equal(iv.namespace, w.namespace) && bytes.equal(iv.workload, w.name) && bytes.equal(iv.status, "running") && iv.healthy {
+          is_ready := (bytes.equal(iv.status, "running") || (bytes.equal(w.mode, "job") && bytes.equal(iv.status, "completed"))) && iv.healthy
+          if bytes.equal(iv.namespace, w.namespace) && bytes.equal(iv.workload, w.name) && is_ready {
             ready_n += 1
           }
         }
@@ -120,9 +144,7 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
 
 pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) ClusterSnapshot {
   st_resp := cp_request(arena, server_url, token, "GET", "/api/v1/status", "")
-  if !st_resp.ok {
-    return ClusterSnapshot{ ok: false, error: st_resp.error }
-  }
+  if !st_resp.ok { return ClusterSnapshot{ ok: false, error: st_resp.error } }
   st_json := json.parse(arena, st_resp.body) catch {
     return ClusterSnapshot{ ok: false, error: "invalid JSON from /api/v1/status" }
   }
@@ -279,6 +301,27 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
     }
   }
 
+  // Fetch Secrets metadata
+  secrets := array.make<SecretMeta>(arena)
+  sec_resp := cp_request(arena, server_url, token, "GET", "/api/v1/secrets", "")
+  if sec_resp.ok {
+    sec_json := json.parse(arena, sec_resp.body) catch &json.Nil
+    sec_arr := json.object_get(sec_json, "secrets")
+    if json.is_array(sec_arr) {
+      it := sec_arr.first
+      for it != nil {
+        if json.is_object(it) {
+          array.push(&secrets, SecretMeta{
+            namespace: json.get<str>(it, "namespace") catch "default",
+            name: json.get<str>(it, "name") catch "",
+            updated_at: json.get<i64>(it, "updated_at") catch 0,
+          })
+        }
+        it = it.next
+      }
+    }
+  }
+
   return ClusterSnapshot{
     cluster_name: cname,
     revision: rev,
@@ -290,6 +333,7 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
     resources: crs.items,
     dns: dns.items,
     events: events.items,
+    secrets: secrets.items,
     ok: true,
   }
 }

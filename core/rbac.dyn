@@ -1,0 +1,119 @@
+// Per-namespace RBAC policy evaluator for `desk server`.
+// Evaluates cluster `rbac { roles, bindings }` rules against authenticated subjects.
+
+use "core/bytes"
+use "core/crypto/hmac"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub struct AuthSubject {
+  ok: bool,
+  is_admin: bool,
+  subject: str,
+}
+
+// Mints a cryptographically signed per-subject bearer token: `dsk1.<subject>.<hmac_sha256_hex>`.
+pub fn mint_subject_token(arena: *mem.Arena, master_secret: str, subject: str) str {
+  payload := strings.format(arena, "dsk1.{}", subject)
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], master_secret, payload)
+  sig := hex_encode(arena, mac[..])
+  return strings.format(arena, "{}.{}", payload, sig)
+}
+
+// Verifies either the cluster master bearer token (admin) or a signed `dsk1.<subject>.<hmac>` token.
+pub fn verify_bearer_token(arena: *mem.Arena, master_secret: str, presented: str) AuthSubject {
+  if master_secret.len == 0 { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
+  if bytes.equal(presented, master_secret) {
+    return AuthSubject{ ok: true, is_admin: true, subject: "admin" }
+  }
+  if !bytes.starts_with(presented, "dsk1.") { return AuthSubject{ ok: false } }
+  rest := presented[5..]
+  dot := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '.' {
+      dot = i
+      break
+    }
+  }
+  if dot == 0 || dot + 1 >= rest.len { return AuthSubject{ ok: false } }
+  subject := rest[..dot]
+  sig := rest[dot + 1..]
+  expected := mint_subject_token(arena, master_secret, subject)
+  if bytes.equal(presented, expected) {
+    return AuthSubject{ ok: true, is_admin: false, subject: subject }
+  }
+  _ = sig
+  return AuthSubject{ ok: false }
+}
+
+pub struct RbacRole {
+  name: str,
+  namespaces: []str,
+  permissions: []str,
+}
+
+pub struct RbacBinding {
+  subject: str,
+  role: str,
+}
+
+pub struct RbacPolicy {
+  roles: []RbacRole,
+  bindings: []RbacBinding,
+}
+
+pub fn decode_rbac_policy(arena: *mem.Arena, v: *const dcf.Value) RbacPolicy {
+  if dcf.kind(v) != .Table { return RbacPolicy{} }
+  roles := array.make<RbacRole>(arena)
+  r_node := dcf.get(v, "roles")
+  if dcf.kind(r_node) == .List {
+    item := r_node.first
+    for item != nil {
+      array.push(&roles, RbacRole{
+        name: val_str(dcf.get(item, "name"), ""),
+        namespaces: decode_string_list(arena, dcf.get(item, "namespaces")),
+        permissions: decode_string_list(arena, dcf.get(item, "permissions")),
+      })
+      item = item.next
+    }
+  }
+  bindings := array.make<RbacBinding>(arena)
+  b_node := dcf.get(v, "bindings")
+  if dcf.kind(b_node) == .List {
+    item := b_node.first
+    for item != nil {
+      array.push(&bindings, RbacBinding{
+        subject: val_str(dcf.get(item, "subject"), ""),
+        role: val_str(dcf.get(item, "role"), ""),
+      })
+      item = item.next
+    }
+  }
+  return RbacPolicy{ roles: roles.items, bindings: bindings.items }
+}
+
+fn str_list_has(list: []const str, needle: str) bool {
+  for s in list {
+    if bytes.equal(s, needle) || bytes.equal(s, "*") { return true }
+  }
+  return false
+}
+
+// Returns true if `subject` has `permission` ("read" | "apply" | "exec" | "admin") in `namespace`.
+pub fn rbac_allows(policy: *const RbacPolicy, subject: str, namespace: str, permission: str) bool {
+  if bytes.equal(subject, "root") || bytes.equal(subject, "admin") { return true }
+  for bind in policy.bindings {
+    if !bytes.equal(bind.subject, subject) { continue }
+    for role in policy.roles {
+      if !bytes.equal(role.name, bind.role) { continue }
+      if !str_list_has(role.namespaces, namespace) { continue }
+      if str_list_has(role.permissions, "admin") || str_list_has(role.permissions, permission) {
+        return true
+      }
+    }
+  }
+  return false
+}

@@ -1,0 +1,350 @@
+// Live CPU% & resident memory (MiB) metrics collector for `desk ui` and the built-in autoscaler.
+// Supports both native POSIX processes (via /proc + ps) and OCI containers (`<cli> stats --no-stream`).
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct InstanceMetrics {
+  cpu_pct: u32,
+  mem_mib: u64,
+  ok: bool,
+}
+
+fn parse_percent_u32(s: []const u8) u32 {
+  t := trim_ascii(s)
+  if t.len == 0 { return 0 }
+  // Take integer part before '.' or '%'
+  end: usize = 0
+  for end < t.len && t[end] >= '0' && t[end] <= '9' {
+    end += 1
+  }
+  if end == 0 { return 0 }
+  return parse.value<u32>(t[..end]) catch 0
+}
+
+fn parse_mem_usage_mib(s: []const u8) u64 {
+  // Formats like "12.5MiB / 64MiB", "812KiB / 64MiB", "1.2GiB / 4GiB"
+  t := trim_ascii(s)
+  slash := t.len
+  for i in 0..t.len {
+    if t[i] == '/' || t[i] == ' ' {
+      slash = i
+      break
+    }
+  }
+  part := t[..slash]
+  num_end: usize = 0
+  for num_end < part.len && part[num_end] >= '0' && part[num_end] <= '9' {
+    num_end += 1
+  }
+  if num_end == 0 { return 0 }
+  whole := parse.value<u64>(part[..num_end]) catch 0
+  unit := part[num_end..]
+  // Skip fractional part like ".45"
+  u_start: usize = 0
+  if u_start < unit.len && unit[u_start] == '.' {
+    u_start += 1
+    for u_start < unit.len && unit[u_start] >= '0' && unit[u_start] <= '9' {
+      u_start += 1
+    }
+  }
+  suffix := unit[u_start..]
+  if bytes.starts_with(suffix, "GiB") || bytes.starts_with(suffix, "GB") { return whole * 1024 }
+  if bytes.starts_with(suffix, "MiB") || bytes.starts_with(suffix, "MB") { return whole }
+  if bytes.starts_with(suffix, "KiB") || bytes.starts_with(suffix, "kB") || bytes.starts_with(suffix, "KB") {
+    if whole >= 512 { return (whole + 512) / 1024 }
+    if whole > 0 { return 1 }
+    return 0
+  }
+  return whole
+}
+
+fn collect_proc_metrics(arena: *mem.Arena, pid: i64) InstanceMetrics {
+  if pid <= 0 { return InstanceMetrics{ ok: false } }
+  mem_mib: u64 = 0
+  status_path := strings.format(arena, "/proc/{}/status", pid)
+  if fs.exists(status_path) {
+    raw := fs.read_all(arena, status_path, 32 * 1024) catch []
+    // Scan for "VmRSS:" line (in kB)
+    pos: usize = 0
+    for pos < raw.len {
+      nl := pos
+      for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+      line := raw[pos..nl]
+      if bytes.starts_with(line, "VmRSS:") {
+        val := trim_ascii(line[6..])
+        end: usize = 0
+        for end < val.len && val[end] >= '0' && val[end] <= '9' { end += 1 }
+        if end > 0 {
+          kb := parse.value<u64>(val[..end]) catch 0
+          mem_mib = (kb + 512) / 1024
+          if kb > 0 && mem_mib == 0 { mem_mib = 1 }
+        }
+        break
+      }
+      pos = nl + 1
+    }
+  }
+
+  cpu_pct: u32 = 0
+  ps_exe := resolve_executable(arena, "ps")
+  if ps_exe.len > 0 {
+    pid_s := strings.format(arena, "{}", pid)
+    args: [5][]const u8 = [ps_exe, "-p", pid_s, "-o", "pcpu="]
+    cap := process.capture(
+      arena,
+      ps_exe,
+      args[..],
+      process.Options{ environment: inherit_base_env(arena), group: true },
+      process.CaptureOptions{ timeout: 1 * time.Second, output_limit: 256, error_limit: 256 },
+    ) catch {
+      return InstanceMetrics{ cpu_pct: 0, mem_mib: mem_mib, ok: true }
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      cpu_pct = parse_percent_u32(cap.output)
+    }
+  }
+  return InstanceMetrics{ cpu_pct: cpu_pct, mem_mib: mem_mib, ok: true }
+}
+
+fn read_cgroup_v2_path(arena: *mem.Arena, pid: i64) str {
+  if pid <= 0 { return "" }
+  cg_file := strings.format(arena, "/proc/{}/cgroup", pid)
+  raw := fs.read_all(arena, cg_file, 8192) catch { return "" }
+  pos: usize = 0
+  for pos < raw.len {
+    nl := pos
+    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+    line := trim_ascii(raw[pos..nl])
+    pos = nl + 1
+    if bytes.starts_with(line, "0::") && line.len > 3 {
+      return strings.format(arena, "/sys/fs/cgroup{}", line[3..])
+    }
+  }
+  return ""
+}
+
+fn read_cgroup_cpu_usec(arena: *mem.Arena, cg_dir: str) u64 {
+  if cg_dir.len == 0 { return 0 }
+  p := strings.format(arena, "{}/cpu.stat", cg_dir)
+  raw := fs.read_all(arena, p, 4096) catch { return 0 }
+  pos: usize = 0
+  for pos < raw.len {
+    nl := pos
+    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+    line := trim_ascii(raw[pos..nl])
+    pos = nl + 1
+    if bytes.starts_with(line, "usage_usec ") {
+      return parse.value<u64>(trim_ascii(line[11..])) catch 0
+    }
+  }
+  return 0
+}
+
+fn read_cgroup_mem_mib(arena: *mem.Arena, cg_dir: str) u64 {
+  if cg_dir.len == 0 { return 0 }
+  p := strings.format(arena, "{}/memory.current", cg_dir)
+  raw := fs.read_all(arena, p, 256) catch { return 0 }
+  b := parse.value<u64>(trim_ascii(raw)) catch 0
+  if b == 0 { return 0 }
+  mib := (b + 524288) / 1048576
+  if mib == 0 { return 1 }
+  return mib
+}
+
+// Samples live instantaneous CPU% (250ms cgroup v2 delta) & memory for all OCI containers in one batch,
+// avoiding `podman stats --no-stream`'s lifetime-average CPU distortion on long-running containers.
+fn collect_oci_cgroup_batch(arena: *mem.Arena, cli: str, cids: []const str, out: []InstanceMetrics) usize {
+  args := array.make<[]const u8>(arena)
+  array.push(&args, cli)
+  array.push(&args, "inspect")
+  array.push(&args, "--format")
+  array.push(&args, "{{.Id}}|{{.Name}}|{{.State.Pid}}")
+  for cid in cids {
+    if cid.len > 0 { array.push(&args, cid) }
+  }
+  if args.items.len <= 4 { return 0 }
+
+  cap := process.capture(
+    arena,
+    cli,
+    args.items,
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 3 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    return 0
+  }
+  if !cap.exit.finished || cap.exit.code != 0 { return 0 }
+
+  cg_dirs := mem.push_array<str>(arena, cids.len)
+  u0 := mem.push_array<u64>(arena, cids.len)
+  have_any := false
+
+  pos: usize = 0
+  text := cap.output
+  for pos < text.len {
+    nl := pos
+    for nl < text.len && text[nl] != '\n' { nl += 1 }
+    line := trim_ascii(text[pos..nl])
+    pos = nl + 1
+    if line.len == 0 { continue }
+
+    b1: usize = line.len
+    for i in 0..line.len {
+      if line[i] == '|' {
+        b1 = i
+        break
+      }
+    }
+    if b1 >= line.len { continue }
+    b2: usize = line.len
+    for i in b1 + 1..line.len {
+      if line[i] == '|' {
+        b2 = i
+        break
+      }
+    }
+    if b2 >= line.len { continue }
+
+    full_id := trim_ascii(line[..b1])
+    cname := trim_ascii(line[b1 + 1..b2])
+    if cname.len > 0 && cname[0] == '/' { cname = cname[1..] }
+    pid := parse.value<i64>(trim_ascii(line[b2 + 1..])) catch 0
+    if pid <= 0 { continue }
+
+    cg := read_cgroup_v2_path(arena, pid)
+    if cg.len == 0 { continue }
+
+    for i in 0..cids.len {
+      c := cids[i]
+      if c.len > 0 && (bytes.equal(c, full_id) || bytes.starts_with(full_id, c) || bytes.equal(c, cname)) {
+        cg_dirs[i] = cg
+        have_any = true
+      }
+    }
+  }
+  if !have_any { return 0 }
+
+  t0 := time.monotonic_now()
+  for i in 0..cids.len {
+    if cg_dirs[i].len > 0 {
+      u0[i] = read_cgroup_cpu_usec(arena, cg_dirs[i])
+    }
+  }
+  time.sleep(250 * time.Millisecond)
+  t1 := time.monotonic_now()
+  dt_us: u64 = 250000
+  elapsed_us := (t1.seconds - t0.seconds) * 1000000 + (t1.nanoseconds - t0.nanoseconds) / 1000
+  if elapsed_us > 0 {
+    dt_us = #cast(u64, elapsed_us)
+  }
+
+  filled: usize = 0
+  for i in 0..cids.len {
+    if cg_dirs[i].len == 0 { continue }
+    u1 := read_cgroup_cpu_usec(arena, cg_dirs[i])
+    cpu_pct: u32 = 0
+    if u1 > u0[i] {
+      delta := u1 - u0[i]
+      pct64 := (delta * 100) / dt_us
+      if pct64 > 10000 { pct64 = 10000 }
+      cpu_pct = #cast(u32, pct64)
+    }
+    mem_m := read_cgroup_mem_mib(arena, cg_dirs[i])
+    out[i] = InstanceMetrics{ cpu_pct: cpu_pct, mem_mib: mem_m, ok: true }
+    filled += 1
+  }
+  return filled
+}
+
+fn collect_oci_metrics(arena: *mem.Arena, container_id: str) InstanceMetrics {
+  if container_id.len == 0 { return InstanceMetrics{ ok: false } }
+  one: [1]str = [container_id]
+  res := collect_oci_metrics_batch(arena, one[..])
+  if res.len > 0 { return res[0] }
+  return InstanceMetrics{ ok: false }
+}
+
+// Batch-collects live CPU% & memory for all OCI containers (cgroup v2 instantaneous delta, with `<cli> stats` fallback).
+pub fn collect_oci_metrics_batch(arena: *mem.Arena, cids: []const str) []InstanceMetrics {
+  out := mem.push_array<InstanceMetrics>(arena, cids.len)
+  if cids.len == 0 { return out }
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 { return out }
+
+  // Prefer live Linux cgroup v2 delta so long-running containers report true instantaneous CPU%.
+  if collect_oci_cgroup_batch(arena, cli, cids, out) > 0 { return out }
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, cli)
+  array.push(&args, "stats")
+  array.push(&args, "--no-stream")
+  array.push(&args, "--format")
+  array.push(&args, "{{.ID}}|{{.CPUPerc}}|{{.MemUsage}}")
+  for cid in cids {
+    if cid.len > 0 { array.push(&args, cid) }
+  }
+  if args.items.len <= 5 { return out }
+
+  cap := process.capture(
+    arena,
+    cli,
+    args.items,
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    return out
+  }
+  if !cap.exit.finished || cap.exit.code != 0 { return out }
+
+  pos: usize = 0
+  text := cap.output
+  for pos < text.len {
+    nl := pos
+    for nl < text.len && text[nl] != '\n' { nl += 1 }
+    line := trim_ascii(text[pos..nl])
+    pos = nl + 1
+    if line.len == 0 { continue }
+
+    b1: usize = line.len
+    for i in 0..line.len {
+      if line[i] == '|' {
+        b1 = i
+        break
+      }
+    }
+    if b1 >= line.len { continue }
+    b2: usize = line.len
+    for i in b1 + 1..line.len {
+      if line[i] == '|' {
+        b2 = i
+        break
+      }
+    }
+    if b2 >= line.len { continue }
+
+    sid := trim_ascii(line[..b1])
+    cpu := parse_percent_u32(line[b1 + 1..b2])
+    mem_m := parse_mem_usage_mib(line[b2 + 1..])
+
+    for i in 0..cids.len {
+      c := cids[i]
+      if c.len > 0 && (bytes.equal(c, sid) || bytes.starts_with(c, sid) || bytes.starts_with(sid, c)) {
+        out[i] = InstanceMetrics{ cpu_pct: cpu, mem_mib: mem_m, ok: true }
+      }
+    }
+  }
+  return out
+}
+
+pub fn collect_instance_metrics(arena: *mem.Arena, inst: *const InstanceRecord) InstanceMetrics {
+  if !bytes.equal(inst.status, "running") { return InstanceMetrics{ ok: false } }
+  if bytes.equal(inst.runtime, "oci") { return collect_oci_metrics(arena, inst.container_id) }
+  return collect_proc_metrics(arena, inst.pid)
+}

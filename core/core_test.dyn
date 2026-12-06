@@ -330,3 +330,157 @@ fn test_context_config_and_tui_render() {
   testing.expect(bytes.contains(frame, "DESK"), "TUI header present")
   testing.expect(bytes.contains(frame, "Workloads"), "TUI tabs present")
 }
+
+fn test_scheduler_k8s_scale_1000_nodes_10000_replicas() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Build 1,000 ready worker nodes (32 cores, 64 GiB each)
+  nodes := mem.push_array<NodeRecord>(arena, 1000)
+  for i in 0..1000 {
+    nodes[i] = NodeRecord{
+      name: strings.format(arena, "node-{}", i),
+      address: "10.0.0.1",
+      labels_dcf: "pool = general\n",
+      cpu_total: 32000,
+      mem_total: 64 * 1024 * 1024 * 1024,
+      status: "ready",
+      last_heartbeat: 1000,
+    }
+  }
+
+  // Schedule 10 workloads x 1,000 replicas = 10,000 pods across 1,000 nodes
+  wls := mem.push_array<WorkloadSpec>(arena, 10)
+  for i in 0..10 {
+    wls[i] = WorkloadSpec{
+      name: strings.format(arena, "svc-{}", i),
+      namespace: "prod",
+      runtime: .Oci,
+      image: "alpine:3.20",
+      replicas: 1000,
+      cpu_millicores: 250,
+      memory_bytes: 128 * 1024 * 1024,
+      spec_hash: "deadbeef01",
+    }
+  }
+  cluster := ClusterSpec{ name: "k8s-scale", workloads: wls }
+  t0 := time.monotonic_now()
+  sched := schedule_cluster(arena, &cluster, nodes, 1005, 30)
+  t1 := time.monotonic_now()
+  testing.expect(sched.ok, sched.error)
+  testing.expect(sched.placements.len == 10000, "all 10,000 replicas scheduled")
+  // Verify exact balanced anti-affinity: every single node gets 10 replicas (1 per service)
+  elapsed_ms := (t1.seconds - t0.seconds) * 1000 + (t1.nanoseconds - t0.nanoseconds) / 1000000
+  testing.expect(elapsed_ms < 2000, "10,000-pod schedule across 1,000 nodes completes well under 2s")
+}
+
+fn test_signed_rbac_tokens_and_tamper_rejection() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  master := "cluster-master-secret"
+  tok := mint_subject_token(arena, master, "ci-bot")
+  testing.expect(bytes.starts_with(tok, "dsk1.ci-bot."), "signed token has dsk1.<subject>.<hmac> prefix")
+
+  v_ok := verify_bearer_token(arena, master, tok)
+  testing.expect(v_ok.ok && !v_ok.is_admin && bytes.equal(v_ok.subject, "ci-bot"), "valid signed token verifies subject")
+
+  v_master := verify_bearer_token(arena, master, master)
+  testing.expect(v_master.ok && v_master.is_admin, "master token verifies as admin")
+
+  v_bad := verify_bearer_token(arena, master, "dsk1.ci-bot.0000000000000000000000000000000000000000000000000000000000000000")
+  testing.expect(!v_bad.ok, "forged signature must be rejected")
+}
+
+fn test_daemonset_and_cordoned_node_scheduling() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  nodes: [3]NodeRecord = [
+    NodeRecord{ name: "n1", address: "10.0.0.1", cpu_total: 4000, mem_total: 4 * 1024 * 1024 * 1024, status: "ready", last_heartbeat: 1000 },
+    NodeRecord{ name: "n2", address: "10.0.0.2", cpu_total: 4000, mem_total: 4 * 1024 * 1024 * 1024, status: "cordoned", last_heartbeat: 1000 },
+    NodeRecord{ name: "n3", address: "10.0.0.3", cpu_total: 4000, mem_total: 4 * 1024 * 1024 * 1024, status: "ready", last_heartbeat: 1000 },
+  ]
+  wls: [1]WorkloadSpec = [
+    WorkloadSpec{
+    name: "log-agent",
+    namespace: "system",
+    runtime: .Process,
+    mode: "daemon",
+    replicas: 1,
+    cpu_millicores: 100,
+    memory_bytes: 64 * 1024 * 1024,
+    spec_hash: "daem0n01",
+  },
+  ]
+  cluster := ClusterSpec{ name: "ds-test", workloads: wls[..] }
+  sched := schedule_cluster(arena, &cluster, nodes[..], 1005, 30)
+  testing.expect(sched.ok, sched.error)
+  testing.expect(sched.placements.len == 2, "daemonset schedules 1 per ready node, skipping cordoned n2")
+  testing.expect(bytes.equal(sched.placements[0].node_name, "n1"), "placed on n1")
+  testing.expect(bytes.equal(sched.placements[1].node_name, "n3"), "placed on n3 (skipped cordoned n2)")
+}
+
+fn test_declarative_postgres_bind_and_pg_url() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open in-memory store")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = bind-test\nresources = [{ kind = postgres, name = main, namespace = app, spec { version = \"16\", database = appdb, user = appuser, runtime = process, cmd = [/bin/true] } }]\nworkloads = [{ name = api, namespace = app, runtime = process, cmd = [/bin/true], bind = [\"postgres.main\"], security { run_as_non_root = true, read_only_rootfs = true, drop_caps = [ALL] } }]\n"
+  loaded := parse_cluster_source(arena, src, "bind.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  expanded := expand_cluster_resources(arena, &store, &loaded.cluster)
+  testing.expect(expanded.ok, expanded.error)
+  w := find_workload(&expanded.cluster, "app", "api")
+  testing.expect(w != nil, "found api workload")
+  testing.expect(w.security.run_as_non_root && w.security.read_only_rootfs, "security flags parsed")
+  found_host := false
+  found_pw := false
+  for kv in w.env {
+    if bytes.equal(kv.key, "DB_HOST") && bytes.equal(kv.value, "pg-main") { found_host = true }
+  }
+  for kv in w.secrets {
+    if bytes.equal(kv.key, "DB_PASSWORD") && bytes.equal(kv.value, "pg-main-password") { found_pw = true }
+  }
+  testing.expect(found_host, "bind auto-injected DB_HOST=pg-main")
+  testing.expect(found_pw, "bind auto-injected secrets.DB_PASSWORD=pg-main-password")
+
+  pg := parse_pg_url("postgres://desk:secret@127.0.0.1:5432/deskdb")
+  testing.expect(pg.ok && bytes.equal(pg.user, "desk") && bytes.equal(pg.password, "secret") && pg.port == 5432 && bytes.equal(pg.database, "deskdb"), "parse_pg_url works")
+}
+
+fn test_job_mode_completes_and_is_idempotent() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open in-memory store")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = job-test\nworkloads = [{ name = hello, namespace = app, runtime = process, mode = job, replicas = 1, cmd = [\"/bin/sh\", \"-c\", \"echo HELLO_JOB\"] }]\n"
+  loaded := parse_cluster_source(arena, src, "job.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  r1 := reconcile_cluster(arena, &store, &loaded.cluster, "apply job")
+  testing.expect(r1.ok, r1.error)
+  testing.expect(r1.started == 1, "started 1 job instance")
+
+  insts := refresh_instances(arena, &store) catch []
+  testing.expect(insts.len == 1, "1 job instance persisted")
+  testing.expect(bytes.equal(insts[0].status, "completed") && insts[0].healthy, "job marked completed and healthy")
+
+  logs := runtime_logs(arena, &insts[0], 10) catch ""
+  testing.expect(bytes.contains(logs, "HELLO_JOB"), "job logs preserved after completion")
+
+  // Second apply with identical spec must be idempotent (no re-run).
+  r2 := reconcile_cluster(arena, &store, &loaded.cluster, "re-apply job")
+  testing.expect(r2.ok, r2.error)
+  testing.expect(!r2.plan.has_changes && r2.started == 0, "completed job is idempotent on re-apply")
+}

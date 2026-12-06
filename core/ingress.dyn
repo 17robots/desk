@@ -5,14 +5,21 @@
 use "core/bytes"
 use "core/io"
 use "heap/container/array"
+use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
 use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
+use evented_tls "std/net/http/evented/tls"
 use "std/net/socket"
+use "std/net/tls"
+use "std/process"
+use "std/sync"
 use "std/thread/posix"
+use "std/time"
 
 pub struct IngressRoute {
   namespace: str,
@@ -24,7 +31,282 @@ pub struct IngressRoute {
 
 pub struct IngressProxy {
   cluster_name: str,
+  state_path: str,
   routes: []IngressRoute,
+  routes_arena: *mem.Arena,
+  lock: sync.Mutex,
+  rr_tick: u64,
+}
+
+struct DevSupervisorCtx {
+  cluster: *const ClusterSpec,
+  manifest_path: str,
+  state_path: str,
+  interval_ms: i64,
+  proxy: *IngressProxy,
+}
+
+fn skip_draw_watch_entry(name: []const u8, manifest_base: []const u8) bool {
+  if bytes.equal(name, ".git") || bytes.equal(name, ".desk") || bytes.equal(name, ".draw") || bytes.equal(name, ".dam") || bytes.equal(name, "generated") || bytes.equal(name, "build") || bytes.equal(name, "node_modules") {
+    return true
+  }
+  if manifest_base.len > 0 && bytes.equal(name, manifest_base) { return true }
+  if name.len > 0 && (name[name.len - 1] == '~' || bytes.ends_with(name, ".swp") || bytes.ends_with(name, ".swo") || bytes.ends_with(name, ".tmp")) {
+    return true
+  }
+  return false
+}
+
+fn basename_of(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' { return path[i + 1..] }
+  }
+  return path
+}
+
+fn hash_draw_dir(arena: *mem.Arena, dir_path: str, prefix: str, manifest_base: []const u8, b: *strings.Builder, depth: usize) {
+  if depth > 8 { return }
+  entries := fs.list(arena, dir_path) catch { return }
+  // Sort lexicographically for deterministic hashing.
+  names := array.make<[]const u8>(arena)
+  for e in entries {
+    if skip_draw_watch_entry(e.name, manifest_base) { continue }
+    array.push(&names, e.name)
+  }
+  for i in 1..names.items.len {
+    key := names.items[i]
+    j := i
+    for j > 0 {
+      prev := names.items[j - 1]
+      n := key.len
+      if prev.len < n { n = prev.len }
+      less := key.len < prev.len
+      for k in 0..n {
+        if key[k] != prev[k] {
+          less = key[k] < prev[k]
+          break
+        }
+      }
+      if !less { break }
+      names.items[j] = prev
+      j -= 1
+    }
+    names.items[j] = key
+  }
+  for name in names.items {
+    full := strings.format(arena, "{}/{}", dir_path, name)
+    rel := name
+    if prefix.len > 0 { rel = strings.format(arena, "{}/{}", prefix, name) }
+    meta := fs.link_metadata(full) catch { continue }
+    if fs.is_directory(meta) {
+      hash_draw_dir(arena, full, rel, "", b, depth + 1)
+    } else if fs.is_file(meta) {
+      data := fs.read_all(arena, full, 4 * mem.MiB) catch { continue }
+      strings.append(arena, b, rel)
+      strings.append(arena, b, ":")
+      strings.append(arena, b, short_hash(arena, data))
+      strings.append(arena, b, "\n")
+    }
+  }
+}
+
+fn collect_unique_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) []str {
+  list := array.make<str>(arena)
+  base_dir := dir_of(manifest_path)
+  for w in cluster.workloads {
+    if w.draw_recipe.len == 0 { continue }
+    resolved := join_path(arena, base_dir, w.draw_recipe)
+    dup := false
+    for ex in list.items {
+      if bytes.equal(ex, resolved) {
+        dup = true
+        break
+      }
+    }
+    if !dup { array.push(&list, resolved) }
+  }
+  return list.items
+}
+
+fn fingerprint_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) str {
+  recipes := collect_unique_draw_recipes(arena, cluster, manifest_path)
+  if recipes.len == 0 { return "" }
+  manifest_base := basename_of(manifest_path)
+  b := strings.Builder{}
+  for rpath in recipes {
+    strings.append(arena, &b, "R:")
+    strings.append(arena, &b, rpath)
+    strings.append(arena, &b, "\n")
+    rdir := dir_of(rpath)
+    hash_draw_dir(arena, rdir, "", manifest_base, &b, 0)
+  }
+  return short_hash(arena, strings.bytes(&b))
+}
+
+// Runs `draw build` for every unique `workloads[].draw` recipe declared in the cluster.
+pub fn build_cluster_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) bool {
+  recipes := collect_unique_draw_recipes(arena, cluster, manifest_path)
+  if recipes.len == 0 { return true }
+  empty_e: []u8
+  draw_bin := process.find_executable(arena, "draw") catch empty_e
+  if draw_bin.len == 0 {
+    console.eprintln("desk: workload declares `draw = ...` but `draw` binary was not found in PATH")
+    return false
+  }
+  for rpath in recipes {
+    rdir := dir_of(rpath)
+    rfile := basename_of(rpath)
+    dargs: [3][]const u8 = [draw_bin, "build", rfile]
+    cap := process.capture(
+      arena,
+      draw_bin,
+      dargs[..],
+      process.Options{ environment: inherit_base_env(arena), directory: rdir, group: true },
+      process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1 * mem.MiB, error_limit: 512 * 1024 },
+    ) catch {
+      console.eprintln("desk: failed to invoke `draw build {}`", rpath)
+      return false
+    }
+    if cap.output.len > 0 { console.print("{}", cap.output) }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      err := trim_ascii(cap.errors)
+      if err.len > 0 {
+        console.eprintln("desk: `draw build {}` failed: {}", rpath, err)
+      }
+      return false
+    }
+  }
+  return true
+}
+
+fn dev_supervisor_entry(ctx: *DevSupervisorCtx) isize {
+  store_arena := mem.arena_alloc(0)
+  defer mem.arena_release(store_arena)
+  store := open_sqlite_store(store_arena, ctx.state_path) catch { return 1 }
+  defer close_store(&store)
+
+  active_arena := mem.arena_alloc(0)
+  defer mem.arena_release(active_arena)
+  active_cluster := ctx.cluster.*
+  active_hash: str = strings.format(active_arena, "{}", active_cluster.cluster_hash)
+  draw_fp_arena := mem.arena_alloc(0)
+  defer mem.arena_release(draw_fp_arena)
+  draw_fp: str = fingerprint_draw_recipes(draw_fp_arena, &active_cluster, ctx.manifest_path)
+
+  sleep_ms := ctx.interval_ms
+  if sleep_ms < 100 { sleep_ms = 100 }
+  tick_count: u64 = 0
+  last_cron_min: i64 = -1
+
+  for {
+    time.sleep(sleep_ms * time.Millisecond)
+    tick_count += 1
+    tick_arena := mem.arena_alloc(0)
+
+    // 0. Auto-rebuild `draw` image recipes when saved or when context files change on disk.
+    if ctx.manifest_path.len > 0 && draw_fp.len > 0 {
+      cur_draw_fp := fingerprint_draw_recipes(tick_arena, &active_cluster, ctx.manifest_path)
+      if !bytes.equal(cur_draw_fp, draw_fp) {
+        console.println("desk dev: image recipe/context changed — rebuilding via draw...")
+        _ = build_cluster_draw_recipes(tick_arena, &active_cluster, ctx.manifest_path)
+        next_fp_arena := mem.arena_alloc(0)
+        draw_fp = strings.clone(next_fp_arena, cur_draw_fp)
+        mem.arena_release(draw_fp_arena)
+        draw_fp_arena = next_fp_arena
+      }
+    }
+
+    // 1. Hot-reload manifest (and `use`-imported files) when changed on disk.
+    reloaded := false
+    if ctx.manifest_path.len > 0 {
+      loaded := load_cluster_file(tick_arena, ctx.manifest_path)
+      if loaded.ok && !bytes.equal(loaded.cluster.cluster_hash, active_hash) {
+        res := reconcile_cluster_opts(tick_arena, &store, &loaded.cluster, strings.format(tick_arena, "dev hot-reload {}", ctx.manifest_path), true)
+        if res.ok {
+          console.println("desk dev: hot-reloaded '{}' -> rev {} (started {}, stopped {})", ctx.manifest_path, res.revision_id, res.started, res.stopped)
+          // Swap active cluster & routes cleanly into persistent arenas.
+          next_arena := mem.arena_alloc(0)
+          reparsed := load_cluster_file(next_arena, ctx.manifest_path)
+          if reparsed.ok {
+            old_active := active_arena
+            active_arena = next_arena
+            active_cluster = reparsed.cluster
+            active_hash = active_cluster.cluster_hash
+            mem.arena_release(old_active)
+
+            next_fp_arena := mem.arena_alloc(0)
+            draw_fp = fingerprint_draw_recipes(next_fp_arena, &active_cluster, ctx.manifest_path)
+            mem.arena_release(draw_fp_arena)
+            draw_fp_arena = next_fp_arena
+
+            next_routes_arena := mem.arena_alloc(0)
+            next_routes := extract_ingress_routes(next_routes_arena, &active_cluster)
+            sync.lock(&ctx.proxy.lock)
+            old_routes := ctx.proxy.routes_arena
+            ctx.proxy.routes_arena = next_routes_arena
+            ctx.proxy.routes = next_routes
+            sync.unlock(&ctx.proxy.lock)
+            if old_routes != nil { mem.arena_release(old_routes) }
+          } else {
+            mem.arena_release(next_arena)
+          }
+          reloaded = true
+        } else {
+          console.eprintln("desk dev: hot-reload failed: {}", res.error)
+        }
+      }
+    }
+
+    // 2. Supervise running workloads for unexpected crashes.
+    if !reloaded {
+      restarted := supervise_cluster_once(tick_arena, &store, &active_cluster)
+      if restarted > 0 {
+        console.println("desk supervisor: auto-restarted {} crashed instance(s)", restarted)
+      }
+    }
+
+    // 3. Fire any due 5-field cron schedules once per UTC minute.
+    now_dt := time.date_time(time.realtime_now(), 0)
+    cur_min := #cast(i64, now_dt.year) * 100000000 + #cast(i64, now_dt.month) * 1000000 + #cast(i64, now_dt.day) * 10000 + #cast(i64, now_dt.hour) * 100 + #cast(i64, now_dt.minute)
+    if cur_min != last_cron_min {
+      last_cron_min = cur_min
+      ran := run_due_schedules(tick_arena, &store, &active_cluster, &now_dt)
+      if ran > 0 {
+        console.println("desk cron: executed {} scheduled job(s)", ran)
+      }
+    }
+
+    // 4. Evaluate CPU autoscaling policies periodically (every 3 ticks).
+    if tick_count % 3 == 0 {
+      scaled := autoscale_cluster_once(tick_arena, &store, &active_cluster)
+      if scaled > 0 {
+        console.println("desk autoscaler: adjusted {} workload(s)", scaled)
+      }
+    }
+
+    mem.arena_release(tick_arena)
+  }
+  return 0
+}
+
+fn pick_upstream_port(arena: *mem.Arena, proxy: *IngressProxy, route: *const IngressRoute) u16 {
+  if proxy.state_path.len == 0 { return route.port }
+  store := open_sqlite_store(arena, proxy.state_path) catch { return route.port }
+  defer close_store(&store)
+  instances := list_workload_instances(arena, &store, route.namespace, route.workload) catch { return route.port }
+  ports := array.make<u16>(arena)
+  for inst in instances {
+    if bytes.equal(inst.status, "running") && inst.port > 0 && inst.port <= 65535 {
+      array.push(&ports, #cast(u16, inst.port))
+    }
+  }
+  if ports.items.len == 0 { return route.port }
+  if ports.items.len == 1 { return ports.items[0] }
+  idx := #cast(usize, proxy.rr_tick % #cast(u64, ports.items.len))
+  proxy.rr_tick += 1
+  return ports.items[idx]
 }
 
 pub fn extract_ingress_routes(arena: *mem.Arena, cluster: *const ClusterSpec) []IngressRoute {
@@ -79,8 +361,21 @@ fn proxy_handler(res: *http.Response, req: *const http.Request, proxy: *IngressP
   }
 
   req_host := http.header(req.raw, "Host") catch "localhost"
-  route := match_ingress_route(proxy.routes, req_host, req.path)
-  if route == nil {
+  sync.lock(&proxy.lock)
+  matched := match_ingress_route(proxy.routes, req_host, req.path)
+  has_route := matched != nil
+  route_copy := IngressRoute{}
+  if matched != nil {
+    route_copy = IngressRoute{
+      namespace: strings.format(arena, "{}", matched.namespace),
+      workload: strings.format(arena, "{}", matched.workload),
+      host: strings.format(arena, "{}", matched.host),
+      path: strings.format(arena, "{}", matched.path),
+      port: matched.port,
+    }
+  }
+  sync.unlock(&proxy.lock)
+  if !has_route {
     body := strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", req_host, req.path)
     try http.respond(res, body, http.ResponseOptions{
       status: 404,
@@ -88,10 +383,12 @@ fn proxy_handler(res: *http.Response, req: *const http.Request, proxy: *IngressP
     })
     return
   }
+  route := &route_copy
 
-  addr := socket.ipv4(127, 0, 0, 1, route.port)
+  target_port := pick_upstream_port(arena, proxy, route)
+  addr := socket.ipv4(127, 0, 0, 1, target_port)
   conn := net.connect_tcp_ipv4(&addr) catch {
-    body := strings.format(arena, "desk ingress: upstream {}/{} on 127.0.0.1:{} unavailable\n", route.namespace, route.workload, route.port)
+    body := strings.format(arena, "desk ingress: upstream {}/{} on 127.0.0.1:{} unavailable\n", route.namespace, route.workload, target_port)
     try http.respond(res, body, http.ResponseOptions{
       status: 502,
       content_type: "text/plain",
@@ -100,7 +397,7 @@ fn proxy_handler(res: *http.Response, req: *const http.Request, proxy: *IngressP
   }
   defer net.connection_close(&conn)
 
-  upstream_host := strings.format(arena, "127.0.0.1:{}", route.port)
+  upstream_host := strings.format(arena, "127.0.0.1:{}", target_port)
   resp := http.client_do_connection(arena, &conn, req.method, req.target, upstream_host, req.body) catch {
     try http.respond(res, "desk ingress: upstream proxy error\n", http.ResponseOptions{
       status: 502,
@@ -116,12 +413,33 @@ fn proxy_handler(res: *http.Response, req: *const http.Request, proxy: *IngressP
   })
 }
 
-pub fn serve_ingress(cluster: *const ClusterSpec, listen_port: u16) !io.IoErr {
+pub fn serve_ingress(cluster: *const ClusterSpec, listen_port: u16, state_path: str, manifest_path: str, supervise_interval_ms: i64) !io.IoErr {
+  sup_arena := mem.arena_alloc(0)
+  defer mem.arena_release(sup_arena)
   routes_arena := mem.arena_alloc(0)
-  defer mem.arena_release(routes_arena)
   proxy := IngressProxy{
     cluster_name: cluster.name,
+    state_path: state_path,
     routes: extract_ingress_routes(routes_arena, cluster),
+    routes_arena: routes_arena,
+    rr_tick: 0,
+  }
+
+  sup_ctx := DevSupervisorCtx{
+    cluster: cluster,
+    manifest_path: manifest_path,
+    state_path: state_path,
+    interval_ms: supervise_interval_ms,
+    proxy: &proxy,
+  }
+  if state_path.len > 0 && supervise_interval_ms > 0 {
+    no_thread: *posix.Thread = nil
+    _ = posix.spawn<DevSupervisorCtx>(sup_arena, 512 * mem.KiB, dev_supervisor_entry, &sup_ctx) catch no_thread
+    if manifest_path.len > 0 {
+      console.println("desk supervisor: watching '{}' + workloads every {}ms (hot-reload + auto-restart + cron)", manifest_path, supervise_interval_ms)
+    } else {
+      console.println("desk supervisor: watching workloads every {}ms for auto-restart", supervise_interval_ms)
+    }
   }
 
   spawner := posix.spawner()
@@ -141,4 +459,234 @@ pub fn serve_ingress(cluster: *const ClusterSpec, listen_port: u16) !io.IoErr {
     console.println("  http://{}:{}{} -> {}/{} (127.0.0.1:{})", r.host, listen_port, r.path, r.namespace, r.workload, r.port)
   }
   try evented.serve(arena, workers[..], socket.ipv4(127, 0, 0, 1, listen_port), config, proxy_handler, &proxy)
+}
+
+// --- Multi-Node Edge Load Balancer (`desk ingress --server ...`) ---
+
+pub struct RemoteEndpoint {
+  address: str,
+  port: u16,
+  healthy: bool,
+}
+
+pub struct RemoteIngressRoute {
+  base: IngressRoute,
+  endpoints: []RemoteEndpoint,
+}
+
+struct RemoteIngressProxy {
+  server_url: str,
+  token: str,
+  cluster_name: str,
+  routes: []RemoteIngressRoute,
+  routes_arena: *mem.Arena,
+  poll_ms: i64,
+  rr_tick: u64,
+  lock: sync.Mutex,
+}
+
+fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute {
+  resp := cp_request(arena, server_url, token, "GET", "/api/v1/routes", "")
+  if !resp.ok { return [] }
+  parsed := json.parse(arena, resp.body) catch { return [] }
+  cname := json.get<str>(parsed, "cluster") catch ""
+  if cname.len > 0 { cluster_out.* = strings.clone(arena, cname) }
+
+  arr := json.object_get(parsed, "routes")
+  if !json.is_array(arr) { return [] }
+  list := array.make<RemoteIngressRoute>(arena)
+  item := arr.first
+  for item != nil {
+    if json.is_object(item) {
+      eps := array.make<RemoteEndpoint>(arena)
+      ep_arr := json.object_get(item, "endpoints")
+      if json.is_array(ep_arr) {
+        ei := ep_arr.first
+        for ei != nil {
+          if json.is_object(ei) {
+            addr := json.get<str>(ei, "address") catch ""
+            p64 := json.get<i64>(ei, "port") catch 0
+            hl := json.get<bool>(ei, "healthy") catch false
+            if addr.len > 0 && p64 > 0 && p64 <= 65535 {
+              array.push(&eps, RemoteEndpoint{
+                address: strings.clone(arena, addr),
+                port: #cast(u16, p64),
+                healthy: hl,
+              })
+            }
+          }
+          ei = ei.next
+        }
+      }
+      rport := json.get<i64>(item, "port") catch 80
+      array.push(&list, RemoteIngressRoute{
+        base: IngressRoute{
+          namespace: strings.clone(arena, json.get<str>(item, "namespace") catch "default"),
+          workload: strings.clone(arena, json.get<str>(item, "workload") catch ""),
+          host: strings.clone(arena, json.get<str>(item, "host") catch "*"),
+          path: strings.clone(arena, json.get<str>(item, "path") catch "/"),
+          port: #cast(u16, rport),
+        },
+        endpoints: eps.items,
+      })
+    }
+    item = item.next
+  }
+  return list.items
+}
+
+fn remote_ingress_poll_loop(proxy: *RemoteIngressProxy) isize {
+  sleep_ms := proxy.poll_ms
+  if sleep_ms < 250 { sleep_ms = 1000 }
+  for {
+    time.sleep(sleep_ms * time.Millisecond)
+    next_arena := mem.arena_alloc(0)
+    cname: str = ""
+    routes := fetch_remote_routes(next_arena, proxy.server_url, proxy.token, &cname)
+    sync.lock(&proxy.lock)
+    old_arena := proxy.routes_arena
+    proxy.routes_arena = next_arena
+    proxy.routes = routes
+    if cname.len > 0 { proxy.cluster_name = cname }
+    sync.unlock(&proxy.lock)
+    if old_arena != nil { mem.arena_release(old_arena) }
+  }
+  return 0
+}
+
+fn remote_proxy_handler(res: *http.Response, req: *const http.Request, proxy: *RemoteIngressProxy) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  if bytes.equal(req.path, "/_desk/health") {
+    sync.lock(&proxy.lock)
+    rc := proxy.routes.len
+    cn := strings.clone(arena, proxy.cluster_name)
+    sync.unlock(&proxy.lock)
+    body := strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node\",\"cluster\":{},\"routes\":{}}}\n", json.write_string(arena, cn), rc)
+    try http.respond(res, body, http.ResponseOptions{ status: 200, content_type: "application/json" })
+    return
+  }
+
+  req_host := http.header(req.raw, "Host") catch "localhost"
+  clean_host := strip_host_port(req_host)
+
+  sync.lock(&proxy.lock)
+  best_idx: usize = proxy.routes.len
+  best_len: usize = 0
+  for i in 0..proxy.routes.len {
+    r := &proxy.routes[i].base
+    host_ok := bytes.equal(r.host, "*") || bytes.equal(r.host, clean_host) || (bytes.equal(r.host, "localhost") && bytes.equal(clean_host, "127.0.0.1"))
+    if !host_ok { continue }
+    if bytes.starts_with(req.path, r.path) && r.path.len >= best_len {
+      best_idx = i
+      best_len = r.path.len
+    }
+  }
+  if best_idx >= proxy.routes.len {
+    sync.unlock(&proxy.lock)
+    body := strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", req_host, req.path)
+    try http.respond(res, body, http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    return
+  }
+
+  rr := &proxy.routes[best_idx]
+  wl_ns := strings.clone(arena, rr.base.namespace)
+  wl_name := strings.clone(arena, rr.base.workload)
+  // Prefer healthy endpoints; fall back to any scheduled endpoint if probes haven't reported yet.
+  chosen_addr: str = ""
+  chosen_port: u16 = 0
+  healthy_eps := array.make<RemoteEndpoint>(arena)
+  for ep in rr.endpoints {
+    if ep.healthy { array.push(&healthy_eps, ep) }
+  }
+  pool := healthy_eps.items
+  if pool.len == 0 { pool = rr.endpoints }
+  if pool.len > 0 {
+    idx := #cast(usize, proxy.rr_tick % #cast(u64, pool.len))
+    proxy.rr_tick += 1
+    chosen_addr = strings.clone(arena, pool[idx].address)
+    chosen_port = pool[idx].port
+  }
+  sync.unlock(&proxy.lock)
+
+  if chosen_addr.len == 0 || chosen_port == 0 {
+    body := strings.format(arena, "desk ingress: no healthy worker endpoints for {}/{}\n", wl_ns, wl_name)
+    try http.respond(res, body, http.ResponseOptions{ status: 503, content_type: "text/plain" })
+    return
+  }
+
+  addr_str := strings.format(arena, "{}:{}", chosen_addr, chosen_port)
+  sock_addr := socket.parse_ipv4(addr_str) catch {
+    try http.respond(res, "desk ingress: invalid worker upstream address\n", http.ResponseOptions{ status: 502, content_type: "text/plain" })
+    return
+  }
+  conn := net.connect_tcp_ipv4(&sock_addr) catch {
+    body := strings.format(arena, "desk ingress: upstream {}/{} ({}) unreachable\n", wl_ns, wl_name, addr_str)
+    try http.respond(res, body, http.ResponseOptions{ status: 502, content_type: "text/plain" })
+    return
+  }
+  defer net.connection_close(&conn)
+
+  resp := http.client_do_connection(arena, &conn, req.method, req.target, addr_str, req.body) catch {
+    try http.respond(res, "desk ingress: upstream proxy error\n", http.ResponseOptions{ status: 502, content_type: "text/plain" })
+    return
+  }
+  ctype := http.client_header(&resp, "Content-Type") catch "application/octet-stream"
+  try http.respond(res, resp.body, http.ResponseOptions{ status: resp.status, content_type: ctype })
+}
+
+pub fn serve_remote_ingress(
+  server_url: str,
+  token: str,
+  listen_port: u16,
+  tls_cert: str,
+  tls_key: str,
+  poll_ms: i64,
+) !io.IoErr {
+  bg_arena := mem.arena_alloc(0)
+  defer mem.arena_release(bg_arena)
+  init_arena := mem.arena_alloc(0)
+  cname: str = ""
+  init_routes := fetch_remote_routes(init_arena, server_url, token, &cname)
+
+  proxy := RemoteIngressProxy{
+    server_url: server_url,
+    token: token,
+    cluster_name: cname,
+    routes: init_routes,
+    routes_arena: init_arena,
+    poll_ms: poll_ms,
+    rr_tick: 0,
+  }
+  no_t: *posix.Thread = nil
+  _ = posix.spawn<RemoteIngressProxy>(bg_arena, 512 * mem.KiB, remote_ingress_poll_loop, &proxy) catch no_t
+
+  spawner := posix.spawner()
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 128
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 512 * mem.KiB
+  config.overflow_send_count = 8
+
+  scheme := "http"
+  has_tls := tls_cert.len > 0 && tls_key.len > 0
+  tls_ctx: tls.Context
+  tls_tr: evented.Transport
+  if has_tls {
+    tls_ctx = try tls.server_config_alloc(bg_arena, tls_cert, tls_key)
+    tls_tr = evented_tls.transport(tls_ctx)
+    config.transport = &tls_tr
+    scheme = "https"
+  }
+  defer {
+    if has_tls { tls.config_release(&tls_ctx) }
+  }
+
+  workers: [4]evented.Worker
+  arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 4 * mem.MiB)
+  defer mem.arena_release(arena)
+
+  console.println("desk ingress listening on {}://0.0.0.0:{} (polling {} -> {} route(s))", scheme, listen_port, server_url, proxy.routes.len)
+  try evented.serve(arena, workers[..], socket.ipv4(0, 0, 0, 0, listen_port), config, remote_proxy_handler, &proxy)
 }

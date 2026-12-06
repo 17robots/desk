@@ -1,0 +1,240 @@
+// Docker Compose YAML -> DCF (`cluster.dcf`) converter for `desk import`.
+// Handles common docker-compose.yml service keys: image, command, ports, environment,
+// volumes, working_dir, and deploy.replicas.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+
+struct ComposeService {
+  name: str,
+  image: str,
+  cmd: array.Array<str>,
+  workdir: str,
+  replicas: u32,
+  ports: array.Array<u16>,
+  env_keys: array.Array<str>,
+  env_vals: array.Array<str>,
+  vol_src: array.Array<str>,
+  vol_mnt: array.Array<str>,
+  vol_ro: array.Array<bool>,
+}
+
+fn count_indent(line: []const u8) usize {
+  n: usize = 0
+  for n < line.len && line[n] == ' ' { n += 1 }
+  return n
+}
+
+fn strip_quotes(s: []const u8) []const u8 {
+  t := trim_ascii(s)
+  if t.len >= 2 && ((t[0] == '"' && t[t.len - 1] == '"') || (t[0] == '\'' && t[t.len - 1] == '\'')) {
+    return t[1..t.len - 1]
+  }
+  return t
+}
+
+fn strip_inline_comment(line: []const u8) []const u8 {
+  in_sq := false
+  in_dq := false
+  for i in 0..line.len {
+    c := line[i]
+    if c == '\'' && !in_dq { in_sq = !in_sq }
+    if c == '"' && !in_sq { in_dq = !in_dq }
+    if c == '#' && !in_sq && !in_dq && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t') {
+      return line[..i]
+    }
+  }
+  return line
+}
+
+fn parse_port_number(spec: []const u8) u16 {
+  s := strip_quotes(spec)
+  // Strip protocol suffix like "/tcp"
+  for i in 0..s.len {
+    if s[i] == '/' {
+      s = s[..i]
+      break
+    }
+  }
+  // Take last colon-separated segment (container port) or first if single
+  last_colon: isize = -1
+  for i in 0..s.len {
+    if s[i] == ':' { last_colon = #cast(isize, i) }
+  }
+  pstr := s
+  if last_colon >= 0 && #cast(usize, last_colon) + 1 < s.len {
+    pstr = s[#cast(usize, last_colon) + 1..]
+  }
+  return parse.value<u16>(pstr) catch 0
+}
+
+pub fn convert_compose_to_dcf(arena: *mem.Arena, yaml_text: []const u8, cluster_name: str) str {
+  svcs := array.make<ComposeService>(arena)
+  in_services := false
+  svc_indent: usize = 0
+  cur_idx: isize = -1
+  section: str = ""
+
+  pos: usize = 0
+  for pos < yaml_text.len {
+    nl := pos
+    for nl < yaml_text.len && yaml_text[nl] != '\n' { nl += 1 }
+    raw := strip_inline_comment(yaml_text[pos..nl])
+    pos = nl + 1
+
+    trimmed := trim_ascii(raw)
+    if trimmed.len == 0 { continue }
+    ind := count_indent(raw)
+
+    if ind == 0 {
+      if bytes.equal(trimmed, "services:") {
+        in_services = true
+        svc_indent = 0
+        cur_idx = -1
+        section = ""
+      } else {
+        in_services = false
+      }
+      continue
+    }
+    if !in_services { continue }
+
+    if svc_indent == 0 { svc_indent = ind }
+    if ind == svc_indent && trimmed[trimmed.len - 1] == ':' {
+      sname := trimmed[..trimmed.len - 1]
+      array.push(&svcs, ComposeService{
+        name: sname,
+        replicas: 1,
+        cmd: array.make<str>(arena),
+        ports: array.make<u16>(arena),
+        env_keys: array.make<str>(arena),
+        env_vals: array.make<str>(arena),
+        vol_src: array.make<str>(arena),
+        vol_mnt: array.make<str>(arena),
+        vol_ro: array.make<bool>(arena),
+      })
+      cur_idx = #cast(isize, svcs.items.len - 1)
+      section = ""
+      continue
+    }
+    if cur_idx < 0 { continue }
+    svc := &svcs.items[#cast(usize, cur_idx)]
+
+    // List item under ports / environment / volumes
+    if bytes.starts_with(trimmed, "- ") {
+      item := strip_quotes(trimmed[2..])
+      if bytes.equal(section, "ports") {
+        p := parse_port_number(item)
+        if p > 0 { array.push(&svc.ports, p) }
+      } else if bytes.equal(section, "environment") {
+        eq := bytes.find(item, "=") catch item.len
+        if eq < item.len {
+          array.push(&svc.env_keys, trim_ascii(item[..eq]))
+          array.push(&svc.env_vals, strip_quotes(item[eq + 1..]))
+        }
+      } else if bytes.equal(section, "volumes") {
+        c1 := bytes.find(item, ":") catch item.len
+        if c1 < item.len {
+          src := item[..c1]
+          rest := item[c1 + 1..]
+          c2 := bytes.find(rest, ":") catch rest.len
+          mnt := rest[..c2]
+          ro := c2 < rest.len && bytes.equal(rest[c2 + 1..], "ro")
+          array.push(&svc.vol_src, src)
+          array.push(&svc.vol_mnt, mnt)
+          array.push(&svc.vol_ro, ro)
+        }
+      }
+      continue
+    }
+
+    colon := bytes.find(trimmed, ":") catch trimmed.len
+    if colon >= trimmed.len { continue }
+    k := trim_ascii(trimmed[..colon])
+    v := strip_quotes(trimmed[colon + 1..])
+
+    if bytes.equal(k, "ports") || bytes.equal(k, "environment") || bytes.equal(k, "volumes") || bytes.equal(k, "deploy") {
+      section = k
+      continue
+    }
+    if bytes.equal(k, "image") && v.len > 0 {
+      svc.image = v
+      section = ""
+    } else if bytes.equal(k, "working_dir") && v.len > 0 {
+      svc.workdir = v
+      section = ""
+    } else if bytes.equal(k, "replicas") && v.len > 0 {
+      svc.replicas = parse.value<u32>(v) catch 1
+    } else if bytes.equal(k, "command") && v.len > 0 {
+      array.push(&svc.cmd, "/bin/sh")
+      array.push(&svc.cmd, "-c")
+      array.push(&svc.cmd, v)
+      section = ""
+    } else if bytes.equal(section, "environment") && v.len > 0 {
+      array.push(&svc.env_keys, k)
+      array.push(&svc.env_vals, v)
+    }
+  }
+
+  b := strings.Builder{}
+  strings.append(arena, &b, "// Generated by `desk import` from Docker Compose\n")
+  strings.append(arena, &b, strings.format(arena, "name = \"{}\"\nprovider = local\n\nnetwork {{\n  ingress_port = 8080\n}}\n\nworkloads = [\n", cluster_name))
+  for i in 0..svcs.items.len {
+    s := &svcs.items[i]
+    img := s.image
+    if img.len == 0 { img = strings.format(arena, "localhost/{}:latest", s.name) }
+    strings.append(arena, &b, "  {\n")
+    strings.append(arena, &b, strings.format(arena, "    name = \"{}\"\n", s.name))
+    strings.append(arena, &b, "    namespace = default\n")
+    strings.append(arena, &b, "    runtime = oci\n")
+    strings.append(arena, &b, strings.format(arena, "    image = \"{}\"\n", img))
+    strings.append(arena, &b, strings.format(arena, "    replicas = {}\n", s.replicas))
+    if s.workdir.len > 0 {
+      strings.append(arena, &b, strings.format(arena, "    workdir = \"{}\"\n", s.workdir))
+    }
+    if s.cmd.items.len > 0 {
+      strings.append(arena, &b, "    cmd = [")
+      for ci in 0..s.cmd.items.len {
+        if ci > 0 { strings.append(arena, &b, ", ") }
+        strings.append(arena, &b, strings.format(arena, "\"{}\"", s.cmd.items[ci]))
+      }
+      strings.append(arena, &b, "]\n")
+    }
+    if s.ports.items.len > 0 {
+      strings.append(arena, &b, "    ports {\n")
+      for pi in 0..s.ports.items.len {
+        strings.append(arena, &b, strings.format(arena, "      p{} = {}\n", pi, s.ports.items[pi]))
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if s.env_keys.items.len > 0 {
+      strings.append(arena, &b, "    env {\n")
+      for ei in 0..s.env_keys.items.len {
+        strings.append(arena, &b, strings.format(arena, "      {} = \"{}\"\n", s.env_keys.items[ei], s.env_vals.items[ei]))
+      }
+      strings.append(arena, &b, "    }\n")
+    }
+    if s.vol_src.items.len > 0 {
+      strings.append(arena, &b, "    volumes = [\n")
+      for vi in 0..s.vol_src.items.len {
+        src := s.vol_src.items[vi]
+        mnt := s.vol_mnt.items[vi]
+        if bytes.starts_with(src, ".") || bytes.starts_with(src, "/") {
+          ro_s := "false"
+          if s.vol_ro.items[vi] { ro_s = "true" }
+          strings.append(arena, &b, strings.format(arena, "      {{ kind = host, source = \"{}\", mount = \"{}\", readonly = {} }}\n", src, mnt, ro_s))
+        } else {
+          strings.append(arena, &b, strings.format(arena, "      {{ kind = persistent, name = \"{}\", mount = \"{}\", size = 1GiB }}\n", src, mnt))
+        }
+      }
+      strings.append(arena, &b, "    ]\n")
+    }
+    strings.append(arena, &b, "  }\n")
+  }
+  strings.append(arena, &b, "]\n")
+  return strings.bytes(&b)
+}

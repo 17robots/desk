@@ -13,6 +13,8 @@ use "std/console"
 use "std/net"
 use "std/net/http"
 use "std/net/socket"
+use "std/net/tls13"
+use "std/process"
 use "std/time"
 
 pub struct AgentConfig {
@@ -37,12 +39,21 @@ struct ParsedUrl {
   host: str,
   port: u16,
   prefix: str,
+  tls: bool,
   ok: bool,
 }
 
 fn parse_server_url(url: str) ParsedUrl {
-  if !bytes.starts_with(url, "http://") { return ParsedUrl{ ok: false } }
-  rest := url[7..]
+  is_tls := false
+  rest: str = ""
+  if bytes.starts_with(url, "https://") {
+    is_tls = true
+    rest = url[8..]
+  } else if bytes.starts_with(url, "http://") {
+    rest = url[7..]
+  } else {
+    return ParsedUrl{ ok: false }
+  }
   slash := rest.len
   for i in 0..rest.len {
     if rest[i] == '/' {
@@ -67,13 +78,14 @@ fn parse_server_url(url: str) ParsedUrl {
   }
   host := authority[..colon]
   port: u16 = 80
+  if is_tls { port = 443 }
   if colon + 1 < authority.len {
     port = parse.value<u16>(authority[colon + 1..]) catch { return ParsedUrl{ ok: false } }
   }
-  return ParsedUrl{ host: host, port: port, prefix: prefix, ok: true }
+  return ParsedUrl{ host: host, port: port, prefix: prefix, tls: is_tls, ok: true }
 }
 
-// Performs an authenticated HTTP JSON request against `desk server`.
+// Performs an authenticated HTTP or HTTPS (TLS 1.3) JSON request against `desk server`.
 pub fn cp_request(
   arena: *mem.Arena,
   server_url: str,
@@ -82,9 +94,22 @@ pub fn cp_request(
   path: str,
   body: str,
 ) RemoteResponse {
+  return cp_request_as(arena, server_url, token, "", method, path, body)
+}
+
+// Performs an authenticated HTTP or HTTPS (TLS 1.3) JSON request with optional `X-Desk-Subject` impersonation.
+pub fn cp_request_as(
+  arena: *mem.Arena,
+  server_url: str,
+  token: str,
+  subject: str,
+  method: str,
+  path: str,
+  body: str,
+) RemoteResponse {
   ep := parse_server_url(server_url)
   if !ep.ok {
-    return RemoteResponse{ ok: false, error: strings.format(arena, "invalid server URL '{}' (expected http://host:port)", server_url) }
+    return RemoteResponse{ ok: false, error: strings.format(arena, "invalid server URL '{}' (expected http(s)://host:port)", server_url) }
   }
   addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
   sock_addr := socket.parse_ipv4(addr_str) catch {
@@ -95,21 +120,48 @@ pub fn cp_request(
   }
   defer net.connection_close(&conn)
 
-  headers: [2]http.Header = [
-    http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) },
-    http.Header{ name: "Content-Type", value: "application/json" },
-  ]
+  hdrs := array.make<http.Header>(arena)
+  array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
+  array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+  if subject.len > 0 {
+    array.push(&hdrs, http.Header{ name: "X-Desk-Subject", value: subject })
+  }
   target := strings.format(arena, "{}{}", ep.prefix, path)
   req := http.ClientRequest{
     method: method,
     target: target,
     host: addr_str,
-    headers: headers[..],
+    headers: hdrs.items,
     body: body,
     keep_alive: false,
   }
-  resp := http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
-    return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed", method, target) }
+
+  resp := http.ClientResponse{}
+  if ep.tls {
+    empty_env: []u8
+    insec_env := process.environment(arena, "DESK_TLS_INSECURE") catch empty_env
+    skip_verify := bytes.equal(insec_env, "1") || bytes.equal(ep.host, "127.0.0.1") || bytes.equal(ep.host, "localhost")
+    roots: []const []const u8
+    if !skip_verify {
+      roots = tls13.load_system_roots(arena) catch []
+    }
+    tls_cfg := tls13.ClientConfig{
+      hostname: ep.host,
+      anchors: roots,
+      now_unix: now_unix_secs(),
+      insecure_skip_verify: skip_verify,
+    }
+    sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
+      return RemoteResponse{ ok: false, error: strings.format(arena, "TLS handshake failed with {}", server_url) }
+    }
+    resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch {
+      return RemoteResponse{ ok: false, error: strings.format(arena, "HTTPS {} {} failed", method, target) }
+    }
+    _ = tls13.close_notify(sess) catch {}
+  } else {
+    resp = http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
+      return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed", method, target) }
+    }
   }
   if resp.status < 200 || resp.status >= 300 {
     return RemoteResponse{
@@ -130,6 +182,7 @@ struct DesiredAssignment {
   spec_hash: str,
   workload_dcf: str,
   port: i64,
+  resolved_secrets: []KvPair,
 }
 
 fn find_local_inst(list: []const InstanceRecord, id: str) *const InstanceRecord {
@@ -146,28 +199,81 @@ fn has_desired(list: []const DesiredAssignment, id: str) bool {
   return false
 }
 
+struct AgentCache {
+  version: u64,
+  arena: *mem.Arena,
+  desired: []DesiredAssignment,
+  dns_hosts: []KvPair,
+  tick_count: u64,
+}
+
 // Runs one agent reconcile tick: inspects local instances, reports heartbeat, and reconciles assignments.
 pub fn agent_tick(arena: *mem.Arena, store: *const StateStore, cfg: *const AgentConfig) !io.IoErr {
-  // 1. Inspect local running instances & build heartbeat payload
+  empty_cache := AgentCache{}
+  try agent_tick_cached(arena, store, cfg, &empty_cache)
+}
+
+fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const AgentConfig, cache: *AgentCache) !io.IoErr {
+  cache.tick_count += 1
+  // 1. Inspect local running instances & sample live metrics periodically (every 3 ticks)
   local_insts := refresh_instances(arena, store) catch []
+  sample_metrics := (cache.tick_count % 3) == 1
+  oci_cids := array.make<str>(arena)
+  if sample_metrics {
+    for inst in local_insts {
+      if bytes.equal(inst.status, "running") && bytes.equal(inst.runtime, "oci") {
+        array.push(&oci_cids, inst.container_id)
+      }
+    }
+  }
+  oci_metrics := collect_oci_metrics_batch(arena, oci_cids.items)
 
   hb := strings.Builder{}
-  strings.append(arena, &hb, "{\"cpu_used\":0,\"mem_used\":0,\"statuses\":[")
+  strings.append(arena, &hb, strings.format(arena, "{{\"version\":{},\"cpu_used\":0,\"mem_used\":0,\"statuses\":[", cache.version))
+  oci_idx: usize = 0
   for i in 0..local_insts.len {
     if i > 0 { strings.append(arena, &hb, ",") }
     inst := &local_insts[i]
     hl_s: str = "false"
     if inst.healthy { hl_s = "true" }
+    cpu_pct: u32 = 0
+    mem_mib: u64 = 0
+    if sample_metrics && bytes.equal(inst.status, "running") {
+      if bytes.equal(inst.runtime, "oci") {
+        if oci_idx < oci_metrics.len && oci_metrics[oci_idx].ok {
+          cpu_pct = oci_metrics[oci_idx].cpu_pct
+          mem_mib = oci_metrics[oci_idx].mem_mib
+        }
+        oci_idx += 1
+      } else {
+        pm := collect_instance_metrics(arena, inst)
+        if pm.ok {
+          cpu_pct = pm.cpu_pct
+          mem_mib = pm.mem_mib
+        }
+      }
+    }
+    log_tail: str = ""
+    if sample_metrics {
+      lt := runtime_logs(arena, inst, 40) catch ""
+      if lt.len > 4096 { lt = lt[lt.len - 4096..] }
+      log_tail = lt
+    }
     strings.append(
       arena,
       &hb,
       strings.format(
-        arena,
-        "{{\"instance_id\":{},\"status\":{},\"healthy\":{}}}",
-        json.write_string(arena, inst.id),
-        json.write_string(arena, inst.status),
-        hl_s,
-      ),
+      arena,
+      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"status\":{},\"healthy\":{},\"cpu_pct\":{},\"mem_mib\":{},\"log_tail\":{}}}",
+      json.write_string(arena, inst.id),
+      json.write_string(arena, inst.namespace),
+      json.write_string(arena, inst.workload),
+      json.write_string(arena, inst.status),
+      hl_s,
+      cpu_pct,
+      mem_mib,
+      json.write_string(arena, log_tail),
+    ),
     )
   }
   strings.append(arena, &hb, "]}")
@@ -179,45 +285,114 @@ pub fn agent_tick(arena: *mem.Arena, store: *const StateStore, cfg: *const Agent
     return
   }
 
-  // 2. Parse desired assignments from control plane
+  // 2. Parse desired assignments & cross-node DNS hosts (or reuse cached assignments when version is unchanged!)
   parsed := json.parse(arena, resp.body) catch { return }
-  arr := json.object_get(parsed, "assignments")
-  desired := array.make<DesiredAssignment>(arena)
-  if json.is_array(arr) {
-    item := arr.first
-    for item != nil {
-      if json.is_object(item) {
-        array.push(&desired, DesiredAssignment{
-          instance_id: json.get<str>(item, "instance_id") catch "",
-          namespace: json.get<str>(item, "namespace") catch "default",
-          workload: json.get<str>(item, "workload") catch "",
-          replica_index: json.get<i64>(item, "replica_index") catch 0,
-          spec_hash: json.get<str>(item, "spec_hash") catch "",
-          workload_dcf: json.get<str>(item, "workload_dcf") catch "",
-          port: json.get<i64>(item, "port") catch 0,
-        })
+  unchanged := json.get<bool>(parsed, "unchanged") catch false
+  srv_ver := json.get<u64>(parsed, "version") catch 0
+
+  desired_slice: []DesiredAssignment = cache.desired
+  dns_hosts_slice: []KvPair = cache.dns_hosts
+  if !unchanged || cache.arena == nil {
+    next_arena := mem.arena_alloc(0)
+    next_desired := array.make<DesiredAssignment>(next_arena)
+    arr := json.object_get(parsed, "assignments")
+    if json.is_array(arr) {
+      item := arr.first
+      for item != nil {
+        if json.is_object(item) {
+          rsecs := array.make<KvPair>(next_arena)
+          rs_obj := json.object_get(item, "resolved_secrets")
+          if json.is_object(rs_obj) {
+            sc := rs_obj.first
+            for sc != nil {
+              if json.is_string(sc) && sc.key.len > 0 {
+                array.push(&rsecs, KvPair{
+                  key: strings.clone(next_arena, sc.key),
+                  value: strings.clone(next_arena, sc.text),
+                })
+              }
+              sc = sc.next
+            }
+          }
+          array.push(&next_desired, DesiredAssignment{
+            instance_id: strings.format(next_arena, "{}", json.get<str>(item, "instance_id") catch ""),
+            namespace: strings.format(next_arena, "{}", json.get<str>(item, "namespace") catch "default"),
+            workload: strings.format(next_arena, "{}", json.get<str>(item, "workload") catch ""),
+            replica_index: json.get<i64>(item, "replica_index") catch 0,
+            spec_hash: strings.format(next_arena, "{}", json.get<str>(item, "spec_hash") catch ""),
+            workload_dcf: strings.format(next_arena, "{}", json.get<str>(item, "workload_dcf") catch ""),
+            port: json.get<i64>(item, "port") catch 0,
+            resolved_secrets: rsecs.items,
+          })
+        }
+        item = item.next
       }
-      item = item.next
     }
+    next_dns := array.make<KvPair>(next_arena)
+    dns_arr := json.object_get(parsed, "dns")
+    if json.is_array(dns_arr) {
+      di := dns_arr.first
+      for di != nil {
+        if json.is_object(di) {
+          wl := json.get<str>(di, "workload") catch ""
+          ns := json.get<str>(di, "namespace") catch "default"
+          addr := json.get<str>(di, "address") catch ""
+          fqdn := json.get<str>(di, "fqdn") catch ""
+          if wl.len > 0 && addr.len > 0 {
+            array.push(&next_dns, KvPair{ key: strings.clone(next_arena, wl), value: strings.clone(next_arena, addr) })
+            array.push(&next_dns, KvPair{ key: strings.format(next_arena, "{}.{}", wl, ns), value: strings.clone(next_arena, addr) })
+          }
+          if fqdn.len > 0 && addr.len > 0 {
+            array.push(&next_dns, KvPair{ key: strings.clone(next_arena, fqdn), value: strings.clone(next_arena, addr) })
+          }
+        }
+        di = di.next
+      }
+    }
+    if cache.arena != nil { mem.arena_release(cache.arena) }
+    cache.arena = next_arena
+    cache.desired = next_desired.items
+    cache.dns_hosts = next_dns.items
+    cache.version = srv_ver
+    desired_slice = cache.desired
+    dns_hosts_slice = cache.dns_hosts
   }
 
-  // 3. Stop local instances that are no longer assigned to this node
+  // 3. Stop local instances that are no longer assigned to this node (in parallel!)
+  to_stop := array.make<InstanceRecord>(arena)
   for inst in local_insts {
-    if !has_desired(desired.items, inst.id) {
+    if !has_desired(desired_slice, inst.id) {
       console.println("desk agent [{}]: stopping unassigned instance {}", cfg.node_name, inst.id)
-      _ = runtime_stop(arena, &inst, 5000000000) catch {}
-      _ = delete_instance(store, inst.id) catch {}
+      array.push(&to_stop, inst)
     }
+  }
+  if to_stop.items.len > 0 {
+    _ = parallel_stop_instances(arena, store, to_stop.items, 5000000000)
   }
 
   // 4. Start or restart desired assignments that are missing or stopped
-  for d in desired.items {
+  for d in desired_slice {
     existing := find_local_inst(local_insts, d.instance_id)
+    loaded := parse_workload_source(arena, d.workload_dcf)
+    if !loaded.ok {
+      console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, loaded.error)
+      continue
+    }
+    w := &loaded.workload
+
+    // One-shot Job (`mode = job`): once finished, mark completed and do not restart.
+    if existing != nil && bytes.equal(w.mode, "job") && bytes.equal(existing.spec_hash, d.spec_hash) {
+      if !bytes.equal(existing.status, "running") {
+        _ = update_instance_health(store, existing.id, "completed", true) catch {}
+        continue
+      }
+      continue
+    }
+
     if existing != nil && bytes.equal(existing.status, "running") && bytes.equal(existing.spec_hash, d.spec_hash) {
       // Refresh probe health if configured
-      loaded := parse_workload_source(arena, d.workload_dcf)
-      if loaded.ok && loaded.workload.health.kind != .None {
-        pr := run_probe(arena, &loaded.workload.health)
+      if w.health.kind != .None {
+        pr := run_probe(arena, &w.health)
         _ = update_instance_health(store, existing.id, "running", pr.ok) catch {}
       }
       continue
@@ -228,13 +403,30 @@ pub fn agent_tick(arena: *mem.Arena, store: *const StateStore, cfg: *const Agent
       _ = delete_instance(store, existing.id) catch {}
     }
 
-    loaded := parse_workload_source(arena, d.workload_dcf)
-    if !loaded.ok {
-      console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, loaded.error)
-      continue
+    base_env := resolve_workload_env(arena, store, w) catch w.env
+    merged_env := array.make<KvPair>(arena)
+    for kv in base_env { array.push(&merged_env, kv) }
+    for skv in d.resolved_secrets {
+      replaced_s := false
+      for mi in 0..merged_env.items.len {
+        if bytes.equal(merged_env.items[mi].key, skv.key) {
+          merged_env.items[mi].value = skv.value
+          replaced_s = true
+          break
+        }
+      }
+      if !replaced_s { array.push(&merged_env, skv) }
     }
-    w := &loaded.workload
-    env := resolve_workload_env(arena, store, w) catch w.env
+    env := merged_env.items
+
+    // Execute init_cmd if declared (like K8s initContainer)
+    if w.init_cmd.len > 0 {
+      ir := run_rollout_hook(arena, w.init_cmd, env, w.workdir)
+      if !ir.ok {
+        console.eprintln("desk agent [{}]: init_cmd failed for {}: {}", cfg.node_name, d.instance_id, ir.output)
+        continue
+      }
+    }
 
     // Execute before_switch hook if declared
     if w.rollout.before_switch.len > 0 {
@@ -253,22 +445,28 @@ pub fn agent_tick(arena: *mem.Arena, store: *const StateStore, cfg: *const Agent
       instance_id: d.instance_id,
       namespace: w.namespace,
       workload: w.name,
+      replica_index: d.replica_index,
       runtime: w.runtime,
       image: w.image,
       cmd: w.cmd,
       workdir: w.workdir,
+      oci_network: w.network,
+      extra_hosts: dns_hosts_slice,
       env: env,
       ports: w.ports,
       volumes: w.volumes,
       log_path: log_path,
       cpu_millicores: w.cpu_millicores,
       memory_bytes: w.memory_bytes,
+      security: w.security,
     }
     started := runtime_start(arena, &req) catch {
       console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
       continue
     }
     ts := now_unix_secs()
+    inst_port := d.port
+    if started.host_port > 0 { inst_port = started.host_port }
     rec := InstanceRecord{
       id: d.instance_id,
       namespace: w.namespace,
@@ -280,15 +478,17 @@ pub fn agent_tick(arena: *mem.Arena, store: *const StateStore, cfg: *const Agent
       spec_hash: d.spec_hash,
       status: "running",
       healthy: w.health.kind == .None,
-      port: d.port,
+      port: inst_port,
       log_path: log_path,
       started_at: ts,
       updated_at: ts,
     }
     _ = upsert_instance(store, &rec) catch {}
     probe := wait_instance_ready(arena, &rec, w)
-    _ = update_instance_health(store, rec.id, "running", probe.ok) catch {}
-    console.println("desk agent [{}]: started {} (pid={}, healthy={})", cfg.node_name, rec.id, rec.pid, probe.ok)
+    final_st: str = "running"
+    if bytes.equal(probe.detail, "completed") { final_st = "completed" }
+    _ = update_instance_health(store, rec.id, final_st, probe.ok) catch {}
+    console.println("desk agent [{}]: started {} (pid={}, status={}, healthy={})", cfg.node_name, rec.id, rec.pid, final_st, probe.ok)
   }
 }
 
@@ -315,9 +515,13 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
   interval_ns := cfg.interval_ms * time.Millisecond
   if interval_ns <= 0 { interval_ns = time.Second }
 
+  cache := AgentCache{}
+  defer {
+    if cache.arena != nil { mem.arena_release(cache.arena) }
+  }
   for {
     tick_arena := mem.arena_alloc(0)
-    _ = agent_tick(tick_arena, store, cfg) catch {}
+    _ = agent_tick_cached(tick_arena, store, cfg, &cache) catch {}
     mem.arena_release(tick_arena)
     time.sleep(interval_ns)
   }

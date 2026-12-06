@@ -78,21 +78,41 @@ pub struct VolumeSpec {
   readonly: bool,
 }
 
+pub struct ScaleSpec {
+  enabled: bool,
+  min: u32,
+  max: u32,
+  target_cpu: u8,
+}
+
+pub struct SecuritySpec {
+  run_as_non_root: bool,
+  read_only_rootfs: bool,
+  drop_caps: []str,
+}
+
 pub struct WorkloadSpec {
   name: str,
   namespace: str,
   runtime: RuntimeKind,
+  mode: str,
   image: str,
+  draw_recipe: str,
   cmd: []str,
+  init_cmd: []str,
   workdir: str,
+  network: str,
   replicas: u32,
   cpu_millicores: u32,
   memory_bytes: u64,
   ports: []PortMapping,
   env: []KvPair,
   secrets: []KvPair,
+  bind: []str,
+  security: SecuritySpec,
   volumes: []VolumeSpec,
   health: ProbeSpec,
+  scale: ScaleSpec,
   rollout: RolloutSpec,
   schedules: []ScheduleSpec,
   ingress: IngressSpec,
@@ -121,10 +141,14 @@ pub struct ClusterSpec {
   provider: str,
   state_driver: str,
   state_path: str,
+  state_url: str,
+  infra_path: str,
   ingress_port: u16,
   dns_domain: str,
+  oci_network: str,
   mesh: bool,
   namespaces: []str,
+  rbac: RbacPolicy,
   workloads: []WorkloadSpec,
   resources: []ResourceSpec,
   gitops: GitOpsSpec,
@@ -167,12 +191,8 @@ fn join_path(arena: *mem.Arena, base_dir: []const u8, rel: []const u8) []const u
   for bytes.starts_with(clean_rel, "./") {
     clean_rel = clean_rel[2..]
   }
-  if base_dir.len == 0 || bytes.equal(base_dir, ".") {
-    return clean_rel
-  }
-  if bytes.equal(base_dir, "/") {
-    return strings.format(arena, "/{}", clean_rel)
-  }
+  if base_dir.len == 0 || bytes.equal(base_dir, ".") { return clean_rel }
+  if bytes.equal(base_dir, "/") { return strings.format(arena, "/{}", clean_rel) }
   return strings.format(arena, "{}/{}", base_dir, clean_rel)
 }
 
@@ -279,9 +299,7 @@ fn val_u16(v: *const dcf.Value, fallback: u16) u16 {
 
 fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
   k := dcf.kind(v)
-  if (k == .Integer || k == .Duration || k == .Size) && !v.negative {
-    return v.magnitude
-  }
+  if (k == .Integer || k == .Duration || k == .Size) && !v.negative { return v.magnitude }
   return fallback
 }
 
@@ -350,9 +368,7 @@ fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value) []VolumeSpec {
 }
 
 fn decode_probe(arena: *mem.Arena, v: *const dcf.Value) ProbeSpec {
-  if dcf.kind(v) != .Table {
-    return ProbeSpec{ kind: .None }
-  }
+  if dcf.kind(v) != .Table { return ProbeSpec{ kind: .None } }
   kind_str := val_str(dcf.get(v, "kind"), "")
   kind := ProbeKind.None
   if bytes.equal(kind_str, "http") {
@@ -410,9 +426,7 @@ fn decode_schedules(arena: *mem.Arena, v: *const dcf.Value) []ScheduleSpec {
 }
 
 fn decode_ingress(v: *const dcf.Value) IngressSpec {
-  if dcf.kind(v) != .Table {
-    return IngressSpec{ enabled: false }
-  }
+  if dcf.kind(v) != .Table { return IngressSpec{ enabled: false } }
   return IngressSpec{
     enabled: true,
     host: val_str(dcf.get(v, "host"), "localhost"),
@@ -432,10 +446,18 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
   strings.append(arena, &b, w.name)
   strings.append(arena, &b, "\nrt=")
   strings.append(arena, &b, runtime_name(w.runtime))
+  if w.mode.len > 0 && !bytes.equal(w.mode, "service") {
+    strings.append(arena, &b, "\nmode=")
+    strings.append(arena, &b, w.mode)
+  }
   strings.append(arena, &b, "\nimg=")
   strings.append(arena, &b, w.image)
   strings.append(arena, &b, "\nwd=")
   strings.append(arena, &b, w.workdir)
+  if w.network.len > 0 {
+    strings.append(arena, &b, "\nnet=")
+    strings.append(arena, &b, w.network)
+  }
   strings.append(arena, &b, "\ncpu=")
   strings.append(arena, &b, strings.format(arena, "{}", w.cpu_millicores))
   strings.append(arena, &b, "\nmem=")
@@ -443,6 +465,20 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
   for arg in w.cmd {
     strings.append(arena, &b, "\ncmd=")
     strings.append(arena, &b, arg)
+  }
+  for arg in w.init_cmd {
+    strings.append(arena, &b, "\ninit=")
+    strings.append(arena, &b, arg)
+  }
+  if w.security.run_as_non_root {
+    strings.append(arena, &b, "\nsec:nonroot=1")
+  }
+  if w.security.read_only_rootfs {
+    strings.append(arena, &b, "\nsec:ro=1")
+  }
+  for cap in w.security.drop_caps {
+    strings.append(arena, &b, "\nsec:drop=")
+    strings.append(arena, &b, cap)
   }
   for p in w.ports {
     strings.append(arena, &b, strings.format(arena, "\nport:{}={}", p.name, p.port))
@@ -491,10 +527,12 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   if dcf.kind(net_val) == .Table {
     cluster.ingress_port = val_u16(dcf.get(net_val, "ingress_port"), 8080)
     cluster.dns_domain = val_str(dcf.get(net_val, "dns_domain"), "cluster.local")
+    cluster.oci_network = val_str(dcf.get(net_val, "oci_network"), "")
     cluster.mesh = val_bool(dcf.get(net_val, "mesh"), false)
   }
 
   cluster.namespaces = decode_string_list(arena, dcf.get(root, "namespaces"))
+  cluster.rbac = decode_rbac_policy(arena, dcf.get(root, "rbac"))
 
   workloads_list := array.make<WorkloadSpec>(arena)
   w_node := dcf.get(root, "workloads")
@@ -513,21 +551,50 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
         mem_bytes = val_u64(dcf.get(res_val, "memory"), 256 * 1024 * 1024)
       }
 
+      scale_val := dcf.get(item, "scale")
+      sc := ScaleSpec{ enabled: false, min: 1, max: 10, target_cpu: 70 }
+      if dcf.kind(scale_val) == .Table {
+        sc.enabled = true
+        sc.min = val_u32(dcf.get(scale_val, "min"), 1)
+        sc.max = val_u32(dcf.get(scale_val, "max"), 10)
+        sc.target_cpu = #cast(u8, val_u32(dcf.get(scale_val, "target_cpu"), 70))
+      }
+
+      wl_net := val_str(dcf.get(item, "network"), "")
+      if wl_net.len == 0 { wl_net = cluster.oci_network }
+
+      sec_val := dcf.get(item, "security")
+      sec_spec := SecuritySpec{}
+      if dcf.kind(sec_val) == .Table {
+        sec_spec = SecuritySpec{
+          run_as_non_root: val_bool(dcf.get(sec_val, "run_as_non_root"), false),
+          read_only_rootfs: val_bool(dcf.get(sec_val, "read_only_rootfs"), false),
+          drop_caps: decode_string_list(arena, dcf.get(sec_val, "drop_caps")),
+        }
+      }
+
       w := WorkloadSpec{
         name: val_str(dcf.get(item, "name"), ""),
         namespace: val_str(dcf.get(item, "namespace"), "default"),
         runtime: rt,
+        mode: val_str(dcf.get(item, "mode"), "service"),
         image: val_str(dcf.get(item, "image"), ""),
+        draw_recipe: val_str(dcf.get(item, "draw"), ""),
         cmd: decode_string_list(arena, dcf.get(item, "cmd")),
+        init_cmd: decode_string_list(arena, dcf.get(item, "init_cmd")),
         workdir: val_str(dcf.get(item, "workdir"), ""),
+        network: wl_net,
         replicas: val_u32(dcf.get(item, "replicas"), 1),
         cpu_millicores: cpu_mc,
         memory_bytes: mem_bytes,
         ports: decode_ports(arena, dcf.get(item, "ports")),
         env: decode_kv_map(arena, dcf.get(item, "env")),
         secrets: decode_kv_map(arena, dcf.get(item, "secrets")),
+        bind: decode_string_list(arena, dcf.get(item, "bind")),
+        security: sec_spec,
         volumes: decode_volumes(arena, dcf.get(item, "volumes")),
         health: decode_probe(arena, dcf.get(item, "health")),
+        scale: sc,
         rollout: decode_rollout(arena, dcf.get(item, "rollout")),
         schedules: decode_schedules(arena, dcf.get(item, "schedules")),
         ingress: decode_ingress(dcf.get(item, "ingress")),
@@ -593,6 +660,11 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     }
   }
 
+  cluster.infra_path = val_str(dcf.get(root, "infra"), "")
+  st_val2 := dcf.get(root, "state")
+  if dcf.kind(st_val2) == .Table {
+    cluster.state_url = val_str(dcf.get(st_val2, "url"), "")
+  }
   return LoadResult{ cluster: cluster, ok: true }
 }
 

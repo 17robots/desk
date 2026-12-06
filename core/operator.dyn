@@ -51,7 +51,7 @@ pub fn reconcile_custom_resources(
 
   for res in cluster.resources {
     if bytes.equal(res.kind, "postgres") {
-      pg := reconcile_builtin_postgres(arena, store, &res)
+      pg := reconcile_builtin_postgres(arena, store, &res, cluster.oci_network)
       if !pg.ok { return pg }
       for w in pg.emitted_workloads { array.push(&emitted, w) }
       for r in pg.resources { array.push(&records, r) }
@@ -92,6 +92,114 @@ pub struct ExpandResult {
   error: str,
 }
 
+fn kv_has_key(list: []const KvPair, key: str) bool {
+  for kv in list {
+    if bytes.equal(kv.key, key) { return true }
+  }
+  return false
+}
+
+fn ascii_upper(arena: *mem.Arena, s: []const u8) str {
+  out := mem.push_bytes(arena, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'a' && c <= 'z' {
+      out[i] = c - 32
+    } else if c == '-' || c == '.' {
+      out[i] = '_'
+    } else {
+      out[i] = c
+    }
+  }
+  return out
+}
+
+// Applies declarative `bind = ["postgres.main", "aws.s3_bucket.uploads", ...]` onto a workload,
+// auto-injecting host/port/db/user/secret env vars without manual env/secrets boilerplate.
+fn apply_workload_bindings(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  cluster: *const ClusterSpec,
+  w: *WorkloadSpec,
+) {
+  if w.bind.len == 0 { return }
+  envs := array.make<KvPair>(arena)
+  for kv in w.env { array.push(&envs, kv) }
+  secs := array.make<KvPair>(arena)
+  for kv in w.secrets { array.push(&secs, kv) }
+  mutated := false
+
+  for b in w.bind {
+    // Format: `<kind>.<name>` (same namespace) or `<ns>/<kind>.<name>`
+    target_ns := w.namespace
+    rest := b
+    slash := b.len
+    for i in 0..b.len {
+      if b[i] == '/' {
+        slash = i
+        break
+      }
+    }
+    if slash < b.len {
+      target_ns = b[..slash]
+      rest = b[slash + 1..]
+    }
+    // Split on LAST '.' so `aws.s3_bucket.uploads` -> kind=`aws.s3_bucket`, name=`uploads`
+    dot := rest.len
+    i := rest.len
+    for i > 0 {
+      i -= 1
+      if rest[i] == '.' {
+        dot = i
+        break
+      }
+    }
+    if dot == 0 || dot + 1 >= rest.len { continue }
+    rkind := rest[..dot]
+    rname := rest[dot + 1..]
+
+    for res in cluster.resources {
+      if !bytes.equal(res.kind, rkind) || !bytes.equal(res.name, rname) { continue }
+      if !bytes.equal(res.namespace, target_ns) { continue }
+
+      if bytes.equal(rkind, "postgres") {
+        problem: dcf.Problem
+        raw := dcf.parse_tree(arena, res.spec_dcf, &problem) catch { continue }
+        port := val_u16(dcf.get(raw, "port"), 5432)
+        db_name := val_str(dcf.get(raw, "database"), "app")
+        pg_user := val_str(dcf.get(raw, "user"), "app")
+        host := strings.format(arena, "pg-{}", res.name)
+        sec_name := strings.format(arena, "pg-{}-password", res.name)
+        if !kv_has_key(envs.items, "DB_HOST") { array.push(&envs, KvPair{ key: "DB_HOST", value: host }) }
+        if !kv_has_key(envs.items, "DB_PORT") { array.push(&envs, KvPair{ key: "DB_PORT", value: strings.format(arena, "{}", port) }) }
+        if !kv_has_key(envs.items, "DB_NAME") { array.push(&envs, KvPair{ key: "DB_NAME", value: db_name }) }
+        if !kv_has_key(envs.items, "DB_USER") { array.push(&envs, KvPair{ key: "DB_USER", value: pg_user }) }
+        if !kv_has_key(secs.items, "DB_PASSWORD") { array.push(&secs, KvPair{ key: "DB_PASSWORD", value: sec_name }) }
+        mutated = true
+      } else {
+        // Generic / Crossplane CRD binding: attach every stored secret named `<res.name>-<key>`
+        all_secs := list_secrets(arena, store) catch []
+        prefix := strings.format(arena, "{}-", res.name)
+        for s in all_secs {
+          if !bytes.equal(s.namespace, target_ns) { continue }
+          if !bytes.starts_with(s.name, prefix) { continue }
+          env_key := ascii_upper(arena, s.name)
+          if !kv_has_key(secs.items, env_key) {
+            array.push(&secs, KvPair{ key: env_key, value: s.name })
+            mutated = true
+          }
+        }
+      }
+    }
+  }
+
+  if mutated {
+    w.env = envs.items
+    w.secrets = secs.items
+    w.spec_hash = compute_workload_template_hash(arena, w)
+  }
+}
+
 // Merges operator-emitted child workloads onto a cluster spec (producing a new ClusterSpec).
 pub fn expand_cluster_resources(
   arena: *mem.Arena,
@@ -106,8 +214,19 @@ pub fn expand_cluster_resources(
     return ExpandResult{ cluster: cluster.*, resources: [], ok: false, error: op_res.error }
   }
   merged := array.make<WorkloadSpec>(arena)
-  for w in cluster.workloads { array.push(&merged, w) }
-  for cw in op_res.emitted_workloads { array.push(&merged, cw) }
+  for w in cluster.workloads {
+    w_bound := w
+    apply_workload_bindings(arena, store, cluster, &w_bound)
+    array.push(&merged, w_bound)
+  }
+  for cw in op_res.emitted_workloads {
+    w_copy := cw
+    if w_copy.network.len == 0 && cluster.oci_network.len > 0 {
+      w_copy.network = cluster.oci_network
+      w_copy.spec_hash = compute_workload_template_hash(arena, &w_copy)
+    }
+    array.push(&merged, w_copy)
+  }
 
   out := cluster.*
   out.workloads = merged.items
@@ -124,7 +243,7 @@ fn validate_spec_against_crd(arena: *mem.Arena, spec_dcf: str, schema_dcf: str, 
   return resolved
 }
 
-fn reconcile_builtin_postgres(arena: *mem.Arena, store: *const StateStore, res: *const ResourceSpec) OperatorReconcileResult {
+fn reconcile_builtin_postgres(arena: *mem.Arena, store: *const StateStore, res: *const ResourceSpec, oci_network: str) OperatorReconcileResult {
   problem: dcf.Problem
   crd_schema := dcf.schema(arena, PostgresCrdSchema, &problem) catch {
     return OperatorReconcileResult{ ok: false, error: "internal postgres CRD schema error" }
@@ -170,6 +289,9 @@ fn reconcile_builtin_postgres(arena: *mem.Arena, store: *const StateStore, res: 
   strings.append(arena, &wl_dcf, strings.format(arena, "runtime = {}\n", rt_str))
   if bytes.equal(rt_str, "oci") {
     strings.append(arena, &wl_dcf, strings.format(arena, "image = \"postgres:{}\"\n", ver))
+    if oci_network.len > 0 {
+      strings.append(arena, &wl_dcf, strings.format(arena, "network = \"{}\"\n", oci_network))
+    }
   } else {
     if custom_cmd.len == 0 {
       return OperatorReconcileResult{
@@ -262,9 +384,7 @@ fn reconcile_http_operator(
     return OperatorReconcileResult{ ok: false, error: strings.format(arena, "operator '{}' returned invalid JSON", op.kind) }
   }
   err_msg := json.get<str>(parsed, "error") catch ""
-  if err_msg.len > 0 {
-    return OperatorReconcileResult{ ok: false, error: err_msg }
-  }
+  if err_msg.len > 0 { return OperatorReconcileResult{ ok: false, error: err_msg } }
 
   // Store any secrets emitted by the operator
   secs := json.object_get(parsed, "secrets")

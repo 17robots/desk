@@ -53,22 +53,49 @@ fn node_matches_labels(node_labels: *const dcf.Value, required: []const KvPair) 
   if node_labels == nil || dcf.kind(node_labels) != .Table { return false }
   for kv in required {
     v := dcf.get(node_labels, kv.key)
-    if dcf.kind(v) != .String || !bytes.equal(v.text, kv.value) {
-      return false
-    }
+    if dcf.kind(v) != .String || !bytes.equal(v.text, kv.value) { return false }
   }
   return true
 }
 
 fn is_node_eligible(n: *const NodeRecord, now_secs: i64, ttl_secs: i64) bool {
   if !bytes.equal(n.status, "ready") { return false }
-  if ttl_secs > 0 && now_secs > 0 && (now_secs - n.last_heartbeat) > ttl_secs {
-    return false
-  }
+  if ttl_secs > 0 && now_secs > 0 && (now_secs - n.last_heartbeat) > ttl_secs { return false }
   return true
 }
 
-// Schedules every replica of every workload in `cluster` onto eligible `nodes`.
+fn node_better(a: usize, b: usize, budgets: []const NodeBudget, same_wl: []const usize) bool {
+  // 1. Primary: anti-affinity (fewest replicas of this workload on node)
+  if same_wl[a] != same_wl[b] { return same_wl[a] < same_wl[b] }
+  // 2. Secondary: fewest total assigned workloads (balanced spread)
+  if budgets[a].total_assigned != budgets[b].total_assigned {
+    return budgets[a].total_assigned < budgets[b].total_assigned
+  }
+  // 3. Tertiary: most remaining CPU capacity
+  if budgets[a].cpu_free != budgets[b].cpu_free { return budgets[a].cpu_free > budgets[b].cpu_free }
+  // Deterministic tie-break by original node index
+  return a < b
+}
+
+fn heap_sift_down(heap: []usize, heap_len: usize, start: usize, budgets: []const NodeBudget, same_wl: []const usize) {
+  i := start
+  for {
+    left := i * 2 + 1
+    if left >= heap_len { break }
+    best := i
+    if node_better(heap[left], heap[best], budgets, same_wl) { best = left }
+    right := left + 1
+    if right < heap_len && node_better(heap[right], heap[best], budgets, same_wl) { best = right }
+    if best == i { break }
+    tmp := heap[i]
+    heap[i] = heap[best]
+    heap[best] = tmp
+    i = best
+  }
+}
+
+// Schedules every replica of every workload in `cluster` onto eligible `nodes`
+// in O(N + R log N) time using a per-workload binary min-heap.
 pub fn schedule_cluster(
   arena: *mem.Arena,
   cluster: *const ClusterSpec,
@@ -97,46 +124,76 @@ pub fn schedule_cluster(
   }
 
   placements := array.make<Placement>(arena)
+  same_wl_count := mem.push_array<usize>(arena, budgets.items.len)
+  heap := mem.push_array<usize>(arena, budgets.items.len)
 
   for w in cluster.workloads {
-    // Track how many replicas of THIS workload each node already received (anti-affinity).
-    same_wl_count := mem.push_array<usize>(arena, budgets.items.len)
     cpu_need := #cast(i64, w.cpu_millicores)
     mem_need := #cast(i64, w.memory_bytes)
     hash_prefix := w.spec_hash
     if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
 
-    for r in 0..w.replicas {
-      best_idx: isize = -1
+    // DaemonSet mode (`mode = daemon`): schedule exactly 1 replica onto every eligible matching node.
+    if bytes.equal(w.mode, "daemon") {
+      r_idx: u32 = 0
       for i in 0..budgets.items.len {
         nb := &budgets.items[i]
-        if !node_matches_labels(nb.labels, w.labels) { continue }
         if nb.cpu_free < cpu_need || nb.mem_free < mem_need { continue }
+        if !node_matches_labels(nb.labels, w.labels) { continue }
+        nb.cpu_free -= cpu_need
+        nb.mem_free -= mem_need
+        nb.total_assigned += 1
+        inst_id := strings.format(arena, "desk-{}-{}-{}-{}", w.namespace, w.name, r_idx, hash_prefix)
+        array.push(&placements, Placement{
+          instance_id: inst_id,
+          node_name: nb.name,
+          node_address: nb.address,
+          namespace: w.namespace,
+          workload: w.name,
+          replica_index: r_idx,
+          spec_hash: w.spec_hash,
+          workload_dcf: w.canonical_dcf,
+          port: primary_port(&w),
+        })
+        r_idx += 1
+      }
+      continue
+    }
 
-        if best_idx < 0 {
-          best_idx = #cast(isize, i)
-          continue
+    // Pre-filter eligible nodes once per workload & reset anti-affinity counts.
+    heap_len: usize = 0
+    for i in 0..budgets.items.len {
+      same_wl_count[i] = 0
+      nb := &budgets.items[i]
+      if nb.cpu_free < cpu_need || nb.mem_free < mem_need { continue }
+      if !node_matches_labels(nb.labels, w.labels) { continue }
+      heap[heap_len] = i
+      heap_len += 1
+    }
+    // Floyd O(N) heapify
+    if heap_len > 1 {
+      k := heap_len / 2
+      for k > 0 {
+        k -= 1
+        heap_sift_down(heap, heap_len, k, budgets.items, same_wl_count)
+      }
+    }
+
+    for r in 0..w.replicas {
+      // Pop any nodes whose remaining budget can no longer fit this workload.
+      for heap_len > 0 {
+        top := heap[0]
+        if budgets.items[top].cpu_free >= cpu_need && budgets.items[top].mem_free >= mem_need {
+          break
         }
-        cur := #cast(usize, best_idx)
-        // 1. Primary: anti-affinity (fewest replicas of this workload on node)
-        if same_wl_count[i] < same_wl_count[cur] {
-          best_idx = #cast(isize, i)
-          continue
-        }
-        if same_wl_count[i] > same_wl_count[cur] { continue }
-        // 2. Secondary: fewest total assigned workloads (balanced spread)
-        if nb.total_assigned < budgets.items[cur].total_assigned {
-          best_idx = #cast(isize, i)
-          continue
-        }
-        if nb.total_assigned > budgets.items[cur].total_assigned { continue }
-        // 3. Tertiary: most remaining CPU capacity
-        if nb.cpu_free > budgets.items[cur].cpu_free {
-          best_idx = #cast(isize, i)
+        heap_len -= 1
+        if heap_len > 0 {
+          heap[0] = heap[heap_len]
+          heap_sift_down(heap, heap_len, 0, budgets.items, same_wl_count)
         }
       }
 
-      if best_idx < 0 {
+      if heap_len == 0 {
         return ScheduleResult{
           ok: false,
           error: strings.format(
@@ -151,11 +208,22 @@ pub fn schedule_cluster(
         }
       }
 
-      chosen := #cast(usize, best_idx)
+      chosen := heap[0]
       budgets.items[chosen].cpu_free -= cpu_need
       budgets.items[chosen].mem_free -= mem_need
       budgets.items[chosen].total_assigned += 1
       same_wl_count[chosen] += 1
+
+      // Maintain heap invariant in O(log N)
+      if budgets.items[chosen].cpu_free < cpu_need || budgets.items[chosen].mem_free < mem_need {
+        heap_len -= 1
+        if heap_len > 0 {
+          heap[0] = heap[heap_len]
+          heap_sift_down(heap, heap_len, 0, budgets.items, same_wl_count)
+        }
+      } else {
+        heap_sift_down(heap, heap_len, 0, budgets.items, same_wl_count)
+      }
 
       inst_id := strings.format(arena, "desk-{}-{}-{}-{}", w.namespace, w.name, r, hash_prefix)
       array.push(&placements, Placement{

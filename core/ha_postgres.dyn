@@ -1,0 +1,245 @@
+// PostgreSQL HA Control-Plane Coordination & Leader Election for `desk server --pg-url`.
+// Uses pure-Dyn `std/db/postgres` with PostgreSQL session advisory locks (`pg_try_advisory_lock`)
+// so multiple `desk server` replicas can run active/standby behind a load balancer without split-brain.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use pgdb "std/db/postgres"
+use "std/net"
+use "std/net/socket"
+
+pub const DeskLeaderLockId: i64 = 7357001
+
+pub struct PgUrl {
+  user: str,
+  password: str,
+  host: str,
+  port: u16,
+  database: str,
+  ok: bool,
+}
+
+pub struct HaPostgres {
+  enabled: bool,
+  is_leader: bool,
+  pg_url: str,
+  conn: net.Connection,
+  client: pgdb.Client,
+  connected: bool,
+  last_synced_ver: i64,
+}
+
+pub fn parse_pg_url(url: str) PgUrl {
+  rest: str = ""
+  if bytes.starts_with(url, "postgres://") {
+    rest = url[11..]
+  } else if bytes.starts_with(url, "postgresql://") {
+    rest = url[13..]
+  } else {
+    return PgUrl{ ok: false }
+  }
+
+  // Strip query string if present
+  q := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '?' {
+      q = i
+      break
+    }
+  }
+  rest = rest[..q]
+
+  // Split user[:pass]@host[:port]/db
+  at := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '@' {
+      at = i
+      break
+    }
+  }
+  user: str = "postgres"
+  pass: str = ""
+  host_part := rest
+  if at < rest.len {
+    userinfo := rest[..at]
+    host_part = rest[at + 1..]
+    colon := userinfo.len
+    for i in 0..userinfo.len {
+      if userinfo[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    user = userinfo[..colon]
+    if colon + 1 <= userinfo.len {
+      pass = userinfo[colon + 1..]
+    }
+  }
+
+  slash := host_part.len
+  for i in 0..host_part.len {
+    if host_part[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  authority := host_part[..slash]
+  db: str = "postgres"
+  if slash + 1 < host_part.len {
+    db = host_part[slash + 1..]
+  }
+
+  colon := authority.len
+  for i in 0..authority.len {
+    if authority[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  host := authority[..colon]
+  if host.len == 0 || bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  port: u16 = 5432
+  if colon + 1 < authority.len {
+    port = parse.value<u16>(authority[colon + 1..]) catch 5432
+  }
+  return PgUrl{
+    user: user,
+    password: pass,
+    host: host,
+    port: port,
+    database: db,
+    ok: true,
+  }
+}
+
+pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
+  if pg_url.len == 0 { return HaPostgres{ enabled: false, is_leader: true } }
+  return HaPostgres{
+    enabled: true,
+    is_leader: false,
+    pg_url: pg_url,
+    connected: false,
+    last_synced_ver: 0,
+  }
+}
+
+pub fn ha_ensure_connected(arena: *mem.Arena, ha: *HaPostgres) bool {
+  if !ha.enabled { return false }
+  if ha.connected { return true }
+  parsed := parse_pg_url(ha.pg_url)
+  if !parsed.ok {
+    console.eprintln("desk ha: invalid --pg-url '{}'", ha.pg_url)
+    return false
+  }
+  addr_s := strings.format(arena, "{}:{}", parsed.host, parsed.port)
+  sa := socket.parse_ipv4(addr_s) catch { return false }
+  conn := net.connect_tcp_ipv4(&sa) catch { return false }
+  ha.conn = conn
+  ha.client = pgdb.client(net.connection_reader(&ha.conn), net.connection_writer(&ha.conn))
+  pgdb.startup(&ha.client, arena, parsed.user, parsed.database, parsed.password) catch {
+    net.connection_close(&ha.conn)
+    return false
+  }
+  _ = pgdb.query(
+    &ha.client,
+    arena,
+    "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL)",
+  ) catch {
+    net.connection_close(&ha.conn)
+    return false
+  }
+  ha.connected = true
+  return true
+}
+
+pub fn ha_disconnect(ha: *HaPostgres) {
+  if ha.connected {
+    _ = pgdb.terminate(&ha.client) catch {}
+    net.connection_close(&ha.conn)
+    ha.connected = false
+    ha.is_leader = false
+  }
+}
+
+// Attempts to acquire (or confirm holding) the PostgreSQL session advisory leader lock.
+pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
+  if !ha.enabled { return true }
+  if !ha_ensure_connected(arena, ha) {
+    ha.is_leader = false
+    return false
+  }
+  sql := strings.format(arena, "SELECT pg_try_advisory_lock({})", DeskLeaderLockId)
+  res := pgdb.query(&ha.client, arena, sql) catch {
+    ha_disconnect(ha)
+    return false
+  }
+  if res.has_error || res.rows.len == 0 || res.rows[0].fields.len == 0 {
+    ha.is_leader = false
+    return false
+  }
+  val := res.rows[0].fields[0].value
+  won := bytes.equal(val, "t") || bytes.equal(val, "true") || bytes.equal(val, "1")
+  if won && !ha.is_leader {
+    console.println("desk ha: acquired PostgreSQL leader lock ({}) — role=leader", DeskLeaderLockId)
+  } else if !won && ha.is_leader {
+    console.println("desk ha: lost leader lock — role=standby")
+  }
+  ha.is_leader = won
+  return won
+}
+
+// Publishes the latest active cluster revision to shared PostgreSQL for standby HA replicas.
+pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str, canonical_dcf: str, ver: i64) {
+  if !ha.enabled || !ha_ensure_connected(arena, ha) { return }
+  params: [3][]const u8 = [
+    strings.format(arena, "{}\n{}", cluster_name, canonical_dcf),
+    strings.format(arena, "{}", ver),
+    strings.format(arena, "{}", now_unix_secs()),
+  ]
+  res := pgdb.query_params(
+    &ha.client,
+    arena,
+    "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('active_revision', $1, $2::bigint, $3::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = EXCLUDED.ver, updated_at = EXCLUDED.updated_at",
+    params[..],
+  ) catch {
+    ha_disconnect(ha)
+    return
+  }
+  if !res.has_error {
+    ha.last_synced_ver = ver
+  }
+}
+
+// Pulls newer active revision from PostgreSQL into the local StateStore (used by standby replicas).
+pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
+  if !ha.enabled || !ha_ensure_connected(arena, ha) { return false }
+  res := pgdb.query(&ha.client, arena, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'") catch {
+    ha_disconnect(ha)
+    return false
+  }
+  if res.has_error || res.rows.len == 0 || res.rows[0].fields.len < 2 { return false }
+  ver := parse.value<i64>(res.rows[0].fields[1].value) catch 0
+  if ver <= ha.last_synced_ver { return false }
+
+  payload := res.rows[0].fields[0].value
+  nl := payload.len
+  for i in 0..payload.len {
+    if payload[i] == '\n' {
+      nl = i
+      break
+    }
+  }
+  if nl + 1 >= payload.len { return false }
+  cname := payload[..nl]
+  dcf_text := payload[nl + 1..]
+  loaded := parse_cluster_source(arena, dcf_text, "ha_sync.dcf")
+  if !loaded.ok { return false }
+
+  _ = save_revision(store, cname, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, "ha-postgres-sync") catch 0
+  ha.last_synced_ver = ver
+  return true
+}

@@ -8,9 +8,12 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
+use "std/process"
 use core "../core"
+use schemas "../schemas"
 
-pub const Version: str = "0.1.0"
+pub const Version: str = "0.2.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -50,6 +53,8 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "pkg") { return cmd_pkg(arena, rest) }
   if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
   if bytes.equal(cmd, "logs") { return cmd_logs(arena, rest) }
+  if bytes.equal(cmd, "scale") { return cmd_scale(arena, rest) }
+  if bytes.equal(cmd, "restart") { return cmd_restart(arena, rest) }
   if bytes.equal(cmd, "rollback") { return cmd_rollback(arena, rest) }
   if bytes.equal(cmd, "down") { return cmd_down(arena, rest) }
   if bytes.equal(cmd, "secret") { return cmd_secret(arena, rest) }
@@ -58,6 +63,15 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "agent") { return cmd_agent(arena, rest) }
   if bytes.equal(cmd, "nodes") { return cmd_nodes(arena, rest) }
   if bytes.equal(cmd, "dns") { return cmd_dns(arena, rest) }
+  if bytes.equal(cmd, "mesh") { return cmd_mesh(arena, rest) }
+  if bytes.equal(cmd, "ingress") { return cmd_ingress(arena, rest) }
+  if bytes.equal(cmd, "cordon") { return cmd_node_maint(arena, "cordon", rest) }
+  if bytes.equal(cmd, "uncordon") { return cmd_node_maint(arena, "uncordon", rest) }
+  if bytes.equal(cmd, "drain") { return cmd_node_maint(arena, "drain", rest) }
+  if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
+  if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
+  if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
   print_usage()
@@ -82,15 +96,26 @@ fn print_usage() {
   console.println("  desk apply    <cluster.dcf> [--server URL --token TOK]      Reconcile locally or push to server")
   console.println("  desk status   [--server URL --token TOK] [--state PATH]     Show revision, nodes, and instances")
   console.println("  desk history  [--state PATH]                                List stored cluster revisions")
-  console.println("  desk logs     <workload> [--ns NS] [--tail N]               Read local workload instance logs")
+  console.println("  desk logs     <workload> [--ns NS] [--tail N] [-f]          Read or stream (-f) workload logs")
+  console.println("  desk scale    <workload> <replicas> [--ns NS]               Scale a running workload immediately")
+  console.println("  desk restart  <workload> [--ns NS]                          Gracefully restart a running workload")
   console.println("  desk rollback [rev] [--state PATH]                          Restore previous or specified revision")
   console.println("  desk down     [--server URL --token TOK] [--state PATH]     Stop all managed workloads")
   console.println("  desk secret   set|get|list|rm ...                           Manage AEAD-encrypted cluster secrets")
-  console.println("  desk dev      <cluster.dcf> [--port PORT]                   Apply and serve local HTTP ingress")
-  console.println("  desk server   [--port 7443] [--token TOK] [--state PATH]    Run multi-node control plane API")
+  console.println("  desk dev      <cluster.dcf> [--port PORT] [--interval MS]   Hot-reload, supervise, cron & local ingress")
+  console.println("  desk server   [--port 7443] [--tls-cert C --tls-key K]      Run multi-node control plane API")
   console.println("  desk agent    --server URL --token TOK --name NODE ...      Join cluster as a worker node")
   console.println("  desk nodes    [--server URL --token TOK]                    List registered cluster nodes")
   console.println("  desk dns      [--server URL --token TOK]                    List cluster service discovery DNS")
+  console.println("  desk mesh     [config NODE] [--server URL --token TOK]      Inspect WireGuard mesh or emit wg0.conf")
+  console.println("  desk ingress  [--port 8080] [--tls-cert C --tls-key K]      Multi-node edge load balancer")
+  console.println("  desk cordon   <node>                                        Mark worker unschedulable for maintenance")
+  console.println("  desk uncordon <node>                                        Mark worker schedulable again")
+  console.println("  desk drain    <node>                                        Cordon & move workloads off worker")
+  console.println("  desk token    mint <subject> [--token MASTER]               Mint signed per-subject RBAC token")
+  console.println("  desk schemas  [install]                                     Install DCF schemas for dcf lsp")
+  console.println("  desk init     [cluster.dcf]                                 Scaffold a starter cluster.dcf")
+  console.println("  desk import   <docker-compose.yml> [-o cluster.dcf]         Convert Docker Compose to cluster.dcf")
 }
 
 fn has_flag(args: [][]const u8, name: str) bool {
@@ -104,16 +129,14 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
   i: usize = 0
   for i < args.len {
     if bytes.equal(args[i], "--") { break }
-    if bytes.equal(args[i], name) && i + 1 < args.len {
-      return args[i + 1]
-    }
+    if bytes.equal(args[i], name) && i + 1 < args.len { return args[i + 1] }
     i += 1
   }
   return fallback
 }
 
 fn is_bool_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces")
+  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build")
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -131,6 +154,18 @@ fn first_positional(args: [][]const u8) str {
     return args[i]
   }
   return ""
+}
+
+fn discover_local_state_path(arena: *mem.Arena, fallback: str) str {
+  if !bytes.equal(fallback, DefaultStatePath) { return fallback }
+  if fs.exists(DefaultStatePath) { return DefaultStatePath }
+  prefix: str = "../"
+  for _ in 0..6 {
+    cand := strings.format(arena, "{}{}", prefix, DefaultStatePath)
+    if fs.exists(cand) { return cand }
+    prefix = strings.format(arena, "../{}", prefix)
+  }
+  return DefaultStatePath
 }
 
 fn resolve_target(arena: *mem.Arena, args: [][]const u8, manifest_state_path: str) ResolvedTarget {
@@ -162,7 +197,7 @@ fn resolve_target(arena: *mem.Arena, args: [][]const u8, manifest_state_path: st
   }
 
   st := manifest_state_path
-  if st.len == 0 { st = DefaultStatePath }
+  if st.len == 0 { st = discover_local_state_path(arena, DefaultStatePath) }
   return ResolvedTarget{ server: "", token: "", state_path: st }
 }
 
@@ -174,9 +209,7 @@ fn resolve_state_path(args: [][]const u8, manifest_state_path: str) str {
 }
 
 fn collect_snapshot(arena: *mem.Arena, tgt: *const ResolvedTarget) core.ClusterSnapshot {
-  if tgt.server.len > 0 {
-    return core.collect_remote_snapshot(arena, tgt.server, tgt.token)
-  }
+  if tgt.server.len > 0 { return core.collect_remote_snapshot(arena, tgt.server, tgt.token) }
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     return core.ClusterSnapshot{ ok: false, error: strings.format(arena, "cannot open state store '{}'", tgt.state_path) }
   }
@@ -719,14 +752,50 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   }
 
   tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  if has_flag(args, "--with-infra") && loaded.cluster.infra_path.len > 0 {
+    dam_bin := process.find_executable(arena, "dam") catch {
+      console.eprintln("error: --with-infra requested but `dam` binary not found in PATH")
+      return 1
+    }
+    dam_args: [3][]const u8 = [dam_bin, "apply", loaded.cluster.infra_path]
+    cap := process.capture(
+      arena,
+      dam_bin,
+      dam_args[..],
+      process.Options{ group: true },
+      process.CaptureOptions{ timeout: 600000000000, output_limit: 1 * mem.MiB, error_limit: 256 * 1024 },
+    ) catch {
+      console.eprintln("error: failed to invoke `dam apply {}`", loaded.cluster.infra_path)
+      return 1
+    }
+    if cap.output.len > 0 { console.print("{}", cap.output) }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      console.eprintln("dam apply failed: {}", cap.errors)
+      return 1
+    }
+    loaded = core.load_cluster_file(arena, path)
+    if !loaded.ok {
+      console.eprintln("error after dam apply: {}", loaded.error)
+      return 1
+    }
+  }
+  if has_flag(args, "--build") {
+    if !core.build_cluster_draw_recipes(arena, &loaded.cluster, path) { return 1 }
+    loaded = core.load_cluster_file(arena, path)
+    if !loaded.ok {
+      console.eprintln("error after draw build: {}", loaded.error)
+      return 1
+    }
+  }
   if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
     body := strings.format(
       arena,
       "{{\"manifest_dcf\":{},\"note\":{}}}",
       json.write_string(arena, loaded.cluster.canonical_dcf),
       json.write_string(arena, strings.format(arena, "apply {}", path)),
     )
-    resp := core.cp_request(arena, tgt.server, tgt.token, "POST", "/api/v1/apply", body)
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/apply", body)
     if !resp.ok {
       console.eprintln("remote apply failed: {}", resp.error)
       return 1
@@ -858,6 +927,33 @@ fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
 
 fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
   tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/history", "")
+    if !resp.ok {
+      console.eprintln("remote history failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    arr := json.object_get(parsed, "revisions")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("No revisions recorded.")
+      return 0
+    }
+    item := arr.first
+    for item != nil {
+      id := json.get<i64>(item, "id") catch 0
+      cname := json.get<str>(item, "cluster") catch ""
+      chash := json.get<str>(item, "hash") catch ""
+      at := json.get<i64>(item, "created_at") catch 0
+      note := json.get<str>(item, "note") catch ""
+      console.println("rev {}  cluster={}  hash={}  at={}  note={}", id, cname, chash, at, note)
+      item = item.next
+    }
+    return 0
+  }
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
@@ -893,6 +989,35 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
     wl_name = target[slash + 1..]
   }
 
+  if tgt.server.len > 0 {
+    ep := strings.format(arena, "/api/v1/logs/{}/{}", ns, wl_name)
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", ep, "")
+    if !resp.ok {
+      console.eprintln("remote logs failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    arr := json.object_get(parsed, "logs")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("(no logs reported yet for {}/{})", ns, wl_name)
+      return 0
+    }
+    item := arr.first
+    for item != nil {
+      iid := json.get<str>(item, "instance_id") catch ""
+      node := json.get<str>(item, "node") catch ""
+      text := json.get<str>(item, "text") catch ""
+      console.println("=== {} (node={}) ===", iid, node)
+      console.print("{}", text)
+      if text.len > 0 && text[text.len - 1] != '\n' { console.println("") }
+      item = item.next
+    }
+    return 0
+  }
+
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
@@ -904,6 +1029,14 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("no instances found for '{}/{}'", ns, wl_name)
     return 1
   }
+  follow := has_flag(args, "-f") || has_flag(args, "--follow")
+  if follow {
+    core.runtime_logs_follow(arena, &instances[0], tail_n) catch {
+      console.eprintln("error: failed to follow logs for '{}/{}'", ns, wl_name)
+      return 1
+    }
+    return 0
+  }
   for inst in instances {
     if instances.len > 1 {
       console.println("=== {} ===", inst.id)
@@ -911,6 +1044,120 @@ fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
     text := core.runtime_logs(arena, &inst, tail_n) catch ""
     console.print("{}", text)
   }
+  return 0
+}
+
+fn cmd_scale(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], "--") { break }
+    if is_bool_flag(args[i]) {
+      i += 1
+      continue
+    }
+    if bytes.starts_with(args[i], "--") || bytes.starts_with(args[i], "-n") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = args[i]
+    } else if pos1.len == 0 {
+      pos1 = args[i]
+    }
+    i += 1
+  }
+  if pos0.len == 0 || pos1.len == 0 {
+    console.eprintln("usage: desk scale <workload|ns/workload> <replicas> [--ns NS] [--state PATH]")
+    return 2
+  }
+  desired := parse.value<u32>(pos1) catch {
+    console.eprintln("error: invalid replica count '{}'", pos1)
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  wl_name := pos0
+  slash := find_slash(pos0)
+  if slash < pos0.len {
+    ns = pos0[..slash]
+    wl_name = pos0[slash + 1..]
+  }
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(arena, "{{\"namespace\":{},\"workload\":{},\"replicas\":{}}}", json.write_string(arena, ns), json.write_string(arena, wl_name), desired)
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/scale", body)
+    if !resp.ok {
+      console.eprintln("remote scale failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    rev := json.get<i64>(parsed, "revision") catch 0
+    pls := json.get<i64>(parsed, "placements") catch 0
+    console.println("scaled {}/{} -> {} replica(s) (rev {}, {} total placement(s))", ns, wl_name, desired, rev, pls)
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.scale_workload(arena, &store, ns, wl_name, desired)
+  if !res.ok {
+    console.eprintln("scale failed: {}", res.error)
+    return 1
+  }
+  console.println("scaled {}/{} -> {} replica(s) (rev {}, started {}, stopped {})", ns, wl_name, desired, res.revision_id, res.started, res.stopped)
+  return 0
+}
+
+fn cmd_restart(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk restart <workload|ns/workload> [--ns NS] [--state PATH]")
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  wl_name := target
+  slash := find_slash(target)
+  if slash < target.len {
+    ns = target[..slash]
+    wl_name = target[slash + 1..]
+  }
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(arena, "{{\"namespace\":{},\"workload\":{}}}", json.write_string(arena, ns), json.write_string(arena, wl_name))
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/restart", body)
+    if !resp.ok {
+      console.eprintln("remote restart failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    cnt := json.get<i64>(parsed, "restarted") catch 0
+    console.println("scheduled rolling restart of {}/{} ({} replica(s))", ns, wl_name, cnt)
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.restart_workload(arena, &store, ns, wl_name)
+  if !res.ok {
+    console.eprintln("restart failed: {}", res.error)
+    return 1
+  }
+  console.println("restarted {}/{} (started {}, stopped {})", ns, wl_name, res.started, res.stopped)
   return 0
 }
 
@@ -923,6 +1170,24 @@ fn cmd_rollback(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: invalid revision number '{}'", rev_str)
       return 2
     }
+  }
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(arena, "{{\"revision\":{}}}", target_rev)
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/rollback", body)
+    if !resp.ok {
+      console.eprintln("remote rollback failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    rev := json.get<i64>(parsed, "revision") catch 0
+    to_rev := json.get<i64>(parsed, "rolled_back_to") catch 0
+    pls := json.get<i64>(parsed, "placements") catch 0
+    console.println("rolled back to rev {} -> new rev {} ({} placement(s))", to_rev, rev, pls)
+    return 0
   }
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     console.eprintln("error: cannot open state store '{}'", tgt.state_path)
@@ -980,6 +1245,81 @@ fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
   ns := find_flag(rest, "--ns", "default")
   tgt := resolve_target(arena, rest, "")
 
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < rest.len {
+    if bytes.starts_with(rest[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = rest[i]
+    } else if pos1.len == 0 {
+      pos1 = rest[i]
+    }
+    i += 1
+  }
+
+  if tgt.server.len > 0 {
+    as_subj := find_flag(rest, "--as", "")
+    if bytes.equal(sub, "list") {
+      resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "GET", "/api/v1/secrets", "")
+      if !resp.ok {
+        console.eprintln("remote secret list failed: {}", resp.error)
+        return 1
+      }
+      parsed := json.parse(arena, resp.body) catch {
+        console.println("{}", resp.body)
+        return 0
+      }
+      arr := json.object_get(parsed, "secrets")
+      if !json.is_array(arr) || arr.first == nil {
+        console.println("No secrets stored.")
+        return 0
+      }
+      item := arr.first
+      for item != nil {
+        sns := json.get<str>(item, "namespace") catch "default"
+        sn := json.get<str>(item, "name") catch ""
+        uat := json.get<i64>(item, "updated_at") catch 0
+        console.println("{}/{}  updated_at={}", sns, sn, uat)
+        item = item.next
+      }
+      return 0
+    }
+    if bytes.equal(sub, "set") {
+      if pos0.len == 0 || pos1.len == 0 {
+        console.eprintln("usage: desk secret set <name> <value> [--ns NS] [--server URL --token TOK]")
+        return 2
+      }
+      body := strings.format(arena, "{{\"namespace\":{},\"name\":{},\"value\":{}}}", json.write_string(arena, ns), json.write_string(arena, pos0), json.write_string(arena, pos1))
+      resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/secrets", body)
+      if !resp.ok {
+        console.eprintln("remote secret set failed: {}", resp.error)
+        return 1
+      }
+      console.println("stored encrypted secret '{}/{}' on control plane", ns, pos0)
+      return 0
+    }
+    if bytes.equal(sub, "rm") || bytes.equal(sub, "delete") {
+      if pos0.len == 0 {
+        console.eprintln("usage: desk secret rm <name> [--ns NS] [--server URL --token TOK]")
+        return 2
+      }
+      ep := strings.format(arena, "/api/v1/secrets/{}/{}", ns, pos0)
+      resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "DELETE", ep, "")
+      if !resp.ok {
+        console.eprintln("remote secret rm failed: {}", resp.error)
+        return 1
+      }
+      console.println("removed secret '{}/{}' from control plane", ns, pos0)
+      return 0
+    }
+    console.eprintln("error: `desk secret {}` is local-only (control plane never exports raw secrets over API)", sub)
+    return 2
+  }
+
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
@@ -996,22 +1336,6 @@ fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
       console.println("{}/{}  updated_at={}", s.namespace, s.name, s.updated_at)
     }
     return 0
-  }
-
-  pos0: str = ""
-  pos1: str = ""
-  i: usize = 0
-  for i < rest.len {
-    if bytes.starts_with(rest[i], "--") {
-      i += 2
-      continue
-    }
-    if pos0.len == 0 {
-      pos0 = rest[i]
-    } else if pos1.len == 0 {
-      pos1 = rest[i]
-    }
-    i += 1
   }
 
   if bytes.equal(sub, "set") {
@@ -1068,6 +1392,12 @@ fn cmd_dev(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
+  if !core.build_cluster_draw_recipes(arena, &loaded.cluster, path) { return 1 }
+  loaded = core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
   tgt := resolve_target(arena, args, loaded.cluster.state_path)
   store := core.open_sqlite_store(arena, tgt.state_path) catch {
     console.eprintln("error: cannot open state store '{}'", tgt.state_path)
@@ -1087,7 +1417,12 @@ fn cmd_dev(arena: *mem.Arena, args: [][]const u8) i32 {
   if port_flag.len > 0 {
     port = parse.value<u16>(port_flag) catch port
   }
-  core.serve_ingress(&loaded.cluster, port) catch {
+  interval_ms: i64 = 1000
+  interval_flag := find_flag(args, "--interval", "")
+  if interval_flag.len > 0 {
+    interval_ms = parse.value<i64>(interval_flag) catch 1000
+  }
+  core.serve_ingress(&loaded.cluster, port, tgt.state_path, path, interval_ms) catch {
     console.eprintln("error: ingress server failed on port {}", port)
     return 1
   }
@@ -1098,7 +1433,32 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   port_str := find_flag(args, "--port", "7443")
   port := parse.value<u16>(port_str) catch 7443
   token := find_flag(args, "--token", "")
+  tls_cert := find_flag(args, "--tls-cert", "")
+  tls_key := find_flag(args, "--tls-key", "")
   db_path := resolve_state_path(args, ".desk/server.db")
+
+  ttl_str := find_flag(args, "--node-ttl", "30")
+  node_ttl := parse.value<i64>(ttl_str) catch core.DefaultHeartbeatTtlSecs
+  pub_url := find_flag(args, "--public-url", "")
+  if pub_url.len == 0 {
+    scheme := "http"
+    if tls_cert.len > 0 && tls_key.len > 0 { scheme = "https" }
+    pub_url = strings.format(arena, "{}://127.0.0.1:{}", scheme, port)
+  }
+  cloud_cfg := core.CloudNodeConfig{
+    provider_url: find_flag(args, "--node-provider", ""),
+    resource_kind: find_flag(args, "--node-kind", "aws.ec2_instance"),
+    public_server_url: pub_url,
+    default_ami: find_flag(args, "--ami", "ami-desk-linux"),
+    default_instance_type: find_flag(args, "--instance-type", "t3.small"),
+    default_project: find_flag(args, "--project", "desk-proj"),
+    default_zone: find_flag(args, "--zone", "us-central1-a"),
+    cloud_endpoint: find_flag(args, "--cloud-endpoint", ""),
+    node_ttl_secs: node_ttl,
+    max_nodes: 100,
+    idle_secs: 300,
+    pg_url: find_flag(args, "--pg-url", ""),
+  }
 
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
@@ -1106,7 +1466,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   defer core.close_store(&store)
 
-  core.serve_control_plane(&store, port, token) catch {
+  core.serve_control_plane_opts(&store, port, token, tls_cert, tls_key, &cloud_cfg) catch {
     console.eprintln("error: control plane server failed on port {}", port)
     return 1
   }
@@ -1181,6 +1541,174 @@ fn cmd_dns(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   for r in snap.dns {
     console.println("{} -> {}:{}", r.fqdn, r.address, r.port)
+  }
+  return 0
+}
+
+fn cmd_mesh(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, ".desk/server.db")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+  peers := core.build_mesh_topology(arena, snap.nodes)
+  if args.len >= 2 && bytes.equal(args[0], "config") {
+    console.print("{}", core.format_wireguard_config(arena, args[1], peers))
+    return 0
+  }
+  if peers.len == 0 {
+    console.println("No nodes in cluster mesh.")
+    return 0
+  }
+  for p in peers {
+    console.println("{}  overlay={}  endpoint={}:{}  status={}", p.node_name, p.overlay_ip, p.endpoint_ip, p.wg_port, p.status)
+  }
+  return 0
+}
+
+fn install_desk_schemas(arena: *mem.Arena) str {
+  empty_h: []u8
+  home := process.environment(arena, "HOME") catch empty_h
+  dir := ".desk/schemas"
+  if home.len > 0 {
+    dir = strings.format(arena, "{}/.desk/schemas", home)
+  }
+  _ = fs.make_directory_all(dir) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/probe.schema.dcf", dir), schemas.ProbeSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/workload.schema.dcf", dir), schemas.WorkloadSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/rbac.schema.dcf", dir), schemas.RbacSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/resource.schema.dcf", dir), schemas.ResourceSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/cluster.schema.dcf", dir), schemas.ClusterSchemaSrc) catch {}
+  op_dir := strings.format(arena, "{}/operators", dir)
+  _ = fs.make_directory_all(op_dir) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/postgres.schema.dcf", op_dir), core.PostgresCrdSchema) catch {}
+  return strings.format(arena, "{}/cluster.schema.dcf", dir)
+}
+
+fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
+  cluster_schema := install_desk_schemas(arena)
+  console.println("installed DCF schemas for dcf lsp -> {}", cluster_schema)
+  console.println("add at top of cluster.dcf: //@schema {}", cluster_schema)
+  return 0
+}
+
+fn cmd_ingress(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len == 0 {
+    console.eprintln("usage: desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--interval MS]")
+    return 2
+  }
+  port_s := find_flag(args, "--port", "8080")
+  port := parse.value<u16>(port_s) catch 8080
+  tls_cert := find_flag(args, "--tls-cert", "")
+  tls_key := find_flag(args, "--tls-key", "")
+  int_s := find_flag(args, "--interval", "1000")
+  poll_ms := parse.value<i64>(int_s) catch 1000
+  core.serve_remote_ingress(tgt.server, tgt.token, port, tls_cert, tls_key, poll_ms) catch {
+    console.eprintln("error: multi-node ingress failed on port {}", port)
+    return 1
+  }
+  return 0
+}
+
+fn cmd_node_maint(arena: *mem.Arena, action: str, args: [][]const u8) i32 {
+  node := first_positional(args)
+  if node.len == 0 {
+    console.eprintln("usage: desk {} <node> [--server URL --token TOK]", action)
+    return 2
+  }
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len == 0 {
+    console.eprintln("error: `desk {}` requires a remote control plane (--server or active context)", action)
+    return 2
+  }
+  as_subj := find_flag(args, "--as", "")
+  ep := strings.format(arena, "/api/v1/nodes/{}/{}", node, action)
+  resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", ep, "{}")
+  if !resp.ok {
+    console.eprintln("{} failed: {}", action, resp.error)
+    return 1
+  }
+  console.println("node '{}' {} ok: {}", node, action, trim_ascii_cli(resp.body))
+  return 0
+}
+
+fn trim_ascii_cli(s: []const u8) []const u8 {
+  start: usize = 0
+  end := s.len
+  for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') { start += 1 }
+  for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n') { end -= 1 }
+  return s[start..end]
+}
+
+fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 || !bytes.equal(args[0], "mint") {
+    console.eprintln("usage: desk token mint <subject> [--token MASTER_TOKEN]")
+    return 2
+  }
+  rest := args[1..]
+  subject := first_positional(rest)
+  if subject.len == 0 {
+    console.eprintln("usage: desk token mint <subject> [--token MASTER_TOKEN]")
+    return 2
+  }
+  tgt := resolve_target(arena, rest, "")
+  master := find_flag(rest, "--token", tgt.token)
+  if master.len == 0 {
+    console.eprintln("error: pass --token <master-token> or configure an active context")
+    return 2
+  }
+  signed := core.mint_subject_token(arena, master, subject)
+  console.println("{}", signed)
+  return 0
+}
+
+fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+  out_path := first_positional(args)
+  if out_path.len == 0 { out_path = "cluster.dcf" }
+  if fs.exists(out_path) {
+    console.eprintln("error: '{}' already exists", out_path)
+    return 1
+  }
+  schema_path := install_desk_schemas(arena)
+  has_df := fs.exists("Dockerfile") || fs.exists("Containerfile")
+  content: str = ""
+  if has_df {
+    content = strings.format(arena, "//@schema {}\n// Starter desk cluster manifest (detected Dockerfile)\nname = my-app\nprovider = local\n\nnetwork {{\n  ingress_port = 8080\n}}\n\nworkloads = [\n  {{\n    name = web\n    namespace = app\n    runtime = oci\n    image = \"localhost/my-app:latest\"\n    replicas = 1\n    ports {{\n      http = 8080\n    }}\n    health {{\n      kind = http\n      path = /\n      port = 8080\n      interval = 2s\n      timeout = 1s\n    }}\n    ingress {{\n      host = localhost\n      path = /\n      port = 8080\n    }}\n  }}\n]\n", schema_path)
+  } else {
+    content = strings.format(arena, "//@schema {}\n// Starter desk cluster manifest\nname = my-app\nprovider = local\n\nnetwork {{\n  ingress_port = 8080\n}}\n\nworkloads = [\n  {{\n    name = web\n    namespace = app\n    runtime = process\n    cmd = [/bin/sh, \"-c\", \"echo hello-from-desk && sleep 3600\"]\n    replicas = 1\n  }}\n]\n", schema_path)
+  }
+  fs.write_all(out_path, content) catch {
+    console.eprintln("error: failed to write '{}'", out_path)
+    return 1
+  }
+  console.println("created '{}' (schemas installed for dcf lsp; run: desk validate {} && desk dev {})", out_path, out_path, out_path)
+  return 0
+}
+
+fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
+  in_path := first_positional(args)
+  if in_path.len == 0 {
+    console.eprintln("usage: desk import <docker-compose.yml> [-o cluster.dcf]")
+    return 2
+  }
+  out_path := find_flag(args, "-o", "")
+  if out_path.len == 0 { out_path = find_flag(args, "--output", "") }
+  raw := fs.read_all(arena, in_path, 4 * mem.MiB) catch {
+    console.eprintln("error: cannot read '{}'", in_path)
+    return 1
+  }
+  schema_path := install_desk_schemas(arena)
+  dcf_text := strings.format(arena, "//@schema {}\n{}", schema_path, core.convert_compose_to_dcf(arena, raw, "imported-cluster"))
+  if out_path.len > 0 {
+    fs.write_all(out_path, dcf_text) catch {
+      console.eprintln("error: failed to write '{}'", out_path)
+      return 1
+    }
+    console.println("converted '{}' -> '{}' (run: desk validate {})", in_path, out_path, out_path)
+  } else {
+    console.print("{}", dcf_text)
   }
   return 0
 }

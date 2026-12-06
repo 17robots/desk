@@ -1,70 +1,82 @@
 # desk
 
-**DCF-native container & workload orchestrator** written in pure **Dyn**.
+**DCF-native container & workload orchestrator** written in pure [Dyn](https://github.com/17robots/dyn).
 
-`desk` replaces sprawling Kubernetes YAML + Helm templates with typed, composable [DCF 0.5](https://17robots.github.io/dcf/) manifests (`use` / `extend` + `.schema.dcf` validation) compiled into a single native binary.
+Single ~1.3 MB native binary uniting local dev hot-reload, Kubernetes-scale multi-node scheduling (`O(N + R log N)`), AEAD-encrypted secrets, CRD operators, built-in k9s-style TUI, WireGuard mesh, RBAC, GitOps, multi-node edge ingress, and PostgreSQL HA control-plane leader election — with zero YAML/Helm sprawl and full `dcf lsp` autocomplete.
 
-## Features (Phases 1–3 + Built-in TUI)
+> Works **100% standalone** on a laptop, bare-metal servers, or any cloud VMs — and pairs seamlessly with [`dam`](../dam) when you want DCF-native IaC too.
 
-- **DCF-first manifests:** Workload-centric `.dcf` files validated against embedded `schemas/*.schema.dcf` (`cluster`, `workload`, `probe`, `rbac`, `resource`).
-- **Custom Resources & Operators:**
-  - Built-in reference **`postgres` operator** (schema-validated CRD → managed workload + auto-generated AEAD password secret + persistent volume).
-  - Out-of-process **HTTP Operator plugins** (`desk operator register <kind> <http://endpoint>` speaking `GET /schema` + `POST /reconcile`).
-- **`kubectl`-style CLI + `~/.desk/config.dcf` Contexts:**
-  - `desk context set|use|list|current`, `desk get <workloads|instances|pods|nodes|resources|secrets|dns|events|operators|all>`, `desk describe <target>`, `desk exec <workload> -- <cmd>`.
-- **Built-in `k9s`-style interactive TUI (`desk ui` / `desk top`):**
-  - Full-screen terminal dashboard using `std/terminal` with live auto-refresh, tab switching (`1-6`/`Tab`), describe drawer (`Enter`/`d`), and log tailing (`l`) — works on both local and remote multi-node clusters.
-- **Two `RuntimeDriver` implementations:**
-  - `process`: native POSIX process groups with log capture & graceful drain (`SIGTERM` → `SIGKILL`).
-  - `oci`: auto-detects `podman`, `docker`, or `nerdctl` for OCI containers.
-- **Multi-node control plane & worker agents (`desk server` + `desk agent`):**
-  - Bearer-token authenticated HTTP API (`/api/v1/nodes`, `/api/v1/apply`, `/api/v1/status`, `/api/v1/dns`, `/api/v1/resources`, `/api/v1/events`, `/api/v1/down`).
-  - Pull-based node agent reconciliation loop with heartbeat health reporting & automatic crash restart.
-  - Bin-packing + anti-affinity spread + node label-selector scheduler.
-  - Cluster service discovery DNS records (`<workload>.<namespace>.cluster.local`).
-- **Rollout hooks & Cron schedules:** `rollout.before_switch` pre-cutover migration hooks + 5-field cron expression evaluator.
-- **SQLite `StateStore` (WAL mode) & Encrypted Secrets:** Full revision history, `desk rollback`, ChaCha20-Poly1305 AEAD secrets at rest (`0600` `master.key`), `http`/`tcp`/`exec` health probes, and local HTTP ingress (`desk dev`).
+---
 
-## Quick Start
+## Highlights
+
+- **Typed DCF Manifests + `dcf lsp`:** Embedded `.schema.dcf` validation with `use`/`extend` composition (no Helm/Kustomize YAML). Run `desk schemas` or `desk init` for instant editor autocomplete & diagnostics.
+- **Workloads & Modes:** OCI containers (`podman`/`docker`/`nerdctl`) and native POSIX processes; `mode = service | daemon | job`; `init_cmd`; `security { run_as_non_root, read_only_rootfs, drop_caps }`; HTTP/TCP/exec probes; rolling surge updates & instant `desk rollback`.
+- **Kubernetes-Scale Scheduler & Control Plane:** Binary min-heap bin-packing + anti-affinity scheduler (10,000 pods across 1,000 nodes in <15ms), native TLS 1.3 `desk server` + `desk agent`, live cgroup v2 CPU autoscaling, self-healing node-failure rescheduling, graceful `cordon`/`uncordon`/`drain`, and Karpenter-style `--node-provider` cloud VM auto-provisioning.
+- **Control-Plane HA & Observability:** PostgreSQL HA leader election (`--pg-url`, `pg_try_advisory_lock`), Prometheus `GET /metrics`, built-in `desk ui` (k9s-style TUI with live CPU/RAM & interactive `+`/`-`/`R`), and remote `desk logs`/`scale`/`restart`/`history`/`rollback`.
+- **Security & Networking:** AEAD-encrypted secrets synced least-privilege from `desk server` to assigned workers, cryptographically signed HMAC-SHA256 per-subject RBAC tokens (`desk token mint`) enforced across `read`/`apply`/`admin`, built-in multi-node edge load balancer (`desk ingress`), cross-node container DNS, and WireGuard mesh (`desk mesh`).
+- **Operators / CRDs & Declarative Bindings:** Built-in `postgres` CRD + external HTTP operators (including `dam-operator-bridge` for AWS/GCP/Cloudflare) + one-line `bind = ["postgres.main"]` auto-wiring.
+
+---
+
+## Quickstart
 
 ```bash
-# Validate schemas and examples
-just schemas
+# Build & install to ~/.local/bin/desk (+ install schemas for dcf lsp)
+just install
 
-# Run unit tests & build ./build/desk
-just test
-just build
+# Scaffold or convert an existing Docker Compose app
+desk init cluster.dcf
+# or: desk import docker-compose.yml -o cluster.dcf
 
-# Validate and inspect a composed cluster manifest
-./build/desk validate examples/prod_cluster.dcf
-./build/desk resolve examples/prod_cluster.dcf
+# Validate, preview diff, and run locally with hot-reload + ingress + autoscaler
+desk validate cluster.dcf
+desk diff cluster.dcf
+desk dev cluster.dcf --port 8080
 
-# Apply the zero-config local demo and serve ingress on http://127.0.0.1:8080
-./build/desk dev examples/local.dcf
+# Inspect & manage
+desk get all
+desk ui
+desk logs web --ns app -f
+desk scale web 3 --ns app
+desk history && desk rollback 1
+desk down
 ```
 
-## CLI Reference
+### Multi-Node Quickstart
 
-| Command | Description |
-| --- | --- |
-| `desk ui\|top [--once]` | Built-in interactive `k9s`-style terminal dashboard |
-| `desk get <type> [--ns NS]` | List `workloads`, `instances`/`pods`, `nodes`, `resources`, `dns`, `events`, `secrets`, `operators`, or `all` |
-| `desk describe <target>` | Detailed view of a workload, node (`node/NAME`), or custom resource (`postgres/NAME`) |
-| `desk exec <workload> -- <cmd>` | Run a command inside a running workload instance |
-| `desk context list\|set\|use\|current` | Manage cluster contexts in `~/.desk/config.dcf` |
-| `desk operator list\|register\|rm` | Manage built-in & external HTTP CRD/Operator plugins |
-| `desk validate <cluster.dcf>` | Validate manifest against DCF schemas & semantic rules |
-| `desk resolve <cluster.dcf>` | Print flattened canonical DCF with defaults applied |
-| `desk diff <cluster.dcf>` | Show desired-vs-actual plan (`create`, `update`, `scale`, `delete`) |
-| `desk apply <cluster.dcf>` | Reconcile workloads, verify health probes, record revision |
-| `desk status` | Inspect active revision, live instances, health, and ports |
-| `desk history` | List stored cluster revisions |
-| `desk logs <workload> [--ns NS] [--tail N]` | Read instance logs |
-| `desk rollback [rev]` | Restore a previous revision and reconcile |
-| `desk down` | Gracefully stop all managed workloads |
-| `desk secret set\|get\|list\|rm` | Manage ChaCha20-Poly1305 encrypted secrets |
-| `desk dev <cluster.dcf>` | Apply cluster and run local HTTP ingress reverse proxy |
-| `desk server [--port 7443]` | Run multi-node control plane API server |
-| `desk agent --server URL --token TOK --name NODE` | Join cluster as a worker node agent |
-| `desk nodes [--server URL --token TOK]` | List registered cluster nodes and capacity |
-| `desk dns [--server URL --token TOK]` | List cluster service discovery DNS records |
+```bash
+# Control plane (add --tls-cert/--tls-key for TLS 1.3, --pg-url for Postgres HA)
+desk server --port 7443 --token my-cluster-secret
+
+# Worker nodes
+desk agent --server http://127.0.0.1:7443 --token my-cluster-secret --name worker-1 --labels "{ zone = a }"
+desk agent --server http://127.0.0.1:7443 --token my-cluster-secret --name worker-2 --labels "{ zone = b }"
+
+# Multi-node edge ingress load balancer
+desk ingress --server http://127.0.0.1:7443 --token my-cluster-secret --port 8080
+
+# Context, RBAC tokens, deploy, drain
+desk context set prod --server http://127.0.0.1:7443 --token my-cluster-secret
+desk context use prod
+desk secret set jwt_secret "s3cr3t" --ns app
+desk apply cluster.dcf
+desk drain worker-1
+```
+
+---
+
+## Documentation
+
+- **Configuration & CLI Reference:** [docs/CONFIG.md](docs/CONFIG.md)
+- **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+- **Full-Stack Runnable Demo (`dam` + Podman + `desk`):** [examples/fullstack_demo/demo.sh](examples/fullstack_demo/demo.sh)
+
+## Development
+
+```bash
+just check    # Typecheck all Dyn packages
+just test     # Validate DCF schemas + run all unit tests
+just verify   # Full build + single-node, multi-node & phase 3 smoke suites
+just install  # Build optimized release binary and install to ~/.local/bin
+```

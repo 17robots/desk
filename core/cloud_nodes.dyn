@@ -1,0 +1,224 @@
+// Self-healing node-failure rescheduler & Karpenter-style Cloud Node Autoscaler for `desk server`.
+// - Detects dead worker nodes past heartbeat TTL, marks them `not_ready`, and automatically
+//   reschedules their workloads onto surviving healthy nodes.
+// - When a cloud node provider (`--node-provider URL`) is configured and scheduling hits
+//   insufficient capacity, calls `POST /create` on the `dam` cloud provider (e.g. `aws.ec2_instance`
+//   or `gcp.compute_instance`) with generated `desk agent` cloud-init parameters!
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/sync"
+use "std/time"
+
+pub struct CloudNodeConfig {
+  provider_url: str,
+  resource_kind: str,
+  public_server_url: str,
+  default_ami: str,
+  default_instance_type: str,
+  default_project: str,
+  default_zone: str,
+  cloud_endpoint: str,
+  node_ttl_secs: i64,
+  max_nodes: usize,
+  idle_secs: i64,
+  pg_url: str,
+}
+
+pub struct ProvisionedVm {
+  node_name: str,
+  provider_id: str,
+  created_at: i64,
+  idle_since: i64,
+}
+
+pub struct ProvisionResult {
+  node_name: str,
+  provider_id: str,
+  ok: bool,
+  error: str,
+}
+
+fn parse_provider_host_port(url: str) [2]str {
+  rest := url
+  if bytes.starts_with(rest, "http://") { rest = rest[7..] }
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      rest = rest[..i]
+      break
+    }
+  }
+  for i in 0..rest.len {
+    if rest[i] == ':' { return [rest[..i], rest[i + 1..]] }
+  }
+  return [rest, "80"]
+}
+
+fn call_node_provider(arena: *mem.Arena, url: str, verb: str, body: str) str!io.IoErr {
+  hp := parse_provider_host_port(url)
+  port := parse.value<u16>(hp[1]) catch { fail .InvalidInput }
+  addr_str := strings.format(arena, "{}:{}", hp[0], port)
+  sock := try socket.parse_ipv4(addr_str)
+  conn := try net.connect_tcp_ipv4(&sock)
+  defer net.connection_close(&conn)
+  resp := try http.client_do_connection(arena, &conn, "POST", verb, addr_str, body)
+  if resp.status < 200 || resp.status >= 300 { fail .InvalidInput }
+  return resp.body
+}
+
+// Requests a new worker VM from the configured `dam` cloud provider with `desk agent` auto-join params.
+pub fn provision_cloud_worker(
+  arena: *mem.Arena,
+  cfg: *const CloudNodeConfig,
+  token: str,
+  node_name: str,
+  labels: str,
+) ProvisionResult {
+  if cfg.provider_url.len == 0 {
+    return ProvisionResult{ ok: false, error: "no --node-provider configured" }
+  }
+  kind := cfg.resource_kind
+  if kind.len == 0 { kind = "aws.ec2_instance" }
+  ami := cfg.default_ami
+  if ami.len == 0 { ami = "ami-desk-linux" }
+  itype := cfg.default_instance_type
+  if itype.len == 0 { itype = "t3.small" }
+  proj := cfg.default_project
+  if proj.len == 0 { proj = "desk-proj" }
+  zone := cfg.default_zone
+  if zone.len == 0 { zone = "us-central1-a" }
+
+  pb := strings.Builder{}
+  strings.append(arena, &pb, "{")
+  strings.append(arena, &pb, strings.format(arena, "\"name\":{}", json.write_string(arena, node_name)))
+  strings.append(arena, &pb, strings.format(arena, ",\"ami\":{}", json.write_string(arena, ami)))
+  strings.append(arena, &pb, strings.format(arena, ",\"instance_type\":{}", json.write_string(arena, itype)))
+  strings.append(arena, &pb, strings.format(arena, ",\"project\":{}", json.write_string(arena, proj)))
+  strings.append(arena, &pb, strings.format(arena, ",\"zone\":{}", json.write_string(arena, zone)))
+  strings.append(arena, &pb, strings.format(arena, ",\"desk_server\":{}", json.write_string(arena, cfg.public_server_url)))
+  strings.append(arena, &pb, strings.format(arena, ",\"desk_token\":{}", json.write_string(arena, token)))
+  if labels.len > 0 {
+    strings.append(arena, &pb, strings.format(arena, ",\"desk_labels\":{}", json.write_string(arena, labels)))
+  }
+  if cfg.cloud_endpoint.len > 0 {
+    strings.append(arena, &pb, strings.format(arena, ",\"endpoint\":{},\"api_base\":{}", json.write_string(arena, cfg.cloud_endpoint), json.write_string(arena, cfg.cloud_endpoint)))
+  }
+  strings.append(arena, &pb, "}")
+
+  req_body := strings.format(
+    arena,
+    "{{\"address\":{},\"kind\":{},\"provider_id\":\"\",\"props\":{}}}",
+    json.write_string(arena, node_name),
+    json.write_string(arena, kind),
+    strings.bytes(&pb),
+  )
+  raw := call_node_provider(arena, cfg.provider_url, "/create", req_body) catch {
+    return ProvisionResult{ ok: false, error: strings.format(arena, "cloud node provider {} failed to create '{}'", cfg.provider_url, node_name) }
+  }
+  parsed := json.parse(arena, raw) catch {
+    return ProvisionResult{ ok: false, error: "invalid JSON from cloud node provider" }
+  }
+  pid := json.get<str>(parsed, "provider_id") catch node_name
+  return ProvisionResult{ node_name: node_name, provider_id: pid, ok: true }
+}
+
+pub fn terminate_cloud_worker(arena: *mem.Arena, cfg: *const CloudNodeConfig, vm: *const ProvisionedVm) bool {
+  if cfg.provider_url.len == 0 || vm.provider_id.len == 0 { return false }
+  kind := cfg.resource_kind
+  if kind.len == 0 { kind = "aws.ec2_instance" }
+  ep_part := ""
+  if cfg.cloud_endpoint.len > 0 {
+    ep_part = strings.format(arena, ",\"endpoint\":{},\"api_base\":{}", json.write_string(arena, cfg.cloud_endpoint), json.write_string(arena, cfg.cloud_endpoint))
+  }
+  req_body := strings.format(
+    arena,
+    "{{\"address\":{},\"kind\":{},\"provider_id\":{},\"props\":{{\"project\":{},\"zone\":{}{}}}}}",
+    json.write_string(arena, vm.node_name),
+    json.write_string(arena, kind),
+    json.write_string(arena, vm.provider_id),
+    json.write_string(arena, cfg.default_project),
+    json.write_string(arena, cfg.default_zone),
+    ep_part,
+  )
+  _ = call_node_provider(arena, cfg.provider_url, "/delete", req_body) catch { return false }
+  return true
+}
+
+// Marks dead nodes `not_ready` and reschedules the active cluster's workloads onto surviving ready nodes.
+pub fn heal_failed_nodes_once(arena: *mem.Arena, store: *const StateStore, ttl_secs: i64) usize {
+  ttl := ttl_secs
+  if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
+  nodes := list_nodes(arena, store) catch []
+  now := now_unix_secs()
+
+  newly_dead: usize = 0
+  store_begin(store)
+  for i in 0..nodes.len {
+    n := &nodes[i]
+    if bytes.equal(n.status, "ready") && (now - n.last_heartbeat) > ttl {
+      updated := n.*
+      updated.status = "not_ready"
+      _ = upsert_node(store, &updated) catch {}
+      _ = record_event(store, "system", n.name, "node_lost", strings.format(arena, "node '{}' missed heartbeat (> {}s), marking not_ready", n.name, ttl)) catch {}
+      console.println("desk server: node '{}' lost (no heartbeat for >{}s) — rescheduling workloads", n.name, ttl)
+      newly_dead += 1
+    }
+  }
+  store_commit(store)
+  if newly_dead == 0 { return 0 }
+
+  // Reschedule active revision onto surviving healthy nodes!
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, store) catch empty_rev
+  if rev.id == 0 || rev.canonical_dcf.len == 0 { return newly_dead }
+
+  loaded := parse_cluster_source(arena, rev.canonical_dcf, "reschedule.dcf")
+  if !loaded.ok { return newly_dead }
+  expanded := expand_cluster_resources(arena, store, &loaded.cluster)
+  if !expanded.ok { return newly_dead }
+
+  fresh_nodes := list_nodes(arena, store) catch []
+  sched := schedule_cluster(arena, &expanded.cluster, fresh_nodes, now, ttl)
+  if !sched.ok {
+    _ = record_event(store, "system", "scheduler", "reschedule_failed", sched.error) catch {}
+    console.eprintln("desk server: auto-reschedule failed: {}", sched.error)
+    return newly_dead
+  }
+
+  store_begin(store)
+  _ = delete_all_assignments(store) catch {}
+  for p in sched.placements {
+    a := AssignmentRecord{
+      instance_id: p.instance_id,
+      node_name: p.node_name,
+      namespace: p.namespace,
+      workload: p.workload,
+      replica_index: #cast(i64, p.replica_index),
+      spec_hash: p.spec_hash,
+      workload_dcf: p.workload_dcf,
+      status: "scheduled",
+      healthy: false,
+      port: p.port,
+      updated_at: now,
+    }
+    _ = upsert_assignment(store, &a) catch {}
+  }
+  _ = clear_dns_records(store) catch {}
+  dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
+  for d in dns_recs {
+    _ = upsert_dns_record(store, &d) catch {}
+  }
+  _ = record_event(store, "system", "scheduler", "rescheduled", strings.format(arena, "rescued {} placement(s) onto surviving nodes", sched.placements.len)) catch {}
+  store_commit(store)
+  console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", sched.placements.len)
+  return newly_dead
+}
