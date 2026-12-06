@@ -168,6 +168,7 @@ struct TlsContextHolder {
   cur_fp_buf: [64]u8,
   cur_fp_len: usize,
   acme_cfg: *const AcmeConfig,
+  proxy: *RemoteIngressProxy,
   offer_h2: bool,
   gen: u64,
   lock: sync.Mutex,
@@ -568,6 +569,10 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
     mem.arena_release(arena)
   }
   _ = socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
+  pp_ip: u32 = 0
+  if ctx.proxy.proxy_protocol {
+    _ = consume_proxy_protocol_on_socket(&ctx.client, &pp_ip)
+  }
 
   // Allocate TLS connection under the current live TLS context (OpenSSL refcounts SSL_CTX safely).
   sync.lock(&ctx.holder.lock)
@@ -596,7 +601,7 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
   }
   if hdr_end == 0 { return 0 }
   if ctx.proxy.rate_limiter.rps > 0 {
-    ip_k := peer_ipv4_key(ctx.client.descriptor)
+    ip_k := resolve_rate_limit_client_ip(ctx.client.descriptor, pp_ip, buf[..hdr_end], ctx.proxy.trust_proxy)
     if !edge_rate_limit_allow(&ctx.proxy.rate_limiter, ip_k, now_unix_ms()) {
       resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
       _ = tls_write_all(tconn, resp) catch {}
@@ -653,6 +658,17 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
 fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
   chk := mem.arena_alloc(0)
   defer mem.arena_release(chk)
+  if holder.proxy != nil && holder.proxy.acme_auto && holder.tls_dir.len > 0 && holder.acme_cfg != nil && (ticks % 15) == 0 {
+    sync.lock(&holder.proxy.lock)
+    rts := mem.push_array<RemoteIngressRoute>(chk, holder.proxy.routes.len)
+    for i in 0..holder.proxy.routes.len {
+      rts[i] = RemoteIngressRoute{
+        base: IngressRoute{ host: strings.clone(chk, holder.proxy.routes[i].base.host) },
+      }
+    }
+    sync.unlock(&holder.proxy.lock)
+    _ = acme_sync_routes_to_tls_dir(chk, rts, holder.tls_dir, holder.acme_cfg)
+  }
   if holder.acme_cfg != nil && holder.acme_cfg.domain.len > 0 && (ticks % 10800) == 0 {
     renew_cfg := holder.acme_cfg.*
     renew_cfg.force_renew = false
@@ -783,6 +799,7 @@ fn serve_remote_ingress_tls_loop(
     sni_entries: init_sni_entries,
     sni_arena: init_sni_arena,
     acme_cfg: acme_cfg,
+    proxy: proxy,
     offer_h2: false,
     gen: 1,
     lock: sync.mutex(),
@@ -889,15 +906,19 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     sync.unlock(&proxy.upstream_pool.lock)
     mode_s: str = "multi-node-h2"
     h3_s: str = "false"
+    tp_s: str = "false"
     if app.http3 {
       mode_s = "multi-node-h3"
       h3_s = "true"
     }
+    if proxy.trust_proxy { tp_s = "true" }
     body := strings.format(
       arena,
-      "{{\"status\":\"ok\",\"mode\":{},\"http2\":true,\"http3\":{},\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n",
+      "{{\"status\":\"ok\",\"mode\":{},\"http2\":true,\"http3\":{},\"trust_proxy\":{},\"rate_limit_rps\":{},\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n",
       json.write_string(arena, mode_s),
       h3_s,
+      tp_s,
+      proxy.rate_limiter.rps,
       json.write_string(arena, cn),
       rc,
       ph,
@@ -908,6 +929,28 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
   }
 
   host := http.header(req.raw, "Host") catch "localhost"
+  if proxy.rate_limiter.rps > 0 {
+    ip_k: u32 = 0
+    if proxy.trust_proxy {
+      ip_k = extract_xff_client_ip_key(req.raw)
+    }
+    if ip_k == 0 {
+      // Fallback key derived from Host when no trusted proxy client IP header is present.
+      h: u32 = 2166136261
+      for i in 0..host.len { h = (h ^ host[i]) * 16777619 }
+      ip_k = h
+    }
+    if !edge_rate_limit_allow(&proxy.rate_limiter, ip_k, now_unix_ms()) {
+      rl_hdrs: [1]http.Header = [http.Header{ name: "Retry-After", value: "1" }]
+      try http.respond(res, "desk ingress: rate limit exceeded\n", http.ResponseOptions{
+        status: 429,
+        content_type: "text/plain",
+        headers: rl_hdrs[..],
+      })
+      return
+    }
+  }
+
   wl_ns: str = ""
   wl_name: str = ""
   matched := false
@@ -932,6 +975,8 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
   fwd_hdrs := array.make<http.Header>(arena)
   array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Proto", value: "https" })
   array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Host", value: host })
+  xff_in := http.header(req.raw, "X-Forwarded-For") catch ""
+  if xff_in.len > 0 { array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-For", value: xff_in }) }
   ct_in := http.header(req.raw, "Content-Type") catch ""
   if ct_in.len > 0 { array.push(&fwd_hdrs, http.Header{ name: "Content-Type", value: ct_in }) }
   auth_in := http.header(req.raw, "Authorization") catch ""
@@ -1062,6 +1107,7 @@ fn serve_remote_ingress_evented_h2(
     sni_entries: init_sni_entries,
     sni_arena: init_sni_arena,
     acme_cfg: acme_cfg,
+    proxy: proxy,
     offer_h2: true,
     gen: 1,
     lock: sync.mutex(),

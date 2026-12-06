@@ -1,8 +1,8 @@
-// Native Row-Level PostgreSQL Control-Plane Store, Leader Election, & Per-Namespace Advisory Locks
-// for `desk server --pg-url`.
-// Uses pure-Dyn `std/db/postgres` so multiple `desk server` replicas share normalized row-level
-// cluster state (revisions, nodes, assignments, encrypted secrets, revoked tokens, audit log)
-// with per-namespace advisory locks (`pg_advisory_lock`) for concurrent multi-tenant applies.
+// Native Row-Level PostgreSQL Control-Plane Store, Connection Pool, Leader Election,
+// & Per-Namespace Advisory Locks for `desk server --pg-url`.
+// Uses pure-Dyn `std/db/postgres` with an isolated leader-election session plus an 8-connection
+// query pool so multiple `desk server` replicas share normalized row-level cluster state
+// (revisions, nodes, assignments, encrypted secrets, revoked tokens, audit log) concurrently.
 
 use "core/bytes"
 use "core/io"
@@ -15,8 +15,10 @@ use pgdb "std/db/postgres"
 use "std/net"
 use "std/net/socket"
 use "std/sync"
+use "std/time"
 
 pub const DeskLeaderLockId: i64 = 7357001
+const PgPoolSize: usize = 8
 
 pub struct PgUrl {
   user: str,
@@ -27,6 +29,13 @@ pub struct PgUrl {
   ok: bool,
 }
 
+struct PgPoolSlot {
+  connected: bool,
+  in_use: bool,
+  conn: net.Connection,
+  client: pgdb.Client,
+}
+
 pub struct HaPostgres {
   enabled: bool,
   is_leader: bool,
@@ -34,9 +43,14 @@ pub struct HaPostgres {
   conn: net.Connection,
   client: pgdb.Client,
   connected: bool,
+  schema_ready: bool,
   last_synced_ver: i64,
   last_synced_ts: i64,
   lock: sync.Mutex,
+  pool: [PgPoolSize]PgPoolSlot,
+  pool_hits: u64,
+  pool_dials: u64,
+  pool_lock: sync.Mutex,
 }
 
 pub fn parse_pg_url(url: str) PgUrl {
@@ -49,7 +63,6 @@ pub fn parse_pg_url(url: str) PgUrl {
     return PgUrl{ ok: false }
   }
 
-  // Strip query string if present
   q := rest.len
   for i in 0..rest.len {
     if rest[i] == '?' {
@@ -59,7 +72,6 @@ pub fn parse_pg_url(url: str) PgUrl {
   }
   rest = rest[..q]
 
-  // Split user[:pass]@host[:port]/db
   at := rest.len
   for i in 0..rest.len {
     if rest[i] == '@' {
@@ -128,24 +140,115 @@ pub fn namespace_advisory_lock_id(ns: str) i64 {
   for i in 0..ns.len {
     h = (h ^ ns[i]) * 16777619
   }
-  // Upper 32 bits = 0x44534B01 ("DSK\x01"), lower 32 bits = FNV-1a(namespace)
   return (#cast(i64, 0x44534B01) << 32) | #cast(i64, h)
 }
 
 pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
-  if pg_url.len == 0 { return HaPostgres{ enabled: false, is_leader: true, lock: sync.mutex() } }
+  if pg_url.len == 0 {
+    return HaPostgres{ enabled: false, is_leader: true, lock: sync.mutex(), pool_lock: sync.mutex() }
+  }
   return HaPostgres{
     enabled: true,
     is_leader: false,
     pg_url: pg_url,
     connected: false,
+    schema_ready: false,
     last_synced_ver: 0,
     last_synced_ts: 0,
     lock: sync.mutex(),
+    pool_lock: sync.mutex(),
   }
 }
 
 const PgInitSchemaSql: str = "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL);"
+
+fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
+  parsed := parse_pg_url(pg_url)
+  if !parsed.ok { return false }
+  conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
+  slot.conn = conn
+  slot.client = pgdb.client(net.connection_reader(&slot.conn), net.connection_writer(&slot.conn))
+  pgdb.startup(&slot.client, arena, parsed.user, parsed.database, parsed.password) catch {
+    net.connection_close(&slot.conn)
+    return false
+  }
+  if init_schema {
+    res := pgdb.query(&slot.client, arena, PgInitSchemaSql) catch {
+      net.connection_close(&slot.conn)
+      return false
+    }
+    if res.has_error {
+      net.connection_close(&slot.conn)
+      return false
+    }
+  }
+  slot.connected = true
+  return true
+}
+
+// Acquires an idle PostgreSQL connection from the 8-slot pool (or dials a fresh slot).
+// Returns slot index `< PgPoolSize` on success, or `PgPoolSize` on failure.
+fn ha_pool_acquire(arena: *mem.Arena, ha: *HaPostgres) usize {
+  if !ha.enabled { return PgPoolSize }
+  for _attempt in 0..40 {
+    sync.lock(&ha.pool_lock)
+    // Prefer an already-connected idle slot.
+    for i in 0..PgPoolSize {
+      if ha.pool[i].connected && !ha.pool[i].in_use {
+        ha.pool[i].in_use = true
+        ha.pool_hits += 1
+        sync.unlock(&ha.pool_lock)
+        return i
+      }
+    }
+    // Otherwise claim an unconnected free slot and dial outside the pool mutex.
+    free_idx: usize = PgPoolSize
+    for i in 0..PgPoolSize {
+      if !ha.pool[i].connected && !ha.pool[i].in_use {
+        ha.pool[i].in_use = true
+        free_idx = i
+        break
+      }
+    }
+    need_schema := !ha.schema_ready
+    sync.unlock(&ha.pool_lock)
+
+    if free_idx < PgPoolSize {
+      if pg_dial_slot(arena, ha.pg_url, &ha.pool[free_idx], need_schema) {
+        sync.lock(&ha.pool_lock)
+        ha.pool_dials += 1
+        if need_schema { ha.schema_ready = true }
+        sync.unlock(&ha.pool_lock)
+        return free_idx
+      }
+      sync.lock(&ha.pool_lock)
+      ha.pool[free_idx].in_use = false
+      ha.pool[free_idx].connected = false
+      sync.unlock(&ha.pool_lock)
+      return PgPoolSize
+    }
+    time.sleep(5 * time.Millisecond)
+  }
+  return PgPoolSize
+}
+
+fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
+  if idx >= PgPoolSize { return }
+  if !healthy {
+    if ha.pool[idx].connected {
+      _ = pgdb.terminate(&ha.pool[idx].client) catch {}
+      net.connection_close(&ha.pool[idx].conn)
+    }
+    sync.lock(&ha.pool_lock)
+    ha.pool[idx].connected = false
+    ha.pool[idx].in_use = false
+    sync.unlock(&ha.pool_lock)
+    return
+  }
+  sync.lock(&ha.pool_lock)
+  ha.pool[idx].in_use = false
+  sync.unlock(&ha.pool_lock)
+}
 
 fn ha_disconnect_locked(ha: *HaPostgres) {
   if ha.connected {
@@ -180,6 +283,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
     return false
   }
   ha.connected = true
+  ha.schema_ready = true
   return true
 }
 
@@ -195,10 +299,18 @@ pub fn ha_disconnect(ha: *HaPostgres) {
   sync.lock(&ha.lock)
   ha_disconnect_locked(ha)
   sync.unlock(&ha.lock)
+  sync.lock(&ha.pool_lock)
+  for i in 0..PgPoolSize {
+    if ha.pool[i].connected && !ha.pool[i].in_use {
+      _ = pgdb.terminate(&ha.pool[i].client) catch {}
+      net.connection_close(&ha.pool[i].conn)
+      ha.pool[i].connected = false
+    }
+  }
+  sync.unlock(&ha.pool_lock)
 }
 
-// Acquires a per-namespace PostgreSQL advisory lock so concurrent applies to distinct
-// tenant namespaces proceed in parallel while same-namespace updates serialize cleanly.
+// Acquires a per-namespace PostgreSQL advisory lock on the session connection.
 pub fn ha_ns_lock(arena: *mem.Arena, ha: *HaPostgres, ns: str) bool {
   if !ha.enabled { return true }
   sync.lock(&ha.lock)
@@ -247,7 +359,7 @@ pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
   val := res.rows[0].fields[0].value
   won := bytes.equal(val, "t") || bytes.equal(val, "true") || bytes.equal(val, "1")
   if won && !ha.is_leader {
-    console.println("desk ha: acquired PostgreSQL leader lock ({}) — role=leader (row-level store active)", DeskLeaderLockId)
+    console.println("desk ha: acquired PostgreSQL leader lock ({}) — role=leader (pooled row-level store active)", DeskLeaderLockId)
   } else if !won && ha.is_leader {
     console.println("desk ha: lost leader lock — role=standby")
   }
@@ -258,9 +370,9 @@ pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
 // Persists a cluster revision row into PostgreSQL `desk_revisions` and updates the active revision pointer.
 pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str, canonical_dcf: str, ver: i64) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   now := now_unix_secs()
   rev_hash := short_hash(arena, canonical_dcf)
   rparams: [5][]const u8 = [
@@ -271,12 +383,12 @@ pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str
     strings.format(arena, "ver={}", ver),
   ]
   _ = pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5)",
     rparams[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
   params: [3][]const u8 = [
@@ -285,25 +397,28 @@ pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str
     strings.format(arena, "{}", now),
   ]
   res := pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('active_revision', $1, $2::bigint, $3::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = EXCLUDED.ver, updated_at = EXCLUDED.updated_at",
     params[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
   if !res.has_error {
+    sync.lock(&ha.lock)
     ha.last_synced_ver = ver
+    sync.unlock(&ha.lock)
   }
 }
 
-// Row-level node upsert into PostgreSQL `desk_nodes`.
+// Row-level node upsert into PostgreSQL `desk_nodes` via the connection pool.
 pub fn ha_upsert_node(arena: *mem.Arena, ha: *HaPostgres, n: *const NodeRecord) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   params: [12][]const u8 = [
     n.name,
     n.address,
@@ -319,22 +434,23 @@ pub fn ha_upsert_node(arena: *mem.Arena, ha: *HaPostgres, n: *const NodeRecord) 
     n.overlay_ip,
   ]
   _ = pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_nodes (name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip) VALUES ($1, $2, $3, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8, $9::bigint, $10::bigint, $11, $12) ON CONFLICT (name) DO UPDATE SET address=EXCLUDED.address, labels_dcf=EXCLUDED.labels_dcf, cpu_total=EXCLUDED.cpu_total, mem_total=EXCLUDED.mem_total, cpu_used=EXCLUDED.cpu_used, mem_used=EXCLUDED.mem_used, status=EXCLUDED.status, last_heartbeat=EXCLUDED.last_heartbeat, wg_pubkey=CASE WHEN EXCLUDED.wg_pubkey <> '' THEN EXCLUDED.wg_pubkey ELSE desk_nodes.wg_pubkey END, overlay_ip=CASE WHEN EXCLUDED.overlay_ip <> '' THEN EXCLUDED.overlay_ip ELSE desk_nodes.overlay_ip END",
     params[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
 }
 
-// Row-level assignment upsert into PostgreSQL `desk_assignments`.
+// Row-level assignment upsert into PostgreSQL `desk_assignments` via the connection pool.
 pub fn ha_upsert_assignment(arena: *mem.Arena, ha: *HaPostgres, a: *const AssignmentRecord) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   h_str: str = "false"
   if a.healthy { h_str = "true" }
   params: [11][]const u8 = [
@@ -351,112 +467,123 @@ pub fn ha_upsert_assignment(arena: *mem.Arena, ha: *HaPostgres, a: *const Assign
     strings.format(arena, "{}", a.updated_at),
   ]
   _ = pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_assignments (instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at) VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, $8, $9::boolean, $10::bigint, $11::bigint) ON CONFLICT (instance_id) DO UPDATE SET node_name=EXCLUDED.node_name, spec_hash=EXCLUDED.spec_hash, workload_dcf=EXCLUDED.workload_dcf, status=EXCLUDED.status, healthy=EXCLUDED.healthy, port=EXCLUDED.port, updated_at=EXCLUDED.updated_at",
     params[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
 }
 
-// Row-level encrypted secret upsert/delete in PostgreSQL `desk_secrets`.
+// Row-level encrypted secret upsert/delete in PostgreSQL `desk_secrets` via the connection pool.
 pub fn ha_put_secret_ciphertext(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str, ciphertext: str) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   params: [4][]const u8 = [ns, name, ciphertext, strings.format(arena, "{}", now_unix_secs())]
   _ = pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_secrets (namespace, name, ciphertext, updated_at) VALUES ($1, $2, $3, $4::bigint) ON CONFLICT (namespace, name) DO UPDATE SET ciphertext=EXCLUDED.ciphertext, updated_at=EXCLUDED.updated_at",
     params[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
 }
 
 pub fn ha_delete_secret(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   params: [2][]const u8 = [ns, name]
-  _ = pgdb.query_params(&ha.client, arena, "DELETE FROM desk_secrets WHERE namespace = $1 AND name = $2", params[..]) catch {
-    ha_disconnect_locked(ha)
+  _ = pgdb.query_params(cli, arena, "DELETE FROM desk_secrets WHERE namespace = $1 AND name = $2", params[..]) catch {
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
 }
 
 // Row-level token revocation shared immediately across all stateless control-plane replicas.
 pub fn ha_revoke_token(arena: *mem.Arena, ha: *HaPostgres, jti: str, actor: str, reason: str) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   params: [4][]const u8 = [jti, actor, reason, strings.format(arena, "{}", now_unix_secs())]
   _ = pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_revoked_tokens (jti, revoked_by, reason, revoked_at) VALUES ($1, $2, $3, $4::bigint) ON CONFLICT (jti) DO UPDATE SET revoked_by=EXCLUDED.revoked_by, reason=EXCLUDED.reason, revoked_at=EXCLUDED.revoked_at",
     params[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
 }
 
 pub fn ha_is_token_revoked(arena: *mem.Arena, ha: *HaPostgres, jti: str) bool {
   if !ha.enabled || jti.len == 0 { return false }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return false }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return false }
+  cli := &ha.pool[idx].client
   params: [1][]const u8 = [jti]
-  res := pgdb.query_params(&ha.client, arena, "SELECT 1 FROM desk_revoked_tokens WHERE jti = $1 LIMIT 1", params[..]) catch {
-    ha_disconnect_locked(ha)
+  res := pgdb.query_params(cli, arena, "SELECT 1 FROM desk_revoked_tokens WHERE jti = $1 LIMIT 1", params[..]) catch {
+    ha_pool_release(ha, idx, false)
     return false
   }
+  ha_pool_release(ha, idx, true)
   return !res.has_error && res.rows.len > 0
 }
 
 // Row-level immutable audit log append into PostgreSQL `desk_audit_log`.
 pub fn ha_record_audit(arena: *mem.Arena, ha: *HaPostgres, subject: str, action: str, target: str, outcome: str, detail: str) {
   if !ha.enabled { return }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return }
+  cli := &ha.pool[idx].client
   params: [6][]const u8 = [subject, action, target, outcome, detail, strings.format(arena, "{}", now_unix_secs())]
   _ = pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "INSERT INTO desk_audit_log (subject, action, target, outcome, detail, created_at) VALUES ($1, $2, $3, $4, $5, $6::bigint)",
     params[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return
   }
+  ha_pool_release(ha, idx, true)
 }
 
 // Pulls incremental row-level updates (revisions, nodes, assignments, secrets, revoked tokens)
-// from PostgreSQL into the local StateStore cache (used by standby & multi-replica peers).
+// from PostgreSQL into the local StateStore cache via the query connection pool.
 pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
   if !ha.enabled { return false }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return false }
+  cli := &ha.pool[idx].client
+
   sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) { return false }
+  cur_synced_ver := ha.last_synced_ver
+  cur_synced_ts := ha.last_synced_ts
+  sync.unlock(&ha.lock)
 
   changed := false
-  // 1. Sync active revision pointer
-  res := pgdb.query(&ha.client, arena, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'") catch {
-    ha_disconnect_locked(ha)
+  res := pgdb.query(cli, arena, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'") catch {
+    ha_pool_release(ha, idx, false)
     return false
   }
+  next_ver := cur_synced_ver
   if !res.has_error && res.rows.len > 0 && res.rows[0].fields.len >= 2 {
     ver := parse.value<i64>(res.rows[0].fields[1].value) catch 0
-    if ver > ha.last_synced_ver {
+    if ver > cur_synced_ver {
       payload := res.rows[0].fields[0].value
       nl := payload.len
       for i in 0..payload.len {
@@ -471,22 +598,21 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
         loaded := parse_cluster_source(arena, dcf_text, "ha_sync.dcf")
         if loaded.ok {
           _ = save_revision(store, cname, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, "ha-postgres-sync") catch 0
-          ha.last_synced_ver = ver
+          next_ver = ver
           changed = true
         }
       }
     }
   }
 
-  // 2. Sync row-level nodes updated since last sync
-  ts_param: [1][]const u8 = [strings.format(arena, "{}", ha.last_synced_ts)]
+  ts_param: [1][]const u8 = [strings.format(arena, "{}", cur_synced_ts)]
   nres := pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
     ts_param[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return changed
   }
   if !nres.has_error {
@@ -510,14 +636,13 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     }
   }
 
-  // 3. Sync row-level assignments updated since last sync
   ares := pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at FROM desk_assignments WHERE updated_at >= $1::bigint",
     ts_param[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return changed
   }
   if !ares.has_error {
@@ -541,14 +666,13 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     }
   }
 
-  // 4. Sync row-level token revocations
   rres := pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "SELECT jti, revoked_by, reason FROM desk_revoked_tokens WHERE revoked_at >= $1::bigint",
     ts_param[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return changed
   }
   if !rres.has_error {
@@ -558,14 +682,13 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     }
   }
 
-  // 5. Sync row-level encrypted secrets
   sres := pgdb.query_params(
-    &ha.client,
+    cli,
     arena,
     "SELECT namespace, name, ciphertext FROM desk_secrets WHERE updated_at >= $1::bigint",
     ts_param[..],
   ) catch {
-    ha_disconnect_locked(ha)
+    ha_pool_release(ha, idx, false)
     return changed
   }
   if !sres.has_error {
@@ -575,7 +698,12 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     }
   }
 
-  ha.last_synced_ts = now_unix_secs() - 2
-  if ha.last_synced_ts < 0 { ha.last_synced_ts = 0 }
+  ha_pool_release(ha, idx, true)
+  next_ts := now_unix_secs() - 2
+  if next_ts < 0 { next_ts = 0 }
+  sync.lock(&ha.lock)
+  ha.last_synced_ver = next_ver
+  ha.last_synced_ts = next_ts
+  sync.unlock(&ha.lock)
   return changed
 }
