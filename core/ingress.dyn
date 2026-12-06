@@ -970,9 +970,53 @@ pub struct RemoteEndpoint {
   healthy: bool,
 }
 
+pub struct CanaryRouterState {
+  tick: u64,
+  total: u64,
+  errors_5xx: u64,
+  rolled_back: bool,
+}
+
+// Deterministic weighted canary selection (0..100%). Returns false once auto-rolled back.
+pub fn canary_select_target(state: *CanaryRouterState, weight: u8) bool {
+  if state.rolled_back || weight == 0 { return false }
+  slot := state.tick % 100
+  state.tick += 1
+  return slot < weight
+}
+
+// Records a canary HTTP response outcome and trips automatic rollback to 0% if 5xx rate exceeds `max_error_rate`.
+pub fn canary_record_outcome(state: *CanaryRouterState, is_5xx: bool, max_error_rate: u8, min_requests: u32) bool {
+  if state.rolled_back { return true }
+  state.total += 1
+  if is_5xx { state.errors_5xx += 1 }
+  min_req: u64 = min_requests
+  if min_req == 0 { min_req = 1 }
+  if state.total >= min_req && (state.errors_5xx * 100) > (state.total * max_error_rate) {
+    state.rolled_back = true
+    return true
+  }
+  return false
+}
+
+// Computes a deterministic fingerprint of the TLS certificate + private key files for live hot-reload detection.
+pub fn tls_cert_fingerprint(arena: *mem.Arena, cert_path: str, key_path: str) str {
+  if cert_path.len == 0 || key_path.len == 0 { return "" }
+  empty: []u8
+  c := fs.read_all(arena, cert_path, 512 * 1024) catch empty
+  k := fs.read_all(arena, key_path, 512 * 1024) catch empty
+  if c.len == 0 || k.len == 0 { return "" }
+  return short_hash(arena, strings.format(arena, "{}\n---\n{}", c, k))
+}
+
 pub struct RemoteIngressRoute {
   base: IngressRoute,
   endpoints: []RemoteEndpoint,
+  canary_weight: u8,
+  canary_max_error_rate: u8,
+  canary_min_requests: u32,
+  canary_endpoints: []RemoteEndpoint,
+  canary_state: CanaryRouterState,
 }
 
 struct RemoteIngressProxy {
@@ -1019,7 +1063,35 @@ fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_o
           ei = ei.next
         }
       }
+      can_eps := array.make<RemoteEndpoint>(arena)
+      can_arr := json.object_get(item, "canary_endpoints")
+      if json.is_array(can_arr) {
+        ci := can_arr.first
+        for ci != nil {
+          if json.is_object(ci) {
+            addr := json.get<str>(ci, "address") catch ""
+            p64 := json.get<i64>(ci, "port") catch 0
+            hl := json.get<bool>(ci, "healthy") catch false
+            if addr.len > 0 && p64 > 0 && p64 <= 65535 {
+              array.push(&can_eps, RemoteEndpoint{
+                address: strings.clone(arena, addr),
+                port: #cast(u16, p64),
+                healthy: hl,
+              })
+            }
+          }
+          ci = ci.next
+        }
+      }
       rport := json.get<i64>(item, "port") catch 80
+      cw := json.get<i64>(item, "canary_weight") catch 0
+      cmax := json.get<i64>(item, "canary_max_error_rate") catch 5
+      cmin := json.get<i64>(item, "canary_min_requests") catch 10
+      if cw < 0 { cw = 0 }
+      if cw > 100 { cw = 100 }
+      if cmax < 0 { cmax = 5 }
+      if cmax > 100 { cmax = 100 }
+      if cmin < 1 { cmin = 10 }
       array.push(&list, RemoteIngressRoute{
         base: IngressRoute{
           namespace: strings.clone(arena, json.get<str>(item, "namespace") catch "default"),
@@ -1029,6 +1101,10 @@ fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_o
           port: #cast(u16, rport),
         },
         endpoints: eps.items,
+        canary_weight: #cast(u8, cw),
+        canary_max_error_rate: #cast(u8, cmax),
+        canary_min_requests: #cast(u32, cmin),
+        canary_endpoints: can_eps.items,
       })
     }
     item = item.next
@@ -1087,8 +1163,12 @@ fn select_remote_endpoints(
   matched_out.* = true
   wl_ns_out.* = strings.clone(arena, rr.base.namespace)
   wl_name_out.* = strings.clone(arena, rr.base.workload)
+  pool := rr.endpoints
+  if rr.canary_endpoints.len > 0 && canary_select_target(&rr.canary_state, rr.canary_weight) {
+    pool = rr.canary_endpoints
+  }
   healthy_eps := array.make<RemoteEndpoint>(arena)
-  for ep in rr.endpoints {
+  for ep in pool {
     if ep.healthy {
       array.push(&healthy_eps, RemoteEndpoint{
         address: strings.clone(arena, ep.address),
@@ -1098,7 +1178,7 @@ fn select_remote_endpoints(
     }
   }
   if healthy_eps.items.len == 0 {
-    for ep in rr.endpoints {
+    for ep in pool {
       array.push(&healthy_eps, RemoteEndpoint{
         address: strings.clone(arena, ep.address),
         port: ep.port,

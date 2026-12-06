@@ -1,0 +1,172 @@
+// Pure-Dyn RFC 8032 Ed25519 OCI image attestation verifier for `desk`.
+// Verifies `draw` `.sig.json` envelopes locally or pulled from an OCI 1.1 registry (`<registry>/<repo>:<tag>.sig`)
+// before launching container workloads when `verify_key` is configured.
+
+use "core/bytes"
+use "core/crypto/ed25519"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct ImageVerifyResult {
+  ok: bool,
+  source: str,
+  error: str,
+}
+
+fn verify_trim(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+// Verifies raw `.sig.json` envelope bytes against `pub_key_arg` (path to `.pub` file or base64 Ed25519 key).
+pub fn verify_draw_envelope_bytes(arena: *mem.Arena, raw: []const u8, pub_key_arg: str) ImageVerifyResult {
+  parsed := json.parse(arena, raw) catch {
+    return ImageVerifyResult{ ok: false, error: "invalid JSON in draw signature envelope" }
+  }
+  alg := json.get<str>(parsed, "algorithm") catch ""
+  if !bytes.equal(alg, "ed25519") {
+    return ImageVerifyResult{ ok: false, error: strings.format(arena, "unsupported signature algorithm '{}'", alg) }
+  }
+  sig_b64 := json.get<str>(parsed, "signature") catch ""
+  payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
+
+  use_pub_b64 := verify_trim(pub_key_arg)
+  if fs.exists(use_pub_b64) {
+    pk_raw := fs.read_all(arena, use_pub_b64, 4096) catch {
+      return ImageVerifyResult{ ok: false, error: strings.format(arena, "cannot read verify_key '{}'", use_pub_b64) }
+    }
+    use_pub_b64 = verify_trim(pk_raw)
+  }
+  pub_bytes := base64.decode(arena, use_pub_b64) catch {
+    return ImageVerifyResult{ ok: false, error: "invalid base64 Ed25519 verify_key" }
+  }
+  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
+    return ImageVerifyResult{ ok: false, error: "malformed Ed25519 verify_key" }
+  }
+  sig_bytes := base64.decode(arena, sig_b64) catch {
+    return ImageVerifyResult{ ok: false, error: "invalid base64 Ed25519 signature" }
+  }
+  if sig_bytes.len != 64 {
+    return ImageVerifyResult{ ok: false, error: "invalid Ed25519 signature length" }
+  }
+  payload_bytes := base64.decode(arena, payload_b64) catch {
+    return ImageVerifyResult{ ok: false, error: "invalid base64 attestation payload" }
+  }
+  if !ed25519.verify(sig_bytes, payload_bytes, pub_bytes) {
+    return ImageVerifyResult{ ok: false, error: "Ed25519 image signature verification FAILED (untrusted or tampered image)" }
+  }
+  return ImageVerifyResult{ ok: true, source: "ed25519" }
+}
+
+fn fetch_remote_sig_envelope(arena: *mem.Arena, image_ref: str) []const u8 {
+  s := verify_trim(image_ref)
+  scheme: str = "https"
+  if bytes.starts_with(s, "http://") {
+    scheme = "http"
+    s = s[7..]
+  } else if bytes.starts_with(s, "https://") {
+    s = s[8..]
+  }
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash == 0 || slash + 1 >= s.len { return "" }
+  registry := s[..slash]
+  if bytes.starts_with(registry, "127.0.0.1") || bytes.starts_with(registry, "localhost") {
+    scheme = "http"
+  }
+  rest := s[slash + 1..]
+  repo := rest
+  tag: str = "latest"
+  for i in 0..rest.len {
+    if rest[i] == '@' || rest[i] == ':' {
+      repo = rest[..i]
+      tag = rest[i + 1..]
+      break
+    }
+  }
+  sb := strings.Builder{}
+  for c in tag {
+    if c == ':' {
+      strings.append(arena, &sb, "-")
+    } else {
+      one: [1]u8 = [c]
+      strings.append(arena, &sb, one[..])
+    }
+  }
+  strings.append(arena, &sb, ".sig")
+  sig_tag := strings.bytes(&sb)
+
+  empty_e: []u8
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 { return "" }
+  base := strings.format(arena, "{}://{}/v2/{}", scheme, registry, repo)
+  man_url := strings.format(arena, "{}/manifests/{}", base, sig_tag)
+  margs: [6][]const u8 = [curl_bin, "-sSf", "--max-time", "15", "-H", "Accept: application/vnd.oci.image.manifest.v1+json"]
+  full_m := array.make<[]const u8>(arena)
+  for a in margs { array.push(&full_m, a) }
+  array.push(&full_m, man_url)
+  mcap := process.capture(
+    arena,
+    curl_bin,
+    full_m.items,
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 512 * 1024, error_limit: 32 * 1024 },
+  ) catch { return "" }
+  if !mcap.exit.finished || mcap.exit.code != 0 { return "" }
+  mp := json.parse(arena, mcap.output) catch { return "" }
+  layers := json.object_get(mp, "layers")
+  if !json.is_array(layers) || json.count(layers) == 0 { return "" }
+  dig := json.get<str>(json.at(layers, 0), "digest") catch ""
+  if dig.len == 0 { return "" }
+  blob_url := strings.format(arena, "{}/blobs/{}", base, dig)
+  bargs: [5][]const u8 = [curl_bin, "-sSf", "--max-time", "15", blob_url]
+  bcap := process.capture(
+    arena,
+    curl_bin,
+    bargs[..],
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 2 * mem.MiB, error_limit: 32 * 1024 },
+  ) catch { return "" }
+  if !bcap.exit.finished || bcap.exit.code != 0 { return "" }
+  return bcap.output
+}
+
+// Verifies an OCI image signature against `verify_key` using local `.draw/<workload>.sig.json`
+// or the OCI 1.1 registry attestation `<registry>/<repo>:<tag>.sig`.
+pub fn verify_image_signature(arena: *mem.Arena, workload_name: str, image_ref: str, verify_key: str) ImageVerifyResult {
+  if verify_key.len == 0 { return ImageVerifyResult{ ok: true, source: "unverified" } }
+  local_sig := strings.format(arena, ".draw/{}.sig.json", workload_name)
+  if fs.exists(local_sig) {
+    empty_b: []u8
+    raw := fs.read_all(arena, local_sig, 2 * mem.MiB) catch empty_b
+    if raw.len > 0 {
+      vr := verify_draw_envelope_bytes(arena, raw, verify_key)
+      if vr.ok { return ImageVerifyResult{ ok: true, source: local_sig } }
+      return vr
+    }
+  }
+  remote_raw := fetch_remote_sig_envelope(arena, image_ref)
+  if remote_raw.len > 0 {
+    vr := verify_draw_envelope_bytes(arena, remote_raw, verify_key)
+    if vr.ok { return ImageVerifyResult{ ok: true, source: strings.format(arena, "{}.sig", image_ref) } }
+    return vr
+  }
+  return ImageVerifyResult{
+    ok: false,
+    error: strings.format(arena, "no signed draw attestation found locally ({}) or in OCI registry ({}.sig)", local_sig, image_ref),
+  }
+}
