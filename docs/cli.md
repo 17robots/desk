@@ -1,0 +1,54 @@
+# CLI Reference
+
+Every Desk workflow lives inside one static binary. Remote commands automatically use the active context in `~/.desk/config.dcf` or explicit `--server` / `--token` flags.
+
+## Core Lifecycle
+
+| Command | Description |
+| --- | --- |
+| `desk init [cluster.dcf]` | Scaffold a starter `cluster.dcf` (`//@schema $desk/cluster`). |
+| `desk import <compose.yml> [-o cluster.dcf]` | Convert Docker Compose YAML into typed `cluster.dcf`. |
+| `desk validate <cluster.dcf>` | Validate against embedded DCF schemas. |
+| `desk resolve <cluster.dcf>` | Print canonical resolved DCF after `use`/`extend` and defaults. |
+| `desk diff <cluster.dcf> [--exit-code]` | Show desired-vs-actual plan (`--exit-code` exits `0` clean, `2` changes, `1` error). |
+| `desk apply <cluster.dcf> [--with-infra] [--build]` | Reconcile locally or push to control plane; optionally pre-bootstraps `infra` (`dam`) and `draw` recipes. |
+| `desk dev <cluster.dcf> [--port PORT]` | Hot-reload manifests & `draw` recipes, supervise processes, run cron jobs, serve local ingress. |
+| `desk down [--volumes\|-v]` | Stop managed workloads (and remove managed persistent OCI volumes with `--volumes`). |
+
+## Inspection, Debugging & TUI
+
+| Command | Description |
+| --- | --- |
+| `desk ui` / `desk top` | Interactive k9s-style terminal dashboard (`--once` prints a snapshot). |
+| `desk status` | Print active revision, nodes, and workload instance table. |
+| `desk get <kind>` | List `workloads`, `instances`/`pods`, `nodes`, `resources`, `dns`, `events`, `secrets`, `operators`, or `all`. |
+| `desk describe <target>` | Inspect full spec, instances, and events (`workload`, `node/NAME`, `KIND/NAME`). |
+| `desk logs <workload> [--ns NS] [--tail N] [-f]` | Read or stream logs. |
+| `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command or interactive TTY shell inside an instance. |
+| `desk port-forward <workload> <local>[:<remote>]` | Forward a local TCP port to a local or remote workload instance. |
+| `desk scale <workload> <replicas> [--ns NS]` | Scale a running workload immediately. |
+| `desk restart <workload> [--ns NS]` | Gracefully restart a running workload. |
+| `desk rollout status` | Inspect multi-node rollout progress and auto-rollback state. |
+| `desk history` / `desk rollback [rev]` | List revisions or restore a previous revision. |
+
+## Secrets, Operators, Contexts & Packages
+
+| Command | Description |
+| --- | --- |
+| `desk secret set\|get\|list\|rm ...` | Manage AEAD-encrypted cluster secrets (`--ns NS`). |
+| `desk operator list\|register\|rm\|init ...` | List operators, register HTTP CRDs, or scaffold a new Dyn operator (`desk operator init <kind>`). |
+| `desk context list\|set\|use\|current` | Manage cluster contexts in `~/.desk/config.dcf`. |
+| `desk pkg add\|install\|list` | Lock and install reusable DCF packages (`desk.lock` with SHA-256 verification). |
+| `desk schemas` | Reinstall `~/.desk/schemas` and register `$desk` in `~/.config/dcf/prefixes.dcf`. |
+
+## Multi-Node Operations
+
+| Command | Description |
+| --- | --- |
+| `desk server [--port 7443] [--pg-url URL]` | Run the control plane API server. |
+| `desk agent --server URL --token TOK --name NODE` | Join cluster as a worker node. |
+| `desk ingress --server URL [--acme-domain D]` | Run edge load balancer with optional ACME v2 TLS. |
+| `desk nodes` / `desk dns` / `desk mesh` | Inspect nodes, DNS records, and WireGuard mesh topology. |
+| `desk cordon\|uncordon\|drain <node>` | Manage worker scheduling and draining. |
+| `desk token mint <subject> --token MASTER` | Mint signed per-subject RBAC bearer tokens. |
+| `desk gitops <cluster.dcf> [--once]` | Sync cluster state from a Git repository. |

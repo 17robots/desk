@@ -1,0 +1,88 @@
+# Getting Started
+
+Desk is a single-binary container and workload orchestrator driven by typed [DCF](https://17robots.github.io/dcf/) manifests. It runs the same `cluster.dcf` locally on your laptop (with Podman, Docker, or native processes) and across multi-node clusters.
+
+## Install
+
+Install Desk (and optionally DCF, Dam, and Draw) via [mise](https://mise.jdx.dev/):
+
+```bash
+mise use -g github:17robots/dcf@latest github:17robots/desk@latest
+desk --version
+```
+
+On first run (and automatically after every upgrade), Desk installs its DCF schemas into `~/.desk/schemas` and registers the `$desk` prefix in `~/.config/dcf/prefixes.dcf` so `dcf check` and `dcf lsp` work immediately in your editor.
+
+## Quickstart
+
+Scaffold a starter cluster manifest:
+
+```bash
+desk init cluster.dcf
+```
+
+This creates a typed manifest referencing `//@schema $desk/cluster`:
+
+```dcf
+//@schema $desk/cluster
+name = my-app
+provider = local
+
+network {
+  ingress_port = 8080
+}
+
+workloads = [
+  {
+    name = web
+    namespace = app
+    runtime = process
+    cmd = [/bin/sh, "-c", "echo hello-from-desk && sleep 3600"]
+    replicas = 1
+  }
+]
+```
+
+Validate, preview the plan, and apply:
+
+```bash
+desk validate cluster.dcf
+desk diff cluster.dcf
+desk apply cluster.dcf
+desk status
+```
+
+## Live Development Loop
+
+Run `desk dev cluster.dcf` to watch your manifest (and any linked `draw` image recipes), supervise crashed processes, run cron schedules, and serve local HTTP ingress on `network.ingress_port`:
+
+```bash
+desk dev cluster.dcf
+```
+
+If your cluster declares `infra = "../infra/dev.dcf"` (a [Dam](https://17robots.github.io/dam/) stack) or workloads declare `draw = "../draw/api.dcf"`, bootstrap everything in a single command:
+
+```bash
+desk apply deploy/dev.dcf --with-infra --build
+```
+
+## Inspect & Tear Down
+
+```bash
+desk get all
+desk logs web --ns app -f
+desk exec -it web --ns app -- /bin/sh
+desk ui
+desk down --volumes
+```
+
+Pass `--volumes` (or `-v`) to `desk down` to remove named persistent OCI volumes managed by the cluster.
+
+## Importing from Docker Compose
+
+Already have a `docker-compose.yml`? Convert it straight to a schema-checked `cluster.dcf`:
+
+```bash
+desk import docker-compose.yml -o cluster.dcf
+desk validate cluster.dcf
+```
