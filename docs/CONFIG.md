@@ -249,12 +249,15 @@ desk apply <cluster.dcf> [--as SUBJ] [--with-infra]
 desk dev <cluster.dcf> [--port 8080]            # Local ingress + hot-reload + autoscale + cron
 desk ui [--once]                                # Built-in k9s-style terminal dashboard
 desk get <workloads|pods|nodes|resources|dns|events|secrets|operators|all>
-desk describe|logs|exec|scale|restart|history|rollback|down
+desk describe|logs|exec|port-forward|scale|restart|history|rollback|down
 desk secret set|get|list|rm ...
 desk server [--port 7443] [--tls-cert C --tls-key K] [--pg-url URL] [--node-provider URL ...]
-desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"]
-desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K]
-desk cordon|uncordon|drain <node>
+desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"] [--enforce-netpol]
+desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--acme-domain D]
+desk netpol [cluster.dcf] [--nft|--apply|--check] [--server URL]
+desk snapshot push|restore <src|s3://b/k> <s3://b/k|dst> [--region R] [--endpoint URL]
+desk audit [--limit 50] [--json] [--server URL]
+desk cordon|uncordon|drain <node> [--force]
 desk token mint <subject> --token <master>
 desk mesh [config NODE]
 desk context set|use|list|current

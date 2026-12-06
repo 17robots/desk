@@ -13,8 +13,6 @@ use "std/console"
 use "std/fs"
 use "std/net"
 use "std/net/http"
-use "std/net/http/evented"
-use evented_tls "std/net/http/evented/tls"
 use "std/net/socket"
 use "std/net/tls"
 use "std/process"
@@ -663,7 +661,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   }
 }
 
-fn build_forwarded_headers(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq) []const u8 {
+fn build_forwarded_headers_proto(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str) []const u8 {
   hdrs := raw[..parsed.hdr_end - 2]
   b := strings.Builder{}
   line_end: usize = 0
@@ -701,7 +699,7 @@ fn build_forwarded_headers(arena: *mem.Arena, raw: []const u8, parsed: *const Pa
   if !parsed.is_upgrade {
     strings.append(arena, &b, "Connection: close\r\n")
   }
-  strings.append(arena, &b, "X-Forwarded-Proto: http\r\n")
+  strings.append(arena, &b, strings.format(arena, "X-Forwarded-Proto: {}\r\n", proto))
   strings.append(arena, &b, strings.format(arena, "X-Forwarded-Host: {}\r\n\r\n", parsed.host))
   return strings.bytes(&b)
 }
@@ -749,7 +747,7 @@ fn proxy_stream_to_endpoints(
   }
   defer net.connection_close(&upstream)
 
-  fwd_hdrs := build_forwarded_headers(arena, raw_req, parsed)
+  fwd_hdrs := build_forwarded_headers_proto(arena, raw_req, parsed, "http")
   write_all_conn(&upstream, fwd_hdrs) catch {
     write_http_response(arena, client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
     return
@@ -1268,59 +1266,288 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) isize {
   return 0
 }
 
-fn remote_proxy_handler(res: *http.Response, req: *const http.Request, proxy: *RemoteIngressProxy) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  if bytes.equal(req.path, "/_desk/health") {
-    sync.lock(&proxy.lock)
-    rc := proxy.routes.len
-    cn := strings.clone(arena, proxy.cluster_name)
-    sync.unlock(&proxy.lock)
-    body := strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node\",\"cluster\":{},\"routes\":{}}}\n", json.write_string(arena, cn), rc)
-    try http.respond(res, body, http.ResponseOptions{ status: 200, content_type: "application/json" })
+struct TlsContextHolder {
+  ctx: tls.Context,
+  ctx_arena: *mem.Arena,
+  cert_path: str,
+  key_path: str,
+  cur_fp_buf: [64]u8,
+  cur_fp_len: usize,
+  acme_cfg: *const AcmeConfig,
+  gen: u64,
+  lock: sync.Mutex,
+}
+
+fn tls_holder_set_fp(holder: *TlsContextHolder, fp: str) {
+  n := fp.len
+  if n > 64 { n = 64 }
+  for i in 0..n { holder.cur_fp_buf[i] = fp[i] }
+  holder.cur_fp_len = n
+}
+
+fn tls_write_all(tconn: tls.Connection, data: []const u8) !io.IoErr {
+  sent: usize = 0
+  for sent < data.len {
+    att := try tls.write(tconn, data[sent..])
+    if att.count == 0 { fail .System(0) }
+    sent += att.count
+  }
+}
+
+fn tls_read_some(tconn: tls.Connection, dst: []u8) usize {
+  att := tls.read(tconn, dst) catch { return 0 }
+  return att.count
+}
+
+fn tls_write_http_response(arena: *mem.Arena, tconn: tls.Connection, status: u16, reason: str, ctype: str, body: []const u8) {
+  resp := strings.format(
+    arena,
+    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    status,
+    reason,
+    ctype,
+    body.len,
+    body,
+  )
+  _ = tls_write_all(tconn, resp) catch {}
+}
+
+struct TlsPipeC2U {
+  tconn: tls.Connection,
+  upstream: *net.Connection,
+}
+
+fn tls_pipe_c2u_loop(p: *TlsPipeC2U) isize {
+  buf: [16384]u8
+  for {
+    n := tls_read_some(p.tconn, buf[..])
+    if n == 0 { break }
+    write_all_conn(p.upstream, buf[..n]) catch { break }
+  }
+  return 0
+}
+
+fn tls_proxy_stream_to_endpoints(
+  arena: *mem.Arena,
+  client_fd: isize,
+  tconn: tls.Connection,
+  raw_req: []const u8,
+  parsed: *const ParsedRawHttpReq,
+  endpoints: []const RemoteEndpoint,
+  wl_ns: str,
+  wl_name: str,
+) {
+  if endpoints.len == 0 {
+    tls_write_http_response(
+      arena,
+      tconn,
+      503,
+      "Service Unavailable",
+      "text/plain",
+      strings.format(arena, "desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
+    )
     return
   }
 
-  req_host := http.header(req.raw, "Host") catch "localhost"
-  wl_ns: str = ""
-  wl_name: str = ""
-  matched := false
-  eps := select_remote_endpoints(arena, proxy, req_host, req.path, &wl_ns, &wl_name, &matched)
-  if !matched {
-    body := strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", req_host, req.path)
-    try http.respond(res, body, http.ResponseOptions{ status: 404, content_type: "text/plain" })
-    return
-  }
-  if eps.len == 0 {
-    body := strings.format(arena, "desk ingress: no healthy worker endpoints for {}/{}\n", wl_ns, wl_name)
-    try http.respond(res, body, http.ResponseOptions{ status: 503, content_type: "text/plain" })
-    return
-  }
-
-  // Automatic failover connect across healthy endpoints in round-robin order.
-  conn := net.Connection{}
-  chosen_host: str = ""
+  upstream := net.Connection{}
   connected := false
-  for ep in eps {
+  for ep in endpoints {
     c := connect_tcp_host_ipv4(arena, ep.address, ep.port) catch { continue }
-    conn = c
-    chosen_host = strings.format(arena, "{}:{}", ep.address, ep.port)
+    upstream = c
     connected = true
     break
   }
   if !connected {
-    body := strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", eps.len, wl_ns, wl_name)
-    try http.respond(res, body, http.ResponseOptions{ status: 502, content_type: "text/plain" })
+    tls_write_http_response(
+      arena,
+      tconn,
+      502,
+      "Bad Gateway",
+      "text/plain",
+      strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
+    )
     return
   }
-  defer net.connection_close(&conn)
+  defer net.connection_close(&upstream)
 
-  resp := http.client_do_connection(arena, &conn, req.method, req.target, chosen_host, req.body) catch {
-    try http.respond(res, "desk ingress: upstream proxy error\n", http.ResponseOptions{ status: 502, content_type: "text/plain" })
+  fwd_hdrs := build_forwarded_headers_proto(arena, raw_req, parsed, "https")
+  write_all_conn(&upstream, fwd_hdrs) catch {
+    tls_write_http_response(arena, tconn, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
     return
   }
-  ctype := http.client_header(&resp, "Content-Type") catch "application/octet-stream"
-  try http.respond(res, resp.body, http.ResponseOptions{ status: resp.status, content_type: ctype })
+  body_already := raw_req[parsed.hdr_end..]
+  if body_already.len > 0 {
+    write_all_conn(&upstream, body_already) catch { return }
+  }
+
+  if parsed.is_upgrade {
+    // Full-duplex WSS (WebSocket over TLS) bidirectional streaming tunnel.
+    p_c2u := TlsPipeC2U{ tconn: tconn, upstream: &upstream }
+    no_t: *posix.Thread = nil
+    th := posix.spawn<TlsPipeC2U>(arena, 256 * mem.KiB, tls_pipe_c2u_loop, &p_c2u) catch no_t
+    ubuf: [16384]u8
+    for {
+      n := net.connection_read(&upstream, ubuf[..]) catch 0
+      if n == 0 { break }
+      tls_write_all(tconn, ubuf[..n]) catch { break }
+    }
+    _ = socket.shutdown(client_fd, socket.ShutdownBoth) catch {}
+    _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+    if th != nil {
+      _ = posix.join(th) catch {}
+    }
+    return
+  }
+
+  if parsed.content_length > body_already.len {
+    rem := parsed.content_length - body_already.len
+    tmp: [16384]u8
+    for rem > 0 {
+      want := rem
+      if want > tmp.len { want = tmp.len }
+      n := tls_read_some(tconn, tmp[..want])
+      if n == 0 { break }
+      write_all_conn(&upstream, tmp[..n]) catch { return }
+      rem -= n
+    }
+  }
+
+  // Stream upstream HTTPS / SSE response chunks directly through TLS without buffering.
+  buf: [16384]u8
+  for {
+    n := net.connection_read(&upstream, buf[..]) catch 0
+    if n == 0 { break }
+    tls_write_all(tconn, buf[..n]) catch { break }
+  }
+}
+
+struct RemoteTlsStreamConnCtx {
+  client: net.Connection,
+  proxy: *RemoteIngressProxy,
+  holder: *TlsContextHolder,
+  arena: *mem.Arena,
+}
+
+fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
+  arena := ctx.arena
+  defer {
+    net.connection_close(&ctx.client)
+    mem.arena_release(arena)
+  }
+  _ = socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
+
+  // Allocate TLS connection under the current live TLS context (OpenSSL refcounts SSL_CTX safely).
+  sync.lock(&ctx.holder.lock)
+  tconn_res := tls.server_connection_alloc(ctx.holder.ctx, #cast(i32, ctx.client.descriptor)) catch {
+    sync.unlock(&ctx.holder.lock)
+    return 0
+  }
+  sync.unlock(&ctx.holder.lock)
+  tconn := tconn_res
+  defer {
+    _ = tls.shutdown(tconn) catch tls.Want.Nothing
+    tls.connection_release(&tconn)
+  }
+
+  _ = tls.server_handshake(tconn) catch { return 0 }
+
+  buf := mem.push_array<u8>(arena, 65536)
+  total: usize = 0
+  hdr_end: usize = 0
+  for total < buf.len {
+    n := tls_read_some(tconn, buf[total..])
+    if n == 0 { break }
+    total += n
+    hdr_end = find_header_end(buf[..total])
+    if hdr_end > 0 { break }
+  }
+  if hdr_end == 0 { return 0 }
+  parsed := parse_raw_http_headers(buf[..total], hdr_end)
+  if !parsed.ok {
+    tls_write_http_response(arena, tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
+    return 0
+  }
+  if bytes.equal(parsed.path, "/_desk/health") {
+    sync.lock(&ctx.proxy.lock)
+    rc := ctx.proxy.routes.len
+    cn := strings.clone(arena, ctx.proxy.cluster_name)
+    sync.unlock(&ctx.proxy.lock)
+    tls_write_http_response(
+      arena,
+      tconn,
+      200,
+      "OK",
+      "application/json",
+      strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node-tls\",\"cluster\":{},\"routes\":{}}}\n", json.write_string(arena, cn), rc),
+    )
+    return 0
+  }
+
+  wl_ns: str = ""
+  wl_name: str = ""
+  matched := false
+  eps := select_remote_endpoints(arena, ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched)
+  if !matched {
+    tls_write_http_response(
+      arena,
+      tconn,
+      404,
+      "Not Found",
+      "text/plain",
+      strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
+    )
+    return 0
+  }
+  if parsed.is_upgrade {
+    _ = socket.receive_timeout(ctx.client.descriptor, 0) catch {}
+  }
+  tls_proxy_stream_to_endpoints(arena, ctx.client.descriptor, tconn, buf[..total], &parsed, eps, wl_ns, wl_name)
+  return 0
+}
+
+fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
+  chk := mem.arena_alloc(0)
+  defer mem.arena_release(chk)
+  if holder.acme_cfg != nil && holder.acme_cfg.domain.len > 0 && (ticks % 10800) == 0 {
+    renew_cfg := holder.acme_cfg.*
+    renew_cfg.force_renew = false
+    ares := acme_obtain_certificate(chk, &renew_cfg)
+    if ares.ok && !ares.reused && ares.cert_path.len > 0 && ares.key_path.len > 0 {
+      console.println("desk acme: renewed certificate for '{}'", holder.acme_cfg.domain)
+    }
+  }
+  next_fp := tls_cert_fingerprint(chk, holder.cert_path, holder.key_path)
+  sync.lock(&holder.lock)
+  changed := next_fp.len > 0 && !bytes.equal(next_fp, holder.cur_fp_buf[..holder.cur_fp_len])
+  sync.unlock(&holder.lock)
+  if !changed { return }
+  next_arena := mem.arena_alloc(0)
+  next_ctx := tls.server_config_alloc(next_arena, holder.cert_path, holder.key_path) catch {
+    mem.arena_release(next_arena)
+    return
+  }
+  sync.lock(&holder.lock)
+  old_ctx := holder.ctx
+  old_arena := holder.ctx_arena
+  holder.ctx = next_ctx
+  holder.ctx_arena = next_arena
+  tls_holder_set_fp(holder, next_fp)
+  holder.gen += 1
+  g := holder.gen
+  sync.unlock(&holder.lock)
+  tls.config_release(&old_ctx)
+  if old_arena != nil { mem.arena_release(old_arena) }
+  console.println("desk ingress: hot-reloaded TLS certificate in-place (gen={}, tls_fp={})", g, next_fp)
+}
+
+fn tls_hot_reload_watch_loop(holder: *TlsContextHolder) isize {
+  ticks: u64 = 0
+  for {
+    time.sleep(2 * time.Second)
+    ticks += 1
+    tls_hot_reload_tick(holder, ticks)
+  }
+  return 0
 }
 
 pub fn serve_remote_ingress(
@@ -1362,10 +1589,11 @@ pub fn serve_remote_ingress_with_acme(
   _ = posix.spawn<RemoteIngressProxy>(bg_arena, 512 * mem.KiB, remote_ingress_poll_loop, &proxy) catch no_t
 
   has_tls := tls_cert.len > 0 && tls_key.len > 0
+  bind_addr := socket.ipv4(0, 0, 0, 0, listen_port)
+  ln := try net.listen_tcp_ipv4(&bind_addr, 256)
+  defer net.listener_close(&ln)
+
   if !has_tls {
-    bind_addr := socket.ipv4(0, 0, 0, 0, listen_port)
-    ln := try net.listen_tcp_ipv4(&bind_addr, 256)
-    defer net.listener_close(&ln)
     console.println("desk ingress listening on http://0.0.0.0:{} (polling {} -> {} route(s), HTTP/1.1 + WebSocket + SSE)", listen_port, server_url, proxy.routes.len)
     for {
       client := try net.listener_accept(&ln)
@@ -1379,75 +1607,34 @@ pub fn serve_remote_ingress_with_acme(
     }
   }
 
-  // Bind the TLS listener once so live certificate hot-reloads never unbind the port.
-  tls_bind := socket.ipv4(0, 0, 0, 0, listen_port)
-  tls_ln := try net.listen_tcp_ipv4(&tls_bind, 256)
-  defer net.listener_close(&tls_ln)
-
-  spawner := posix.spawner()
-  cur_cert := tls_cert
-  cur_key := tls_key
-  var_gen: u64 = 0
-  var_acme_ticks: u64 = 0
+  init_ctx_arena := mem.arena_alloc(0)
+  tls_ctx := try tls.server_config_alloc(init_ctx_arena, tls_cert, tls_key)
+  init_fp := tls_cert_fingerprint(bg_arena, tls_cert, tls_key)
+  holder := TlsContextHolder{
+    ctx: tls_ctx,
+    ctx_arena: init_ctx_arena,
+    cert_path: tls_cert,
+    key_path: tls_key,
+    acme_cfg: acme_cfg,
+    gen: 1,
+  }
+  tls_holder_set_fp(&holder, init_fp)
+  defer {
+    tls.config_release(&holder.ctx)
+    if holder.ctx_arena != nil { mem.arena_release(holder.ctx_arena) }
+  }
+  _ = posix.spawn<TlsContextHolder>(bg_arena, 512 * mem.KiB, tls_hot_reload_watch_loop, &holder) catch no_t
+  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS + WSS + SSE, tls_fp={}, hot-reload=on)", listen_port, server_url, proxy.routes.len, init_fp)
 
   for {
-    var_gen += 1
-    gen_arena := mem.arena_alloc(0)
-    tls_ctx := try tls.server_config_alloc(gen_arena, cur_cert, cur_key)
-    cur_fp := tls_cert_fingerprint(gen_arena, cur_cert, cur_key)
-
-    config := evented.default_config()
-    config.spawner = &spawner
-    config.connections_per_worker = 128
-    config.send_size = 16 * mem.KiB
-    config.overflow_send_size = 512 * mem.KiB
-    config.overflow_send_count = 8
-    tls_tr := evented_tls.transport(tls_ctx)
-    config.transport = &tls_tr
-
-    workers: [4]evented.Worker
-    srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 4 * mem.MiB)
-    try evented.start(srv_arena, workers[..], &tls_ln, config, remote_proxy_handler, &proxy)
-    if var_gen == 1 {
-      console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), tls_fp={}, hot-reload=on)", listen_port, server_url, proxy.routes.len, cur_fp)
-    } else {
-      console.println("desk ingress: hot-reloaded TLS certificate (gen={}, tls_fp={})", var_gen, cur_fp)
+    client := try net.listener_accept(&ln)
+    ca := mem.arena_alloc(0)
+    ctx := mem.push<RemoteTlsStreamConnCtx>(ca)
+    ctx.* = RemoteTlsStreamConnCtx{ client: client, proxy: &proxy, holder: &holder, arena: ca }
+    th := posix.spawn<RemoteTlsStreamConnCtx>(ca, 256 * mem.KiB, remote_tls_stream_handle_conn, ctx) catch no_t
+    if th == nil {
+      _ = remote_tls_stream_handle_conn(ctx)
     }
-
-    // Watch cert/key files on disk every 2s and run periodic ACME renewal check every 6h.
-    for {
-      time.sleep(2 * time.Second)
-      var_acme_ticks += 1
-      chk_arena := mem.arena_alloc(0)
-      if acme_cfg != nil && acme_cfg.domain.len > 0 && (var_acme_ticks % 10800) == 0 {
-        renew_cfg := acme_cfg.*
-        renew_cfg.force_renew = false
-        ares := acme_obtain_certificate(chk_arena, &renew_cfg)
-        if ares.ok && !ares.reused && ares.cert_path.len > 0 && ares.key_path.len > 0 {
-          console.println("desk acme: renewed certificate for '{}'", acme_cfg.domain)
-        }
-      }
-      next_fp := tls_cert_fingerprint(chk_arena, cur_cert, cur_key)
-      changed := next_fp.len > 0 && !bytes.equal(next_fp, cur_fp)
-      valid_reload := false
-      if changed {
-        // Validate the replacement cert+key pair before restarting workers
-        probe_ctx := tls.server_config_alloc(chk_arena, cur_cert, cur_key) catch {
-          mem.arena_release(chk_arena)
-          continue
-        }
-        tls.config_release(&probe_ctx)
-        valid_reload = true
-      }
-      mem.arena_release(chk_arena)
-      if valid_reload { break }
-    }
-
-    evented.stop(workers[..])
-    _ = evented.join(workers[..]) catch {}
-    tls.config_release(&tls_ctx)
-    mem.arena_release(srv_arena)
-    mem.arena_release(gen_arena)
   }
 }
 
