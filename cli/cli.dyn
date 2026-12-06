@@ -11,9 +11,10 @@ use "std/console"
 use "std/fs"
 use "std/process"
 use core "../core"
+use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.4.0"
+pub const Version: str = "0.5.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -38,6 +39,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("desk {}", Version)
     return 0
   }
+  ensure_desk_schemas(arena)
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
   if bytes.equal(cmd, "resolve") { return cmd_resolve(arena, rest) }
   if bytes.equal(cmd, "diff") { return cmd_diff(arena, rest) }
@@ -96,7 +98,7 @@ fn print_usage() {
   console.println("  desk pkg      add|install|list                              Manage reusable DCF packages (desk.lock)")
   console.println("  desk validate <cluster.dcf>                                 Validate manifest against DCF schemas")
   console.println("  desk resolve  <cluster.dcf>                                 Print canonical resolved DCF")
-  console.println("  desk diff     <cluster.dcf> [--state PATH]                  Show desired-vs-actual plan")
+  console.println("  desk diff     <cluster.dcf> [--exit-code] [--state PATH]    Show desired-vs-actual plan")
   console.println("  desk apply    <cluster.dcf> [--server URL --token TOK]      Reconcile locally or push to server")
   console.println("  desk status   [--server URL --token TOK] [--state PATH]     Show revision, nodes, and instances")
   console.println("  desk history  [--state PATH]                                List stored cluster revisions")
@@ -104,7 +106,7 @@ fn print_usage() {
   console.println("  desk scale    <workload> <replicas> [--ns NS]               Scale a running workload immediately")
   console.println("  desk restart  <workload> [--ns NS]                          Gracefully restart a running workload")
   console.println("  desk rollback [rev] [--state PATH]                          Restore previous or specified revision")
-  console.println("  desk down     [--server URL --token TOK] [--state PATH]     Stop all managed workloads")
+  console.println("  desk down     [--volumes|-v] [--server URL] [--state PATH]  Stop all managed workloads (and optional volumes)")
   console.println("  desk secret   set|get|list|rm ...                           Manage AEAD-encrypted cluster secrets")
   console.println("  desk dev      <cluster.dcf> [--port PORT] [--interval MS]   Hot-reload, supervise, cron & local ingress")
   console.println("  desk server   [--port 7443] [--tls-cert C --tls-key K]      Run multi-node control plane API")
@@ -140,7 +142,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_bool_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build") || bytes.equal(arg, "-i") || bytes.equal(arg, "-t") || bytes.equal(arg, "-it") || bytes.equal(arg, "-ti") || bytes.equal(arg, "--interactive") || bytes.equal(arg, "--tty") || bytes.equal(arg, "--acme-staging") || bytes.equal(arg, "--acme-renew")
+  return bytes.equal(arg, "--once") || bytes.equal(arg, "-A") || bytes.equal(arg, "--all-namespaces") || bytes.equal(arg, "-f") || bytes.equal(arg, "--follow") || bytes.equal(arg, "--json") || bytes.equal(arg, "--with-infra") || bytes.equal(arg, "--build") || bytes.equal(arg, "--exit-code") || bytes.equal(arg, "--volumes") || bytes.equal(arg, "-v") || bytes.equal(arg, "-i") || bytes.equal(arg, "-t") || bytes.equal(arg, "-it") || bytes.equal(arg, "-ti") || bytes.equal(arg, "--interactive") || bytes.equal(arg, "--tty") || bytes.equal(arg, "--acme-staging") || bytes.equal(arg, "--acme-renew")
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -958,6 +960,7 @@ fn cmd_diff(arena: *mem.Arena, args: [][]const u8) i32 {
   current := core.refresh_instances(arena, &store) catch []
   plan := core.build_plan(arena, &expanded.cluster, current)
   console.print("{}", core.format_plan(arena, loaded.cluster.name, &plan))
+  if has_flag(args, "--exit-code") && plan.has_changes { return 2 }
   return 0
 }
 
@@ -1423,6 +1426,11 @@ fn cmd_down(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: teardown failed")
     return 1
   }
+  if has_flag(args, "--volumes") || has_flag(args, "-v") {
+    vols := core.remove_managed_volumes(arena, &store)
+    console.println("stopped {} managed instance(s) and removed {} volume(s)", stopped, vols)
+    return 0
+  }
   console.println("stopped {} managed instance(s)", stopped)
   return 0
 }
@@ -1766,13 +1774,67 @@ fn cmd_mesh(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn install_desk_schemas(arena: *mem.Arena) str {
+fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
+  empty_e: []u8
+  xdg := process.environment(arena, "XDG_CONFIG_HOME") catch empty_e
+  reg_dir: str = ""
+  if xdg.len > 0 {
+    reg_dir = strings.format(arena, "{}/dcf", xdg)
+  } else {
+    home := process.environment(arena, "HOME") catch empty_e
+    if home.len == 0 { return }
+    reg_dir = strings.format(arena, "{}/.config/dcf", home)
+  }
+  _ = fs.make_directory_all(reg_dir) catch {}
+  reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
+  b := strings.Builder{}
+  strings.append(arena, &b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
+  wrote := false
+  if fs.exists(reg) {
+    src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
+    if src.len > 0 {
+      problem: dcf.Problem
+      tree := dcf.parse_tree(arena, src, &problem) catch nil
+      if tree != nil && dcf.kind(tree) == .Table {
+        m := tree.first
+        for m != nil {
+          if dcf.kind(m) == .String && m.key.len > 0 {
+            if bytes.equal(m.key, prefix_name) {
+              strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+              wrote = true
+            } else {
+              strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
+            }
+          }
+          m = m.next
+        }
+      }
+    }
+  }
+  if !wrote {
+    strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+  }
+  _ = fs.write_all(reg, strings.bytes(&b)) catch {}
+}
+
+fn desk_schemas_dir(arena: *mem.Arena) str {
   empty_h: []u8
   home := process.environment(arena, "HOME") catch empty_h
-  dir := ".desk/schemas"
-  if home.len > 0 {
-    dir = strings.format(arena, "{}/.desk/schemas", home)
-  }
+  if home.len > 0 { return strings.format(arena, "{}/.desk/schemas", home) }
+  return ".desk/schemas"
+}
+
+fn ensure_desk_schemas(arena: *mem.Arena) {
+  dir := desk_schemas_dir(arena)
+  stamp := strings.format(arena, "{}/.version", dir)
+  empty_b: []u8
+  cur := fs.read_all(arena, stamp, 64) catch empty_b
+  if bytes.equal(cur, Version) { return }
+  _ = install_desk_schemas(arena)
+}
+
+fn install_desk_schemas(arena: *mem.Arena) str {
+  dir := desk_schemas_dir(arena)
   _ = fs.make_directory_all(dir) catch {}
   _ = fs.write_all(strings.format(arena, "{}/probe.schema.dcf", dir), schemas.ProbeSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/workload.schema.dcf", dir), schemas.WorkloadSchemaSrc) catch {}
@@ -1783,8 +1845,9 @@ fn install_desk_schemas(arena: *mem.Arena) str {
   _ = fs.make_directory_all(op_dir) catch {}
   _ = fs.write_all(strings.format(arena, "{}/postgres.schema.dcf", op_dir), core.PostgresCrdSchema) catch {}
   _ = fs.write_all(strings.format(arena, "{}/redis.schema.dcf", op_dir), core.RedisCrdSchema) catch {}
-  if home.len > 0 { return "~/.desk/schemas/cluster.schema.dcf" }
-  return strings.format(arena, "{}/cluster.schema.dcf", dir)
+  _ = fs.write_all(strings.format(arena, "{}/.version", dir), Version) catch {}
+  register_dcf_prefix(arena, "desk", dir)
+  return "$desk/cluster"
 }
 
 fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {

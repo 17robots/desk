@@ -855,7 +855,20 @@ fn resolve_workload_env(arena: *mem.Arena, store: *const StateStore, w: *const W
     array.push(&list, kv)
   }
   for sec in w.secrets {
-    val := try get_secret(arena, store, w.namespace, sec.value)
+    sec_ns := w.namespace
+    sec_name := sec.value
+    slash := sec_name.len
+    for i in 0..sec_name.len {
+      if sec_name[i] == '/' {
+        slash = i
+        break
+      }
+    }
+    if slash < sec_name.len && slash > 0 && slash + 1 < sec_name.len {
+      sec_ns = sec_name[..slash]
+      sec_name = sec_name[slash + 1..]
+    }
+    val := try get_secret(arena, store, sec_ns, sec_name)
     array.push(&list, KvPair{ key: sec.key, value: val })
   }
   return list.items
@@ -980,9 +993,70 @@ fn wait_instance_ready(arena: *mem.Arena, inst: *const InstanceRecord, w: *const
     if !insp.running {
       return ProbeResult{ ok: false, detail: "instance exited before becoming healthy" }
     }
-    last = run_probe(arena, &probe_spec)
+    if probe_spec.kind == .Exec && bytes.equal(inst.runtime, "oci") {
+      if probe_spec.cmd.len == 0 {
+        last = ProbeResult{ ok: false, detail: "empty exec probe cmd" }
+      } else {
+        ecap := runtime_exec(arena, inst, probe_spec.cmd) catch {
+          last = ProbeResult{ ok: false, detail: "oci exec probe failed" }
+          if time.deadline_expired(&deadline) { return last }
+          time.sleep(150 * time.Millisecond)
+          continue
+        }
+        if !ecap.timed_out && ecap.exit.finished && ecap.exit.code == 0 {
+          last = ProbeResult{ ok: true, detail: "oci exec exit 0" }
+        } else {
+          last = ProbeResult{ ok: false, detail: strings.format(arena, "oci exec exit {}", ecap.exit.code) }
+        }
+      }
+    } else {
+      last = run_probe(arena, &probe_spec)
+    }
     if last.ok { return last }
     if time.deadline_expired(&deadline) { return last }
     time.sleep(150 * time.Millisecond)
   }
+}
+
+// Removes named persistent OCI volumes referenced by the latest revision's workloads (for `desk down --volumes`).
+pub fn remove_managed_volumes(arena: *mem.Arena, store: *const StateStore) usize {
+  empty_rev := RevisionRecord{}
+  latest := latest_revision(arena, store) catch empty_rev
+  if latest.canonical_dcf.len == 0 { return 0 }
+  parsed := parse_cluster_source(arena, latest.canonical_dcf, "teardown.dcf")
+  if !parsed.ok { return 0 }
+  expanded := expand_cluster_resources(arena, store, &parsed.cluster)
+  eff := parsed.cluster
+  if expanded.ok { eff = expanded.cluster }
+
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 { return 0 }
+  removed: usize = 0
+  seen := array.make<str>(arena)
+  for w in eff.workloads {
+    for v in w.volumes {
+      if v.name.len == 0 || v.name[0] == '/' || v.name[0] == '.' { continue }
+      if !bytes.equal(v.kind, "persistent") && v.kind.len > 0 { continue }
+      dup := false
+      for sv in seen.items {
+        if bytes.equal(sv, v.name) {
+          dup = true
+          break
+        }
+      }
+      if dup { continue }
+      array.push(&seen, v.name)
+      vargs: [5][]const u8 = [cli, "volume", "rm", "-f", v.name]
+      no_cap := process.Captured{}
+      cap := process.capture(
+        arena,
+        cli,
+        vargs[..],
+        process.Options{ environment: inherit_base_env(arena), group: true },
+        process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch no_cap
+      if cap.exit.finished && cap.exit.code == 0 { removed += 1 }
+    }
+  }
+  return removed
 }
