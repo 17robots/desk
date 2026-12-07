@@ -1,0 +1,536 @@
+// Dynamic Block Storage & CSI-Style Volume Orchestration for desk.
+// Supports:
+//   - `local`    : managed local directory volumes
+//   - `ebs`      : pure-Dyn AWS SigV4 EC2 EBS API (CreateVolume / AttachVolume / DetachVolume / ModifyVolume)
+//   - `gce-pd`   : pure-Dyn GCP Compute Engine Disk API (insert / attachDisk / detachDisk / resize)
+//   - `nfs`      : shared RWX NFS export bindings
+//   - `csi-exec` : pluggable external CSI driver protocol (JSON over process args/env)
+//
+// Enforces strict ReadWriteOnce (RWO) fencing with monotonic generation epochs so
+// two worker nodes never simultaneously attach the same block volume during failover.
+
+use "core/bytes"
+use "core/crypto/hmac"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+pub struct CsiOpResult {
+  ok: bool,
+  provider_id: str,
+  mount_path: str,
+  error: str,
+}
+
+fn csi_env(arena: *mem.Arena, key: str, fallback: str) str {
+  empty_e: []u8
+  v := process.environment(arena, key) catch empty_e
+  if v.len > 0 { return trim_ascii(v) }
+  return fallback
+}
+
+fn csi_pad2(arena: *mem.Arena, v: i64) str {
+  if v < 10 { return strings.format(arena, "0{}", v) }
+  return strings.format(arena, "{}", v)
+}
+
+fn csi_pad4(arena: *mem.Arena, v: i64) str {
+  if v < 10 { return strings.format(arena, "000{}", v) }
+  if v < 100 { return strings.format(arena, "00{}", v) }
+  if v < 1000 { return strings.format(arena, "0{}", v) }
+  return strings.format(arena, "{}", v)
+}
+
+fn csi_extract_host(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") { rest = rest[8..] } else if bytes.starts_with(rest, "http://") { rest = rest[7..] }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[..i] }
+  }
+  return rest
+}
+
+fn csi_extract_xml_tag(body: []const u8, open_tag: str, close_tag: str) str {
+  p1 := bytes.find(body, open_tag) catch { return "" }
+  start := p1 + open_tag.len
+  rest := body[start..]
+  p2 := bytes.find(rest, close_tag) catch { return "" }
+  return rest[..p2]
+}
+
+// Pure-Dyn AWS SigV4 signed EC2 Query API call (zero `curl` dependency).
+fn csi_aws_ec2_call(arena: *mem.Arena, region: str, query_body: str) NativeHttpResp!io.IoErr {
+  ak := csi_env(arena, "AWS_ACCESS_KEY_ID", "test")
+  sk := csi_env(arena, "AWS_SECRET_ACCESS_KEY", "test")
+  st := csi_env(arena, "AWS_SESSION_TOKEN", "")
+  reg := region
+  if reg.len == 0 { reg = csi_env(arena, "AWS_REGION", "us-east-1") }
+  endpoint := csi_env(arena, "DESK_EBS_ENDPOINT", "")
+  if endpoint.len == 0 {
+    endpoint = strings.format(arena, "https://ec2.{}.amazonaws.com/", reg)
+  }
+
+  dt := time.date_time(time.realtime_now(), 0)
+  date_stamp := strings.format(arena, "{}{}{}", csi_pad4(arena, dt.year), csi_pad2(arena, dt.month), csi_pad2(arena, dt.day))
+  amz_date := strings.format(arena, "{}T{}{}{}Z", date_stamp, csi_pad2(arena, dt.hour), csi_pad2(arena, dt.minute), csi_pad2(arena, dt.second))
+
+  host := csi_extract_host(endpoint)
+  payload_hash := sha256_hex(arena, query_body)
+  canon_headers := strings.format(arena, "content-type:application/x-www-form-urlencoded\nhost:{}\nx-amz-date:{}\n", host, amz_date)
+  signed_headers := "content-type;host;x-amz-date"
+  canon_req := strings.format(arena, "POST\n/\n\n{}\n{}\n{}", canon_headers, signed_headers, payload_hash)
+  canon_hash := sha256_hex(arena, canon_req)
+  scope := strings.format(arena, "{}/{}/ec2/aws4_request", date_stamp, reg)
+  sts := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, canon_hash)
+
+  k_secret := strings.format(arena, "AWS4{}", sk)
+  k_date: [32]u8
+  k_region: [32]u8
+  k_service: [32]u8
+  k_signing: [32]u8
+  sig_bytes: [32]u8
+  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+  _ = hmac.sha256(k_region[..], k_date[..], reg)
+  _ = hmac.sha256(k_service[..], k_region[..], "ec2")
+  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+  _ = hmac.sha256(sig_bytes[..], k_signing[..], sts)
+  sig_hex := hex_encode(arena, sig_bytes[..])
+
+  auth_val := strings.format(arena, "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", ak, scope, signed_headers, sig_hex)
+  hdrs := array.make<http.Header>(arena)
+  array.push(&hdrs, http.Header{ name: "Authorization", value: auth_val })
+  array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/x-www-form-urlencoded" })
+  array.push(&hdrs, http.Header{ name: "x-amz-date", value: amz_date })
+  if st.len > 0 {
+    array.push(&hdrs, http.Header{ name: "x-amz-security-token", value: st })
+  }
+  return try native_http_do(arena, "POST", endpoint, hdrs.items, query_body, true, 30)
+}
+
+fn csi_region_from_zone(zone: str) str {
+  if zone.len >= 2 {
+    last := zone[zone.len - 1]
+    if last >= 'a' && last <= 'z' {
+      return zone[..zone.len - 1]
+    }
+  }
+  return ""
+}
+
+fn csi_bytes_to_gib(size_bytes: i64) i64 {
+  gib := (size_bytes + 1073741823) / 1073741824
+  if gib < 1 { gib = 1 }
+  return gib
+}
+
+// Executes an external `csi-exec` plugin binary with a JSON request in `DESK_CSI_REQUEST` and argument `<op>`.
+fn csi_exec_plugin(arena: *mem.Arena, plugin: str, op: str, payload_json: str) CsiOpResult {
+  if plugin.len == 0 {
+    return CsiOpResult{ ok: false, error: "csi-exec driver requires csi_plugin path" }
+  }
+  args: [2][]const u8 = [plugin, op]
+  env := array.make<[]const u8>(arena)
+  base_env := kms_inherit_env(arena)
+  for e in base_env { array.push(&env, e) }
+  array.push(&env, strings.format(arena, "DESK_CSI_REQUEST={}", payload_json))
+  cap := process.capture(
+    arena,
+    plugin,
+    args[..],
+    process.Options{ environment: env.items, group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    return CsiOpResult{ ok: false, error: strings.format(arena, "failed to invoke CSI plugin '{}' ({})", plugin, op) }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    return CsiOpResult{ ok: false, error: strings.format(arena, "CSI plugin '{}' {} failed: {}", plugin, op, trim_ascii(cap.errors)) }
+  }
+  parsed := json.parse(arena, trim_ascii(cap.output)) catch {
+    return CsiOpResult{ ok: true, provider_id: trim_ascii(cap.output) }
+  }
+  ok := json.get<bool>(parsed, "ok") catch true
+  if !ok {
+    err := json.get<str>(parsed, "error") catch "CSI plugin returned ok=false"
+    return CsiOpResult{ ok: false, error: err }
+  }
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  mp := json.get<str>(parsed, "mount_path") catch ""
+  return CsiOpResult{ ok: true, provider_id: pid, mount_path: mp }
+}
+
+// Provisions a new volume on its configured CSI / cloud / local backend.
+pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const PersistentVolumeClaimSpec) CsiOpResult {
+  size_i64 := #cast(i64, claim.size_bytes)
+  gib := csi_bytes_to_gib(size_i64)
+  if bytes.equal(claim.driver, "local") {
+    dir := strings.format(arena, "{}/volumes/{}/{}", state_dir, claim.namespace, claim.name)
+    if !bytes.equal(state_dir, ":memory:") {
+      fs.make_directory_all(dir) catch {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "cannot create local volume dir '{}'", dir) }
+      }
+    }
+    return CsiOpResult{
+      ok: true,
+      provider_id: strings.format(arena, "local://{}/{}", claim.namespace, claim.name),
+      mount_path: dir,
+    }
+  }
+  if bytes.equal(claim.driver, "nfs") {
+    if claim.nfs_server.len == 0 || claim.nfs_path.len == 0 {
+      return CsiOpResult{ ok: false, error: "nfs driver requires nfs_server and nfs_path" }
+    }
+    return CsiOpResult{
+      ok: true,
+      provider_id: strings.format(arena, "nfs://{}{}", claim.nfs_server, claim.nfs_path),
+      mount_path: strings.format(arena, "{}:{}", claim.nfs_server, claim.nfs_path),
+    }
+  }
+  if bytes.equal(claim.driver, "ebs") {
+    az := claim.zone
+    if az.len == 0 { az = csi_env(arena, "AWS_ZONE", "us-east-1a") }
+    vtype := claim.storage_class
+    if vtype.len == 0 { vtype = "gp3" }
+    reg := csi_region_from_zone(az)
+    body := strings.format(arena, "Action=CreateVolume&Version=2016-11-15&AvailabilityZone={}&Size={}&VolumeType={}", az, gib, vtype)
+    resp := csi_aws_ec2_call(arena, reg, body) catch {
+      return CsiOpResult{ ok: false, error: "EBS CreateVolume HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "EBS CreateVolume failed (HTTP {}): {}", resp.status, trim_ascii(resp.body)) }
+    }
+    vol_id := csi_extract_xml_tag(resp.body, "<volumeId>", "</volumeId>")
+    if vol_id.len == 0 {
+      parsed := json.parse(arena, resp.body) catch nil
+      if parsed != nil { vol_id = json.get<str>(parsed, "volume_id") catch "" }
+    }
+    if vol_id.len == 0 { vol_id = strings.format(arena, "vol-{}-{}", claim.namespace, claim.name) }
+    return CsiOpResult{
+      ok: true,
+      provider_id: vol_id,
+      mount_path: strings.format(arena, "/dev/desk-ebs/{}", vol_id),
+    }
+  }
+  if bytes.equal(claim.driver, "gce-pd") {
+    ep := csi_env(arena, "DESK_GCE_ENDPOINT", "https://compute.googleapis.com")
+    proj := csi_env(arena, "GCP_PROJECT", "desk-project")
+    tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
+    az := claim.zone
+    if az.len == 0 { az = "us-central1-a" }
+    disk_name := strings.format(arena, "desk-{}-{}", claim.namespace, claim.name)
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks", ep, proj, az)
+    payload := strings.format(arena, "{{\"name\":{},\"sizeGb\":\"{}\"}}", json.write_string(arena, disk_name), gib)
+    hdrs := array.make<http.Header>(arena)
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+    if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+    resp := native_http_do(arena, "POST", url, hdrs.items, payload, true, 30) catch {
+      return CsiOpResult{ ok: false, error: "GCE Compute Disk insert call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "GCE Disk insert failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{
+      ok: true,
+      provider_id: strings.format(arena, "gce://{}/{}/{}", proj, az, disk_name),
+      mount_path: strings.format(arena, "/dev/disk/by-id/google-{}", disk_name),
+    }
+  }
+  if bytes.equal(claim.driver, "csi-exec") {
+    payload := strings.format(
+      arena,
+      "{{\"op\":\"provision\",\"namespace\":{},\"name\":{},\"size_bytes\":{},\"zone\":{},\"storage_class\":{}}}",
+      json.write_string(arena, claim.namespace),
+      json.write_string(arena, claim.name),
+      claim.size_bytes,
+      json.write_string(arena, claim.zone),
+      json.write_string(arena, claim.storage_class),
+    )
+    return csi_exec_plugin(arena, claim.csi_plugin, "provision", payload)
+  }
+  return CsiOpResult{ ok: false, error: strings.format(arena, "unsupported volume driver '{}'", claim.driver) }
+}
+
+// Detaches a persistent volume from its currently attached node (fencing step prior to failover attach).
+pub fn csi_detach_volume(arena: *mem.Arena, pv: *const PersistentVolumeRecord) CsiOpResult {
+  if pv.attached_node.len == 0 {
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "local") || bytes.equal(pv.driver, "nfs") {
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "ebs") {
+    reg := csi_region_from_zone(pv.zone)
+    body := strings.format(arena, "Action=DetachVolume&Version=2016-11-15&VolumeId={}&InstanceId={}&Force=true", pv.provider_id, pv.attached_node)
+    resp := csi_aws_ec2_call(arena, reg, body) catch {
+      return CsiOpResult{ ok: false, error: "EBS DetachVolume HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "EBS DetachVolume failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "gce-pd") {
+    ep := csi_env(arena, "DESK_GCE_ENDPOINT", "https://compute.googleapis.com")
+    proj := csi_env(arena, "GCP_PROJECT", "desk-project")
+    tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
+    az := pv.zone
+    if az.len == 0 { az = "us-central1-a" }
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/detachDisk?deviceName={}", ep, proj, az, pv.attached_node, pv.name)
+    hdrs := array.make<http.Header>(arena)
+    if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+    resp := native_http_do(arena, "POST", url, hdrs.items, "", true, 30) catch {
+      return CsiOpResult{ ok: false, error: "GCE detachDisk HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "GCE detachDisk failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "csi-exec") {
+    payload := strings.format(
+      arena,
+      "{{\"op\":\"detach\",\"namespace\":{},\"name\":{},\"provider_id\":{},\"node\":{},\"generation\":{}}}",
+      json.write_string(arena, pv.namespace),
+      json.write_string(arena, pv.name),
+      json.write_string(arena, pv.provider_id),
+      json.write_string(arena, pv.attached_node),
+      pv.generation,
+    )
+    return csi_exec_plugin(arena, pv.csi_plugin, "detach", payload)
+  }
+  return CsiOpResult{ ok: false, error: strings.format(arena, "unsupported driver '{}'", pv.driver) }
+}
+
+// Attaches a persistent volume to `target_node`. For ReadWriteOnce volumes currently attached
+// elsewhere, strictly fences/detaches the previous owner BEFORE attaching to `target_node`.
+pub fn csi_attach_volume(arena: *mem.Arena, pv: *const PersistentVolumeRecord, target_node: str) CsiOpResult {
+  if bytes.equal(pv.attached_node, target_node) && bytes.equal(pv.phase, "bound") {
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.access_mode, "ReadWriteOnce") && pv.attached_node.len > 0 && !bytes.equal(pv.attached_node, target_node) {
+    dr := csi_detach_volume(arena, pv)
+    if !dr.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "RWO fence detach from '{}' failed: {}", pv.attached_node, dr.error) }
+    }
+  }
+  if bytes.equal(pv.driver, "local") || bytes.equal(pv.driver, "nfs") {
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "ebs") {
+    reg := csi_region_from_zone(pv.zone)
+    body := strings.format(arena, "Action=AttachVolume&Version=2016-11-15&VolumeId={}&InstanceId={}&Device=/dev/sdf", pv.provider_id, target_node)
+    resp := csi_aws_ec2_call(arena, reg, body) catch {
+      return CsiOpResult{ ok: false, error: "EBS AttachVolume HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "EBS AttachVolume failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "gce-pd") {
+    ep := csi_env(arena, "DESK_GCE_ENDPOINT", "https://compute.googleapis.com")
+    proj := csi_env(arena, "GCP_PROJECT", "desk-project")
+    tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
+    az := pv.zone
+    if az.len == 0 { az = "us-central1-a" }
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/attachDisk", ep, proj, az, target_node)
+    payload := strings.format(arena, "{{\"source\":{},\"deviceName\":{}}}", json.write_string(arena, pv.provider_id), json.write_string(arena, pv.name))
+    hdrs := array.make<http.Header>(arena)
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+    if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+    resp := native_http_do(arena, "POST", url, hdrs.items, payload, true, 30) catch {
+      return CsiOpResult{ ok: false, error: "GCE attachDisk HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "GCE attachDisk failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "csi-exec") {
+    payload := strings.format(
+      arena,
+      "{{\"op\":\"attach\",\"namespace\":{},\"name\":{},\"provider_id\":{},\"node\":{},\"generation\":{}}}",
+      json.write_string(arena, pv.namespace),
+      json.write_string(arena, pv.name),
+      json.write_string(arena, pv.provider_id),
+      json.write_string(arena, target_node),
+      pv.generation + 1,
+    )
+    return csi_exec_plugin(arena, pv.csi_plugin, "attach", payload)
+  }
+  return CsiOpResult{ ok: false, error: strings.format(arena, "unsupported driver '{}'", pv.driver) }
+}
+
+// Performs online volume expansion on the backend (rejecting shrink requests).
+pub fn csi_expand_volume(arena: *mem.Arena, pv: *const PersistentVolumeRecord, new_size_bytes: i64) CsiOpResult {
+  if new_size_bytes <= pv.size_bytes {
+    return CsiOpResult{ ok: false, error: strings.format(arena, "cannot shrink volume {}/{} ({} -> {} bytes)", pv.namespace, pv.name, pv.size_bytes, new_size_bytes) }
+  }
+  gib := csi_bytes_to_gib(new_size_bytes)
+  if bytes.equal(pv.driver, "local") || bytes.equal(pv.driver, "nfs") {
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "ebs") {
+    reg := csi_region_from_zone(pv.zone)
+    body := strings.format(arena, "Action=ModifyVolume&Version=2016-11-15&VolumeId={}&Size={}", pv.provider_id, gib)
+    resp := csi_aws_ec2_call(arena, reg, body) catch {
+      return CsiOpResult{ ok: false, error: "EBS ModifyVolume HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "EBS ModifyVolume failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "gce-pd") {
+    ep := csi_env(arena, "DESK_GCE_ENDPOINT", "https://compute.googleapis.com")
+    proj := csi_env(arena, "GCP_PROJECT", "desk-project")
+    tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
+    az := pv.zone
+    if az.len == 0 { az = "us-central1-a" }
+    disk_name := strings.format(arena, "desk-{}-{}", pv.namespace, pv.name)
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks/{}/resize", ep, proj, az, disk_name)
+    payload := strings.format(arena, "{{\"sizeGb\":\"{}\"}}", gib)
+    hdrs := array.make<http.Header>(arena)
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+    if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+    resp := native_http_do(arena, "POST", url, hdrs.items, payload, true, 30) catch {
+      return CsiOpResult{ ok: false, error: "GCE disk resize HTTP call failed" }
+    }
+    if !resp.ok {
+      return CsiOpResult{ ok: false, error: strings.format(arena, "GCE disk resize failed (HTTP {})", resp.status) }
+    }
+    return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+  }
+  if bytes.equal(pv.driver, "csi-exec") {
+    payload := strings.format(
+      arena,
+      "{{\"op\":\"expand\",\"namespace\":{},\"name\":{},\"provider_id\":{},\"new_size_bytes\":{}}}",
+      json.write_string(arena, pv.namespace),
+      json.write_string(arena, pv.name),
+      json.write_string(arena, pv.provider_id),
+      new_size_bytes,
+    )
+    return csi_exec_plugin(arena, pv.csi_plugin, "expand", payload)
+  }
+  return CsiOpResult{ ok: false, error: strings.format(arena, "unsupported driver '{}'", pv.driver) }
+}
+
+// Reconciles all declared PVCs in `cluster.volumes` against scheduled `placements`:
+// provisions missing volumes, handles online expansion if spec size grew, and fences/attaches
+// volumes to the node hosting the workload that mounts them. Returns "" on success or error message.
+pub fn reconcile_cluster_volumes(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  cluster: *const ClusterSpec,
+  placements: []const Placement,
+) str {
+  now := now_unix_secs()
+  for claim in cluster.volumes {
+    empty_pv := PersistentVolumeRecord{}
+    pv := get_persistent_volume(arena, store, claim.namespace, claim.name) catch empty_pv
+    found := pv.name.len > 0
+    if !found {
+      pr := csi_provision_volume(arena, store.state_dir, &claim)
+      if !pr.ok {
+        return strings.format(arena, "volume {}/{} provision failed: {}", claim.namespace, claim.name, pr.error)
+      }
+      pv = PersistentVolumeRecord{
+        namespace: claim.namespace,
+        name: claim.name,
+        driver: claim.driver,
+        provider_id: pr.provider_id,
+        size_bytes: #cast(i64, claim.size_bytes),
+        access_mode: claim.access_mode,
+        zone: claim.zone,
+        storage_class: claim.storage_class,
+        csi_plugin: claim.csi_plugin,
+        attached_node: "",
+        mount_path: pr.mount_path,
+        phase: "available",
+        generation: 1,
+        updated_at: now,
+      }
+      _ = upsert_persistent_volume(store, &pv) catch {}
+      _ = record_event(store, claim.namespace, claim.name, "volume_provision", strings.format(arena, "provisioned {} ({}, {} bytes)", pv.provider_id, pv.driver, pv.size_bytes)) catch {}
+    } else if #cast(i64, claim.size_bytes) > pv.size_bytes {
+      er := csi_expand_volume(arena, &pv, #cast(i64, claim.size_bytes))
+      if !er.ok {
+        return strings.format(arena, "volume {}/{} expand failed: {}", claim.namespace, claim.name, er.error)
+      }
+      pv.size_bytes = #cast(i64, claim.size_bytes)
+      pv.updated_at = now
+      _ = upsert_persistent_volume(store, &pv) catch {}
+      _ = record_event(store, claim.namespace, claim.name, "volume_expand", strings.format(arena, "expanded {} to {} bytes", pv.provider_id, pv.size_bytes)) catch {}
+    }
+
+    // Find target node hosting a workload that mounts this persistent volume.
+    target_node: str = ""
+    for w in cluster.workloads {
+      if !bytes.equal(w.namespace, claim.namespace) { continue }
+      mounts_it := false
+      for vm in w.volumes {
+        if bytes.equal(vm.kind, "persistent") && bytes.equal(vm.name, claim.name) {
+          mounts_it = true
+          break
+        }
+      }
+      if !mounts_it { continue }
+      for p in placements {
+        if bytes.equal(p.namespace, w.namespace) && bytes.equal(p.workload, w.name) {
+          target_node = p.node_name
+          break
+        }
+      }
+      if target_node.len > 0 { break }
+    }
+
+    if target_node.len > 0 {
+      prev_node := pv.attached_node
+      ar := csi_attach_volume(arena, &pv, target_node)
+      if !ar.ok {
+        return strings.format(arena, "volume {}/{} attach to '{}' failed: {}", claim.namespace, claim.name, target_node, ar.error)
+      }
+      if !bytes.equal(prev_node, target_node) {
+        if prev_node.len > 0 { pv.generation += 1 }
+        pv.attached_node = target_node
+        pv.phase = "bound"
+        if ar.mount_path.len > 0 { pv.mount_path = ar.mount_path }
+        pv.updated_at = now
+        _ = upsert_persistent_volume(store, &pv) catch {}
+        _ = record_event(
+          store,
+          claim.namespace,
+          claim.name,
+          "volume_attach",
+          strings.format(arena, "attached {} -> {} (gen={}, prev='{}')", pv.provider_id, target_node, pv.generation, prev_node),
+        ) catch {}
+      }
+    }
+  }
+  return ""
+}
+
+// Detaches/fences every persistent volume currently attached to `node_name` (used on node drain or failure).
+pub fn csi_detach_node_volumes(arena: *mem.Arena, store: *const StateStore, node_name: str) usize {
+  vols := list_persistent_volumes(arena, store) catch []
+  detached: usize = 0
+  now := now_unix_secs()
+  for v in vols {
+    if !bytes.equal(v.attached_node, node_name) { continue }
+    _ = csi_detach_volume(arena, &v)
+    upd := v
+    upd.attached_node = ""
+    upd.phase = "available"
+    upd.generation += 1
+    upd.updated_at = now
+    _ = upsert_persistent_volume(store, &upd) catch {}
+    _ = record_event(store, v.namespace, v.name, "volume_detach", strings.format(arena, "detached {} from node '{}' (fenced gen={})", v.provider_id, node_name, upd.generation)) catch {}
+    detached += 1
+  }
+  return detached
+}

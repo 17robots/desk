@@ -12,6 +12,8 @@ use schemas "../schemas"
 
 pub enum RuntimeKind {
   Oci,
+  Containerd,
+  Crun,
   Process,
 }
 
@@ -130,6 +132,10 @@ pub struct WorkloadSpec {
   replicas: u32,
   cpu_millicores: u32,
   memory_bytes: u64,
+  gpus: u32,
+  gpu_model: str,
+  gpu_mig: str,
+  devices: []str,
   ports: []PortMapping,
   env: []KvPair,
   secrets: []KvPair,
@@ -174,6 +180,19 @@ pub struct GitOpsSpec {
   interval_ns: u64,
 }
 
+pub struct PersistentVolumeClaimSpec {
+  namespace: str,
+  name: str,
+  driver: str,
+  size_bytes: u64,
+  access_mode: str,
+  zone: str,
+  storage_class: str,
+  csi_plugin: str,
+  nfs_server: str,
+  nfs_path: str,
+}
+
 pub struct ClusterSpec {
   name: str,
   provider: str,
@@ -192,6 +211,7 @@ pub struct ClusterSpec {
   policies: PolicySpec,
   quotas: []NamespaceQuotaSpec,
   network_policies: []NetworkPolicySpec,
+  volumes: []PersistentVolumeClaimSpec,
   workloads: []WorkloadSpec,
   resources: []ResourceSpec,
   gitops: GitOpsSpec,
@@ -208,8 +228,14 @@ pub struct LoadResult {
 pub fn runtime_name(kind: RuntimeKind) str {
   case kind {
     .Oci => return "oci"
+    .Containerd => return "containerd"
+    .Crun => return "crun"
     .Process => return "process"
   }
+}
+
+pub fn is_container_runtime(kind: RuntimeKind) bool {
+  return kind == .Oci || kind == .Containerd || kind == .Crun
 }
 
 pub fn workload_key(arena: *mem.Arena, namespace: str, name: str) str {
@@ -857,14 +883,28 @@ fn push_unique_ns(list: *array.Array<str>, ns: str) {
 fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name: str, default_ns: str, cluster: *ClusterSpec, workloads_list: *array.Array<WorkloadSpec>) str {
   rt_str := val_str(dcf.get(item, "runtime"), "oci")
   rt := RuntimeKind.Oci
-  if bytes.equal(rt_str, "process") { rt = .Process }
+  if bytes.equal(rt_str, "process") {
+    rt = .Process
+  } else if bytes.equal(rt_str, "containerd") {
+    rt = .Containerd
+  } else if bytes.equal(rt_str, "crun") {
+    rt = .Crun
+  }
 
   res_val := dcf.get(item, "resources")
   cpu_mc: u32 = 500
   mem_bytes: u64 = 256 * 1024 * 1024
+  gpu_req: u32 = 0
+  gpu_mod: str = ""
+  gpu_mig: str = ""
+  dev_list: []str
   if dcf.kind(res_val) == .Table {
     cpu_mc = val_u32(dcf.get(res_val, "cpu_millicores"), 500)
     mem_bytes = val_u64(dcf.get(res_val, "memory"), 256 * 1024 * 1024)
+    gpu_req = val_u32(dcf.get(res_val, "gpus"), 0)
+    gpu_mod = val_str(dcf.get(res_val, "gpu_model"), "")
+    gpu_mig = val_str(dcf.get(res_val, "gpu_mig"), "")
+    dev_list = decode_string_list(arena, dcf.get(res_val, "devices"))
   }
 
   scale_val := dcf.get(item, "scale")
@@ -935,6 +975,10 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
     replicas: val_u32(dcf.get(item, "replicas"), 1),
     cpu_millicores: cpu_mc,
     memory_bytes: mem_bytes,
+    gpus: gpu_req,
+    gpu_model: gpu_mod,
+    gpu_mig: gpu_mig,
+    devices: dev_list,
     ports: wports,
     env: decode_kv_map(arena, dcf.get(item, "env")),
     secrets: decode_kv_map(arena, dcf.get(item, "secrets")),
@@ -972,7 +1016,7 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
 
   // Zero-duplication handoff: derive OCI `image` from draw-emitted `env` (`IMAGE_DIGEST` when pushed, else `IMAGE`)
   // and `network` from dam-emitted `env` (`OCI_NETWORK`) when omitted on the workload.
-  if w.runtime == .Oci && w.image.len == 0 {
+  if is_container_runtime(w.runtime) && w.image.len == 0 {
     env_img: str = ""
     env_dig: str = ""
     env_pushed := false
@@ -998,8 +1042,11 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   }
 
   // Semantic checks beyond structural DCF schema:
-  if w.runtime == .Oci && w.image.len == 0 {
-    return strings.format(arena, "workload '{}/{}': runtime = oci requires an 'image' field", w.namespace, w.name)
+  if (w.runtime == .Oci || w.runtime == .Containerd) && w.image.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = {} requires an 'image' field", w.namespace, w.name, runtime_name(w.runtime))
+  }
+  if w.runtime == .Crun && w.image.len == 0 && w.security.rootfs.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = crun requires 'image' or 'security.rootfs'", w.namespace, w.name)
   }
   if w.runtime == .Process && w.cmd.len == 0 {
     return strings.format(arena, "workload '{}/{}': runtime = process requires a non-empty 'cmd' list", w.namespace, w.name)
@@ -1150,6 +1197,33 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     }
   }
   cluster.network_policies = netpols.items
+
+  pvc_list := array.make<PersistentVolumeClaimSpec>(arena)
+  v_node := dcf.get(root, "volumes")
+  if dcf.kind(v_node) == .Table {
+    vi := v_node.first
+    for vi != nil {
+      if dcf.kind(vi) == .Table && vi.key.len > 0 {
+        vns := val_str(dcf.get(vi, "namespace"), default_ns)
+        if vns.len == 0 { vns = "default" }
+        push_unique_ns(&ns_list, vns)
+        array.push(&pvc_list, PersistentVolumeClaimSpec{
+          namespace: vns,
+          name: vi.key,
+          driver: val_str(dcf.get(vi, "driver"), "local"),
+          size_bytes: val_u64(dcf.get(vi, "size"), 10 * 1024 * 1024 * 1024),
+          access_mode: val_str(dcf.get(vi, "access_mode"), "ReadWriteOnce"),
+          zone: val_str(dcf.get(vi, "zone"), ""),
+          storage_class: val_str(dcf.get(vi, "storage_class"), ""),
+          csi_plugin: val_str(dcf.get(vi, "csi_plugin"), ""),
+          nfs_server: val_str(dcf.get(vi, "nfs_server"), ""),
+          nfs_path: val_str(dcf.get(vi, "nfs_path"), ""),
+        })
+      }
+      vi = vi.next
+    }
+  }
+  cluster.volumes = pvc_list.items
 
   workloads_list := array.make<WorkloadSpec>(arena)
   w_node := dcf.get(root, "workloads")

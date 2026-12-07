@@ -15,7 +15,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.16.2"
+pub const Version: str = "0.17.0"
 const DefaultStatePath: str = ".desk/state.db"
 
 struct ResolvedTarget {
@@ -73,6 +73,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "mesh") { return cmd_mesh(arena, rest) }
   if bytes.equal(cmd, "netpol") { return cmd_netpol(arena, rest) }
   if bytes.equal(cmd, "snapshot") || bytes.equal(cmd, "snap") { return cmd_snapshot(arena, rest) }
+  if bytes.equal(cmd, "volumes") || bytes.equal(cmd, "vol") { return cmd_volumes(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   if bytes.equal(cmd, "ingress") { return cmd_ingress(arena, rest) }
   if bytes.equal(cmd, "cordon") { return cmd_node_maint(arena, "cordon", rest) }
@@ -125,6 +126,7 @@ fn print_usage() {
   console.println("  desk mesh     [config NODE] [--server URL --token TOK]      Inspect WireGuard mesh or emit wg0.conf")
   console.println("  desk netpol   [cluster.dcf] [--nft|--apply|--check]         Inspect or enforce L3/L4 nftables policies")
   console.println("  desk snapshot push|restore <src|s3://b/k> <s3://b/k|dst>    AEAD-encrypted S3 volume/directory snapshots")
+  console.println("  desk volumes  list|expand|detach [--server URL --token TOK] Manage CSI persistent volumes (EBS/GCE/NFS/exec)")
   console.println("  desk audit    [--verify] [--limit 50] [--json] [--server U] Inspect or verify tamper-evident audit chain")
   console.println("  desk ingress  [--port 8080] [--bind 0.0.0.0|::] [--http2]   Multi-node IPv4/IPv6 dual-stack edge ingress")
   console.println("  desk federation status|apply|rollout <fed.dcf> [cluster]    Multi-region progressive rollout & failover")
@@ -2029,13 +2031,15 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
   labels := find_flag(args, "--labels", "")
   cpu_str := find_flag(args, "--cpu", "4000")
   mem_str := find_flag(args, "--memory", "4294967296")
+  gpu_str := find_flag(args, "--gpus", "0")
+  gpu_model := find_flag(args, "--gpu-model", "")
   int_str := find_flag(args, "--interval", "500")
   dns_port_str := find_flag(args, "--dns-port", "0")
   wg_key_path := find_flag(args, "--wg-key", "")
   mesh_conf_path := find_flag(args, "--mesh-conf", "")
 
   if server_url.len == 0 || name.len == 0 {
-    console.eprintln("usage: desk agent --server URL --token TOK --name NODE [--address IP] [--labels DCF] [--cpu 4000] [--memory BYTES] [--interval MS] [--dns-port PORT] [--wg-key PATH] [--mesh-conf PATH] [--state PATH]")
+    console.eprintln("usage: desk agent --server URL --token TOK --name NODE [--address IP] [--labels DCF] [--cpu 4000] [--memory BYTES] [--gpus N] [--gpu-model MODEL] [--interval MS] [--dns-port PORT] [--wg-key PATH] [--mesh-conf PATH] [--state PATH]")
     return 2
   }
   default_db := strings.format(arena, ".desk/agent-{}.db", name)
@@ -2054,6 +2058,8 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
     labels_dcf: labels,
     cpu_total: parse.value<i64>(cpu_str) catch 4000,
     mem_total: parse.value<i64>(mem_str) catch 4294967296,
+    gpu_total: parse.value<i64>(gpu_str) catch 0,
+    gpu_model: gpu_model,
     interval_ms: parse.value<i64>(int_str) catch 500,
     dns_port: parse.value<u16>(dns_port_str) catch 0,
     wg_key_path: wg_key_path,
@@ -2064,6 +2070,113 @@ fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   return 0
+}
+
+fn cmd_volumes(arena: *mem.Arena, args: [][]const u8) i32 {
+  sub: str = "list"
+  if args.len > 0 && !bytes.starts_with(args[0], "-") { sub = args[0] }
+  target := resolve_target(arena, args, "")
+  if target.server.len == 0 {
+    store := core.open_sqlite_store(arena, target.state_path) catch {
+      console.eprintln("error: cannot open state store '{}'", target.state_path)
+      return 1
+    }
+    defer core.close_store(&store)
+    vols := core.list_persistent_volumes(arena, &store) catch []
+    if vols.len == 0 {
+      console.println("(no CSI persistent volumes recorded)")
+      return 0
+    }
+    console.println("NAMESPACE/NAME\tDRIVER\tSIZE_GIB\tMODE\tZONE\tNODE\tPHASE\tGEN\tPROVIDER_ID")
+    for v in vols {
+      gib := (v.size_bytes + 1073741823) / 1073741824
+      console.println("{}/{}\t{}\t{}GiB\t{}\t{}\t{}\t{}\t{}\t{}", v.namespace, v.name, v.driver, gib, v.access_mode, v.zone, v.attached_node, v.phase, v.generation, v.provider_id)
+    }
+    return 0
+  }
+
+  if bytes.equal(sub, "list") || bytes.equal(sub, "ls") {
+    resp := core.cp_request(arena, target.server, target.token, "GET", "/api/v1/volumes", "")
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    if has_flag(args, "--json") {
+      console.println("{}", resp.body)
+      return 0
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    arr := json.object_get(parsed, "volumes")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("(no CSI persistent volumes recorded)")
+      return 0
+    }
+    console.println("NAMESPACE/NAME\tDRIVER\tSIZE_GIB\tMODE\tZONE\tNODE\tPHASE\tGEN\tPROVIDER_ID")
+    it := arr.first
+    for it != nil {
+      if json.is_object(it) {
+        ns := json.get<str>(it, "namespace") catch "default"
+        nm := json.get<str>(it, "name") catch ""
+        dr := json.get<str>(it, "driver") catch ""
+        sz := json.get<i64>(it, "size_bytes") catch 0
+        am := json.get<str>(it, "access_mode") catch ""
+        zn := json.get<str>(it, "zone") catch ""
+        nd := json.get<str>(it, "attached_node") catch ""
+        ph := json.get<str>(it, "phase") catch ""
+        gn := json.get<i64>(it, "generation") catch 1
+        pid := json.get<str>(it, "provider_id") catch ""
+        gib := (sz + 1073741823) / 1073741824
+        console.println("{}/{}\t{}\t{}GiB\t{}\t{}\t{}\t{}\t{}\t{}", ns, nm, dr, gib, am, zn, nd, ph, gn, pid)
+      }
+      it = it.next
+    }
+    return 0
+  }
+
+  if bytes.equal(sub, "expand") {
+    if args.len < 3 {
+      console.eprintln("usage: desk volumes expand <name> <size_gib> [--ns NS] [--server URL --token TOK]")
+      return 2
+    }
+    ns := find_flag(args, "--ns", "default")
+    name := args[1]
+    gib := parse.value<i64>(args[2]) catch 0
+    if gib <= 0 {
+      console.eprintln("error: size_gib must be a positive integer")
+      return 2
+    }
+    body := strings.format(arena, "{{\"namespace\":{},\"name\":{},\"size_bytes\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), gib * 1073741824)
+    resp := core.cp_request(arena, target.server, target.token, "POST", "/api/v1/volumes/expand", body)
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    console.println("expanded volume {}/{} -> {} GiB", ns, name, gib)
+    return 0
+  }
+
+  if bytes.equal(sub, "detach") {
+    if args.len < 2 {
+      console.eprintln("usage: desk volumes detach <name> [--ns NS] [--server URL --token TOK]")
+      return 2
+    }
+    ns := find_flag(args, "--ns", "default")
+    name := args[1]
+    body := strings.format(arena, "{{\"namespace\":{},\"name\":{}}}", json.write_string(arena, ns), json.write_string(arena, name))
+    resp := core.cp_request(arena, target.server, target.token, "POST", "/api/v1/volumes/detach", body)
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    console.println("detached/fenced volume {}/{}", ns, name)
+    return 0
+  }
+
+  console.eprintln("usage: desk volumes list|expand|detach [--server URL --token TOK]")
+  return 2
 }
 
 fn cmd_nodes(arena: *mem.Arena, args: [][]const u8) i32 {

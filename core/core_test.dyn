@@ -1478,7 +1478,96 @@ fn test_v015_ipv6_federation_and_web_ui() {
       && bytes.contains(EnterpriseWebUiHtml, "/api/v1/logs/")
       && bytes.contains(EnterpriseWebUiHtml, "/api/v1/exec/")
       && bytes.contains(EnterpriseWebUiHtml, "/api/v1/manifest")
-      && bytes.contains(EnterpriseWebUiHtml, "/api/v1/diff"),
-    "embedded Web UI v0.16 HTML intact with Live Logs, Web Terminal, and Manifest Diff Studio",
+      && bytes.contains(EnterpriseWebUiHtml, "/api/v1/diff")
+      && bytes.contains(EnterpriseWebUiHtml, "/api/v1/volumes"),
+    "embedded Web UI v0.17 HTML intact with Live Logs, Web Terminal, Manifest Diff Studio, and CSI Volumes",
+  )
+}
+
+fn test_v017_csi_volumes_gpu_scheduling_and_oci_runtime_spec() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Parse cluster manifest with CSI PersistentVolumeClaims, GPU/MIG/RDMA resources, and direct crun/containerd runtimes
+  src := "name = ai-prod\nvolumes {\n  pg_data {\n    namespace = prod\n    driver = local\n    size = 20GiB\n    access_mode = ReadWriteOnce\n    zone = us-east-1a\n    storage_class = gp3\n  }\n}\nworkloads {\n  trainer {\n    namespace = prod\n    runtime = crun\n    image = \"ghcr.io/acme/trainer@sha256:abcdef\"\n    cmd = [\"python3\", \"train.py\"]\n    replicas = 2\n    resources {\n      cpu_millicores = 1000\n      memory = 1GiB\n      gpus = 2\n      gpu_model = \"nvidia-h100\"\n      gpu_mig = \"3g.40gb\"\n      devices = [\"/dev/infiniband/uverbs0\"]\n    }\n    security {\n      run_as_non_root = true\n      read_only_rootfs = true\n      pids_limit = 512\n    }\n  }\n  db {\n    namespace = prod\n    runtime = containerd\n    image = \"ghcr.io/acme/pg:16\"\n    replicas = 1\n    volumes = [\"pg_data:/var/lib/postgresql/data:20GiB\"]\n  }\n}\n"
+  loaded := parse_cluster_source(arena, src, "ai_prod.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.cluster.volumes.len == 1 && bytes.equal(loaded.cluster.volumes[0].zone, "us-east-1a"), "CSI PVC decoded with zone topology")
+  testing.expect(loaded.cluster.workloads.len == 2, "two workloads decoded")
+  w_tr := &loaded.cluster.workloads[0]
+  testing.expect(w_tr.runtime == .Crun && w_tr.gpus == 2 && bytes.equal(w_tr.gpu_model, "nvidia-h100") && bytes.equal(w_tr.gpu_mig, "3g.40gb") && w_tr.devices.len == 1, "GPU/MIG/RDMA & crun runtime decoded")
+  testing.expect(loaded.cluster.workloads[1].runtime == .Containerd, "containerd runtime decoded")
+
+  // 2. GPU bin-packing, discrete GPU index allocation, model matching, AND zone topology scheduling
+  now := now_unix_secs()
+  nodes: [3]NodeRecord = [
+    NodeRecord{ name: "gpu-h100-a", address: "10.0.1.10", labels_dcf: "zone = \"us-east-1a\"", cpu_total: 16000, mem_total: 64 * 1024 * 1024 * 1024, gpu_total: 4, gpu_model: "nvidia-h100-sxm5", status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "gpu-a100-b", address: "10.0.2.10", labels_dcf: "zone = \"us-east-1b\"", cpu_total: 16000, mem_total: 64 * 1024 * 1024 * 1024, gpu_total: 4, gpu_model: "nvidia-a100-80gb", status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "cpu-only-a", address: "10.0.1.11", labels_dcf: "zone = \"us-east-1a\"", cpu_total: 16000, mem_total: 64 * 1024 * 1024 * 1024, gpu_total: 0, gpu_model: "", status: "ready", last_heartbeat: now },
+  ]
+  sched := schedule_cluster(arena, &loaded.cluster, nodes[..], now, 30)
+  testing.expect(sched.ok && sched.placements.len == 3, sched.error)
+  // Both trainer replicas MUST land on gpu-h100-a with disjoint GPU indices "0,1" and "2,3"!
+  testing.expect(bytes.equal(sched.placements[0].node_name, "gpu-h100-a") && bytes.equal(sched.placements[0].gpu_indices, "0,1"), "replica 0 gets GPUs 0,1 on H100 node")
+  testing.expect(bytes.equal(sched.placements[1].node_name, "gpu-h100-a") && bytes.equal(sched.placements[1].gpu_indices, "2,3"), "replica 1 gets GPUs 2,3 on H100 node")
+  // db mounts pg_data (zone = us-east-1a), so it MUST land in us-east-1a (cpu-only-a due to spread), NEVER on gpu-a100-b (us-east-1b)!
+  testing.expect(bytes.equal(sched.placements[2].node_name, "cpu-only-a"), "zone-constrained volume placed db in us-east-1a")
+
+  // 3. CSI volume provisioning, binding, online expansion, shrink rejection, and RWO fencing across failover!
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  verr := reconcile_cluster_volumes(arena, &store, &loaded.cluster, sched.placements)
+  testing.expect(verr.len == 0, verr)
+  pv1 := get_persistent_volume(arena, &store, "prod", "pg_data") catch {
+    testing.expect(false, "pg_data not persisted")
+    return
+  }
+  testing.expect(bytes.equal(pv1.phase, "bound") && bytes.equal(pv1.attached_node, "cpu-only-a") && pv1.generation == 1, "pg_data bound to cpu-only-a gen=1")
+
+  // Simulate node failover of cpu-only-a -> detach fences generation 1->2, then re-attach to gpu-h100-a!
+  det_n := csi_detach_node_volumes(arena, &store, "cpu-only-a")
+  testing.expect(det_n == 1, "detached 1 volume from failed node")
+  empty_pv := PersistentVolumeRecord{}
+  pv_mid := get_persistent_volume(arena, &store, "prod", "pg_data") catch empty_pv
+  testing.expect(bytes.equal(pv_mid.phase, "available") && pv_mid.attached_node.len == 0 && pv_mid.generation == 2, "RWO volume fenced gen=2 on node loss")
+
+  // Verify shrink is rejected and online expand succeeds
+  sh := csi_expand_volume(arena, &pv_mid, 10 * 1024 * 1024 * 1024)
+  testing.expect(!sh.ok, "volume shrink must be rejected")
+  ex := csi_expand_volume(arena, &pv_mid, 40 * 1024 * 1024 * 1024)
+  testing.expect(ex.ok, ex.error)
+
+  // 4. Direct OCI Runtime Spec v1.2 config.json generator (non-root, ro-rootfs, cgroups v2, GPU & RDMA devices)
+  sreq := StartRequest{
+    instance_id: "desk-prod-trainer-0",
+    namespace: "prod",
+    workload: "trainer",
+    runtime: .Crun,
+    cmd: w_tr.cmd,
+    cpu_millicores: w_tr.cpu_millicores,
+    memory_bytes: w_tr.memory_bytes,
+    gpus: w_tr.gpus,
+    gpu_indices: "0,1",
+    gpu_mig: w_tr.gpu_mig,
+    devices: w_tr.devices,
+    security: w_tr.security,
+  }
+  spec_json := build_oci_runtime_spec_json(arena, &sreq, "/var/lib/desk/rootfs")
+  parsed_spec := json.parse(arena, spec_json) catch nil
+  testing.expect(parsed_spec != nil, "OCI config.json must be valid JSON")
+  testing.expect(
+    bytes.contains(spec_json, "\"ociVersion\":\"1.2.0\"")
+      && bytes.contains(spec_json, "\"uid\":65532")
+      && bytes.contains(spec_json, "\"readonly\":true")
+      && bytes.contains(spec_json, "CUDA_VISIBLE_DEVICES=0,1")
+      && bytes.contains(spec_json, "NVIDIA_MIG_CONFIG_DEVICES=3g.40gb")
+      && bytes.contains(spec_json, "/dev/infiniband/uverbs0")
+      && bytes.contains(spec_json, "/dev/nvidia0")
+      && bytes.contains(spec_json, "/dev/nvidia1")
+      && bytes.contains(spec_json, "\"pids\":{\"limit\":512}"),
+    "OCI v1.2 spec contains hardened security, cgroups v2, MIG, GPU, and RDMA devices",
   )
 }
