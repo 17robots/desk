@@ -25,6 +25,9 @@ Single ~1.3 MB native binary uniting local dev hot-reload, Kubernetes-scale mult
 # Build & install to ~/.local/bin/desk (+ install schemas for dcf lsp)
 just install
 
+# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+desk self-update            # or: desk self-update --check, desk self-update 1.2.3
+
 # Scaffold or convert an existing Docker Compose app
 desk init cluster.dcf
 # or: desk import docker-compose.yml -o cluster.dcf
