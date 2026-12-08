@@ -61,7 +61,9 @@ pub fn save_lockfile(arena: *mem.Arena, lock_path: str, items: []const LockedPac
   try fs.write_all(lock_path, strings.bytes(&b))
 }
 
-fn copy_dcf_tree(arena: *mem.Arena, src_dir: str, dst_dir: str, hash_acc: *strings.Builder) !io.IoErr {
+// Copies a package tree (skipping `.git`) and records one `<relative/path>:<sha256>` line per file.
+// The digest covers relative paths, so moving or renaming a file inside a package changes it.
+fn copy_dcf_tree(arena: *mem.Arena, src_dir: str, dst_dir: str, rel_prefix: str, lines: *array.Array<str>, legacy_acc: *strings.Builder) !io.IoErr {
   try fs.make_directory_all(dst_dir)
   entries := try fs.list(arena, src_dir)
   for e in entries {
@@ -70,15 +72,32 @@ fn copy_dcf_tree(arena: *mem.Arena, src_dir: str, dst_dir: str, hash_acc: *strin
     }
     sp := strings.format(arena, "{}/{}", src_dir, e.name)
     dp := strings.format(arena, "{}/{}", dst_dir, e.name)
+    rel: str = e.name
+    if rel_prefix.len > 0 { rel = strings.format(arena, "{}/{}", rel_prefix, e.name) }
     if e.kind == .Directory {
-      try copy_dcf_tree(arena, sp, dp, hash_acc)
+      try copy_dcf_tree(arena, sp, dp, rel, lines, legacy_acc)
     } else if e.kind == .File {
       data := try fs.read_all(arena, sp, 8 * mem.MiB)
       try fs.write_all(dp, data)
-      strings.append(arena, hash_acc, e.name)
-      strings.append(arena, hash_acc, ":")
-      strings.append(arena, hash_acc, sha256_hex(arena, data))
-      strings.append(arena, hash_acc, "\n")
+      digest := sha256_hex(arena, data)
+      array.push(lines, strings.format(arena, "{}:{}\n", rel, digest))
+      // Pre-0.19 lock digest (basenames only, listing order), used only to explain a re-lock.
+      strings.append(arena, legacy_acc, e.name)
+      strings.append(arena, legacy_acc, ":")
+      strings.append(arena, legacy_acc, digest)
+      strings.append(arena, legacy_acc, "\n")
+    }
+  }
+}
+
+fn sort_strs(items: []str) {
+  for i in 1..items.len {
+    j := i
+    for j > 0 && bytes.compare(items[j - 1], items[j]) > 0 {
+      tmp := items[j - 1]
+      items[j - 1] = items[j]
+      items[j] = tmp
+      j -= 1
     }
   }
 }
@@ -87,70 +106,172 @@ fn is_git_source(source: str) bool {
   return bytes.starts_with(source, "http://") || bytes.starts_with(source, "https://") || bytes.starts_with(source, "git@") || bytes.starts_with(source, "file://") || bytes.ends_with(source, ".git")
 }
 
-// Installs a single package from a local directory or git URL into `<packages_root>/<name>`
-// and returns its locked record with computed SHA-256 content digest.
-pub fn install_package(
+// Package names become directory names under the packages root: 1-64 characters of letters,
+// digits, '-' or '_' (so never '/', '..' or an absolute path).
+pub fn is_valid_package_name(name: str) bool {
+  if name.len == 0 || name.len > 64 { return false }
+  for c in name {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' { continue }
+    return false
+  }
+  return name[0] != '-'
+}
+
+fn is_commit_sha(rev: str) bool {
+  if rev.len < 7 || rev.len > 64 { return false }
+  for c in rev {
+    if !bytes.ascii_is_hex_digit(c) { return false }
+  }
+  return true
+}
+
+fn remove_tree_quiet(arena: *mem.Arena, path: str) {
+  if !fs.exists(path) { return }
+  _ = fs.remove_tree_in(arena, path) catch {}
+}
+
+pub struct PkgInstallResult {
+  ok: bool,
+  pkg: LockedPackage,
+  error: str,
+}
+
+// Fetches `source` at `rev` into `<root>/.fetch-<name>` and returns the full commit SHA checked out.
+// A commit SHA is fetched by SHA (falling back to a full clone + checkout); anything else is a
+// branch or tag cloned with `--branch`.
+fn fetch_git_package(arena: *mem.Arena, fetch_dir: str, source: str, rev: str) str {
+  ok := false
+  if is_commit_sha(rev) {
+    if rev.len == 40 || rev.len == 64 {
+      init_args: [3][]const u8 = ["init", "-q", fetch_dir]
+      icap := run_git(arena, init_args[..]) catch process.Captured{}
+      if icap.exit.finished && icap.exit.code == 0 {
+        fetch_args: [8][]const u8 = ["-C", fetch_dir, "fetch", "-q", "--depth", "1", source, rev]
+        fcap := run_git(arena, fetch_args[..]) catch process.Captured{}
+        if fcap.exit.finished && fcap.exit.code == 0 {
+          co_args: [6][]const u8 = ["-C", fetch_dir, "checkout", "-q", "--detach", "FETCH_HEAD"]
+          ccap := run_git(arena, co_args[..]) catch process.Captured{}
+          ok = ccap.exit.finished && ccap.exit.code == 0
+        }
+      }
+    }
+    if !ok {
+      remove_tree_quiet(arena, fetch_dir)
+      clone_args: [4][]const u8 = ["clone", "-q", source, fetch_dir]
+      cap := run_git(arena, clone_args[..]) catch process.Captured{}
+      if cap.exit.finished && cap.exit.code == 0 {
+        co_args: [6][]const u8 = ["-C", fetch_dir, "checkout", "-q", "--detach", rev]
+        ccap := run_git(arena, co_args[..]) catch process.Captured{}
+        ok = ccap.exit.finished && ccap.exit.code == 0
+      }
+    }
+  } else {
+    clone_args: [8][]const u8 = ["clone", "-q", "--depth", "1", "--branch", rev, source, fetch_dir]
+    cap := run_git(arena, clone_args[..]) catch process.Captured{}
+    ok = cap.exit.finished && cap.exit.code == 0
+  }
+  if !ok { return "" }
+  sha_args: [4][]const u8 = ["-C", fetch_dir, "rev-parse", "HEAD"]
+  scap := run_git(arena, sha_args[..]) catch process.Captured{}
+  if !scap.exit.finished || scap.exit.code != 0 { return "" }
+  full := trim_ascii(scap.output)
+  if is_commit_sha(rev) && !bytes.starts_with(full, rev) { return "" }
+  return full
+}
+
+// Installs a package from a local directory or git URL into `<packages_root>/<name>`:
+// fetch into a staging directory, compute the content digest, verify it against `expected_sha256`
+// (when given), and only then atomically swap the staging directory into place, so a package that
+// fails verification never replaces (or leaves files in) the installed copy.
+// Git packages are locked to the full commit SHA they resolved to.
+pub fn install_package_checked(
   arena: *mem.Arena,
   packages_root: str,
   name: str,
   source: str,
   rev: str,
-) LockedPackage!io.IoErr {
+  expected_sha256: str,
+) PkgInstallResult {
+  if !is_valid_package_name(name) {
+    return PkgInstallResult{ error: strings.format(arena, "invalid package name '{}': use 1-64 letters, digits, '-' or '_'", name) }
+  }
+  if source.len == 0 || source[0] == '-' {
+    return PkgInstallResult{ error: strings.format(arena, "invalid package source '{}'", source) }
+  }
+  fs.make_directory_all(packages_root) catch {
+    return PkgInstallResult{ error: strings.format(arena, "cannot create '{}'", packages_root) }
+  }
   dest := strings.format(arena, "{}/{}", packages_root, name)
-  hash_acc := strings.Builder{}
+  staging := strings.format(arena, "{}/.staging-{}", packages_root, name)
+  fetch_dir := strings.format(arena, "{}/.fetch-{}", packages_root, name)
+  old_dir := strings.format(arena, "{}/.old-{}", packages_root, name)
+  remove_tree_quiet(arena, staging)
+  remove_tree_quiet(arena, fetch_dir)
+  remove_tree_quiet(arena, old_dir)
+
   effective_rev := rev
   if effective_rev.len == 0 { effective_rev = "main" }
-
+  lines := array.make<str>(arena)
+  legacy := strings.Builder{}
   if is_git_source(source) {
-    tmp_dir := strings.format(arena, "{}/.tmp-{}", packages_root, name)
-    try fs.make_directory_all(packages_root)
-    // Remove previous tmp dir via rm -rf if present, or clone directly into fresh dir
-    rm_exe := resolve_executable(arena, "rm")
-    if rm_exe.len > 0 {
-      rm_args: [3][]const u8 = [rm_exe, "-rf", tmp_dir]
-      no_cap := process.Captured{}
-      _ = process.capture(
-        arena,
-        rm_exe,
-        rm_args[..],
-        process.Options{ environment: inherit_base_env(arena), group: true },
-        process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
-      ) catch no_cap
+    full_sha := fetch_git_package(arena, fetch_dir, source, effective_rev)
+    if full_sha.len == 0 {
+      remove_tree_quiet(arena, fetch_dir)
+      return PkgInstallResult{ error: strings.format(arena, "git fetch of '{}' at '{}' failed", source, effective_rev) }
     }
-    clone_args: [7][]const u8 = ["clone", "--depth", "1", "--branch", effective_rev, source, tmp_dir]
-    cap := try run_git(arena, clone_args[..])
-    if !cap.exit.finished || cap.exit.code != 0 { fail .InvalidInput }
-
-    sha_args: [5][]const u8 = ["-C", tmp_dir, "rev-parse", "--short", "HEAD"]
-    scap := try run_git(arena, sha_args[..])
-    if scap.exit.finished && scap.exit.code == 0 {
-      effective_rev = trim_ascii(scap.output)
+    effective_rev = full_sha
+    copy_dcf_tree(arena, fetch_dir, staging, "", &lines, &legacy) catch {
+      remove_tree_quiet(arena, fetch_dir)
+      remove_tree_quiet(arena, staging)
+      return PkgInstallResult{ error: "failed to stage package files" }
     }
-    try copy_dcf_tree(arena, tmp_dir, dest, &hash_acc)
-    if rm_exe.len > 0 {
-      rm_args2: [3][]const u8 = [rm_exe, "-rf", tmp_dir]
-      no_cap := process.Captured{}
-      _ = process.capture(
-        arena,
-        rm_exe,
-        rm_args2[..],
-        process.Options{ environment: inherit_base_env(arena), group: true },
-        process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
-      ) catch no_cap
-    }
+    remove_tree_quiet(arena, fetch_dir)
   } else {
-    if !fs.exists(source) { fail .NotFound }
+    if !fs.exists(source) {
+      return PkgInstallResult{ error: strings.format(arena, "source '{}' not found", source) }
+    }
     effective_rev = "local"
-    try copy_dcf_tree(arena, source, dest, &hash_acc)
+    copy_dcf_tree(arena, source, staging, "", &lines, &legacy) catch {
+      remove_tree_quiet(arena, staging)
+      return PkgInstallResult{ error: "failed to stage package files" }
+    }
   }
 
-  digest := sha256_hex(arena, strings.bytes(&hash_acc))
-  return LockedPackage{
-    name: name,
-    source: source,
-    rev: effective_rev,
-    sha256: digest,
-    install_dir: dest,
+  sort_strs(lines.items)
+  acc := strings.Builder{}
+  for l in lines.items { strings.append(arena, &acc, l) }
+  digest := sha256_hex(arena, strings.bytes(&acc))
+  if expected_sha256.len > 0 && !bytes.equal(expected_sha256, digest) {
+    remove_tree_quiet(arena, staging)
+    if bytes.equal(expected_sha256, sha256_hex(arena, strings.bytes(&legacy))) {
+      return PkgInstallResult{ error: strings.format(arena, "package '{}' is locked with a pre-0.19 digest that ignores file paths; re-lock it with `desk pkg add {} {}`", name, name, source) }
+    }
+    return PkgInstallResult{ error: strings.format(arena, "checksum mismatch for package '{}' (locked {}, got {})", name, expected_sha256, digest) }
+  }
+
+  // Swap into place: the previous install moves aside, the verified staging tree replaces it
+  // wholesale (so files removed upstream do not linger), then the old tree is deleted.
+  if fs.exists(dest) {
+    fs.rename(dest, old_dir) catch {
+      remove_tree_quiet(arena, staging)
+      return PkgInstallResult{ error: strings.format(arena, "cannot replace '{}'", dest) }
+    }
+  }
+  fs.rename(staging, dest) catch {
+    if fs.exists(old_dir) { _ = fs.rename(old_dir, dest) catch {} }
+    remove_tree_quiet(arena, staging)
+    return PkgInstallResult{ error: strings.format(arena, "cannot install into '{}'", dest) }
+  }
+  remove_tree_quiet(arena, old_dir)
+  return PkgInstallResult{
+    ok: true,
+    pkg: LockedPackage{
+      name: name,
+      source: source,
+      rev: effective_rev,
+      sha256: digest,
+      install_dir: dest,
+    },
   }
 }
 

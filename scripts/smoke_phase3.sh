@@ -166,6 +166,26 @@ DCF
 "$DESK" pkg add mypkg "$TMP_DIR/pkg_src" --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages"
 "$DESK" pkg list --lock "$TMP_DIR/desk.lock" | grep 'mypkg.*rev=local' >/dev/null
 "$DESK" pkg install --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages" | grep 'verified sha256' >/dev/null
+# A tampered source fails verification and leaves the verified install untouched.
+cp "$TMP_DIR/pkg_src/base.dcf" "$TMP_DIR/base.dcf.orig"
+echo '// tampered' >> "$TMP_DIR/pkg_src/base.dcf"
+if "$DESK" pkg install --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages" >"$TMP_DIR/pkg_bad.log" 2>&1; then
+  echo "tampered package installed"; exit 1
+fi
+grep 'checksum mismatch' "$TMP_DIR/pkg_bad.log" >/dev/null
+grep 'tampered' "$TMP_DIR/packages/mypkg/base.dcf" >/dev/null && { echo "unverified file copied into place"; exit 1; }
+cp "$TMP_DIR/base.dcf.orig" "$TMP_DIR/pkg_src/base.dcf"
+# A lock entry without a digest is an error, not "verified".
+sed 's/sha256 = "[0-9a-f]*"/sha256 = ""/' "$TMP_DIR/desk.lock" > "$TMP_DIR/nosum.lock"
+if "$DESK" pkg install --lock "$TMP_DIR/nosum.lock" --dir "$TMP_DIR/packages" >"$TMP_DIR/pkg_nosum.log" 2>&1; then
+  echo "package without sha256 reported as verified"; exit 1
+fi
+grep 'has no sha256' "$TMP_DIR/pkg_nosum.log" >/dev/null
+# Package names cannot escape the packages directory.
+if "$DESK" pkg add ../escape "$TMP_DIR/pkg_src" --lock "$TMP_DIR/escape.lock" --dir "$TMP_DIR/packages" >/dev/null 2>&1; then
+  echo "package name with '..' accepted"; exit 1
+fi
+[[ ! -e "$TMP_DIR/escape" ]]
 
 echo "==> 8. GitOps sync controller (desk gitops --once against live Git repo)"
 mkdir -p "$TMP_DIR/gitops_repo"

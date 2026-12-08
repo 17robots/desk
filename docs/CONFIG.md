@@ -60,6 +60,9 @@ gitops { ... }             // see Section 6
 
 Declare workloads as a keyed map (`workloads { api { ... } }`, where the key sets `name`) or an ordered list (`workloads = [...]`), inline or inherited via `extend "./base/api.dcf"`. Every shorthand expands to a full structured table whenever you need finer control:
 
+**Names.** Workload, namespace, resource, volume, quota and network-policy names (and the cluster name) must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. Node names (`desk agent --name`) may also use uppercase letters and `.`.
+
+
 ```dcf
 // Inside `workloads { api { ... } }` (name & namespace inherited automatically):
 runtime = oci              // oci | process (default: oci)
@@ -233,7 +236,18 @@ rbac {
   ]
 }
 ```
-Permissions: `read` | `apply` | `exec` | `admin`.  
+Permissions: `read` | `apply` | `exec` | `admin`. `admin` implies every other verb.
+
+How the control plane checks a request:
+
+- **The active policy decides.** `desk apply` and `desk rollback` are authorized against the `rbac` block of the manifest that is already active, never the one being submitted, so a subject cannot grant itself a role in the same apply. A non-master subject needs `apply` in every namespace whose workloads, resources, volumes, quotas or network policies change. Changing cluster-scoped settings (`rbac`, `network`, `gitops`, `cluster`, cluster quotas and so on) needs `admin` on `namespaces = ["*"]`. Referencing a secret in another namespace (`secrets { DB = "data/db-password" }`) needs `apply` in that namespace too. The first apply (no active revision) needs the master token.
+- **Namespaces are checked per request.** A role's verbs apply only to the namespaces it lists, and `"*"` means every namespace. Holding a verb in one namespace grants nothing in another.
+- **Cluster-wide endpoints need `"*"`.** `desk nodes`, `desk mesh`, the active manifest and `desk diff` need `read` on `"*"`. `desk down`, `desk cordon|uncordon|drain`, `desk token revoke`, the audit log and the alert test need `admin` on `"*"`.
+- **Lists are filtered.** `desk status`, events, DNS, routes, resources, volumes and secret listings only show namespaces the subject can `read`.
+- **Per-namespace verbs.** Logs need `read`, `desk exec` needs `exec`, and scale, restart, secret writes and volume changes need `apply` in the workload's namespace.
+- **No magic subjects.** Subjects named `admin` or `root` get exactly the roles bound to them. Only the master `--token` bypasses RBAC.
+- **Node credentials are not users.** The `dskn.` credential an agent receives at registration (see [multinode.md](multinode.md#node-credentials)) works only on that node's own agent endpoints and is refused everywhere else.
+
 Mint short-lived, revocable per-subject tokens (`dsk2`) with `desk token mint ci-bot --token <master> --ttl 24h`, revoke a token ID immediately with `desk token revoke <jti> --server URL --token <master>`, validate external IdP JWTs (`RS256`/`RS384`/`RS512`, `ES256`, `EdDSA`) with `--oidc-issuer` / `--oidc-jwks-url`, or enforce mutual TLS with `--tls-client-ca ca.pem` (clients set `DESK_TLS_CERT`, `DESK_TLS_KEY`, `DESK_TLS_CA`). Secrets are encrypted with per-namespace derived keys (`v2:` envelope) for cryptographic tenant isolation.
 
 ---

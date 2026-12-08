@@ -384,6 +384,13 @@ pub fn netpol_allows(
   return !targeted
 }
 
+fn str_in(list: []const str, s: str) bool {
+  for e in list {
+    if bytes.equal(e, s) { return true }
+  }
+  return false
+}
+
 // Renders declarative Linux nftables rules for `desk netpol` inspection & optional node enforcement.
 pub fn render_netpol_nftables(arena: *mem.Arena, cluster: *const ClusterSpec, dns_recs: []const DnsRecord) str {
   pols := collect_cluster_netpols(arena, cluster)
@@ -424,30 +431,51 @@ pub fn render_netpol_nftables(arena: *mem.Arena, cluster: *const ClusterSpec, dn
       }
     }
   }
+  // Group by destination: every destination targeted by one or more policies gets the accepts of ALL
+  // of them first and then a single terminal drop, so two policies on the same target never block
+  // each other. Each accept is decided by `netpol_allows`, keeping the rendering and the evaluator
+  // in agreement (including per-policy port restrictions).
   for p in pols {
     pns := p.namespace
     if pns.len == 0 { pns = "default" }
-    strings.append(arena, &b, strings.format(arena, "\n    # Policy '{}' -> target {}/{}\n", p.name, pns, p.target))
-    for dst in dns_recs {
-      if !bytes.equal(dst.namespace, pns) || (!bytes.equal(p.target, "*") && !bytes.equal(dst.workload, p.target)) {
-        continue
-      }
-      for src_ref in p.allow_from {
-        for src in dns_recs {
-          if peer_matches_rule(src_ref, src.namespace, src.workload, pns) {
-            if dst.port > 0 {
-              strings.append(arena, &b, strings.format(arena, "    ip saddr {} ip daddr {} tcp dport {} accept\n", src.address, dst.address, dst.port))
-            } else {
-              strings.append(arena, &b, strings.format(arena, "    ip saddr {} ip daddr {} accept\n", src.address, dst.address))
-            }
-          }
-        }
-      }
+    strings.append(arena, &b, strings.format(arena, "\n    # Policy '{}' -> target {}/{}", p.name, pns, p.target))
+  }
+  if pols.len > 0 { strings.append(arena, &b, "\n") }
+  seen_dst := array.make<str>(arena)
+  for dst in dns_recs {
+    dst_key := strings.format(arena, "{}|{}", dst.address, dst.port)
+    if str_in(seen_dst.items, dst_key) { continue }
+    array.push(&seen_dst, dst_key)
+    names := strings.Builder{}
+    n_pol: usize = 0
+    for p in pols {
+      pns := p.namespace
+      if pns.len == 0 { pns = "default" }
+      if !bytes.equal(pns, dst.namespace) { continue }
+      if !bytes.equal(p.target, "*") && !bytes.equal(p.target, dst.workload) { continue }
+      if n_pol > 0 { strings.append(arena, &names, ", ") }
+      strings.append(arena, &names, p.name)
+      n_pol += 1
+    }
+    if n_pol == 0 { continue }
+    strings.append(arena, &b, strings.format(arena, "\n    # Policies [{}] -> target {}/{}\n", strings.bytes(&names), dst.namespace, dst.workload))
+    seen_rule := array.make<str>(arena)
+    for src in dns_recs {
+      if !netpol_allows(pols, src.namespace, src.workload, dst.namespace, dst.workload, #cast(u16, dst.port)) { continue }
+      rule: str = ""
       if dst.port > 0 {
-        strings.append(arena, &b, strings.format(arena, "    ip daddr {} tcp dport {} counter drop\n", dst.address, dst.port))
+        rule = strings.format(arena, "    ip saddr {} ip daddr {} tcp dport {} accept\n", src.address, dst.address, dst.port)
       } else {
-        strings.append(arena, &b, strings.format(arena, "    ip daddr {} counter drop\n", dst.address))
+        rule = strings.format(arena, "    ip saddr {} ip daddr {} accept\n", src.address, dst.address)
       }
+      if str_in(seen_rule.items, rule) { continue }
+      array.push(&seen_rule, rule)
+      strings.append(arena, &b, rule)
+    }
+    if dst.port > 0 {
+      strings.append(arena, &b, strings.format(arena, "    ip daddr {} tcp dport {} counter drop\n", dst.address, dst.port))
+    } else {
+      strings.append(arena, &b, strings.format(arena, "    ip daddr {} counter drop\n", dst.address))
     }
   }
   strings.append(arena, &b, "  }\n}\n")

@@ -217,6 +217,9 @@ pub struct ClusterSpec {
   gitops: GitOpsSpec,
   canonical_dcf: str,
   cluster_hash: str,
+  // Canonical DCF of cluster-scoped settings only (everything except workloads, resources,
+  // volumes and network_policies); RBAC requires cluster-wide admin to change it.
+  scope_dcf: str,
 }
 
 pub struct LoadResult {
@@ -943,6 +946,10 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   if wname.len == 0 { return "workload entry is missing required 'name' field" }
   wns := val_str(dcf.get(item, "namespace"), default_ns)
   if wns.len == 0 { wns = "default" }
+  name_err := check_object_name(arena, "workload", wname)
+  if name_err.len > 0 { return name_err }
+  ns_err := check_object_name(arena, "namespace", wns)
+  if ns_err.len > 0 { return strings.format(arena, "workload '{}': {}", wname, ns_err) }
 
   wports := decode_ports(arena, dcf.get(item, "port"), dcf.get(item, "ports"))
   primary_port: u16 = 0
@@ -1041,6 +1048,11 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
     }
   }
 
+  for peer in w.allow_from {
+    perr := check_peer_ref(arena, "allow_from peer", peer)
+    if perr.len > 0 { return strings.format(arena, "workload '{}/{}': {}", w.namespace, w.name, perr) }
+  }
+
   // Semantic checks beyond structural DCF schema:
   if (w.runtime == .Oci || w.runtime == .Containerd) && w.image.len == 0 {
     return strings.format(arena, "workload '{}/{}': runtime = {} requires an 'image' field", w.namespace, w.name, runtime_name(w.runtime))
@@ -1086,6 +1098,13 @@ fn decode_resource_item(arena: *mem.Arena, item: *const dcf.Value, map_key: str,
   if rname.len == 0 {
     return strings.format(arena, "resource of kind '{}': missing required 'name' field", rkind)
   }
+  if !is_valid_dotted_name(rkind) {
+    return strings.format(arena, "invalid resource kind \"{}\"", printable_name(arena, rkind))
+  }
+  rn_err := check_object_name(arena, "resource", rname)
+  if rn_err.len > 0 { return rn_err }
+  rns_err := check_object_name(arena, "namespace", rns)
+  if rns_err.len > 0 { return strings.format(arena, "resource '{}': {}", rname, rns_err) }
   array.push(res_list, ResourceSpec{
     kind: rkind,
     name: rname,
@@ -1108,10 +1127,16 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     verify_key: val_str(dcf.get(root, "verify_key"), ""),
     canonical_dcf: canonical,
     cluster_hash: short_hash(arena, canonical),
+    scope_dcf: cluster_scope_canonical(arena, root),
+  }
+  if !is_valid_dotted_name(cluster.name) {
+    return LoadResult{ ok: false, error: strings.format(arena, "invalid cluster name \"{}\": use letters, digits, '.', '-' or '_'", printable_name(arena, cluster.name)) }
   }
 
   default_ns := val_str(dcf.get(root, "namespace"), "default")
   if default_ns.len == 0 { default_ns = "default" }
+  dns_err := check_object_name(arena, "namespace", default_ns)
+  if dns_err.len > 0 { return LoadResult{ ok: false, error: dns_err } }
 
   state_val := dcf.get(root, "state")
   if dcf.kind(state_val) == .String && state_val.text.len > 0 {
@@ -1139,6 +1164,8 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
 
   ns_list := array.make<str>(arena)
   for ns in decode_string_list(arena, dcf.get(root, "namespaces")) {
+    nl_err := check_object_name(arena, "namespace", ns)
+    if nl_err.len > 0 { return LoadResult{ ok: false, error: nl_err } }
     push_unique_ns(&ns_list, ns)
   }
   if !bytes.equal(default_ns, "default") {
@@ -1152,6 +1179,8 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     qi := q_node.first
     for qi != nil {
       if dcf.kind(qi) == .Table && qi.key.len > 0 {
+        q_err := check_object_name(arena, "quota namespace", qi.key)
+        if q_err.len > 0 { return LoadResult{ ok: false, error: q_err } }
         array.push(&q_list, NamespaceQuotaSpec{
           namespace: qi.key,
           max_cpu_millicores: val_u64(dcf.get(qi, "max_cpu_millicores"), 0),
@@ -1185,13 +1214,27 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
             pi = pi.next
           }
         }
-        array.push(&netpols, NetworkPolicySpec{
+        np := NetworkPolicySpec{
           name: val_str(dcf.get(npi, "name"), ""),
           namespace: val_str(dcf.get(npi, "namespace"), default_ns),
           target: val_str(dcf.get(npi, "target"), ""),
           allow_from: decode_string_list(arena, dcf.get(npi, "allow_from")),
           ports: np_ports.items,
-        })
+        }
+        if np.namespace.len == 0 { np.namespace = "default" }
+        np_err := check_object_name(arena, "network policy", np.name)
+        if np_err.len > 0 { return LoadResult{ ok: false, error: np_err } }
+        npns_err := check_object_name(arena, "namespace", np.namespace)
+        if npns_err.len > 0 { return LoadResult{ ok: false, error: strings.format(arena, "network policy '{}': {}", np.name, npns_err) } }
+        if !bytes.equal(np.target, "*") {
+          npt_err := check_object_name(arena, "network policy target", np.target)
+          if npt_err.len > 0 { return LoadResult{ ok: false, error: strings.format(arena, "network policy '{}': {}", np.name, npt_err) } }
+        }
+        for peer in np.allow_from {
+          npp_err := check_peer_ref(arena, "allow_from peer", peer)
+          if npp_err.len > 0 { return LoadResult{ ok: false, error: strings.format(arena, "network policy '{}': {}", np.name, npp_err) } }
+        }
+        array.push(&netpols, np)
       }
       npi = npi.next
     }
@@ -1206,6 +1249,10 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
       if dcf.kind(vi) == .Table && vi.key.len > 0 {
         vns := val_str(dcf.get(vi, "namespace"), default_ns)
         if vns.len == 0 { vns = "default" }
+        vn_err := check_object_name(arena, "volume", vi.key)
+        if vn_err.len > 0 { return LoadResult{ ok: false, error: vn_err } }
+        vns_err := check_object_name(arena, "namespace", vns)
+        if vns_err.len > 0 { return LoadResult{ ok: false, error: strings.format(arena, "volume '{}': {}", vi.key, vns_err) } }
         push_unique_ns(&ns_list, vns)
         array.push(&pvc_list, PersistentVolumeClaimSpec{
           namespace: vns,

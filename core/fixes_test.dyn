@@ -1,0 +1,528 @@
+// Regression tests for the security, state/reconciliation and control-plane fixes:
+// RBAC against the active revision, node credentials, scale preserving the manifest, job exit
+// codes, process-group stops & PID-reuse guards, `starting` rows, crash-loop backoff, failover
+// instance ids, network-policy rendering, name validation, secret refs and `desk pkg` installs.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use unix "std/os/unix"
+use "std/process"
+use "std/testing"
+use "std/time"
+
+const RbacActiveDcf: str = "name = rb\nnamespaces = [dev, prod]\nrbac {\n  roles = [\n    { name = dev-deployer, namespaces = [dev], permissions = [read, apply] }\n    { name = cluster-admin, namespaces = [\"*\"], permissions = [admin] }\n  ]\n  bindings = [\n    { subject = alice, role = dev-deployer }\n    { subject = ops, role = cluster-admin }\n  ]\n}\nquotas {\n  dev { max_replicas = 4 }\n}\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true] }\n  { name = db, namespace = prod, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+
+fn active_rev(arena: *mem.Arena) RevisionRecord {
+  loaded := parse_cluster_source(arena, RbacActiveDcf, "active.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  return RevisionRecord{ id: 1, cluster_name: "rb", cluster_hash: loaded.cluster.cluster_hash, canonical_dcf: loaded.cluster.canonical_dcf }
+}
+
+fn denial_for(arena: *mem.Arena, subj: str, active: *const RevisionRecord, src: str) str {
+  next := parse_cluster_source(arena, src, "next.dcf")
+  testing.expect(next.ok, next.error)
+  return manifest_change_denial(arena, subj, active, &next.cluster, &next.cluster)
+}
+
+// Bug 1: apply is authorized against the ACTIVE revision's policy, never the submitted rbac block.
+fn test_apply_rbac_uses_active_policy_and_namespaces() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  active := active_rev(arena)
+
+  // Unchanged manifest: allowed for a namespaced deployer.
+  testing.expect(denial_for(arena, "alice", &active, RbacActiveDcf).len == 0, "re-applying the active manifest is allowed")
+
+  // Changing only her own namespace: allowed.
+  own := "name = rb\nnamespaces = [dev, prod]\nrbac {\n  roles = [\n    { name = dev-deployer, namespaces = [dev], permissions = [read, apply] }\n    { name = cluster-admin, namespaces = [\"*\"], permissions = [admin] }\n  ]\n  bindings = [\n    { subject = alice, role = dev-deployer }\n    { subject = ops, role = cluster-admin }\n  ]\n}\nquotas {\n  dev { max_replicas = 4 }\n}\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 2, cmd = [/bin/true] }\n  { name = db, namespace = prod, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+  testing.expect(denial_for(arena, "alice", &active, own).len == 0, "changing dev is allowed for alice")
+
+  // Granting herself admin in the submitted manifest must not work.
+  escalate := "name = rb\nnamespaces = [dev, prod]\nrbac {\n  roles = [\n    { name = dev-deployer, namespaces = [dev], permissions = [read, apply] }\n    { name = cluster-admin, namespaces = [\"*\"], permissions = [admin] }\n  ]\n  bindings = [\n    { subject = alice, role = cluster-admin }\n    { subject = ops, role = cluster-admin }\n  ]\n}\nquotas {\n  dev { max_replicas = 4 }\n}\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true] }\n  { name = db, namespace = prod, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+  d1 := denial_for(arena, "alice", &active, escalate)
+  testing.expect(bytes.contains(d1, "cluster-wide admin"), "rbac change needs cluster-wide admin")
+  testing.expect(denial_for(arena, "ops", &active, escalate).len == 0, "cluster admin may change rbac")
+
+  // Dropping quotas is a cluster-scoped change too.
+  no_quota := "name = rb\nnamespaces = [dev, prod]\nrbac {\n  roles = [\n    { name = dev-deployer, namespaces = [dev], permissions = [read, apply] }\n    { name = cluster-admin, namespaces = [\"*\"], permissions = [admin] }\n  ]\n  bindings = [\n    { subject = alice, role = dev-deployer }\n    { subject = ops, role = cluster-admin }\n  ]\n}\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true] }\n  { name = db, namespace = prod, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+  testing.expect(bytes.contains(denial_for(arena, "alice", &active, no_quota), "cluster-wide admin"), "quota removal needs cluster-wide admin")
+
+  // Deleting (omitting) another namespace's workload is a change in that namespace.
+  wipe := "name = rb\nnamespaces = [dev, prod]\nrbac {\n  roles = [\n    { name = dev-deployer, namespaces = [dev], permissions = [read, apply] }\n    { name = cluster-admin, namespaces = [\"*\"], permissions = [admin] }\n  ]\n  bindings = [\n    { subject = alice, role = dev-deployer }\n    { subject = ops, role = cluster-admin }\n  ]\n}\nquotas {\n  dev { max_replicas = 4 }\n}\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+  d2 := denial_for(arena, "alice", &active, wipe)
+  testing.expect(bytes.contains(d2, "namespace 'prod'"), "deleting prod workloads is denied")
+
+  // Cross-namespace secret references need apply in the secret's namespace.
+  steal := "name = rb\nnamespaces = [dev, prod]\nrbac {\n  roles = [\n    { name = dev-deployer, namespaces = [dev], permissions = [read, apply] }\n    { name = cluster-admin, namespaces = [\"*\"], permissions = [admin] }\n  ]\n  bindings = [\n    { subject = alice, role = dev-deployer }\n    { subject = ops, role = cluster-admin }\n  ]\n}\nquotas {\n  dev { max_replicas = 4 }\n}\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true], secrets { PW = \"prod/db_password\" } }\n  { name = db, namespace = prod, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+  testing.expect(bytes.contains(denial_for(arena, "alice", &active, steal), "secret"), "cross-namespace secret ref is denied")
+
+  // Unknown subjects and a cluster without an active revision get nothing.
+  testing.expect(denial_for(arena, "mallory", &active, own).len > 0, "roleless subject is denied")
+  none := RevisionRecord{ id: 0 }
+  testing.expect(denial_for(arena, "alice", &none, own).len > 0, "no active revision: only the master token may bootstrap")
+}
+
+// Bug 3: per-namespace grants are not cluster-wide, and no subject name is a superuser.
+fn test_rbac_namespace_scoping_and_no_magic_subjects() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  loaded := parse_cluster_source(arena, RbacActiveDcf, "rb.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  pol := &loaded.cluster.rbac
+  testing.expect(rbac_allows(pol, "alice", "dev", "apply"), "alice applies in dev")
+  testing.expect(!rbac_allows(pol, "alice", "prod", "apply"), "alice cannot apply in prod")
+  testing.expect(!rbac_allows(pol, "alice", "*", "apply"), "a dev grant is not cluster-wide")
+  testing.expect(rbac_allows(pol, "ops", "*", "admin") && rbac_allows(pol, "ops", "prod", "exec"), "cluster admin role")
+  testing.expect(!rbac_allows(pol, "admin", "prod", "read"), "subject 'admin' has no implicit power")
+  testing.expect(!rbac_allows(pol, "root", "*", "admin"), "subject 'root' has no implicit power")
+}
+
+// Bug 2: node credentials are bound to one node and are not bearer tokens for anything else.
+fn test_node_credentials_bind_to_node() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cred := mint_node_credential(arena, "master-secret", "worker-1")
+  testing.expect(bytes.starts_with(cred, "dskn.worker-1."), "credential names its node")
+  testing.expect(bytes.equal(verify_node_credential(arena, "master-secret", cred), "worker-1"), "credential verifies")
+  testing.expect(verify_node_credential(arena, "other-secret", cred).len == 0, "credential from another cluster is rejected")
+  forged := strings.format(arena, "dskn.worker-2.{}", cred["dskn.worker-1.".len..])
+  testing.expect(verify_node_credential(arena, "master-secret", forged).len == 0, "credential cannot be re-targeted to another node")
+  testing.expect(verify_node_credential(arena, "", cred).len == 0, "no master secret, no node credentials")
+  as_bearer := verify_bearer_token(arena, "master-secret", cred)
+  testing.expect(!as_bearer.ok, "a node credential is not an RBAC bearer token")
+  tok := mint_subject_token(arena, "master-secret", "worker-1")
+  testing.expect(verify_node_credential(arena, "master-secret", tok).len == 0, "a subject token is not a node credential")
+}
+
+// Bug 5: scaling rewrites only `replicas`, keeping rbac, quotas, policies, netpols, volumes, gitops ...
+fn test_scale_preserves_full_manifest_and_enforces_quota() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = keep\nnamespaces = [dev]\nverify_key = \"cosign.pub\"\nrbac {\n  roles = [{ name = r, namespaces = [dev], permissions = [read] }]\n  bindings = [{ subject = bob, role = r }]\n}\nquotas {\n  dev { max_replicas = 3 }\n}\nnetwork_policies = [{ name = only-web, namespace = dev, target = db, allow_from = [web] }]\nworkloads = [\n  { name = web, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true] }\n  { name = db, namespace = dev, runtime = process, replicas = 1, cmd = [/bin/true] }\n]\n"
+  loaded := parse_cluster_source(arena, src, "keep.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  out := set_workload_replicas_dcf(arena, loaded.cluster.canonical_dcf, "dev", "web", 2)
+  testing.expect(out.len > 0, "rewrite succeeded")
+  re := parse_cluster_source(arena, out, "keep2.dcf")
+  testing.expect(re.ok, re.error)
+  testing.expect(re.cluster.rbac.roles.len == 1 && re.cluster.rbac.bindings.len == 1, "rbac preserved")
+  testing.expect(re.cluster.quotas.len == 1, "quotas preserved")
+  testing.expect(re.cluster.network_policies.len == 1, "network policies preserved")
+  testing.expect(bytes.equal(re.cluster.verify_key, "cosign.pub"), "verify_key preserved")
+  testing.expect(bytes.equal(re.cluster.scope_dcf, loaded.cluster.scope_dcf), "cluster-scoped settings untouched")
+  w := find_workload(&re.cluster, "dev", "web")
+  testing.expect(w != nil && w.replicas == 2, "replicas changed")
+  d := find_workload(&re.cluster, "dev", "db")
+  testing.expect(d != nil && d.replicas == 1, "other workloads untouched")
+  testing.expect(set_workload_replicas_dcf(arena, loaded.cluster.canonical_dcf, "dev", "nope", 2).len == 0, "unknown workload")
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  _ = save_revision(&store, "keep", loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, "v1") catch 0
+  res := scale_workload(arena, &store, "dev", "web", 5)
+  testing.expect(!res.ok && bytes.contains(res.error, "quota"), "scale beyond max_replicas is refused")
+  empty_rev := RevisionRecord{}
+  latest := latest_revision(arena, &store) catch empty_rev
+  testing.expect(bytes.equal(latest.canonical_dcf, loaded.cluster.canonical_dcf), "refused scale leaves the revision alone")
+}
+
+fn proc_gone(pid: i64) bool {
+  if fs.exists("/proc/self/stat") {
+    a := mem.arena_alloc(0)
+    defer mem.arena_release(a)
+    empty_b: []u8
+    st := fs.read_all(a, strings.format(a, "/proc/{}/stat", pid), 4096) catch empty_b
+    if st.len == 0 { return true }
+    for i in 0..st.len {
+      if st[i] == ')' && i + 2 < st.len { return st[i + 2] == 'Z' || st[i + 2] == 'X' }
+    }
+    return false
+  }
+  p := #cast(isize, pid)
+  gone := false
+  unix.send_signal(p, 0) catch { gone = true }
+  return gone
+}
+
+fn wait_gone(pid: i64, ms: i64) bool {
+  deadline := time.deadline_after(ms * time.Millisecond)
+  for !time.deadline_expired(&deadline) {
+    if proc_gone(pid) { return true }
+    time.sleep(20 * time.Millisecond)
+  }
+  return proc_gone(pid)
+}
+
+fn scratch_test_dir(arena: *mem.Arena, name: str) str {
+  dir := strings.format(arena, "/tmp/desk-fixes-test/{}", name)
+  if fs.exists(dir) { _ = fs.remove_tree_in(arena, dir) catch {} }
+  _ = fs.make_directory_all(dir) catch {}
+  return dir
+}
+
+fn start_proc(arena: *mem.Arena, dir: str, id: str, cmd: []str, exit_file: str) StartResult {
+  req := StartRequest{
+    instance_id: id,
+    namespace: "t",
+    workload: "w",
+    runtime: .Process,
+    cmd: cmd,
+    log_path: strings.format(arena, "{}/{}.log", dir, id),
+    exit_file: exit_file,
+  }
+  empty := StartResult{}
+  return runtime_start(arena, &req) catch empty
+}
+
+// Bug 7: the whole process group is stopped even after its leader exited, and a PID whose identity
+// changed (reuse) is never signalled.
+fn test_process_stop_signals_group_and_guards_pid_reuse() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := scratch_test_dir(arena, "group")
+  child_pid_file := strings.format(arena, "{}/child.pid", dir)
+  cmd: [3]str = ["/bin/sh", "-c", strings.format(arena, "sleep 60 & echo $! > {}; exit 0", child_pid_file)]
+  st := start_proc(arena, dir, "grp", cmd[..], "")
+  testing.expect(st.pid > 0, "started group leader")
+  rec := InstanceRecord{ id: "grp", runtime: "process", pid: st.pid, pid_start: st.pid_start }
+  deadline := time.deadline_after(3 * time.Second)
+  for !time.deadline_expired(&deadline) {
+    if !runtime_inspect(arena, &rec).running && fs.exists(child_pid_file) { break }
+    time.sleep(20 * time.Millisecond)
+  }
+  empty_b: []u8
+  raw := fs.read_all(arena, child_pid_file, 64) catch empty_b
+  child := parse.value<i64>(trim_ascii(raw)) catch 0
+  testing.expect(child > 0, "orphan child pid recorded")
+  testing.expect(!proc_gone(child), "orphan child still running after its leader exited")
+  _ = runtime_stop(arena, &rec, 2000000000) catch {}
+  testing.expect(wait_gone(child, 3000), "stopping a dead leader still stops the rest of its group")
+
+  // PID reuse guard: a live PID whose recorded start time differs is left alone.
+  scmd: [2]str = ["/bin/sleep", "30"]
+  s2 := start_proc(arena, dir, "reuse", scmd[..], "")
+  testing.expect(s2.pid > 0, "started sleeper")
+  if s2.pid_start != 0 {
+    wrong := InstanceRecord{ id: "reuse", runtime: "process", pid: s2.pid, pid_start: s2.pid_start + 7 }
+    _ = runtime_stop(arena, &wrong, 300000000) catch {}
+    testing.expect(!proc_gone(s2.pid), "process with a different identity is not signalled")
+  }
+  right := InstanceRecord{ id: "reuse", runtime: "process", pid: s2.pid, pid_start: s2.pid_start }
+  _ = runtime_stop(arena, &right, 2000000000) catch {}
+  testing.expect(wait_gone(s2.pid, 3000), "matching identity is stopped")
+}
+
+fn test_proc_stat_starttime_parsing() {
+  stat := "4242 (we ird) (name)) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10"
+  testing.expect(parse_proc_stat_starttime(stat) == 987654, "field 22 after a comm containing ') ('")
+  testing.expect(parse_proc_stat_starttime("garbage") == 0, "unparseable stat")
+}
+
+// Bug 6: a job's exit status survives reaping elsewhere (exit file) and a failing job fails the
+// apply before its dependents start.
+fn test_job_exit_code_is_kept_and_failure_blocks_dependents() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := scratch_test_dir(arena, "jobs")
+  log_path := strings.format(arena, "{}/j.log", dir)
+  cmd: [3]str = ["/bin/sh", "-c", "exit 3"]
+  st := start_proc(arena, dir, "j", cmd[..], job_exit_file(arena, log_path))
+  testing.expect(st.pid > 0, "job started")
+  rec := InstanceRecord{ id: "j", runtime: "process", pid: st.pid, pid_start: st.pid_start, log_path: log_path }
+  // Reap the child the way `pid_is_alive` does (discarding the wait status) ...
+  deadline := time.deadline_after(3 * time.Second)
+  for !time.deadline_expired(&deadline) && pid_is_alive(st.pid) { time.sleep(20 * time.Millisecond) }
+  // ... and the exit code is still known.
+  insp := runtime_inspect(arena, &rec)
+  testing.expect(!insp.running && insp.exit_code == 3, "exit code 3 recovered from the job exit file")
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  src := "name = jobfail\nworkloads = [\n  { name = migrate, namespace = app, runtime = process, mode = job, cmd = [\"/bin/sh\", \"-c\", \"echo migrating; exit 3\"] }\n  { name = web, namespace = app, runtime = process, depends_on = [migrate], cmd = [/bin/sleep, \"30\"] }\n]\n"
+  loaded := parse_cluster_source(arena, src, "jobfail.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  res := reconcile_cluster(arena, &store, &loaded.cluster, "apply")
+  testing.expect(!res.ok, "a failing job fails the apply")
+  testing.expect(bytes.contains(res.error, "exited with code 3"), res.error)
+  insts := list_instances(arena, &store) catch []
+  job_failed := false
+  web_started := false
+  for i in insts {
+    if bytes.equal(i.workload, "migrate") && bytes.equal(i.status, "failed") && i.exit_code == 3 { job_failed = true }
+    if bytes.equal(i.workload, "web") { web_started = true }
+  }
+  testing.expect(job_failed, "job row kept as failed with its exit code")
+  testing.expect(!web_started, "dependent of a failed job never starts")
+  _ = teardown_cluster(arena, &store) catch 0
+}
+
+// Bug 8: a replica is recorded (`starting`) right after spawn, before its health probe finishes,
+// so a crash mid-apply cannot orphan it. The (failing) exec probe snapshots the state DB while the
+// probe is running; the snapshot must already hold the replica's row.
+fn test_create_records_starting_row_before_probe() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := scratch_test_dir(arena, "starting")
+  snap := strings.format(arena, "{}/snap", dir)
+  _ = fs.make_directory_all(snap) catch {}
+  db_path := strings.format(arena, "{}/state.db", dir)
+  store := open_sqlite_store(arena, db_path) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  probe_sh := strings.format(arena, "cp {}/state.db {}/ && (cp {}/state.db-wal {}/ 2>/dev/null; true); exit 1", dir, snap, dir, snap)
+  src := strings.format(arena, "name = slow\nworkloads = [{{ name = api, namespace = app, runtime = process, cmd = [/bin/sleep, \"30\"], health {{ kind = exec, cmd = [\"/bin/sh\", \"-c\", \"{}\"] }}, rollout {{ ready_timeout = 1s }} }}]\n", probe_sh)
+  loaded := parse_cluster_source(arena, src, "slow.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  res := reconcile_cluster(arena, &store, &loaded.cluster, "slow apply")
+  testing.expect(!res.ok, "failing probe fails the apply")
+  left := list_instances(arena, &store) catch []
+  testing.expect(left.len == 0, "failed probe removes the row (and stops the replica)")
+
+  snap_store := open_sqlite_store(arena, strings.format(arena, "{}/state.db", snap)) catch {
+    testing.expect(false, "probe snapshot of the state DB exists")
+    return
+  }
+  defer close_store(&snap_store)
+  rows := list_instances(arena, &snap_store) catch []
+  seen_starting := false
+  for r in rows {
+    if bytes.equal(r.status, "starting") && r.pid > 0 && bytes.equal(r.workload, "api") { seen_starting = true }
+  }
+  testing.expect(seen_starting, "row with status 'starting' existed while the probe ran")
+}
+
+// Bug 11: crash-looping workloads restart with capped exponential backoff.
+fn test_crash_loop_backoff() {
+  testing.expect(crash_backoff_delay_secs(0) == 0, "no failures, no delay")
+  testing.expect(crash_backoff_delay_secs(1) == 1 && crash_backoff_delay_secs(2) == 2 && crash_backoff_delay_secs(4) == 8, "doubling")
+  testing.expect(crash_backoff_delay_secs(50) == CrashBackoffMaxSecs, "capped")
+
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  src := "name = crashy\nworkloads = [{ name = flaky, namespace = app, runtime = process, cmd = [\"/bin/sh\", \"-c\", \"sleep 0.3; exit 1\"] }]\n"
+  loaded := parse_cluster_source(arena, src, "crashy.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  r := reconcile_cluster(arena, &store, &loaded.cluster, "apply")
+  testing.expect(r.ok, r.error)
+  time.sleep(600 * time.Millisecond)
+
+  t0 := now_unix_secs() + 1000
+  testing.expect(supervise_cluster_at(arena, &store, &loaded.cluster, t0) == 1, "first crash restarts immediately")
+  b1 := get_crash_backoff(arena, &store, "app/flaky")
+  testing.expect(b1.restarts == 1 && b1.next_restart_at == t0 + 1, "backoff recorded")
+  time.sleep(600 * time.Millisecond)
+  testing.expect(supervise_cluster_at(arena, &store, &loaded.cluster, t0) == 0, "held back during backoff")
+  testing.expect(supervise_cluster_at(arena, &store, &loaded.cluster, t0 + 1) == 1, "restarted once the backoff elapsed")
+  b2 := get_crash_backoff(arena, &store, "app/flaky")
+  testing.expect(b2.restarts == 2 && b2.next_restart_at == t0 + 1 + 2, "delay doubled")
+  _ = teardown_cluster(arena, &store) catch 0
+  clear_crash_backoff(&store, "app/flaky")
+  testing.expect(get_crash_backoff(arena, &store, "app/flaky").restarts == 0, "cleared")
+}
+
+// Bug 12: failover keeps the instance ids of healthy replicas of workloads that use secrets.
+fn test_failover_keeps_instance_ids_of_secret_workloads() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  now := now_unix_secs()
+  _ = put_secret(arena, &store, "app", "db_password", "hunter2") catch {}
+  _ = upsert_node(&store, &NodeRecord{ name: "n1", address: "10.0.0.1", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now, joined_at: now }) catch {}
+  _ = upsert_node(&store, &NodeRecord{ name: "n2", address: "10.0.0.2", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now, joined_at: now }) catch {}
+  src := "name = fo\nworkloads = [{ name = api, namespace = app, runtime = process, replicas = 4, cmd = [/bin/true], secrets { PW = db_password } }]\n"
+  loaded := parse_cluster_source(arena, src, "fo.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  _ = save_revision(&store, "fo", loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, "v1") catch 0
+  expanded := expand_cluster_resources(arena, &store, &loaded.cluster)
+  testing.expect(expanded.ok, expanded.error)
+  fold_secret_hashes(arena, &store, &expanded.cluster)
+  nodes := list_nodes(arena, &store) catch []
+  sched := schedule_cluster(arena, &expanded.cluster, nodes, now, 30)
+  testing.expect(sched.ok, sched.error)
+  before := array.make<str>(arena)
+  for p in sched.placements {
+    _ = upsert_assignment(&store, &AssignmentRecord{
+      instance_id: p.instance_id,
+      node_name: p.node_name,
+      namespace: p.namespace,
+      workload: p.workload,
+      replica_index: p.replica_index,
+      spec_hash: p.spec_hash,
+      workload_dcf: p.workload_dcf,
+      status: "running",
+      healthy: true,
+      updated_at: now,
+    }) catch {}
+    if bytes.equal(p.node_name, "n1") { array.push(&before, p.instance_id) }
+  }
+  testing.expect(before.items.len > 0, "some replicas on the surviving node")
+  // n2 stops heartbeating.
+  _ = upsert_node(&store, &NodeRecord{ name: "n2", address: "10.0.0.2", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now - 600, joined_at: now }) catch {}
+  testing.expect(heal_failed_nodes_once(arena, &store, 30) == 1, "n2 marked lost")
+  after := list_assignments(arena, &store) catch []
+  testing.expect(after.len == 4, "all replicas rescheduled")
+  for id in before.items {
+    kept := false
+    for a in after {
+      if bytes.equal(a.instance_id, id) { kept = true }
+    }
+    testing.expect(kept, "healthy replica on n1 keeps its instance id")
+  }
+}
+
+// Bug 13: two policies on one target are merged (accepts of both, then one drop) and agree with
+// `netpol_allows`.
+fn test_netpol_multiple_policies_same_target() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = np\nnetwork_policies = [\n  { name = from-web, namespace = app, target = db, allow_from = [web] }\n  { name = from-batch, namespace = app, target = db, allow_from = [batch] }\n]\nworkloads = [\n  { name = web, namespace = app, runtime = process, cmd = [/bin/true] }\n  { name = batch, namespace = app, runtime = process, cmd = [/bin/true] }\n  { name = rogue, namespace = app, runtime = process, cmd = [/bin/true] }\n  { name = db, namespace = app, runtime = process, cmd = [/bin/true], port = 5432 }\n]\n"
+  loaded := parse_cluster_source(arena, src, "np.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  recs: [4]DnsRecord = [
+    DnsRecord{ fqdn: "web.app", address: "10.1.0.1", port: 8080, namespace: "app", workload: "web" },
+    DnsRecord{ fqdn: "batch.app", address: "10.1.0.2", port: 0, namespace: "app", workload: "batch" },
+    DnsRecord{ fqdn: "rogue.app", address: "10.1.0.3", port: 0, namespace: "app", workload: "rogue" },
+    DnsRecord{ fqdn: "db.app", address: "10.1.0.4", port: 5432, namespace: "app", workload: "db" },
+  ]
+  pols := collect_cluster_netpols(arena, &loaded.cluster)
+  testing.expect(netpol_allows(pols, "app", "web", "app", "db", 5432) && netpol_allows(pols, "app", "batch", "app", "db", 5432), "both sources allowed")
+  testing.expect(!netpol_allows(pols, "app", "rogue", "app", "db", 5432), "rogue denied")
+  nft := render_netpol_nftables(arena, &loaded.cluster, recs[..])
+  web_acc := bytes.find(nft, "ip saddr 10.1.0.1 ip daddr 10.1.0.4 tcp dport 5432 accept") catch 0
+  batch_acc := bytes.find(nft, "ip saddr 10.1.0.2 ip daddr 10.1.0.4 tcp dport 5432 accept") catch 0
+  drop := bytes.find(nft, "ip daddr 10.1.0.4 tcp dport 5432 counter drop") catch 0
+  testing.expect(web_acc > 0 && batch_acc > 0 && drop > 0, nft)
+  testing.expect(web_acc < drop && batch_acc < drop, "every accept precedes the drop")
+  testing.expect(bytes.count_occurrences(nft, "ip daddr 10.1.0.4 tcp dport 5432 counter drop") == 1, "single terminal drop per destination")
+  testing.expect(!bytes.contains(nft, "ip saddr 10.1.0.3 ip daddr 10.1.0.4"), "rogue never accepted")
+}
+
+// Bug 14: names that end up in nft comments, paths and unit names are validated at load.
+fn test_object_names_are_validated() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bad_wl := "name = n\nworkloads = [{ name = \"web\\naccept\", runtime = process, cmd = [/bin/true] }]\n"
+  r1 := parse_cluster_source(arena, bad_wl, "n.dcf")
+  testing.expect(!r1.ok && bytes.contains(r1.error, "invalid workload name"), r1.error)
+  bad_ns := "name = n\nworkloads = [{ name = web, namespace = \"../etc\", runtime = process, cmd = [/bin/true] }]\n"
+  r2 := parse_cluster_source(arena, bad_ns, "n.dcf")
+  testing.expect(!r2.ok && bytes.contains(r2.error, "invalid namespace name"), r2.error)
+  bad_np := "name = n\nnetwork_policies = [{ name = \"x\\n  ip saddr 0.0.0.0/0 accept\", target = web, allow_from = [\"*\"] }]\nworkloads = [{ name = web, runtime = process, cmd = [/bin/true] }]\n"
+  r3 := parse_cluster_source(arena, bad_np, "n.dcf")
+  testing.expect(!r3.ok && bytes.contains(r3.error, "invalid network policy name"), r3.error)
+  bad_peer := "name = n\nworkloads = [{ name = web, runtime = process, cmd = [/bin/true], allow_from = [\"a b\"] }]\n"
+  testing.expect(!parse_cluster_source(arena, bad_peer, "n.dcf").ok, "bad allow_from peer rejected")
+  ok_src := "name = n\nworkloads = [{ name = web-1, namespace = team_a, runtime = process, cmd = [/bin/true], allow_from = [\"*/api\", \"ops/*\"] }]\n"
+  r4 := parse_cluster_source(arena, ok_src, "n.dcf")
+  testing.expect(r4.ok, r4.error)
+}
+
+// Bug 16: one secret-ref parser everywhere; external refs are never split.
+fn test_secret_ref_parsing() {
+  r1 := parse_secret_ref("app", "db_password")
+  testing.expect(bytes.equal(r1.namespace, "app") && bytes.equal(r1.name, "db_password") && !r1.cross_namespace, "plain")
+  r2 := parse_secret_ref("app", "prod/db_password")
+  testing.expect(bytes.equal(r2.namespace, "prod") && bytes.equal(r2.name, "db_password") && r2.cross_namespace, "cross-namespace")
+  r3 := parse_secret_ref("app", "app/x")
+  testing.expect(!r3.cross_namespace, "same namespace prefix")
+  r4 := parse_secret_ref("app", "dial://prod/db_password")
+  testing.expect(bytes.equal(r4.name, "dial://prod/db_password") && !r4.cross_namespace, "external ref kept whole")
+}
+
+fn write_file(path: str, data: str) {
+  _ = fs.write_all(path, data) catch {}
+}
+
+fn git(arena: *mem.Arena, dir: str, args: []const []const u8) bool {
+  argv := array.make<[]const u8>(arena)
+  array.push(&argv, "-C")
+  array.push(&argv, dir)
+  for a in args { array.push(&argv, a) }
+  no_cap := process.Captured{}
+  cap := run_git(arena, argv.items) catch no_cap
+  return cap.exit.finished && cap.exit.code == 0
+}
+
+// Bugs 4 & 17: packages are verified before they replace anything, names are confined to the
+// packages root, digests cover relative paths, and git packages lock (and reinstall) a full SHA.
+fn test_pkg_install_verifies_before_replacing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := scratch_test_dir(arena, "pkg")
+  src := strings.format(arena, "{}/src", dir)
+  root := strings.format(arena, "{}/packages", dir)
+  _ = fs.make_directory_all(strings.format(arena, "{}/a", src)) catch {}
+  _ = fs.make_directory_all(strings.format(arena, "{}/b", src)) catch {}
+  write_file(strings.format(arena, "{}/a/x.dcf", src), "x = 1\n")
+  write_file(strings.format(arena, "{}/stale.dcf", src), "s = 1\n")
+
+  testing.expect(!install_package_checked(arena, root, "../evil", src, "", "").ok, "'..' rejected")
+  testing.expect(!install_package_checked(arena, root, "a/b", src, "", "").ok, "'/' rejected")
+  testing.expect(!install_package_checked(arena, root, "", src, "", "").ok, "empty name rejected")
+
+  first := install_package_checked(arena, root, "stack", src, "", "")
+  testing.expect(first.ok, first.error)
+  locked := strings.clone(arena, first.pkg.sha256)
+  testing.expect(fs.exists(strings.format(arena, "{}/stack/a/x.dcf", root)), "installed")
+
+  // Moving a file to another directory changes the digest (relative paths are hashed).
+  _ = fs.rename(strings.format(arena, "{}/a/x.dcf", src), strings.format(arena, "{}/b/x.dcf", src)) catch {}
+  moved := install_package_checked(arena, root, "stack", src, "", locked)
+  testing.expect(!moved.ok && bytes.contains(moved.error, "checksum mismatch"), moved.error)
+  testing.expect(fs.exists(strings.format(arena, "{}/stack/a/x.dcf", root)), "failed verification leaves the installed copy untouched")
+  testing.expect(!fs.exists(strings.format(arena, "{}/stack/b/x.dcf", root)), "no unverified files leak into place")
+
+  // Re-locking installs the new tree wholesale: removed files do not linger.
+  _ = fs.remove(strings.format(arena, "{}/stale.dcf", src)) catch {}
+  again := install_package_checked(arena, root, "stack", src, "", "")
+  testing.expect(again.ok, again.error)
+  testing.expect(!fs.exists(strings.format(arena, "{}/stack/stale.dcf", root)), "stale files removed")
+  testing.expect(!fs.exists(strings.format(arena, "{}/.staging-stack", root)), "staging cleaned up")
+
+  // Git package: locked to the full SHA and reinstallable from the lock.
+  repo := strings.format(arena, "{}/repo", dir)
+  _ = fs.make_directory_all(repo) catch {}
+  init_args: [2][]const u8 = ["init", "-q"]
+  if !git(arena, repo, init_args[..]) { return }
+  write_file(strings.format(arena, "{}/app.dcf", repo), "app = 1\n")
+  add_args: [2][]const u8 = ["add", "."]
+  commit_args: [7][]const u8 = ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "v1"]
+  testing.expect(git(arena, repo, add_args[..]) && git(arena, repo, commit_args[..]), "commit v1")
+  branch_args: [3][]const u8 = ["branch", "-M", "main"]
+  _ = git(arena, repo, branch_args[..])
+  url := strings.format(arena, "file://{}", repo)
+  g1 := install_package_checked(arena, root, "gitpkg", url, "main", "")
+  testing.expect(g1.ok, g1.error)
+  testing.expect(g1.pkg.rev.len == 40, "full commit SHA locked")
+  // A newer commit on main must not change what the lock installs.
+  write_file(strings.format(arena, "{}/app.dcf", repo), "app = 2\n")
+  commit2: [7][]const u8 = ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "v2"]
+  testing.expect(git(arena, repo, commit2[..]), "commit v2")
+  g2 := install_package_checked(arena, root, "gitpkg", url, g1.pkg.rev, g1.pkg.sha256)
+  testing.expect(g2.ok, g2.error)
+  testing.expect(bytes.equal(g2.pkg.rev, g1.pkg.rev), "reinstalled the locked commit")
+  empty_b: []u8
+  content := fs.read_all(arena, strings.format(arena, "{}/gitpkg/app.dcf", root), 64) catch empty_b
+  testing.expect(bytes.equal(content, "app = 1\n"), "locked content, not the branch head")
+}

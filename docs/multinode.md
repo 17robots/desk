@@ -27,6 +27,23 @@ desk agent \
 
 Each agent automatically generates and persists a real RFC 7748 X25519 WireGuard keypair, receives a collision-free `10.200.x.y/16` overlay IP from the control plane, serves live round-robin `A` and `SRV` records when `--dns-port` is set, and runs remote `desk exec` commands over its outbound heartbeat pull-channel (no inbound ports required on worker nodes behind NAT).
 
+### Node Credentials
+
+An agent joins with the cluster `--token` (or a token whose subject has `admin` on `"*"`). On registration the control plane returns a per-node credential, `dskn.<node>.<hmac>`, derived from the master token. The agent then uses it for heartbeats, `desk exec` results and network-policy pulls. Nothing changes on the command line: `desk agent --token "$MASTER_TOKEN"` still works.
+
+A node credential is bound to its node name:
+
+- It can only heartbeat, register or report exec results for that node.
+- Heartbeats only return the secrets referenced by workloads assigned to that node.
+- An exec job can only be answered by the node it was dispatched to, and only once.
+- The credential is refused on every user endpoint (status, apply, secrets and so on).
+
+For mixed-version upgrades the master token is still accepted on agent endpoints. Rotating the master token invalidates every node credential. Restart the agents with the new token so they re-register and get new credentials.
+
+Exec jobs are bound to the subject that created them. Only that subject (or the master token) can poll the result; anyone else gets `404`.
+
+Re-registering a node (an agent restart) keeps it cordoned if it was cordoned. Run `desk uncordon` to put it back in service.
+
 Configure a reusable CLI context in `~/.desk/config.dcf`:
 
 ```bash
@@ -91,6 +108,8 @@ Mint an HMAC-signed per-subject token:
 ```bash
 desk token mint ci-bot --token "$MASTER_TOKEN"
 ```
+
+Every request with a subject token is checked against the namespaces in that subject's roles. Changes made by `desk apply` are authorized against the currently active `rbac` block, not the submitted one. Cluster-wide operations (`desk nodes`, `desk down`, `desk drain`, the audit log) need a role on `namespaces = ["*"]`. Subjects named `admin` or `root` have no implicit privileges. See [CONFIG.md §5](CONFIG.md#5-role-based-access-control-rbac) for the full rules.
 
 ## GitOps Sync Controller
 

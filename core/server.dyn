@@ -30,6 +30,9 @@ struct LiveMetric {
 
 struct ExecJob {
   req_id: str,
+  // Identity that created the job (see `exec_identity`); only it (or the master token) may poll it.
+  creator: str,
+  // The only node whose agent may receive and answer the job.
   node_name: str,
   instance_id: str,
   cmd: []str,
@@ -132,7 +135,15 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
   hdr := http.header(req.raw, "Authorization") catch ""
   if !bytes.starts_with(hdr, "Bearer ") { return AuthSubject{ ok: false } }
   presented := hdr[7..]
-  res := verify_bearer_token(arena, cp.token, presented)
+  if bytes.starts_with(presented, "dskn.") {
+    node := verify_node_credential(arena, cp.token, presented)
+    if node.len == 0 { return AuthSubject{ ok: false } }
+    return AuthSubject{ ok: true, is_admin: false, subject: strings.format(arena, "node:{}", node), node: node }
+  }
+  // With no cluster token configured only OIDC can authenticate (an empty master secret must never
+  // turn an arbitrary bearer value into the admin).
+  res := AuthSubject{ ok: false }
+  if cp.token.len > 0 { res = verify_bearer_token(arena, cp.token, presented) }
   if !res.ok && res.expires_at == 0 && cp.oidc.enabled {
     res = oidc_verify_jwt(arena, &cp.oidc, presented)
   }
@@ -167,10 +178,28 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
   return res
 }
 
-fn check_auth(req: *const http.Request, cp: *ControlPlane) bool {
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
-  return auth_subject(a, req, cp).ok
+// Authenticates a worker agent endpoint for `node_name`: the caller must present the node credential
+// minted for that node at registration (or the master cluster token, accepted for agents that
+// predate node credentials). Signed per-subject tokens, OIDC tokens and other nodes' credentials
+// are rejected.
+fn node_auth_ok(auth: *const AuthSubject, req: *const http.Request, cp: *const ControlPlane, node_name: str) bool {
+  if !auth.ok { return false }
+  if cp.token.len == 0 && !cp.oidc.enabled { return true }
+  if auth.node.len > 0 { return bytes.equal(auth.node, node_name) }
+  return auth.is_admin && is_master_caller(auth, req)
+}
+
+// True for the master cluster token used without `X-Desk-Subject` impersonation.
+fn is_master_caller(auth: *const AuthSubject, req: *const http.Request) bool {
+  if !auth.ok || !auth.is_admin { return false }
+  imp := http.header(req.raw, "X-Desk-Subject") catch ""
+  return imp.len == 0
+}
+
+// Identity an exec job is bound to: the master token, or the (effective) RBAC subject.
+fn exec_identity(arena: *mem.Arena, auth: *const AuthSubject, req: *const http.Request) str {
+  if is_master_caller(auth, req) { return "master" }
+  return strings.format(arena, "subject:{}", effective_rbac_subject(auth, req))
 }
 
 fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -180,7 +209,7 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !auth.is_admin && !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
+  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
     try send_json(res, 403, json_err(arena, "RBAC denied: admin permission required to revoke tokens"))
     return
   }
@@ -220,71 +249,170 @@ fn effective_rbac_subject(auth: *const AuthSubject, req: *const http.Request) st
   return imp
 }
 
-// Enforces RBAC against the active cluster's policy for read/apply/admin endpoints.
-// Caches the parsed RBAC policy in memory (keyed by assignments_version) so high-QPS API traffic
-// never re-reads SQLite or re-parses DCF manifests on every request.
-fn rbac_allows_cluster_verb(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) bool {
-  subj := effective_rbac_subject(auth, req)
-  if subj.len == 0 { return auth.is_admin }
-
+// Refreshes the cached RBAC policy of the active revision (keyed by assignments_version) so
+// high-QPS API traffic never re-reads SQLite or re-parses DCF manifests on every request.
+// Caller holds `cp.rbac_lock`.
+fn rbac_refresh_locked(arena: *mem.Arena, cp: *ControlPlane) {
   sync.lock(&cp.lock)
   cur_ver := cp.assignments_version
   sync.unlock(&cp.lock)
-
-  sync.lock(&cp.rbac_lock)
-  if cp.rbac_cache_ver != cur_ver {
-    sync.lock(&cp.lock)
-    empty_rev := RevisionRecord{ id: 0 }
-    rev := latest_revision(arena, cp.store) catch empty_rev
-    sync.unlock(&cp.lock)
-    next_a := mem.arena_alloc(0)
-    has_pol := false
-    pol := RbacPolicy{}
-    ns_list := array.make<str>(next_a)
-    if rev.id > 0 && rev.canonical_dcf.len > 0 {
-      loaded := parse_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
-      if loaded.ok && loaded.cluster.rbac.roles.len > 0 {
-        has_pol = true
-        pol = loaded.cluster.rbac
-        for ns in loaded.cluster.namespaces {
-          array.push(&ns_list, ns)
-        }
-        for w in loaded.cluster.workloads {
-          array.push(&ns_list, w.namespace)
+  if cp.rbac_cache_ver == cur_ver && cp.rbac_cache_arena != nil { return }
+  sync.lock(&cp.lock)
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  sync.unlock(&cp.lock)
+  next_a := mem.arena_alloc(0)
+  has_pol := false
+  pol := RbacPolicy{}
+  ns_list := array.make<str>(next_a)
+  if rev.id > 0 && rev.canonical_dcf.len > 0 {
+    loaded := parse_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
+    if loaded.ok && loaded.cluster.rbac.roles.len > 0 {
+      has_pol = true
+      pol = loaded.cluster.rbac
+      for ns in loaded.cluster.namespaces { array.push(&ns_list, ns) }
+      for w in loaded.cluster.workloads { array.push(&ns_list, w.namespace) }
+      for role in pol.roles {
+        for ns in role.namespaces {
+          if !bytes.equal(ns, "*") { array.push(&ns_list, ns) }
         }
       }
     }
-    old_a := cp.rbac_cache_arena
-    cp.rbac_cache_arena = next_a
-    cp.rbac_cache_policy = pol
-    cp.rbac_cache_namespaces = ns_list.items
-    cp.rbac_cache_has_policy = has_pol
-    cp.rbac_cache_ver = cur_ver
-    if old_a != nil { mem.arena_release(old_a) }
   }
-  if !cp.rbac_cache_has_policy {
-    sync.unlock(&cp.rbac_lock)
-    if auth.is_admin { return true }
-    sync.lock(&cp.lock)
-    _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", "no cluster RBAC policy") catch {}
-    sync.unlock(&cp.lock)
-    return false
+  old_a := cp.rbac_cache_arena
+  cp.rbac_cache_arena = next_a
+  cp.rbac_cache_policy = pol
+  cp.rbac_cache_namespaces = ns_list.items
+  cp.rbac_cache_has_policy = has_pol
+  cp.rbac_cache_ver = cur_ver
+  if old_a != nil { mem.arena_release(old_a) }
+}
+
+// Enforces RBAC against the active revision's policy: true when the caller may perform `verb` in
+// namespace `ns`. Pass ns = "*" for cluster-wide operations, which need a role granted on "*".
+// The master token (not impersonating) is always allowed; node credentials never are.
+fn rbac_permits(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, ns: str, verb: str) bool {
+  if auth.node.len > 0 { return false }
+  subj := effective_rbac_subject(auth, req)
+  if subj.len == 0 { return auth.is_admin }
+  sync.lock(&cp.rbac_lock)
+  rbac_refresh_locked(arena, cp)
+  has_pol := cp.rbac_cache_has_policy
+  allowed := has_pol && rbac_allows(&cp.rbac_cache_policy, subj, ns, verb)
+  sync.unlock(&cp.rbac_lock)
+  if allowed { return true }
+  detail: str = strings.format(arena, "missing permission '{}' in namespace '{}'", verb, ns)
+  if !has_pol { detail = "no cluster RBAC policy" }
+  sync.lock(&cp.lock)
+  _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", detail) catch {}
+  sync.unlock(&cp.lock)
+  return false
+}
+
+// Cluster-wide RBAC check (a role granted on namespace "*").
+fn rbac_allows_cluster_verb(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) bool {
+  return rbac_permits(arena, cp, auth, req, "*", verb)
+}
+
+// The namespaces in which a caller holds a permission, for filtering list endpoints.
+struct NsFilter {
+  all: bool,
+  namespaces: []str,
+}
+
+fn ns_filter_any(f: *const NsFilter) bool {
+  return f.all || f.namespaces.len > 0
+}
+
+fn ns_filter_has(f: *const NsFilter, ns: str) bool {
+  if f.all { return true }
+  for n in f.namespaces {
+    if bytes.equal(n, ns) { return true }
   }
-  allowed := rbac_allows(&cp.rbac_cache_policy, subj, "*", verb)
-  if !allowed {
-    for ns in cp.rbac_cache_namespaces {
-      if rbac_allows(&cp.rbac_cache_policy, subj, ns, verb) {
-        allowed = true
-        break
+  return false
+}
+
+fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) NsFilter {
+  if auth.node.len > 0 { return NsFilter{} }
+  subj := effective_rbac_subject(auth, req)
+  if subj.len == 0 { return NsFilter{ all: auth.is_admin } }
+  out := array.make<str>(arena)
+  all := false
+  sync.lock(&cp.rbac_lock)
+  rbac_refresh_locked(arena, cp)
+  if cp.rbac_cache_has_policy {
+    if rbac_allows(&cp.rbac_cache_policy, subj, "*", verb) {
+      all = true
+    } else {
+      for ns in cp.rbac_cache_namespaces {
+        if !rbac_allows(&cp.rbac_cache_policy, subj, ns, verb) { continue }
+        dup := false
+        for e in out.items {
+          if bytes.equal(e, ns) {
+            dup = true
+            break
+          }
+        }
+        if !dup { array.push(&out, strings.clone(arena, ns)) }
       }
     }
   }
   sync.unlock(&cp.rbac_lock)
-  if allowed { return true }
-  sync.lock(&cp.lock)
-  _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", strings.format(arena, "missing permission '{}'", verb)) catch {}
-  sync.unlock(&cp.lock)
-  return false
+  f := NsFilter{ all: all, namespaces: out.items }
+  if !ns_filter_any(&f) {
+    sync.lock(&cp.lock)
+    _ = record_audit(cp.store, subj, verb, req.target, "denied_rbac", strings.format(arena, "missing permission '{}' in every namespace", verb)) catch {}
+    sync.unlock(&cp.lock)
+  }
+  return f
+}
+
+// Authorizes a manifest change (apply or rollback) for RBAC subject `subj` against the policy of the
+// ACTIVE revision `active` (never the submitted manifest's own rbac block):
+// - changing cluster-scoped settings (rbac, policies, quotas, namespaces, gitops, verify_key, network,
+//   ...) needs cluster-wide admin;
+// - every namespace whose workloads, resources, volumes or network policies are created, changed or
+//   deleted needs `apply` there;
+// - a cross-namespace secret reference (`other_ns/name`) needs `apply` in the secret's namespace.
+// Returns "" when allowed, else the denial message.
+fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionRecord, next: *const ClusterSpec, next_expanded: *const ClusterSpec) str {
+  if active.id == 0 || active.canonical_dcf.len == 0 {
+    return strings.format(arena, "RBAC denied: subject '{}' has no role (no active revision defines an RBAC policy; bootstrap the cluster with the master token)", subj)
+  }
+  prev := parse_cluster_source(arena, active.canonical_dcf, "active.dcf")
+  if !prev.ok {
+    return strings.format(arena, "RBAC denied: the active revision cannot be parsed ({}); only the master token may apply", prev.error)
+  }
+  pol := &prev.cluster.rbac
+  if pol.roles.len == 0 {
+    return strings.format(arena, "RBAC denied: subject '{}' has no role (the active revision defines no RBAC policy)", subj)
+  }
+  if !bytes.equal(prev.cluster.scope_dcf, next.scope_dcf) && !rbac_allows(pol, subj, "*", "admin") {
+    return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to change cluster-scoped settings (rbac, policies, quotas, namespaces, ...)", subj)
+  }
+  changed := changed_namespaces(arena, &prev.cluster, next)
+  for ns in changed {
+    if !rbac_allows(pol, subj, ns, "apply") {
+      return strings.format(arena, "RBAC denied: subject '{}' cannot create, change or delete objects in namespace '{}'", subj, ns)
+    }
+  }
+  for w in next_expanded.workloads {
+    in_changed := false
+    for ns in changed {
+      if bytes.equal(ns, w.namespace) {
+        in_changed = true
+        break
+      }
+    }
+    if !in_changed { continue }
+    for sec in w.secrets {
+      ref := parse_secret_ref(w.namespace, sec.value)
+      if ref.cross_namespace && !rbac_allows(pol, subj, ref.namespace, "apply") {
+        return strings.format(arena, "RBAC denied: subject '{}' cannot reference secret '{}' of namespace '{}' from {}/{}", subj, ref.name, ref.namespace, w.namespace, w.name)
+      }
+    }
+  }
+  return ""
 }
 
 fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
@@ -369,8 +497,13 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
 
 fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := evented.arena(res)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, "*", "read") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide read permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -413,7 +546,8 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
 
 fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := evented.arena(res)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
@@ -433,12 +567,35 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 400, json_err(arena, "missing node name"))
     return
   }
+  if !is_valid_dotted_name(name) {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "invalid node name \"{}\": use letters, digits, '.', '-' or '_'", printable_name(arena, name))))
+    return
+  }
+  // Joining needs the master cluster token, a cluster-wide admin, or (re-registration) the node's own credential.
+  may_join := false
+  if auth.node.len > 0 {
+    may_join = bytes.equal(auth.node, name)
+  } else {
+    may_join = rbac_permits(arena, cp, &auth, req, "*", "admin")
+  }
+  if !may_join {
+    try send_json(res, 403, json_err(arena, "node registration requires the cluster join token"))
+    return
+  }
+  node_token: str = ""
+  if cp.token.len > 0 { node_token = mint_node_credential(arena, cp.token, name) }
 
   now := now_unix_secs()
   sync.lock(&cp.lock)
   defer sync.unlock(&cp.lock)
   existing_nodes := list_nodes(arena, cp.store) catch []
   overlay_ip := assign_overlay_ip(arena, existing_nodes, name)
+  // Re-registration (e.g. an agent restart) must not un-cordon a node: like heartbeats, it keeps
+  // `cordoned`; only `desk node uncordon` makes the node schedulable again.
+  reg_status: str = "ready"
+  for en in existing_nodes {
+    if bytes.equal(en.name, name) && bytes.equal(en.status, "cordoned") { reg_status = "cordoned" }
+  }
   node := NodeRecord{
     name: name,
     address: address,
@@ -450,7 +607,7 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     gpu_total: gpu_total,
     gpu_used: 0,
     gpu_model: gpu_model,
-    status: "ready",
+    status: reg_status,
     last_heartbeat: now,
     joined_at: now,
     wg_pubkey: wg_pubkey,
@@ -471,9 +628,10 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     200,
     strings.format(
     arena,
-    "{{\"registered\":true,\"name\":{},\"overlay_ip\":{}}}",
+    "{{\"registered\":true,\"name\":{},\"overlay_ip\":{},\"node_token\":{}}}",
     json.write_string(arena, name),
     json.write_string(arena, overlay_ip),
+    json.write_string(arena, node_token),
   ),
   )
 }
@@ -481,13 +639,18 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
   node_name := http.param(req, "name") catch ""
   if node_name.len == 0 {
     try send_json(res, 400, json_err(arena, "missing node name"))
+    return
+  }
+  if !node_auth_ok(&auth, req, cp, node_name) {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "heartbeats for node '{}' require its node credential", node_name)))
     return
   }
 
@@ -521,7 +684,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
         mem_m := json.get<u64>(item, "mem_mib") catch 0
         log_t := json.get<str>(item, "log_tail") catch ""
         if iid.len > 0 {
-          _ = update_assignment_status(cp.store, iid, st, hl) catch {}
+          _ = update_node_assignment_status(cp.store, node_name, iid, st, hl) catch {}
           if wl_m.len > 0 {
             upsert_live_metric(cp, iid, node_name, ns_m, wl_m, cpu_m, mem_m, log_t, now_hb)
           }
@@ -567,23 +730,38 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   dns_recs := list_dns_records(arena, cp.store) catch []
   all_nodes := list_nodes(arena, cp.store) catch []
   peers := build_mesh_topology(arena, all_nodes)
+  // Secrets are resolved only for the workloads assigned to THIS node (the caller proved it is that
+  // node), with the same `ns/name` parsing as local mode. A secret that cannot be resolved is reported
+  // in `secret_error` so the agent refuses to start the replica instead of silently omitting it.
   resolved_sec_json := mem.push_array<str>(arena, assigned.len)
+  secret_errs := mem.push_array<str>(arena, assigned.len)
   for i in 0..assigned.len {
     a := &assigned[i]
     sb := strings.Builder{}
     strings.append(arena, &sb, "{")
+    secret_errs[i] = ""
     pw := parse_workload_source(arena, a.workload_dcf)
     if pw.ok && pw.workload.secrets.len > 0 {
       first_s := true
       for s in pw.workload.secrets {
-        val := get_secret(arena, cp.store, a.namespace, s.value) catch ""
-        if val.len > 0 {
-          if !first_s { strings.append(arena, &sb, ",") }
-          strings.append(arena, &sb, json.write_string(arena, s.key))
-          strings.append(arena, &sb, ":")
-          strings.append(arena, &sb, json.write_string(arena, val))
-          first_s = false
+        ref := parse_secret_ref(a.namespace, s.value)
+        missing := false
+        empty_val: str = ""
+        val := get_secret(arena, cp.store, ref.namespace, ref.name) catch {
+          missing = true
+          break empty_val
         }
+        if missing {
+          if secret_errs[i].len == 0 {
+            secret_errs[i] = strings.format(arena, "secret '{}/{}' (for {}) is not defined", ref.namespace, ref.name, s.key)
+          }
+          continue
+        }
+        if !first_s { strings.append(arena, &sb, ",") }
+        strings.append(arena, &sb, json.write_string(arena, s.key))
+        strings.append(arena, &sb, ":")
+        strings.append(arena, &sb, json.write_string(arena, val))
+        first_s = false
       }
     }
     strings.append(arena, &sb, "}")
@@ -601,7 +779,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       &b,
       strings.format(
       arena,
-      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"spec_hash\":{},\"workload_dcf\":{},\"port\":{},\"gpu_indices\":{},\"resolved_secrets\":{}}}",
+      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"spec_hash\":{},\"workload_dcf\":{},\"port\":{},\"gpu_indices\":{},\"resolved_secrets\":{},\"secret_error\":{}}}",
       json.write_string(arena, a.instance_id),
       json.write_string(arena, a.namespace),
       json.write_string(arena, a.workload),
@@ -611,6 +789,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       a.port,
       json.write_string(arena, a.gpu_indices),
       resolved_sec_json[i],
+      json.write_string(arena, secret_errs[i]),
     ),
     )
   }
@@ -657,23 +836,17 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 
 // Folds SHA-256 of each workload's referenced secret values into `spec_hash` so rotating
 // a secret automatically triggers a rolling reload of only the affected workloads!
-fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: *ClusterSpec) {
+// Every scheduling path (apply, scale, drain, rollback, autoscale, failover) must call this, or the
+// placements' instance ids change and healthy replicas are needlessly restarted.
+pub fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: *ClusterSpec) {
   for i in 0..cluster.workloads.len {
     w := &cluster.workloads[i]
     if w.secrets.len == 0 { continue }
     sb := strings.Builder{}
     strings.append(arena, &sb, w.spec_hash)
     for s in w.secrets {
-      sec_ns := w.namespace
-      sec_name := s.value
-      for j in 0..s.value.len {
-        if s.value[j] == '/' && j > 0 && j + 1 < s.value.len {
-          sec_ns = s.value[..j]
-          sec_name = s.value[j + 1..]
-          break
-        }
-      }
-      val := get_secret(arena, store, sec_ns, sec_name) catch ""
+      ref := parse_secret_ref(w.namespace, s.value)
+      val := get_secret(arena, store, ref.namespace, ref.name) catch ""
       strings.append(arena, &sb, strings.format(arena, "|{}:{}={}", s.key, s.value, val))
     }
     w.spec_hash = short_hash(arena, strings.bytes(&sb))
@@ -686,6 +859,10 @@ fn cp_manifest(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, "*", "read") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide read permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -713,6 +890,10 @@ fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, "*", "read") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide read permission required"))
     return
   }
   parsed := json.parse(arena, req.body) catch {
@@ -835,29 +1016,13 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     return
   }
 
-  // Enforce RBAC for signed per-subject tokens (`dsk1.<sub...>.<hmac>`) or admin `X-Desk-Subject` impersonation.
-  subj := effective_rbac_subject(&auth, req)
-  if subj.len > 0 {
-    if loaded.cluster.rbac.roles.len > 0 {
-      for w in loaded.cluster.workloads {
-        if !rbac_allows(&loaded.cluster.rbac, subj, w.namespace, "apply") {
-          msg := strings.format(arena, "RBAC denied: subject '{}' cannot apply in namespace '{}'", subj, w.namespace)
-          sync.lock(&cp.lock)
-          _ = record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", msg) catch {}
-          sync.unlock(&cp.lock)
-          try send_json(res, 403, json_err(arena, msg))
-          return
-        }
-      }
-    } else if !auth.is_admin {
-      msg := strings.format(arena, "RBAC denied: subject '{}' has no apply role", subj)
-      sync.lock(&cp.lock)
-      _ = record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", msg) catch {}
-      sync.unlock(&cp.lock)
-      try send_json(res, 403, json_err(arena, msg))
-      return
-    }
+  if auth.node.len > 0 {
+    try send_json(res, 403, json_err(arena, "node credentials cannot apply manifests"))
+    return
   }
+  // RBAC for signed per-subject / OIDC tokens and master-token `X-Desk-Subject` impersonation is
+  // evaluated against the ACTIVE revision's policy, never the rbac block of the submitted manifest.
+  subj := effective_rbac_subject(&auth, req)
 
   sync.lock(&cp.lock)
   expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
@@ -865,6 +1030,17 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     sync.unlock(&cp.lock)
     try send_json(res, 400, json_err(arena, expanded.error))
     return
+  }
+  if subj.len > 0 {
+    empty_active := RevisionRecord{ id: 0 }
+    active := latest_revision(arena, cp.store) catch empty_active
+    deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
+    if deny.len > 0 {
+      _ = record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 403, json_err(arena, deny))
+      return
+    }
   }
 
   quota_err := check_namespace_quotas(arena, &expanded.cluster)
@@ -1063,7 +1239,8 @@ fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *Control
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
     try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
@@ -1139,6 +1316,7 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
     cp.last_rollout_state = "failed"
     return
   }
+  fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, cp.cloud_cfg.node_ttl_secs)
   if !sched.ok {
@@ -1159,6 +1337,7 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
       status: "scheduled",
       healthy: false,
       port: p.port,
+      gpu_indices: p.gpu_indices,
       updated_at: now,
     }
     _ = upsert_assignment(cp.store, &a) catch {}
@@ -1188,7 +1367,8 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
     try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
@@ -1214,9 +1394,12 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     dns_recs.len,
   ),
   )
+  n_out: usize = 0
   for i in 0..assignments.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     a := &assignments[i]
+    if !ns_filter_has(&nsf, a.namespace) { continue }
+    if n_out > 0 { strings.append(arena, &b, ",") }
+    n_out += 1
     hl_s: str = "false"
     if a.healthy { hl_s = "true" }
     strings.append(
@@ -1249,14 +1432,22 @@ fn cp_list_volumes(res: *http.Response, req: *const http.Request, cp: *ControlPl
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
+    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
+    return
+  }
   sync.lock(&cp.lock)
   vols := list_persistent_volumes(arena, cp.store) catch []
   sync.unlock(&cp.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"volumes\":[")
+  n_out: usize = 0
   for i in 0..vols.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     v := &vols[i]
+    if !ns_filter_has(&nsf, v.namespace) { continue }
+    if n_out > 0 { strings.append(arena, &b, ",") }
+    n_out += 1
     strings.append(
       arena,
       &b,
@@ -1302,6 +1493,10 @@ fn cp_expand_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 400, json_err(arena, "missing name or positive size_bytes"))
     return
   }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
+    return
+  }
   sync.lock(&cp.lock)
   pv := get_persistent_volume(arena, cp.store, ns, name) catch {
     sync.unlock(&cp.lock)
@@ -1340,6 +1535,10 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 400, json_err(arena, "missing volume name"))
     return
   }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
+    return
+  }
   sync.lock(&cp.lock)
   pv := get_persistent_volume(arena, cp.store, ns, name) catch {
     sync.unlock(&cp.lock)
@@ -1364,8 +1563,14 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
 
 fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := evented.arena(res)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
+    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -1374,9 +1579,12 @@ fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.
   recs := list_dns_records(arena, cp.store) catch []
   b := strings.Builder{}
   strings.append(arena, &b, "{\"records\":[")
+  n_out: usize = 0
   for i in 0..recs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     r := &recs[i]
+    if !ns_filter_has(&nsf, r.namespace) { continue }
+    if n_out > 0 { strings.append(arena, &b, ",") }
+    n_out += 1
     strings.append(
       arena,
       &b,
@@ -1397,8 +1605,14 @@ fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.
 
 fn cp_resources(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := evented.arena(res)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
+    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -1407,9 +1621,12 @@ fn cp_resources(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   crs := list_custom_resources(arena, cp.store) catch []
   b := strings.Builder{}
   strings.append(arena, &b, "{\"resources\":[")
+  n_out: usize = 0
   for i in 0..crs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     c := &crs[i]
+    if !ns_filter_has(&nsf, c.namespace) { continue }
+    if n_out > 0 { strings.append(arena, &b, ",") }
+    n_out += 1
     strings.append(
       arena,
       &b,
@@ -1432,8 +1649,14 @@ fn cp_resources(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 
 fn cp_events(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := evented.arena(res)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
+    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -1442,9 +1665,13 @@ fn cp_events(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
   evs := list_events(arena, cp.store, 50) catch []
   b := strings.Builder{}
   strings.append(arena, &b, "{\"events\":[")
+  n_out: usize = 0
   for i in 0..evs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     e := &evs[i]
+    // Cluster-level ("system") events are only shown to cluster-wide readers.
+    if !ns_filter_has(&nsf, e.namespace) { continue }
+    if n_out > 0 { strings.append(arena, &b, ",") }
+    n_out += 1
     strings.append(
       arena,
       &b,
@@ -1467,8 +1694,13 @@ fn cp_events(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
 fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, "*", "admin") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide admin permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -1504,8 +1736,13 @@ fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
 fn cp_audit_verify(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, "*", "admin") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide admin permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -1535,7 +1772,7 @@ fn cp_test_alert(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "write") {
+  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
     try send_json(res, 403, json_err(arena, "forbidden"))
     return
   }
@@ -1600,8 +1837,8 @@ fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required"))
+  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide admin permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -1784,7 +2021,8 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
     try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
@@ -1802,9 +2040,12 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     loaded := parse_cluster_source(arena, rev.canonical_dcf, "routes.dcf")
     if loaded.ok {
       routes := extract_ingress_routes(arena, &loaded.cluster)
+      n_out: usize = 0
       for i in 0..routes.len {
-        if i > 0 { strings.append(arena, &b, ",") }
         r := &routes[i]
+        if !ns_filter_has(&nsf, r.namespace) { continue }
+        if n_out > 0 { strings.append(arena, &b, ",") }
+        n_out += 1
         strings.append(
           arena,
           &b,
@@ -1994,7 +2235,8 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
       desired = w.replicas - 1
     }
     if desired != w.replicas {
-      updated_dcf = rewrite_workload_replicas_dcf(arena, &loaded.cluster, w.namespace, w.name, desired)
+      updated_dcf = set_workload_replicas_dcf(arena, rev.canonical_dcf, w.namespace, w.name, desired)
+      if updated_dcf.len == 0 { return 0 }
       _ = record_event(cp.store, w.namespace, w.name, "autoscale", strings.format(arena, "cluster autoscale avg_cpu={}% avg_mem={}MiB ({} -> {})", avg_cpu, avg_mem, w.replicas, desired)) catch {}
       _ = record_audit(cp.store, "system:hpa", "autoscale", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", strings.format(arena, "{}->{} cpu={}% mem={}MiB", w.replicas, desired, avg_cpu, avg_mem)) catch {}
       cp.last_autoscale_at = now
@@ -2008,6 +2250,9 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
   if !next_loaded.ok { return 0 }
   expanded := expand_cluster_resources(arena, cp.store, &next_loaded.cluster)
   if !expanded.ok { return 0 }
+  // Never autoscale past a namespace quota.
+  if check_namespace_quotas(arena, &expanded.cluster).len > 0 { return 0 }
+  fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
   ttl := cp.cloud_cfg.node_ttl_secs
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
@@ -2028,6 +2273,7 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
       status: "scheduled",
       healthy: false,
       port: p.port,
+      gpu_indices: p.gpu_indices,
       updated_at: now,
     }
     _ = upsert_assignment(cp.store, &a) catch {}
@@ -2046,8 +2292,13 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
 fn cp_mesh(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, "*", "read") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide read permission required"))
     return
   }
   sync.lock(&cp.lock)
@@ -2087,7 +2338,7 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+  if auth.node.len == 0 && !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
     try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
@@ -2145,7 +2396,8 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
     try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
@@ -2155,9 +2407,12 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
 
   b := strings.Builder{}
   strings.append(arena, &b, "{\"secrets\":[")
+  n_out: usize = 0
   for i in 0..items.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     s := &items[i]
+    if !ns_filter_has(&nsf, s.namespace) { continue }
+    if n_out > 0 { strings.append(arena, &b, ",") }
+    n_out += 1
     strings.append(arena, &b, strings.format(arena, "{{\"namespace\":{},\"name\":{},\"updated_at\":{}}}", json.write_string(arena, s.namespace), json.write_string(arena, s.name), s.updated_at))
   }
   strings.append(arena, &b, "]}")
@@ -2172,10 +2427,6 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required"))
-    return
-  }
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
@@ -2185,6 +2436,10 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   val := json.get<str>(parsed, "value") catch ""
   if name.len == 0 {
     try send_json(res, 400, json_err(arena, "missing secret name"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
     return
   }
   sync.lock(&cp.lock)
@@ -2249,14 +2504,14 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required"))
-    return
-  }
   ns := http.param(req, "ns") catch "default"
   name := http.param(req, "name") catch ""
   if name.len == 0 {
     try send_json(res, 400, json_err(arena, "missing secret name"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
     return
   }
   sync.lock(&cp.lock)
@@ -2279,10 +2534,6 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required"))
-    return
-  }
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
@@ -2292,6 +2543,10 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   replicas := json.get<u32>(parsed, "replicas") catch 1
   if wl.len == 0 {
     try send_json(res, 400, json_err(arena, "missing workload"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
     return
   }
 
@@ -2314,7 +2569,14 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, 404, json_err(arena, strings.format(arena, "workload '{}/{}' not found", ns, wl)))
     return
   }
-  updated_dcf := rewrite_workload_replicas_dcf(arena, &loaded.cluster, ns, wl, replicas)
+  // Change only `replicas` in the stored canonical manifest so rbac, quotas, policies, network
+  // policies, volumes, gitops, ... all survive the scale.
+  updated_dcf := set_workload_replicas_dcf(arena, rev.canonical_dcf, ns, wl, replicas)
+  if updated_dcf.len == 0 {
+    sync.unlock(&cp.lock)
+    try send_json(res, 500, json_err(arena, strings.format(arena, "cannot rewrite replicas of '{}/{}'", ns, wl)))
+    return
+  }
   next_loaded := parse_cluster_source(arena, updated_dcf, "remote_scale_next.dcf")
   if !next_loaded.ok {
     sync.unlock(&cp.lock)
@@ -2325,6 +2587,13 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   if !expanded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, expanded.error))
+    return
+  }
+  quota_err := check_namespace_quotas(arena, &expanded.cluster)
+  if quota_err.len > 0 {
+    _ = record_audit(cp.store, auth.subject, "scale", strings.format(arena, "{}/{}", ns, wl), "denied_quota", quota_err) catch {}
+    sync.unlock(&cp.lock)
+    try send_json(res, 422, json_err(arena, quota_err))
     return
   }
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
@@ -2352,6 +2621,7 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       status: "scheduled",
       healthy: false,
       port: p.port,
+      gpu_indices: p.gpu_indices,
       updated_at: now,
     }
     _ = upsert_assignment(cp.store, &a) catch {}
@@ -2381,10 +2651,6 @@ fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required"))
-    return
-  }
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
@@ -2393,6 +2659,10 @@ fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
   wl := json.get<str>(parsed, "workload") catch ""
   if wl.len == 0 {
     try send_json(res, 400, json_err(arena, "missing workload"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
     return
   }
 
@@ -2436,7 +2706,8 @@ fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
     try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
     return
   }
@@ -2475,10 +2746,11 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required"))
+  if auth.node.len > 0 {
+    try send_json(res, 403, json_err(arena, "node credentials cannot roll back"))
     return
   }
+  subj := effective_rbac_subject(&auth, req)
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
@@ -2513,6 +2785,18 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     try send_json(res, 500, json_err(arena, expanded.error))
     return
   }
+  if subj.len > 0 {
+    // A rollback replaces the active manifest, so it is authorized exactly like an apply of the target revision.
+    empty_active := RevisionRecord{ id: 0 }
+    active := latest_revision(arena, cp.store) catch empty_active
+    deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
+    if deny.len > 0 {
+      _ = record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 403, json_err(arena, deny))
+      return
+    }
+  }
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
   now := now_unix_secs()
@@ -2539,6 +2823,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
       status: "scheduled",
       healthy: false,
       port: p.port,
+      gpu_indices: p.gpu_indices,
       updated_at: now,
     }
     _ = upsert_assignment(cp.store, &a) catch {}
@@ -2578,12 +2863,12 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "read") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
-    return
-  }
   ns := http.param(req, "ns") catch "default"
   wl := http.param(req, "workload") catch ""
+  if !rbac_permits(arena, cp, &auth, req, ns, "read") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: read permission required in namespace '{}'", ns)))
+    return
+  }
 
   sync.lock(&cp.metrics_lock)
   b := strings.Builder{}
@@ -2619,12 +2904,12 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "apply") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: apply permission required for exec"))
-    return
-  }
   ns := http.param(req, "ns") catch "default"
   wl := http.param(req, "workload") catch ""
+  if !rbac_permits(arena, cp, &auth, req, ns, "exec") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: exec permission required in namespace '{}'", ns)))
+    return
+  }
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
@@ -2671,6 +2956,7 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
   }
   array.push(&cp.exec_jobs, ExecJob{
     req_id: req_id,
+    creator: strings.clone(cp.exec_arena, exec_identity(arena, &auth, req)),
     node_name: strings.clone(cp.exec_arena, target_node),
     instance_id: strings.clone(cp.exec_arena, target_iid),
     cmd: cmd_list.items,
@@ -2710,10 +2996,20 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     try send_json(res, 400, json_err(arena, "missing exec req_id"))
     return
   }
+  if auth.node.len > 0 {
+    try send_json(res, 403, json_err(arena, "node credentials cannot read exec results"))
+    return
+  }
+  ident := exec_identity(arena, &auth, req)
+  is_master := is_master_caller(&auth, req)
   sync.lock(&cp.exec_lock)
   for i in 0..cp.exec_jobs.items.len {
     if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
       j := &cp.exec_jobs.items[i]
+      if !is_master && !bytes.equal(j.creator, ident) {
+        // Exec output belongs to whoever ran the command; other subjects see the same 404 as for unknown jobs.
+        break
+      }
       done := j.done
       ec := j.exit_code
       out := strings.clone(arena, j.output)
@@ -2746,8 +3042,14 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  if !check_auth(req, cp) {
+  auth := auth_subject(arena, req, cp)
+  node_name := http.param(req, "name") catch ""
+  if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !node_auth_ok(&auth, req, cp, node_name) {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "only node '{}' may report exec results for its jobs", node_name)))
     return
   }
   parsed := json.parse(arena, req.body) catch {
@@ -2765,6 +3067,8 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
   found := false
   for i in 0..cp.exec_jobs.items.len {
     if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
+      // Only the node the job was dispatched to may answer it, and only once.
+      if !bytes.equal(cp.exec_jobs.items[i].node_name, node_name) || !cp.exec_jobs.items[i].dispatched || cp.exec_jobs.items[i].done { break }
       cp.exec_jobs.items[i].exit_code = exit_code
       cp.exec_jobs.items[i].output = strings.clone(cp.exec_arena, output)
       cp.exec_jobs.items[i].done = true
@@ -2820,6 +3124,7 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
       if j.output.len > 0 { out_copy = strings.clone(next_ea, j.output) }
       array.push(&next_e, ExecJob{
         req_id: strings.clone(next_ea, j.req_id),
+        creator: strings.clone(next_ea, j.creator),
         node_name: strings.clone(next_ea, j.node_name),
         instance_id: strings.clone(next_ea, j.instance_id),
         cmd: cmd_copy,

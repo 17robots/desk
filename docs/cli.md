@@ -39,7 +39,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk secret set\|get\|list\|rm ...` | Manage AEAD-encrypted cluster secrets (`--ns NS`). |
 | `desk operator list\|register\|rm\|init ...` | List operators, register HTTP CRDs, or scaffold a new Dyn operator (`desk operator init <kind>`). |
 | `desk context list\|set\|use\|current` | Manage cluster contexts in `~/.desk/config.dcf`. |
-| `desk pkg add\|install\|list` | Lock and install reusable DCF packages (`desk.lock` with SHA-256 verification). |
+| `desk pkg add\|install\|list` | Lock and install reusable DCF packages (`desk.lock` with SHA-256 verification). `install` fetches into a staging directory, checks the digest (which covers relative file paths and contents), and only then replaces the installed copy. A lock entry without `sha256` is an error. Git sources are locked to the full commit SHA and checked out at exactly that commit. Package names may only use `A-Z a-z 0-9 - _`. Locks written before 0.19 used a digest without paths; `desk pkg add` re-locks them. |
 | `desk schemas` | Reinstall `~/.desk/schemas` and register `$desk` in `~/.config/dcf/prefixes.dcf`. |
 
 ## Multi-Node Operations

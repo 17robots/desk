@@ -1,0 +1,310 @@
+// Name validation, secret reference parsing, and canonical-manifest helpers shared by
+// local mode (`desk apply`), the control plane (`desk server`), and worker agents.
+//
+// Workload, namespace and network-policy names end up in nftables comments, log and
+// bundle paths, container names and DNS records, so they are restricted to a
+// DNS-label-like charset when a manifest is loaded.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub const MaxObjectNameLen: usize = 63
+
+// Returns true when `s` is 1-63 characters of [a-z0-9_-], starting and ending with [a-z0-9].
+pub fn is_valid_object_name(s: []const u8) bool {
+  if s.len == 0 || s.len > MaxObjectNameLen { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+    if (c == '-' || c == '_') && i > 0 && i + 1 < s.len { continue }
+    return false
+  }
+  return true
+}
+
+// Returns true for a cluster name or resource kind: 1-253 characters of [A-Za-z0-9._-].
+pub fn is_valid_dotted_name(s: []const u8) bool {
+  if s.len == 0 || s.len > 253 { return false }
+  for c in s {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+    if c == '-' || c == '_' || c == '.' { continue }
+    return false
+  }
+  return s[0] != '.' && s[0] != '-'
+}
+
+// Renders `s` for an error message with control characters and quotes made visible.
+pub fn printable_name(arena: *mem.Arena, s: []const u8) str {
+  b := strings.Builder{}
+  limit := s.len
+  if limit > 80 { limit = 80 }
+  for i in 0..limit {
+    c := s[i]
+    if c == '\n' {
+      strings.append(arena, &b, "\\n")
+    } else if c == '"' {
+      strings.append(arena, &b, "\\\"")
+    } else if c < 0x20 || c >= 0x7f {
+      strings.append(arena, &b, "?")
+    } else {
+      buf: [1]u8 = [c]
+      strings.append(arena, &b, buf[..])
+    }
+  }
+  if s.len > limit { strings.append(arena, &b, "...") }
+  return strings.bytes(&b)
+}
+
+// Returns "" when `name` is a valid object name, else a human-readable error for `what` (e.g. "workload").
+pub fn check_object_name(arena: *mem.Arena, what: str, name: str) str {
+  if is_valid_object_name(name) { return "" }
+  return strings.format(
+    arena,
+    "invalid {} name \"{}\": names must be 1-63 characters of lowercase letters, digits, '-' or '_', starting and ending with a letter or digit",
+    what,
+    printable_name(arena, name),
+  )
+}
+
+// Validates a network-policy peer reference: `*`, `<wl>`, `<ns>/<wl>`, `<ns>/*` or `*/<wl>`.
+pub fn check_peer_ref(arena: *mem.Arena, what: str, peer: str) str {
+  if bytes.equal(peer, "*") { return "" }
+  slash := peer.len
+  for i in 0..peer.len {
+    if peer[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash == peer.len { return check_object_name(arena, what, peer) }
+  ns := peer[..slash]
+  wl := peer[slash + 1..]
+  if !bytes.equal(ns, "*") && !is_valid_object_name(ns) {
+    return strings.format(arena, "invalid {} \"{}\": namespace part must be '*' or a valid name", what, printable_name(arena, peer))
+  }
+  if !bytes.equal(wl, "*") && !is_valid_object_name(wl) {
+    return strings.format(arena, "invalid {} \"{}\": workload part must be '*' or a valid name", what, printable_name(arena, peer))
+  }
+  return ""
+}
+
+pub struct SecretRef {
+  namespace: str,
+  name: str,
+  cross_namespace: bool,
+}
+
+// Parses a workload secret reference: `name` (in `default_ns`) or `<ns>/<name>`.
+// Used by local mode, the control plane (spec hashing & heartbeats) and policy checks alike.
+pub fn parse_secret_ref(default_ns: str, reference: str) SecretRef {
+  // External references (`env://`, `file://`, `dial://...`) are resolved by name, never split.
+  for i in 0..reference.len {
+    if reference[i] == ':' && i + 2 < reference.len && reference[i + 1] == '/' && reference[i + 2] == '/' {
+      return SecretRef{ namespace: default_ns, name: reference, cross_namespace: false }
+    }
+  }
+  for i in 0..reference.len {
+    if reference[i] == '/' && i > 0 && i + 1 < reference.len {
+      ns := reference[..i]
+      return SecretRef{
+        namespace: ns,
+        name: reference[i + 1..],
+        cross_namespace: !bytes.equal(ns, default_ns),
+      }
+    }
+  }
+  return SecretRef{ namespace: default_ns, name: reference, cross_namespace: false }
+}
+
+fn clone_value_shallow(arena: *mem.Arena, src: *const dcf.Value) *dcf.Value {
+  copy := mem.push<dcf.Value>(arena)
+  copy.* = src.*
+  copy.next = nil
+  return copy
+}
+
+fn append_child(container: *dcf.Value, child: *dcf.Value) {
+  if container.last == nil { container.first = child } else { container.last.next = child }
+  container.last = child
+  container.count += 1
+}
+
+fn is_namespaced_section(key: []const u8) bool {
+  return bytes.equal(key, "workloads") || bytes.equal(key, "resources") || bytes.equal(key, "volumes") || bytes.equal(key, "network_policies")
+}
+
+// Canonical DCF of every cluster-scoped setting (rbac, policies, quotas, gitops, verify_key,
+// network, namespaces, ...): the manifest root without its namespaced sections.
+pub fn cluster_scope_canonical(arena: *mem.Arena, root: *const dcf.Value) str {
+  if dcf.kind(root) != .Table { return "" }
+  tbl := mem.push<dcf.Value>(arena)
+  tbl.kind = .Table
+  c := root.first
+  for c != nil {
+    if !is_namespaced_section(c.key) {
+      append_child(tbl, clone_value_shallow(arena, c))
+    }
+    c = c.next
+  }
+  return dcf.format_value(arena, tbl)
+}
+
+fn workload_item_matches(item: *const dcf.Value, map_key: str, default_ns: str, ns: str, name: str) bool {
+  if dcf.kind(item) != .Table { return false }
+  iname := val_str(dcf.get(item, "name"), map_key)
+  ins := val_str(dcf.get(item, "namespace"), default_ns)
+  if ins.len == 0 { ins = "default" }
+  return bytes.equal(iname, name) && bytes.equal(ins, ns)
+}
+
+fn with_replicas(arena: *mem.Arena, item: *const dcf.Value, replicas: u32) *dcf.Value {
+  tbl := clone_value_shallow(arena, item)
+  tbl.first = nil
+  tbl.last = nil
+  tbl.count = 0
+  rv := mem.push<dcf.Value>(arena)
+  rv.kind = .Integer
+  rv.key = "replicas"
+  rv.magnitude = replicas
+  rv.text = strings.format(arena, "{}", replicas)
+  replaced := false
+  c := item.first
+  for c != nil {
+    if bytes.equal(c.key, "replicas") {
+      if !replaced {
+        rv.line = c.line
+        rv.column = c.column
+        append_child(tbl, rv)
+        replaced = true
+      }
+    } else {
+      append_child(tbl, clone_value_shallow(arena, c))
+    }
+    c = c.next
+  }
+  if !replaced { append_child(tbl, rv) }
+  return tbl
+}
+
+// Returns `canonical_dcf` with only the `replicas` of workload `ns/name` changed, preserving every
+// other setting (rbac, quotas, policies, network_policies, volumes, gitops, ...). Returns "" when the
+// manifest cannot be parsed or the workload is not declared.
+pub fn set_workload_replicas_dcf(arena: *mem.Arena, canonical_dcf: str, ns: str, name: str, replicas: u32) str {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, canonical_dcf, &problem) catch { return "" }
+  if dcf.kind(root) != .Table { return "" }
+  default_ns := val_str(dcf.get(root, "namespace"), "default")
+  if default_ns.len == 0 { default_ns = "default" }
+  w_node := dcf.get(root, "workloads")
+  wk := dcf.kind(w_node)
+  if wk != .List && wk != .Table { return "" }
+
+  new_w := clone_value_shallow(arena, w_node)
+  new_w.first = nil
+  new_w.last = nil
+  new_w.count = 0
+  found := false
+  item := w_node.first
+  for item != nil {
+    map_key: str = ""
+    if wk == .Table { map_key = item.key }
+    if !found && workload_item_matches(item, map_key, default_ns, ns, name) {
+      append_child(new_w, with_replicas(arena, item, replicas))
+      found = true
+    } else {
+      append_child(new_w, clone_value_shallow(arena, item))
+    }
+    item = item.next
+  }
+  if !found { return "" }
+
+  new_root := clone_value_shallow(arena, root)
+  new_root.first = nil
+  new_root.last = nil
+  new_root.count = 0
+  c := root.first
+  for c != nil {
+    if bytes.equal(c.key, "workloads") {
+      append_child(new_root, new_w)
+    } else {
+      append_child(new_root, clone_value_shallow(arena, c))
+    }
+    c = c.next
+  }
+  return dcf.format_value(arena, new_root)
+}
+
+fn push_unique_str(list: *array.Array<str>, s: str) {
+  for existing in list.items {
+    if bytes.equal(existing, s) { return }
+  }
+  array.push(list, s)
+}
+
+// Fingerprint of everything a cluster declares inside namespace `ns` (workloads, custom resources,
+// persistent volumes and network policies), in declaration order.
+pub fn namespace_fingerprint(arena: *mem.Arena, cluster: *const ClusterSpec, ns: str) str {
+  b := strings.Builder{}
+  for w in cluster.workloads {
+    if !bytes.equal(w.namespace, ns) { continue }
+    strings.append(arena, &b, strings.format(arena, "w|{}|{}\n", w.name, w.canonical_dcf))
+  }
+  for r in cluster.resources {
+    if !bytes.equal(r.namespace, ns) { continue }
+    strings.append(arena, &b, strings.format(arena, "r|{}|{}|{}\n", r.kind, r.name, r.spec_dcf))
+  }
+  for v in cluster.volumes {
+    if !bytes.equal(v.namespace, ns) { continue }
+    strings.append(
+      arena,
+      &b,
+      strings.format(arena, "v|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n", v.name, v.driver, v.size_bytes, v.access_mode, v.zone, v.storage_class, v.csi_plugin, v.nfs_server, v.nfs_path, v.namespace),
+    )
+  }
+  for p in cluster.network_policies {
+    pns := p.namespace
+    if pns.len == 0 { pns = "default" }
+    if !bytes.equal(pns, ns) { continue }
+    strings.append(arena, &b, strings.format(arena, "n|{}|{}|", p.name, p.target))
+    for a in p.allow_from { strings.append(arena, &b, strings.format(arena, "{},", a)) }
+    strings.append(arena, &b, "|")
+    for port in p.ports { strings.append(arena, &b, strings.format(arena, "{},", port)) }
+    strings.append(arena, &b, "\n")
+  }
+  return strings.bytes(&b)
+}
+
+// Lists every namespace that holds a namespaced object in `cluster`.
+pub fn cluster_object_namespaces(arena: *mem.Arena, cluster: *const ClusterSpec) []str {
+  list := array.make<str>(arena)
+  for w in cluster.workloads { push_unique_str(&list, w.namespace) }
+  for r in cluster.resources { push_unique_str(&list, r.namespace) }
+  for v in cluster.volumes { push_unique_str(&list, v.namespace) }
+  for p in cluster.network_policies {
+    pns := p.namespace
+    if pns.len == 0 { pns = "default" }
+    push_unique_str(&list, pns)
+  }
+  return list.items
+}
+
+// Returns the namespaces whose namespaced objects differ between `prev` (nil = empty cluster) and `next`.
+pub fn changed_namespaces(arena: *mem.Arena, prev: *const ClusterSpec, next: *const ClusterSpec) []str {
+  all := array.make<str>(arena)
+  if prev != nil {
+    for ns in cluster_object_namespaces(arena, prev) { push_unique_str(&all, ns) }
+  }
+  for ns in cluster_object_namespaces(arena, next) { push_unique_str(&all, ns) }
+  out := array.make<str>(arena)
+  for ns in all.items {
+    before: str = ""
+    if prev != nil { before = namespace_fingerprint(arena, prev, ns) }
+    after := namespace_fingerprint(arena, next, ns)
+    if !bytes.equal(before, after) { array.push(&out, ns) }
+  }
+  return out.items
+}

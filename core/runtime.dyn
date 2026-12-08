@@ -37,12 +37,17 @@ pub struct StartRequest {
   gpu_mig: str,
   devices: []str,
   security: SecuritySpec,
+  // When set (one-shot `mode = job` processes), the process runtime records the job's exit
+  // status in this file so a later `desk` invocation (no longer the parent) can still tell
+  // a failed job from a completed one.
+  exit_file: str,
 }
 
 pub struct StartResult {
   runtime_id: str,
   pid: i64,
   host_port: i64,
+  pid_start: i64,
 }
 
 pub struct InspectResult {
@@ -67,7 +72,13 @@ pub fn runtime_inspect(arena: *mem.Arena, inst: *const InstanceRecord) InspectRe
   if bytes.equal(inst.runtime, "oci") { return oci_inspect(arena, inst.container_id) }
   if bytes.equal(inst.runtime, "containerd") { return containerd_inspect(arena, inst.container_id) }
   if bytes.equal(inst.runtime, "crun") { return crun_inspect(arena, inst.container_id) }
-  return process_inspect(inst.pid)
+  return process_inspect_instance(arena, inst)
+}
+
+// Path of the exit-status file kept next to a job instance's log.
+pub fn job_exit_file(arena: *mem.Arena, log_path: str) str {
+  if log_path.len == 0 { return "" }
+  return strings.format(arena, "{}.exit", log_path)
 }
 
 // Batch-inspects multiple OCI containers in a single `<cli> inspect` invocation.
@@ -159,7 +170,7 @@ pub fn runtime_stop(arena: *mem.Arena, inst: *const InstanceRecord, drain_timeou
     try crun_stop(arena, inst.container_id)
     return
   }
-  process_stop(inst.pid, drain_timeout_ns)
+  process_stop(arena, inst.pid, inst.pid_start, drain_timeout_ns)
 }
 
 // Reads the last `tail_lines` lines of logs from a managed instance.
@@ -337,13 +348,29 @@ fn process_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoE
   dev_null := try fs.open("/dev/null")
   defer fs.close(&dev_null)
 
+  spawn_exe := exe
   argv := mem.push_array<[]const u8>(arena, req.cmd.len)
   for i in 0..req.cmd.len {
     argv[i] = req.cmd[i]
   }
+  if req.exit_file.len > 0 {
+    // Jobs run under a tiny `sh` wrapper that records the exit status ("running" while alive).
+    sh := resolve_executable(arena, "sh")
+    if sh.len == 0 { fail .NotFound }
+    _ = fs.remove(req.exit_file) catch {}
+    wrapped := mem.push_array<[]const u8>(arena, req.cmd.len + 4)
+    wrapped[0] = "sh"
+    wrapped[1] = "-c"
+    wrapped[2] = JobExitWrapperScript
+    wrapped[3] = req.exit_file
+    wrapped[4] = exe
+    for i in 1..req.cmd.len { wrapped[4 + i] = req.cmd[i] }
+    argv = wrapped
+    spawn_exe = sh
+  }
   env := build_child_env(arena, req.env)
 
-  child := try process.spawn(arena, exe, argv, process.Options{
+  child := try process.spawn(arena, spawn_exe, argv, process.Options{
     input: process.redirect(dev_null.descriptor),
     output: process.redirect(log_file.descriptor),
     error: process.redirect(log_file.descriptor),
@@ -352,52 +379,196 @@ fn process_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoE
     group: true,
   })
   // Intentionally do NOT call process.close(child): workload outlives the CLI apply invocation.
+  pid := #cast(i64, child.handle)
   return StartResult{
     runtime_id: req.instance_id,
-    pid: child.handle,
+    pid: pid,
+    pid_start: process_start_identity(arena, pid, true),
   }
+}
+
+// `sh -c` script for job processes: $0 is the exit file, "$@" the job command.
+const JobExitWrapperScript: str = "echo running > \"$0\"; \"$@\"; rc=$?; echo \"$rc\" > \"$0\"; exit \"$rc\""
+
+// Decodes a raw wait status into a shell-style exit code (128 + signal when killed by a signal).
+fn wait_status_exit_code(status: i32) i32 {
+  if unix.exited(status) { return unix.exit_status(status) }
+  if unix.signaled(status) { return 128 + #cast(i32, unix.termination_signal(status)) }
+  return -1
+}
+
+// Reads a job exit file: the recorded exit code, -1 if the job died before recording one
+// (file still says "running"), or 0 when there is no exit file at all.
+fn read_job_exit_file(arena: *mem.Arena, path: str) i32 {
+  if path.len == 0 || !fs.exists(path) { return 0 }
+  empty_b: []u8
+  raw := fs.read_all(arena, path, 256) catch empty_b
+  txt := trim_ascii(raw)
+  if txt.len == 0 { return -1 }
+  return parse.value<i32>(txt) catch -1
+}
+
+// Returns a value identifying the process currently using `pid` (its start time), or 0 when unknown.
+// Linux reads field 22 (starttime) of /proc/<pid>/stat; elsewhere, when `allow_spawn` is set, the
+// start time reported by `ps -o lstart=` is hashed instead (macOS has no /proc).
+pub fn process_start_identity(arena: *mem.Arena, pid: i64, allow_spawn: bool) i64 {
+  if pid <= 0 { return 0 }
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  if fs.exists("/proc/self/stat") {
+    empty_b: []u8
+    stat := fs.read_all(scratch, strings.format(scratch, "/proc/{}/stat", pid), 4096) catch empty_b
+    return parse_proc_stat_starttime(stat)
+  }
+  if !allow_spawn { return 0 }
+  ps := resolve_executable(scratch, "ps")
+  if ps.len == 0 { return 0 }
+  args: [5][]const u8 = [ps, "-o", "lstart=", "-p", strings.format(scratch, "{}", pid)]
+  no_cap := process.Captured{}
+  cap := process.capture(
+    scratch,
+    ps,
+    args[..],
+    process.Options{ environment: inherit_base_env(scratch), group: true },
+    process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 1024, error_limit: 1024 },
+  ) catch no_cap
+  if !cap.exit.finished || cap.exit.code != 0 { return 0 }
+  lstart := trim_ascii(cap.output)
+  if lstart.len == 0 { return 0 }
+  h: u64 = 1469598103934665603
+  for c in lstart {
+    h = #wrapping((h ^ c) * 1099511628211)
+  }
+  return #cast(i64, h >> 1) | 1
+}
+
+// Parses field 22 (starttime, clock ticks since boot) from the text of /proc/<pid>/stat.
+pub fn parse_proc_stat_starttime(stat: []const u8) i64 {
+  // The command name (field 2) may contain spaces and parentheses: fields resume after the last ')'.
+  close := stat.len
+  i := stat.len
+  for i > 0 {
+    i -= 1
+    if stat[i] == ')' {
+      close = i
+      break
+    }
+  }
+  if close >= stat.len { return 0 }
+  field: usize = 2
+  pos := close + 1
+  for pos < stat.len {
+    for pos < stat.len && stat[pos] == ' ' { pos += 1 }
+    if pos >= stat.len { break }
+    start := pos
+    for pos < stat.len && stat[pos] != ' ' && stat[pos] != '\n' { pos += 1 }
+    field += 1
+    if field == 22 {
+      v := parse.value<i64>(stat[start..pos]) catch 0
+      return v
+    }
+  }
+  return 0
+}
+
+// True unless `pid` is now provably a different process than the one started with identity `expected`.
+fn pid_identity_matches(arena: *mem.Arena, pid: i64, expected: i64, allow_spawn: bool) bool {
+  if expected == 0 { return true }
+  cur := process_start_identity(arena, pid, allow_spawn)
+  if cur == 0 { return true }
+  return cur == expected
+}
+
+fn process_group_alive(pid: i64) bool {
+  if pid <= 0 { return false }
+  p := #cast(isize, pid)
+  unix.send_signal(0 - p, 0) catch { return false }
+  return true
+}
+
+// Reaps `pid` if it is our exited child; returns true (and its exit code) when it was reaped now.
+fn reap_child(pid: i64, exit_code: *i32) bool {
+  if pid <= 0 { return false }
+  p := #cast(isize, pid)
+  no_wait := unix.Waited{}
+  waited := unix.wait(p, true) catch no_wait
+  if waited.process == p {
+    exit_code.* = wait_status_exit_code(waited.wait_status)
+    return true
+  }
+  return false
 }
 
 fn pid_is_alive(pid: i64) bool {
   if pid <= 0 { return false }
   p := #cast(isize, pid)
   // Reap nonblockingly if this process is our direct child so zombies are detected immediately.
-  no_wait := unix.Waited{}
-  waited := unix.wait(p, true) catch no_wait
-  if waited.process == p { return false }
+  ec: i32 = 0
+  if reap_child(pid, &ec) { return false }
   unix.send_signal(p, 0) catch {
     return false
   }
   return true
 }
 
-fn process_inspect(pid: i64) InspectResult {
-  if pid_is_alive(pid) { return InspectResult{ running: true, status: "running", exit_code: 0 } }
-  return InspectResult{ running: false, status: "stopped", exit_code: 0 }
+// Inspects a process-runtime instance: running state plus the exit code, taken from the wait status
+// when this process reaps it, else from the job exit file. A live PID whose start time no longer
+// matches the recorded identity is treated as exited (the PID was reused).
+fn process_inspect_instance(arena: *mem.Arena, inst: *const InstanceRecord) InspectResult {
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  exit_file := job_exit_file(scratch, inst.log_path)
+  if inst.pid <= 0 {
+    return InspectResult{ running: false, status: "stopped", exit_code: read_job_exit_file(scratch, exit_file) }
+  }
+  ec: i32 = 0
+  if reap_child(inst.pid, &ec) {
+    return InspectResult{ running: false, status: "exited", exit_code: ec }
+  }
+  p := #cast(isize, inst.pid)
+  alive := true
+  unix.send_signal(p, 0) catch { alive = false }
+  if alive && !pid_identity_matches(scratch, inst.pid, inst.pid_start, false) { alive = false }
+  if alive { return InspectResult{ running: true, status: "running", exit_code: 0 } }
+  return InspectResult{ running: false, status: "stopped", exit_code: read_job_exit_file(scratch, exit_file) }
 }
 
-fn process_stop(pid: i64, drain_timeout_ns: u64) {
+// Stops a process instance's whole process group: SIGTERM, wait up to the drain timeout, then SIGKILL.
+// The group is signalled even when its leader already exited, so orphaned children are not left behind.
+// If the leader PID is alive but belongs to a different process (PID reuse), nothing is signalled.
+fn process_stop(arena: *mem.Arena, pid: i64, pid_start: i64, drain_timeout_ns: u64) {
   if pid <= 0 { return }
-  if !pid_is_alive(pid) { return }
   p := #cast(isize, pid)
-  // SIGTERM (15) to process group first, then direct PID.
+  ec: i32 = 0
+  _ = reap_child(pid, &ec)
+  leader_alive := true
+  unix.send_signal(p, 0) catch { leader_alive = false }
+  if leader_alive && !pid_identity_matches(arena, pid, pid_start, true) { return }
+  if !leader_alive && !process_group_alive(pid) { return }
+
+  // SIGTERM (15) to the process group first, then the leader directly.
   unix.send_signal(0 - p, 15) catch {}
-  unix.send_signal(p, 15) catch {}
+  if leader_alive { unix.send_signal(p, 15) catch {} }
 
   wait_ns := #cast(i64, drain_timeout_ns)
   if wait_ns <= 0 { wait_ns = 2 * time.Second }
   if wait_ns > 15 * time.Second { wait_ns = 15 * time.Second }
   deadline := time.deadline_after(wait_ns)
   for !time.deadline_expired(&deadline) {
-    if !pid_is_alive(pid) { return }
+    _ = reap_child(pid, &ec)
+    if !process_group_alive(pid) && !pid_is_alive(pid) { return }
     time.sleep(50 * time.Millisecond)
   }
 
-  // SIGKILL (9) if still alive after drain timeout.
+  // SIGKILL (9) whatever is left of the group after the drain timeout.
   unix.send_signal(0 - p, 9) catch {}
-  unix.send_signal(p, 9) catch {}
-  no_wait := unix.Waited{}
-  _ = unix.wait(p, true) catch no_wait
+  if pid_is_alive(pid) { unix.send_signal(p, 9) catch {} }
+  kill_deadline := time.deadline_after(2 * time.Second)
+  for !time.deadline_expired(&kill_deadline) {
+    _ = reap_child(pid, &ec)
+    if !process_group_alive(pid) { return }
+    time.sleep(20 * time.Millisecond)
+  }
 }
 
 fn process_logs(arena: *mem.Arena, log_path: str, tail_lines: usize) str!io.IoErr {

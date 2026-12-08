@@ -10,6 +10,14 @@ Workloads are the core execution unit in Desk. Every workload runs on either an 
 | `daemon` | Runs exactly one replica on every matching worker node (DaemonSet). |
 | `job` | Runs to completion (exit code `0`) once per spec hash. Downstream `depends_on` workloads wait until the job completes cleanly. |
 
+A job that exits non-zero is marked `failed`, not `completed`. Its exit code is stored and `desk status` shows it as `failed (exit N)`. The failure fails the apply and stops dependent workloads from starting, and the job is not retried until its spec changes. This holds for every runtime, including `runtime = process` and crun/containerd.
+
+### Crash-loop backoff
+
+When a service or daemon replica crashes, the local supervisor (`desk dev`) and node agents restart it after an exponential backoff of 1s, 2s, 4s and so on, capped at 5 minutes. The backoff resets after a replica has run for 10 minutes. `desk status` lists workloads that are backing off, with the restart count, the time until the next restart and the last failure reason. If an agent cannot resolve a workload's secrets, it reports the error and retries on the same backoff instead of starting the workload without them.
+
+Stopping or replacing a process-runtime replica signals its whole process group, so children started by a shell wrapper are stopped too. Desk records each process's start time and will not signal a PID that has since been reused by an unrelated process.
+
 ## Base Templates with Inline `extend`
 
 Instead of Helm templates or Kustomize patches, put shared workload defaults in `base/api.dcf` and inherit/override per environment with inline `extend`:

@@ -33,6 +33,16 @@ pub struct AgentConfig {
   wg_key_path: str,
   mesh_conf_path: str,
   enforce_netpol: bool,
+  // Per-node credential returned by `POST /api/v1/nodes/register` (minted from the cluster token).
+  // Heartbeats, exec results and netpol fetches use it; empty when the server predates node
+  // credentials, in which case `token` is used.
+  node_token: str,
+}
+
+// Bearer token for this node's agent endpoints.
+fn agent_token(cfg: *const AgentConfig) str {
+  if cfg.node_token.len > 0 { return cfg.node_token }
+  return cfg.token
 }
 
 pub struct RemoteResponse {
@@ -216,6 +226,8 @@ struct DesiredAssignment {
   port: i64,
   gpu_indices: str,
   resolved_secrets: []KvPair,
+  // Set by the server when a referenced secret cannot be resolved: the replica must not start.
+  secret_error: str,
 }
 
 fn find_local_inst(list: []const InstanceRecord, id: str) *const InstanceRecord {
@@ -304,7 +316,7 @@ fn execute_pending_execs(
           exit_code,
           json.write_string(arena, out_str),
         )
-        _ = cp_request(arena, cfg.server_url, cfg.token, "POST", res_path, res_body)
+        _ = cp_request(arena, cfg.server_url, agent_token(cfg), "POST", res_path, res_body)
       }
     }
     item = item.next
@@ -390,7 +402,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   strings.append(arena, &hb, "]}")
 
   hb_path := strings.format(arena, "/api/v1/nodes/{}/heartbeat", cfg.node_name)
-  resp := cp_request(arena, cfg.server_url, cfg.token, "POST", hb_path, strings.bytes(&hb))
+  resp := cp_request(arena, cfg.server_url, agent_token(cfg), "POST", hb_path, strings.bytes(&hb))
   if !resp.ok {
     console.eprintln("desk agent [{}]: heartbeat failed: {}", cfg.node_name, resp.error)
     return
@@ -438,6 +450,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
             port: json.get<i64>(item, "port") catch 0,
             gpu_indices: strings.format(next_arena, "{}", json.get<str>(item, "gpu_indices") catch ""),
             resolved_secrets: rsecs.items,
+            secret_error: strings.format(next_arena, "{}", json.get<str>(item, "secret_error") catch ""),
           })
         }
         item = item.next
@@ -515,7 +528,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
 
   // Reconcile cluster L3/L4 nftables network policies automatically when --enforce-netpol is set
   if cfg.enforce_netpol {
-    np_resp := cp_request(arena, cfg.server_url, cfg.token, "GET", "/api/v1/netpol", "")
+    np_resp := cp_request(arena, cfg.server_url, agent_token(cfg), "GET", "/api/v1/netpol", "")
     if np_resp.ok {
       np_json := json.parse(arena, np_resp.body) catch nil
       if np_json != nil {
@@ -552,6 +565,15 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     _ = parallel_stop_instances(arena, store, to_stop.items, 5000000000)
   }
 
+  // Crash-loop backoff state of this node's replicas (keyed by instance id). Entries of replicas no
+  // longer assigned here are dropped; entries of replicas that stayed up long enough are reset.
+  now_s := now_unix_secs()
+  backoffs := list_crash_backoffs(arena, store)
+  for b in backoffs {
+    if bytes.contains(b.key, "/") { continue }
+    if !has_desired(desired_slice, b.key) { clear_crash_backoff(store, b.key) }
+  }
+
   // 4. Start or restart desired assignments that are missing or stopped
   for d in desired_slice {
     existing := find_local_inst(local_insts, d.instance_id)
@@ -562,11 +584,16 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     }
     w := &loaded.workload
 
-    // One-shot Job (`mode = job`): once finished, mark completed and do not restart.
+    // One-shot Job (`mode = job`): once finished it is never restarted; exit code 0 -> completed,
+    // anything else -> failed (reported to the control plane, which keeps the rollout unready).
     if existing != nil && bytes.equal(w.mode, "job") && bytes.equal(existing.spec_hash, d.spec_hash) {
-      if !bytes.equal(existing.status, "running") {
-        _ = update_instance_health(store, existing.id, "completed", true) catch {}
-        continue
+      if bytes.equal(existing.status, "stopped") {
+        if existing.exit_code == 0 {
+          _ = update_instance_exit(store, existing.id, "completed", true, 0) catch {}
+        } else {
+          _ = update_instance_exit(store, existing.id, "failed", false, existing.exit_code) catch {}
+          console.eprintln("desk agent [{}]: job {} failed (exit code {})", cfg.node_name, existing.id, existing.exit_code)
+        }
       }
       continue
     }
@@ -577,7 +604,33 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
         pr := run_probe(arena, &w.health)
         _ = update_instance_health(store, existing.id, "running", pr.ok) catch {}
       }
+      for b in backoffs {
+        if bytes.equal(b.key, d.instance_id) && now_s - b.last_failure_at >= CrashBackoffResetSecs {
+          clear_crash_backoff(store, b.key)
+        }
+      }
       continue
+    }
+
+    // A replica that crashed (same spec) or cannot get its secrets is retried with exponential
+    // backoff instead of being restarted on every tick.
+    crashed := existing != nil && bytes.equal(existing.spec_hash, d.spec_hash)
+    if crashed || d.secret_error.len > 0 {
+      held := false
+      for b in backoffs {
+        if bytes.equal(b.key, d.instance_id) && b.next_restart_at > now_s { held = true }
+      }
+      if held { continue }
+      reason: str = "crashed"
+      if d.secret_error.len > 0 { reason = "secret" }
+      nb := record_crash_failure(arena, store, d.instance_id, d.namespace, d.workload, reason, now_s)
+      if d.secret_error.len > 0 {
+        console.eprintln("desk agent [{}]: not starting {}: {} (retry in {}s)", cfg.node_name, d.instance_id, d.secret_error, nb.next_restart_at - now_s)
+        continue
+      }
+      if nb.restarts > 1 {
+        console.eprintln("desk agent [{}]: {} crashed (exit code {}); restart #{} (next retry no sooner than {}s)", cfg.node_name, d.instance_id, existing.exit_code, nb.restarts, nb.next_restart_at - now_s)
+      }
     }
 
     if existing != nil {
@@ -652,6 +705,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       gpu_mig: w.gpu_mig,
       devices: w.devices,
       security: w.security,
+      exit_file: job_exit_file_for(arena, w, log_path),
     }
     started := runtime_start(arena, &req) catch {
       console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
@@ -668,8 +722,9 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       runtime: runtime_name(w.runtime),
       container_id: started.runtime_id,
       pid: started.pid,
+      pid_start: started.pid_start,
       spec_hash: d.spec_hash,
-      status: "running",
+      status: "starting",
       healthy: w.health.kind == .None,
       port: inst_port,
       log_path: log_path,
@@ -677,10 +732,16 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       updated_at: ts,
     }
     _ = upsert_instance(store, &rec) catch {}
-    probe := wait_instance_ready(arena, &rec, w)
+    job_exit: i64 = 0
+    probe := wait_instance_ready_ex(arena, &rec, w, &job_exit)
     final_st: str = "running"
     if bytes.equal(probe.detail, "completed") { final_st = "completed" }
-    _ = update_instance_health(store, rec.id, final_st, probe.ok) catch {}
+    if bytes.equal(w.mode, "job") && job_exit != 0 {
+      final_st = "failed"
+      _ = update_instance_exit(store, rec.id, final_st, false, job_exit) catch {}
+    } else {
+      _ = update_instance_health(store, rec.id, final_st, probe.ok) catch {}
+    }
     console.println("desk agent [{}]: started {} (pid={}, status={}, healthy={})", cfg.node_name, rec.id, rec.pid, final_st, probe.ok)
   }
 }
@@ -720,10 +781,12 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
   )
   reg_resp := cp_request(reg_arena, cfg.server_url, cfg.token, "POST", "/api/v1/nodes/register", reg_body)
   overlay_ip: str = ""
+  acfg := cfg.*
   if reg_resp.ok {
     rp := json.parse(reg_arena, reg_resp.body) catch nil
     if rp != nil {
       overlay_ip = strings.clone(key_arena, json.get<str>(rp, "overlay_ip") catch "")
+      acfg.node_token = strings.clone(key_arena, json.get<str>(rp, "node_token") catch "")
     }
   }
   mem.arena_release(reg_arena)
@@ -762,7 +825,7 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
   }
   for {
     tick_arena := mem.arena_alloc(0)
-    _ = agent_tick_cached(tick_arena, store, cfg, &cache) catch {}
+    _ = agent_tick_cached(tick_arena, store, &acfg, &cache) catch {}
     mem.arena_release(tick_arena)
     time.sleep(interval_ns)
   }

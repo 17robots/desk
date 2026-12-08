@@ -35,6 +35,10 @@ pub struct InstanceRecord {
   log_path: str,
   started_at: i64,
   updated_at: i64,
+  // Process identity (Linux: /proc/<pid>/stat starttime) recorded at spawn to guard against PID reuse; 0 = unknown.
+  pid_start: i64,
+  // Last observed exit code of a stopped process (jobs: the job's exit status); 0 while running.
+  exit_code: i64,
 }
 
 pub struct SecretMeta {
@@ -146,6 +150,15 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
   m10 := "CREATE TABLE IF NOT EXISTS persistent_volumes (namespace TEXT NOT NULL, name TEXT NOT NULL, driver TEXT NOT NULL, provider_id TEXT NOT NULL, size_bytes INTEGER NOT NULL, access_mode TEXT NOT NULL, zone TEXT NOT NULL, storage_class TEXT NOT NULL, csi_plugin TEXT NOT NULL, attached_node TEXT NOT NULL, mount_path TEXT NOT NULL, phase TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY (namespace, name));"
   m10_buf := mem.push_bytes(arena, m10.len + 1)
   _ = sq.execute(db, m10, m10_buf) catch {}
+  m11 := "ALTER TABLE instances ADD COLUMN pid_start INTEGER NOT NULL DEFAULT 0;"
+  m11_buf := mem.push_bytes(arena, m11.len + 1)
+  _ = sq.execute(db, m11, m11_buf) catch {}
+  m12 := "CREATE TABLE IF NOT EXISTS crash_backoff (key TEXT PRIMARY KEY, namespace TEXT NOT NULL, workload TEXT NOT NULL, restarts INTEGER NOT NULL, last_failure_at INTEGER NOT NULL, next_restart_at INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '');"
+  m12_buf := mem.push_bytes(arena, m12.len + 1)
+  _ = sq.execute(db, m12, m12_buf) catch {}
+  m13 := "ALTER TABLE instances ADD COLUMN exit_code INTEGER NOT NULL DEFAULT 0;"
+  m13_buf := mem.push_bytes(arena, m13.len + 1)
+  _ = sq.execute(db, m13, m13_buf) catch {}
   key := try ensure_master_key(arena, state_dir)
   return StateStore{
     db: db,
@@ -244,7 +257,7 @@ fn scan_revision(arena: *mem.Arena, stmt: *const sq.Statement) RevisionRecord {
 pub fn upsert_instance(store: *const StateStore, inst: *const InstanceRecord) !io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "INSERT INTO instances (id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET replica_index=excluded.replica_index, runtime=excluded.runtime, container_id=excluded.container_id, pid=excluded.pid, spec_hash=excluded.spec_hash, status=excluded.status, healthy=excluded.healthy, port=excluded.port, log_path=excluded.log_path, updated_at=excluded.updated_at",
+    "INSERT INTO instances (id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at, pid_start, exit_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET replica_index=excluded.replica_index, runtime=excluded.runtime, container_id=excluded.container_id, pid=excluded.pid, spec_hash=excluded.spec_hash, status=excluded.status, healthy=excluded.healthy, port=excluded.port, log_path=excluded.log_path, updated_at=excluded.updated_at, pid_start=excluded.pid_start, exit_code=excluded.exit_code",
   )
   defer sq.finalize(&prep.statement)
   healthy_i: i64 = 0
@@ -263,6 +276,25 @@ pub fn upsert_instance(store: *const StateStore, inst: *const InstanceRecord) !i
   try sq.bind_text(&prep.statement, 12, inst.log_path)
   try sq.bind_i64(&prep.statement, 13, inst.started_at)
   try sq.bind_i64(&prep.statement, 14, inst.updated_at)
+  try sq.bind_i64(&prep.statement, 15, inst.pid_start)
+  try sq.bind_i64(&prep.statement, 16, inst.exit_code)
+  _ = try sq.step(&prep.statement)
+}
+
+// Marks a stopped instance with its final status (e.g. "completed" / "failed") and exit code.
+pub fn update_instance_exit(store: *const StateStore, id: str, status: str, healthy: bool, exit_code: i64) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "UPDATE instances SET status = ?, healthy = ?, exit_code = ?, updated_at = ? WHERE id = ?",
+  )
+  defer sq.finalize(&prep.statement)
+  healthy_i: i64 = 0
+  if healthy { healthy_i = 1 }
+  try sq.bind_text(&prep.statement, 1, status)
+  try sq.bind_i64(&prep.statement, 2, healthy_i)
+  try sq.bind_i64(&prep.statement, 3, exit_code)
+  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
+  try sq.bind_text(&prep.statement, 5, id)
   _ = try sq.step(&prep.statement)
 }
 
@@ -291,7 +323,7 @@ pub fn delete_instance(store: *const StateStore, id: str) !io.IoErr {
 pub fn list_instances(arena: *mem.Arena, store: *const StateStore) []InstanceRecord!io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "SELECT id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at FROM instances ORDER BY namespace, workload, replica_index, id",
+    "SELECT id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at, pid_start, exit_code FROM instances ORDER BY namespace, workload, replica_index, id",
   )
   defer sq.finalize(&prep.statement)
   rows := array.make<InstanceRecord>(arena)
@@ -304,7 +336,7 @@ pub fn list_instances(arena: *mem.Arena, store: *const StateStore) []InstanceRec
 pub fn list_workload_instances(arena: *mem.Arena, store: *const StateStore, namespace: str, workload: str) []InstanceRecord!io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "SELECT id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at FROM instances WHERE namespace = ? AND workload = ? ORDER BY replica_index, id",
+    "SELECT id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at, pid_start, exit_code FROM instances WHERE namespace = ? AND workload = ? ORDER BY replica_index, id",
   )
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, namespace)
@@ -332,7 +364,114 @@ fn scan_instance(arena: *mem.Arena, stmt: *const sq.Statement) InstanceRecord {
     log_path: sq.text(arena, stmt, 11),
     started_at: sq.integer(stmt, 12),
     updated_at: sq.integer(stmt, 13),
+    pid_start: sq.integer(stmt, 14),
+    exit_code: sq.integer(stmt, 15),
   }
+}
+
+// --- Crash-loop restart backoff (local supervisor & worker agents) ---
+
+pub const CrashBackoffBaseSecs: i64 = 1
+pub const CrashBackoffMaxSecs: i64 = 300
+// A workload (or agent replica) that stays up this long after its last restart has its backoff reset.
+pub const CrashBackoffResetSecs: i64 = 600
+
+pub struct CrashBackoff {
+  key: str,
+  namespace: str,
+  workload: str,
+  restarts: i64,
+  last_failure_at: i64,
+  next_restart_at: i64,
+  reason: str,
+}
+
+// Exponential restart delay after `restarts` consecutive failures: 1s, 2s, 4s, ... capped at 5 minutes.
+pub fn crash_backoff_delay_secs(restarts: i64) i64 {
+  if restarts <= 0 { return 0 }
+  delay := CrashBackoffBaseSecs
+  n: i64 = 1
+  for n < restarts && delay < CrashBackoffMaxSecs {
+    delay *= 2
+    n += 1
+  }
+  if delay > CrashBackoffMaxSecs { delay = CrashBackoffMaxSecs }
+  return delay
+}
+
+pub fn get_crash_backoff(arena: *mem.Arena, store: *const StateStore, key: str) CrashBackoff {
+  prep := sq.prepare(
+    store.db,
+    "SELECT key, namespace, workload, restarts, last_failure_at, next_restart_at, reason FROM crash_backoff WHERE key = ?",
+  ) catch { return CrashBackoff{} }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, key) catch { return CrashBackoff{} }
+  has := sq.next(&prep.statement) catch false
+  if !has { return CrashBackoff{} }
+  return scan_crash_backoff(arena, &prep.statement)
+}
+
+fn scan_crash_backoff(arena: *mem.Arena, stmt: *const sq.Statement) CrashBackoff {
+  return CrashBackoff{
+    key: sq.text(arena, stmt, 0),
+    namespace: sq.text(arena, stmt, 1),
+    workload: sq.text(arena, stmt, 2),
+    restarts: sq.integer(stmt, 3),
+    last_failure_at: sq.integer(stmt, 4),
+    next_restart_at: sq.integer(stmt, 5),
+    reason: sq.text(arena, stmt, 6),
+  }
+}
+
+pub fn list_crash_backoffs(arena: *mem.Arena, store: *const StateStore) []CrashBackoff {
+  prep := sq.prepare(
+    store.db,
+    "SELECT key, namespace, workload, restarts, last_failure_at, next_restart_at, reason FROM crash_backoff ORDER BY namespace, workload, key",
+  ) catch { return [] }
+  defer sq.finalize(&prep.statement)
+  rows := array.make<CrashBackoff>(arena)
+  for {
+    has := sq.next(&prep.statement) catch false
+    if !has { break }
+    array.push(&rows, scan_crash_backoff(arena, &prep.statement))
+  }
+  return rows.items
+}
+
+// Records one more consecutive failure for `key` and returns the updated backoff (next restart time).
+pub fn record_crash_failure(arena: *mem.Arena, store: *const StateStore, key: str, namespace: str, workload: str, reason: str, now: i64) CrashBackoff {
+  prev := get_crash_backoff(arena, store, key)
+  restarts := prev.restarts + 1
+  next_at := now + crash_backoff_delay_secs(restarts)
+  prep := sq.prepare(
+    store.db,
+    "INSERT INTO crash_backoff (key, namespace, workload, restarts, last_failure_at, next_restart_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET restarts=excluded.restarts, last_failure_at=excluded.last_failure_at, next_restart_at=excluded.next_restart_at, reason=excluded.reason",
+  ) catch { return prev }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, key) catch { return prev }
+  sq.bind_text(&prep.statement, 2, namespace) catch { return prev }
+  sq.bind_text(&prep.statement, 3, workload) catch { return prev }
+  sq.bind_i64(&prep.statement, 4, restarts) catch { return prev }
+  sq.bind_i64(&prep.statement, 5, now) catch { return prev }
+  sq.bind_i64(&prep.statement, 6, next_at) catch { return prev }
+  sq.bind_text(&prep.statement, 7, reason) catch { return prev }
+  _ = sq.step(&prep.statement) catch { return prev }
+  return CrashBackoff{
+    key: key,
+    namespace: namespace,
+    workload: workload,
+    restarts: restarts,
+    last_failure_at: now,
+    next_restart_at: next_at,
+    reason: reason,
+  }
+}
+
+pub fn clear_crash_backoff(store: *const StateStore, key: str) {
+  prep := sq.prepare(store.db, "DELETE FROM crash_backoff WHERE key = ?") catch { return }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, key) catch { return }
+  _ = sq.step(&prep.statement) catch { return }
 }
 
 fn secret_aad(arena: *mem.Arena, namespace: str, name: str) str {
