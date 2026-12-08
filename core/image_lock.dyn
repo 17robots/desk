@@ -1,0 +1,305 @@
+// Immutable OCI Image Digest Lockfile (`desk lock <cluster.dcf>` -> `desk.images.lock`).
+// Eliminates mutable-tag drift (e.g. `:latest` or `:16` changing underneath a homelab or prod cluster)
+// by resolving every OCI workload image to its immutable `@sha256:...` manifest digest via:
+//   1. Already-pinned `@sha256:...` reference
+//   2. Pure-Dyn OCI Registry v2 API (`WWW-Authenticate` Bearer token + `HEAD /v2/<repo>/manifests/<tag>`)
+//   3. Local container runtime inspect fallback (`podman`/`docker` `RepoDigests`)
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use dcf "../deps/dcf"
+
+pub struct ParsedOciRef {
+  registry: str,
+  repo: str,
+  tag: str,
+  digest: str,
+  repo_no_tag: str,
+}
+
+pub struct LockedImage {
+  image: str,
+  digest: str,
+  pinned: str,
+  workload: str,
+}
+
+pub struct ImageLockResult {
+  ok: bool,
+  locked: []LockedImage,
+  warnings: []str,
+  error: str,
+}
+
+pub fn parse_oci_image_ref(arena: *mem.Arena, raw_ref: str) ParsedOciRef {
+  s := trim_ascii(raw_ref)
+  existing_digest: str = ""
+  at_pos := bytes.find(s, "@") catch s.len
+  if at_pos < s.len {
+    existing_digest = s[at_pos + 1..]
+    s = s[..at_pos]
+  }
+
+  // Split tag (colon after the last slash)
+  last_slash: usize = s.len
+  for i in 0..s.len {
+    if s[i] == '/' { last_slash = i }
+  }
+  tag: str = "latest"
+  name_part := s
+  colon_pos := s.len
+  start_scan: usize = 0
+  if last_slash < s.len { start_scan = last_slash + 1 }
+  for j in start_scan..s.len {
+    if s[j] == ':' {
+      colon_pos = j
+      break
+    }
+  }
+  if colon_pos < s.len {
+    name_part = s[..colon_pos]
+    tag = s[colon_pos + 1..]
+  }
+
+  // Split registry vs repository
+  first_slash := bytes.find(name_part, "/") catch name_part.len
+  registry: str = "registry-1.docker.io"
+  repo: str = ""
+  if first_slash < name_part.len {
+    first_seg := name_part[..first_slash]
+    if bytes.contains(first_seg, ".") || bytes.contains(first_seg, ":") || bytes.equal(first_seg, "localhost") {
+      registry = first_seg
+      if bytes.equal(registry, "docker.io") { registry = "registry-1.docker.io" }
+      repo = name_part[first_slash + 1..]
+    } else {
+      repo = name_part
+    }
+  } else {
+    repo = strings.format(arena, "library/{}", name_part)
+  }
+
+  return ParsedOciRef{
+    registry: registry,
+    repo: repo,
+    tag: tag,
+    digest: existing_digest,
+    repo_no_tag: name_part,
+  }
+}
+
+fn extract_auth_param(hdr: str, key: str) str {
+  needle := key
+  pos := bytes.find(hdr, needle) catch { return "" }
+  rest := hdr[pos + needle.len..]
+  if rest.len == 0 || rest[0] != '"' { return "" }
+  rest = rest[1..]
+  end := bytes.find(rest, "\"") catch { return "" }
+  return rest[..end]
+}
+
+fn fetch_oci_bearer_token(arena: *mem.Arena, www_auth: str) str {
+  realm := extract_auth_param(www_auth, "realm=")
+  if realm.len == 0 { return "" }
+  service := extract_auth_param(www_auth, "service=")
+  scope := extract_auth_param(www_auth, "scope=")
+  b := strings.Builder{}
+  strings.append(arena, &b, realm)
+  sep := "?"
+  if bytes.contains(realm, "?") { sep = "&" }
+  if service.len > 0 {
+    strings.append(arena, &b, sep)
+    strings.append(arena, &b, "service=")
+    strings.append(arena, &b, service)
+    sep = "&"
+  }
+  if scope.len > 0 {
+    strings.append(arena, &b, sep)
+    strings.append(arena, &b, "scope=")
+    strings.append(arena, &b, scope)
+  }
+  empty_h: [0]http.Header
+  empty_r := NativeHttpResp{}
+  resp := native_http_do(arena, "GET", strings.bytes(&b), empty_h[..], "", true, 15) catch empty_r
+  if !resp.ok { return "" }
+  parsed := json.parse(arena, resp.body) catch nil
+  if parsed == nil { return "" }
+  tok := json.get<str>(parsed, "token") catch ""
+  if tok.len == 0 { tok = json.get<str>(parsed, "access_token") catch "" }
+  return tok
+}
+
+fn resolve_oci_digest_via_registry(arena: *mem.Arena, parsed: *const ParsedOciRef) str!io.IoErr {
+  accept := "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+  url := strings.format(arena, "https://{}/v2/{}/manifests/{}", parsed.registry, parsed.repo, parsed.tag)
+
+  h1: [1]http.Header = [http.Header{ name: "Accept", value: accept }]
+  r1 := try native_http_do(arena, "HEAD", url, h1[..], "", true, 15)
+  if r1.ok {
+    dig := trim_ascii(http.header(r1.raw, "Docker-Content-Digest") catch "")
+    if bytes.starts_with(dig, "sha256:") { return strings.clone(arena, dig) }
+  }
+  if r1.status == 401 {
+    www := http.header(r1.raw, "WWW-Authenticate") catch ""
+    tok := fetch_oci_bearer_token(arena, www)
+    if tok.len == 0 { fail .PermissionDenied }
+    h2: [2]http.Header = [
+      http.Header{ name: "Accept", value: accept },
+      http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) },
+    ]
+    r2 := try native_http_do(arena, "HEAD", url, h2[..], "", true, 15)
+    if r2.ok {
+      dig := trim_ascii(http.header(r2.raw, "Docker-Content-Digest") catch "")
+      if bytes.starts_with(dig, "sha256:") { return strings.clone(arena, dig) }
+    }
+    // Some registries omit Docker-Content-Digest on HEAD; fall back to GET and SHA-256 the manifest body.
+    r3 := try native_http_do(arena, "GET", url, h2[..], "", true, 15)
+    if r3.ok {
+      dig := trim_ascii(http.header(r3.raw, "Docker-Content-Digest") catch "")
+      if bytes.starts_with(dig, "sha256:") { return strings.clone(arena, dig) }
+      if r3.body.len > 0 { return strings.format(arena, "sha256:{}", sha256_hex(arena, r3.body)) }
+    }
+  }
+  fail .NotFound
+}
+
+fn resolve_oci_digest_local(arena: *mem.Arena, image_ref: str) str {
+  bins: [2]str = ["podman", "docker"]
+  for bin in bins {
+    argv: [4]str = [bin, "inspect", "--format", "{{index .RepoDigests 0}}"]
+    // Build full argv including image_ref
+    full: [5]str = [argv[0], argv[1], argv[2], argv[3], image_ref]
+    cap := process.capture(arena, bin, full[..], process.Options{}, process.CaptureOptions{}) catch process.Captured{}
+    if cap.exit.finished && cap.exit.code == 0 {
+      out := trim_ascii(cap.output)
+      at := bytes.find(out, "@sha256:") catch out.len
+      if at < out.len { return strings.clone(arena, out[at + 1..]) }
+    }
+  }
+  return ""
+}
+
+pub fn resolve_oci_image_digest(arena: *mem.Arena, image_ref: str) str!io.IoErr {
+  parsed := parse_oci_image_ref(arena, image_ref)
+  if bytes.starts_with(parsed.digest, "sha256:") { return parsed.digest }
+  reg_dig := resolve_oci_digest_via_registry(arena, &parsed) catch ""
+  if bytes.starts_with(reg_dig, "sha256:") { return reg_dig }
+  loc := resolve_oci_digest_local(arena, image_ref)
+  if bytes.starts_with(loc, "sha256:") { return loc }
+  fail .NotFound
+}
+
+pub fn load_image_lockfile(arena: *mem.Arena, lock_path: str) []LockedImage {
+  if !fs.exists(lock_path) { return [] }
+  src := fs.read_all(arena, lock_path, 4 * mem.MiB) catch { return [] }
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch { return [] }
+  imgs := dcf.get(root, "images")
+  if dcf.kind(imgs) != .Table { return [] }
+  list := array.make<LockedImage>(arena)
+  child := imgs.first
+  for child != nil {
+    if dcf.kind(child) == .Table {
+      array.push(&list, LockedImage{
+        image: child.key,
+        digest: val_str(dcf.get(child, "digest"), ""),
+        pinned: val_str(dcf.get(child, "pinned"), ""),
+        workload: val_str(dcf.get(child, "workload"), ""),
+      })
+    }
+    child = child.next
+  }
+  return list.items
+}
+
+pub fn save_image_lockfile(arena: *mem.Arena, lock_path: str, items: []const LockedImage) !io.IoErr {
+  b := strings.Builder{}
+  strings.append(arena, &b, "// Managed by `desk lock` — immutable OCI image digest lockfile.\n")
+  strings.append(arena, &b, "images {\n")
+  for it in items {
+    strings.append(arena, &b, strings.format(arena, "  \"{}\" {{\n", it.image))
+    strings.append(arena, &b, strings.format(arena, "    digest = \"{}\"\n", it.digest))
+    strings.append(arena, &b, strings.format(arena, "    pinned = \"{}\"\n", it.pinned))
+    if it.workload.len > 0 {
+      strings.append(arena, &b, strings.format(arena, "    workload = \"{}\"\n", it.workload))
+    }
+    strings.append(arena, &b, "  }\n")
+  }
+  strings.append(arena, &b, "}\n")
+  try fs.write_all(lock_path, strings.bytes(&b))
+}
+
+pub fn lock_cluster_images(arena: *mem.Arena, cluster: *const ClusterSpec, lock_path: str) ImageLockResult {
+  items := array.make<LockedImage>(arena)
+  warns := array.make<str>(arena)
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    if w.image.len == 0 { continue }
+    // Deduplicate identical image refs
+    dup := false
+    for ex in items.items {
+      if bytes.equal(ex.image, w.image) {
+        dup = true
+        break
+      }
+    }
+    if dup { continue }
+    parsed := parse_oci_image_ref(arena, w.image)
+    dig := resolve_oci_image_digest(arena, w.image) catch {
+      return ImageLockResult{
+        ok: false,
+        locked: items.items,
+        warnings: warns.items,
+        error: strings.format(arena, "failed to resolve immutable digest for image '{}' (workload {}/{})", w.image, w.namespace, w.name),
+      }
+    }
+    pinned := strings.format(arena, "{}@{}", parsed.repo_no_tag, dig)
+    array.push(&items, LockedImage{
+      image: w.image,
+      digest: dig,
+      pinned: pinned,
+      workload: strings.format(arena, "{}/{}", w.namespace, w.name),
+    })
+  }
+  save_image_lockfile(arena, lock_path, items.items) catch {
+    return ImageLockResult{
+      ok: false,
+      locked: items.items,
+      error: strings.format(arena, "failed to write lockfile '{}'", lock_path),
+    }
+  }
+  return ImageLockResult{ ok: true, locked: items.items, warnings: warns.items }
+}
+
+pub fn check_cluster_image_lock(arena: *mem.Arena, cluster: *const ClusterSpec, lock_path: str) ImageLockResult {
+  if !fs.exists(lock_path) {
+    return ImageLockResult{ ok: false, error: strings.format(arena, "lockfile '{}' not found (run `desk lock <cluster.dcf>`)", lock_path) }
+  }
+  locked := load_image_lockfile(arena, lock_path)
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    if w.image.len == 0 { continue }
+    found := false
+    for it in locked {
+      if bytes.equal(it.image, w.image) && bytes.starts_with(it.digest, "sha256:") {
+        found = true
+        break
+      }
+    }
+    if !found {
+      return ImageLockResult{
+        ok: false,
+        locked: locked,
+        error: strings.format(arena, "image '{}' (workload {}/{}) is not pinned in '{}' — re-run `desk lock`", w.image, w.namespace, w.name, lock_path),
+      }
+    }
+  }
+  return ImageLockResult{ ok: true, locked: locked }
+}

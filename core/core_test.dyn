@@ -1596,3 +1596,66 @@ fn test_universal_external_secret_resolution() {
   eval := get_secret(arena, &store, "default", "env://PATH") catch ""
   testing.expect(eval.len > 0, "env:// external secret resolved")
 }
+
+fn test_oci_image_lockfile_and_cron_failure_events() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. OCI reference parsing
+  p1 := parse_oci_image_ref(arena, "postgres:16")
+  testing.expect(bytes.equal(p1.registry, "registry-1.docker.io") && bytes.equal(p1.repo, "library/postgres") && bytes.equal(p1.tag, "16"), "official Docker Hub ref parsed")
+  p2 := parse_oci_image_ref(arena, "ghcr.io/itzg/minecraft-server:java21")
+  testing.expect(bytes.equal(p2.registry, "ghcr.io") && bytes.equal(p2.repo, "itzg/minecraft-server") && bytes.equal(p2.tag, "java21"), "GHCR ref parsed")
+  p3 := parse_oci_image_ref(arena, "postgres:16@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  testing.expect(bytes.starts_with(p3.digest, "sha256:012345"), "pre-pinned digest parsed")
+
+  // 2. Lockfile roundtrip & drift verification
+  lock_file := "/tmp/desk-test-images.lock"
+  _ = fs.remove(lock_file) catch {}
+  defer _ = fs.remove(lock_file) catch {}
+
+  src := "name = lock-demo\nworkloads {\n  db {\n    image = \"postgres:16@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  }\n}\n"
+  loaded := parse_cluster_source(arena, src, "lock-demo.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  lr := lock_cluster_images(arena, &loaded.cluster, lock_file)
+  testing.expect(lr.ok && lr.locked.len == 1, lr.error)
+  chk := check_cluster_image_lock(arena, &loaded.cluster, lock_file)
+  testing.expect(chk.ok, chk.error)
+
+  // Adding an unpinned image must fail --check
+  src2 := "name = lock-demo\nworkloads {\n  db {\n    image = \"postgres:16@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  }\n  valheim {\n    image = \"lloesche/valheim-server:latest\"\n  }\n}\n"
+  loaded2 := parse_cluster_source(arena, src2, "lock-demo2.dcf")
+  testing.expect(loaded2.ok, loaded2.error)
+  chk2 := check_cluster_image_lock(arena, &loaded2.cluster, lock_file)
+  testing.expect(!chk2.ok, "unpinned image detected by lock --check")
+
+  // 3. Secret version tracking + cron_failed event & audit entry
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open memory store")
+    return
+  }
+  defer close_store(&store)
+  put_secret_version_fp(&store, "homelab", "api", "homelab/db_pass=v1") catch {
+    testing.expect(false, "put_secret_version_fp")
+    return
+  }
+  got_fp := get_secret_version_fp(arena, &store, "homelab", "api")
+  testing.expect(bytes.equal(got_fp, "homelab/db_pass=v1"), "secret version fingerprint persisted")
+
+  cron_src := "name = backup-test\nworkloads {\n  db {\n    runtime = process\n    cmd = [\"/bin/sh\", \"-c\", \"true\"]\n    schedules = [\n      {\n        name = nightly_dump\n        cron = \"* * * * *\"\n        cmd = [\"/bin/sh\", \"-c\", \"echo backup-err && exit 7\"]\n      }\n    ]\n  }\n}\n"
+  cl := parse_cluster_source(arena, cron_src, "backup.dcf")
+  testing.expect(cl.ok, cl.error)
+  dt := time.date_time(time.realtime_now(), 0)
+  ran := run_due_schedules(arena, &store, &cl.cluster, &dt)
+  testing.expect(ran == 1, "cron job ran")
+  evts := list_events(arena, &store, 10) catch []
+  found_fail := false
+  for e in evts {
+    if bytes.equal(e.kind, "cron_failed") && bytes.contains(e.message, "exit=7") {
+      found_fail = true
+    }
+  }
+  testing.expect(found_fail, "cron_failed event recorded with exit=7")
+  auds := list_audit_records(arena, &store, 10) catch []
+  testing.expect(auds.len >= 1 && bytes.equal(auds[0].action, "cron_failed"), "cron_failed recorded in tamper-evident audit chain")
+}

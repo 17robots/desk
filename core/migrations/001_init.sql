@@ -135,3 +135,11 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
   reason TEXT NOT NULL,
   revoked_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS secret_versions (
+  namespace TEXT NOT NULL,
+  workload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (namespace, workload)
+);

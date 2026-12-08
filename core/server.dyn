@@ -2808,6 +2808,50 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
   sync.unlock(&cp.exec_lock)
 }
 
+fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
+  empty_rev := RevisionRecord{}
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  if rev.canonical_dcf.len == 0 { return 0 }
+  loaded := parse_cluster_source(arena, rev.canonical_dcf, "secret_watch.dcf")
+  if !loaded.ok { return 0 }
+  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  if !expanded.ok { return 0 }
+  assigns := list_assignments(arena, cp.store) catch []
+  rolled: usize = 0
+  now := now_unix_secs()
+  for i in 0..expanded.cluster.workloads.len {
+    w := &expanded.cluster.workloads[i]
+    fp := compute_workload_dial_secret_fingerprint(arena, w)
+    if fp.len == 0 { continue }
+    prev := get_secret_version_fp(arena, cp.store, w.namespace, w.name)
+    if prev.len == 0 {
+      _ = put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
+      continue
+    }
+    if bytes.equal(prev, fp) { continue }
+    _ = put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
+    for j in 0..assigns.len {
+      a := assigns[j]
+      if !bytes.equal(a.namespace, w.namespace) || !bytes.equal(a.workload, w.name) { continue }
+      nh := sha256_hex(arena, strings.format(arena, "{}:{}", a.spec_hash, fp))
+      if nh.len > 16 { nh = nh[..16] }
+      a.spec_hash = nh
+      a.status = "scheduled"
+      a.healthy = false
+      a.updated_at = now
+      _ = upsert_assignment(cp.store, &a) catch {}
+    }
+    msg := strings.format(arena, "dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
+    _ = record_event(cp.store, w.namespace, w.name, "secret_rotated", msg) catch {}
+    _ = record_audit(cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
+    rolled += 1
+  }
+  if rolled > 0 {
+    cp.assignments_version += 1
+  }
+  return rolled
+}
+
 fn cp_health_loop(cp: *ControlPlane) isize {
   tick: u64 = 0
   for {
@@ -2838,6 +2882,12 @@ fn cp_health_loop(cp: *ControlPlane) isize {
         scaled := cp_autoscale_once_locked(tick_arena, cp)
         if scaled > 0 {
           console.println("desk server: cluster autoscaler adjusted {} workload(s)", scaled)
+        }
+      }
+      if tick % 15 == 0 && has_dial_configured(tick_arena) {
+        rolled := cp_check_dial_secret_rotations_locked(tick_arena, cp)
+        if rolled > 0 {
+          console.println("desk server: dial:// secret rotation triggered rolling restart on {} workload(s)", rolled)
         }
       }
       if cp.otlp_endpoint.len > 0 && (tick == 2 || tick % 15 == 0) {
@@ -2908,6 +2958,14 @@ pub fn serve_control_plane_opts(
     console.println("desk server: SIEM audit webhook enabled -> {}", wh_url)
   }
   defer { store.audit_webhook_url = "" }
+
+  alert_url := cloud_cfg.alert_webhook
+  if alert_url.len == 0 { alert_url = trim_ascii(process.environment(tok_arena, "DESK_ALERT_WEBHOOK") catch empty_e) }
+  if alert_url.len > 0 {
+    store.alert_webhook_url = alert_url
+    console.println("desk server: Alert webhook enabled -> {}", alert_url)
+  }
+  defer { store.alert_webhook_url = "" }
 
   otlp_ep := cloud_cfg.otlp_endpoint
   if otlp_ep.len == 0 { otlp_ep = trim_ascii(process.environment(tok_arena, "DESK_OTLP_ENDPOINT") catch empty_e) }
