@@ -11,6 +11,8 @@ mise use -g github:17robots/dcf@latest github:17robots/desk@latest
 desk --version
 ```
 
+Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer) and `libsqlite3` and `libssl3`. Upgrade later with `desk self-update`.
+
 On first run (and automatically after every upgrade), Desk installs its DCF schemas into `~/.desk/schemas` and registers the `$desk` prefix in `~/.config/dcf/prefixes.dcf` so `dcf check` and `dcf lsp` work immediately in your editor.
 
 ## Quickstart
