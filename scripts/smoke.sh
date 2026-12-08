@@ -20,11 +20,11 @@ echo "==> 1. version / validate / resolve"
 "$DESK" version
 "$DESK" validate examples/local.dcf
 "$DESK" validate examples/prod_cluster.dcf
-"$DESK" resolve examples/prod_cluster.dcf | grep -q 'replicas = 4'
+"$DESK" resolve examples/prod_cluster.dcf | grep 'replicas = 4' >/dev/null
 
 echo "==> 2. encrypted secrets"
 "$DESK" secret set greeting_secret "hello-from-secret" --ns default --state "$STATE_DB"
-"$DESK" secret list --state "$STATE_DB" | grep -q 'default/greeting_secret'
+"$DESK" secret list --state "$STATE_DB" | grep 'default/greeting_secret' >/dev/null
 GOT_SECRET="$("$DESK" secret get greeting_secret --ns default --state "$STATE_DB")"
 [[ "$GOT_SECRET" == "hello-from-secret" ]]
 
@@ -91,23 +91,23 @@ DCF
 sed 's/APP_VERSION = v1/APP_VERSION = v2/' "$TMP_DIR/v1.dcf" > "$TMP_DIR/v2.dcf"
 
 echo "==> 3. diff & apply v1"
-"$DESK" diff "$TMP_DIR/v1.dcf" --state "$STATE_DB" | grep -q '1 create'
+"$DESK" diff "$TMP_DIR/v1.dcf" --state "$STATE_DB" | grep '1 create' >/dev/null
 "$DESK" apply "$TMP_DIR/v1.dcf" --state "$STATE_DB"
-"$DESK" status --state "$STATE_DB" | grep -q 'default/web.*running.*healthy=yes'
-"$DESK" logs web --state "$STATE_DB" | grep -q 'booted version=v1 secret_ok=True'
+"$DESK" status --state "$STATE_DB" | grep 'default/web.*running.*healthy=yes' >/dev/null
+"$DESK" logs web --state "$STATE_DB" | grep 'booted version=v1 secret_ok=True' >/dev/null
 
 echo "==> 4. idempotent diff (0 changes)"
-"$DESK" diff "$TMP_DIR/v1.dcf" --state "$STATE_DB" | grep -q '0 create, 0 update, 0 scale, 0 delete, 1 unchanged'
+"$DESK" diff "$TMP_DIR/v1.dcf" --state "$STATE_DB" | grep '0 create, 0 update, 0 scale, 0 delete, 1 unchanged' >/dev/null
 
 echo "==> 5. apply v2 (update)"
-"$DESK" diff "$TMP_DIR/v2.dcf" --state "$STATE_DB" | grep -q '1 update'
+"$DESK" diff "$TMP_DIR/v2.dcf" --state "$STATE_DB" | grep '1 update' >/dev/null
 "$DESK" apply "$TMP_DIR/v2.dcf" --state "$STATE_DB"
-"$DESK" logs web --state "$STATE_DB" | grep -q 'booted version=v2 secret_ok=True'
+"$DESK" logs web --state "$STATE_DB" | grep 'booted version=v2 secret_ok=True' >/dev/null
 
 echo "==> 6. rollback to v1"
 "$DESK" rollback --state "$STATE_DB"
-"$DESK" logs web --state "$STATE_DB" | grep -q 'booted version=v1 secret_ok=True'
-"$DESK" history --state "$STATE_DB" | grep -q 'rollback to rev 1'
+"$DESK" logs web --state "$STATE_DB" | grep 'booted version=v1 secret_ok=True' >/dev/null
+"$DESK" history --state "$STATE_DB" | grep 'rollback to rev 1' >/dev/null
 
 echo "==> 7. live HTTP ingress proxy via desk dev"
 "$DESK" dev "$TMP_DIR/v1.dcf" --state "$STATE_DB" --port 18910 >"$TMP_DIR/dev.log" 2>&1 &
@@ -125,7 +125,7 @@ wait "$DEV_PID" 2>/dev/null || true
 DEV_PID=""
 
 echo "==> 8. down"
-"$DESK" down --state "$STATE_DB" | grep -q 'stopped 1 managed instance'
-"$DESK" status --state "$STATE_DB" | grep -q 'No managed instances.'
+"$DESK" down --state "$STATE_DB" | grep 'stopped 1 managed instance' >/dev/null
+"$DESK" status --state "$STATE_DB" | grep 'No managed instances.' >/dev/null
 
 echo "SMOKE TEST PASSED!"

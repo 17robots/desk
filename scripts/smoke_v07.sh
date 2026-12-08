@@ -50,18 +50,18 @@ PIDS+=($AGENT2_PID)
 
 for _ in $(seq 1 40); do
   NODES_OUT="$("$DESK_BIN" nodes --server "$SRV_URL" --token "$TOKEN" 2>/dev/null || true)"
-  if echo "$NODES_OUT" | grep -q "node-1" && echo "$NODES_OUT" | grep -q "node-2"; then break; fi
+  if echo "$NODES_OUT" | grep "node-1" >/dev/null && echo "$NODES_OUT" | grep "node-2" >/dev/null; then break; fi
   sleep 0.15
 done
 
 echo "=== [2/9] Verifying real WireGuard X25519 mesh & overlay IPAM ==="
 MESH_OUT="$("$DESK_BIN" mesh --server "$SRV_URL" --token "$TOKEN")"
 echo "$MESH_OUT"
-echo "$MESH_OUT" | grep -q "node-1"
-echo "$MESH_OUT" | grep -q "node-2"
-echo "$MESH_OUT" | grep -q "overlay=10.200."
-echo "$MESH_OUT" | grep -q "pubkey="
-if echo "$MESH_OUT" | grep -qi "PLACEHOLDER"; then
+echo "$MESH_OUT" | grep "node-1" >/dev/null
+echo "$MESH_OUT" | grep "node-2" >/dev/null
+echo "$MESH_OUT" | grep "overlay=10.200." >/dev/null
+echo "$MESH_OUT" | grep "pubkey=" >/dev/null
+if echo "$MESH_OUT" | grep -i "PLACEHOLDER" >/dev/null; then
   echo "FAIL: mesh output contained placeholder!" >&2
   exit 1
 fi
@@ -207,7 +207,7 @@ EOF
 for _ in $(seq 1 50); do
   ST="$("$DESK_BIN" status --server "$SRV_URL" --token "$TOKEN" 2>/dev/null || true)"
   RUN_CNT="$(echo "$ST" | grep "default/app" | grep -c "running" || true)"
-  if [[ "$RUN_CNT" -ge 2 ]] && echo "$ST" | grep -q "healthy=yes"; then break; fi
+  if [[ "$RUN_CNT" -ge 2 ]] && echo "$ST" | grep "healthy=yes" >/dev/null; then break; fi
   sleep 0.2
 done
 "$DESK_BIN" status --server "$SRV_URL" --token "$TOKEN"
@@ -215,8 +215,8 @@ done
 echo "=== [4/9] Verifying Declarative Network Policies (GET /api/v1/netpol) ==="
 NP_OUT="$("$DESK_BIN" netpol --server "$SRV_URL" --token "$TOKEN")"
 echo "$NP_OUT"
-echo "$NP_OUT" | grep -q "default/db"
-echo "$NP_OUT" | grep -q "table inet desk_netpol"
+echo "$NP_OUT" | grep "default/db" >/dev/null
+echo "$NP_OUT" | grep "table inet desk_netpol" >/dev/null
 echo "PASS: Declarative L3/L4 network policy & nftables rules verified"
 
 echo "=== [5/9] Verifying Live Embedded UDP DNS Server on node-1 (127.0.0.1:${DNS_PORT}) ==="
@@ -247,11 +247,11 @@ PY
 echo "=== [6/9] Verifying Real Remote 'desk exec' & 'desk logs' over pull-channel ==="
 EXEC_OUT="$("$DESK_BIN" exec app --server "$SRV_URL" --token "$TOKEN" -- /bin/sh -c "echo remote-exec-works")"
 echo "exec output: $EXEC_OUT"
-echo "$EXEC_OUT" | grep -q "remote-exec-works"
+echo "$EXEC_OUT" | grep "remote-exec-works" >/dev/null
 
 LOGS_OUT="$("$DESK_BIN" logs app --server "$SRV_URL" --token "$TOKEN")"
 echo "$LOGS_OUT"
-echo "$LOGS_OUT" | grep -q "app-boot greeting=hello-v1"
+echo "$LOGS_OUT" | grep "app-boot greeting=hello-v1" >/dev/null
 echo "PASS: Remote desk exec + remote desk logs verified"
 
 echo "=== [7/9] Verifying Edge Ingress: HTTP headers, WebSocket (101), & SSE streaming ==="
@@ -265,14 +265,14 @@ done
 
 HTTP_OUT="$(curl -fsS -H "X-Custom-Test: header-ok" "http://127.0.0.1:${ING_PORT}/hello")"
 echo "HTTP via ingress: $HTTP_OUT"
-echo "$HTTP_OUT" | grep -q "greeting=hello-v1"
-echo "$HTTP_OUT" | grep -q "custom=header-ok"
-echo "$HTTP_OUT" | grep -q "xfp=http"
+echo "$HTTP_OUT" | grep "greeting=hello-v1" >/dev/null
+echo "$HTTP_OUT" | grep "custom=header-ok" >/dev/null
+echo "$HTTP_OUT" | grep "xfp=http" >/dev/null
 
 SSE_OUT="$(curl -fsS "http://127.0.0.1:${ING_PORT}/sse")"
 echo "SSE via ingress: $SSE_OUT"
-echo "$SSE_OUT" | grep -q "data: sse-1-hello-v1"
-echo "$SSE_OUT" | grep -q "data: sse-2-hello-v1"
+echo "$SSE_OUT" | grep "data: sse-1-hello-v1" >/dev/null
+echo "$SSE_OUT" | grep "data: sse-2-hello-v1" >/dev/null
 
 python3 - "$ING_PORT" <<'PY'
 import base64, os, socket, sys
@@ -313,7 +313,7 @@ echo "=== [8/9] Verifying Automatic Secret Rotation Reload (no re-apply!) ==="
 ROTATED=0
 for _ in $(seq 1 40); do
   OUT="$(curl -fsS "http://127.0.0.1:${ING_PORT}/hello" 2>/dev/null || true)"
-  if echo "$OUT" | grep -q "greeting=hello-v2"; then
+  if echo "$OUT" | grep "greeting=hello-v2" >/dev/null; then
     ROTATED=1
     echo "After secret rotation: $OUT"
     break
@@ -334,7 +334,7 @@ for _ in $(seq 1 45); do
   NODES_NOW="$("$DESK_BIN" nodes --server "$SRV_URL" --token "$TOKEN" 2>/dev/null || true)"
   ST_NOW="$("$DESK_BIN" status --server "$SRV_URL" --token "$TOKEN" 2>/dev/null || true)"
   ON_NODE1="$(echo "$ST_NOW" | grep "default/app" | grep -c "node=node-1" || true)"
-  if echo "$NODES_NOW" | grep "node-2" | grep -q "not_ready" && [[ "$ON_NODE1" -ge 2 ]]; then
+  if echo "$NODES_NOW" | grep "node-2" | grep "not_ready" >/dev/null && [[ "$ON_NODE1" -ge 2 ]]; then
     HEALED=1
     echo "$NODES_NOW"
     echo "$ST_NOW"

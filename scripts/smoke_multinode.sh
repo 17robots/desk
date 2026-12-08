@@ -47,14 +47,14 @@ W1_PID=$!
 W2_PID=$!
 
 for _ in $(seq 1 40); do
-  if "$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep -q 'worker-1' && \
-     "$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep -q 'worker-2'; then
+  if "$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-1' >/dev/null && \
+     "$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-2' >/dev/null; then
     break
   fi
   sleep 0.1
 done
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep -q 'worker-1.*status=ready'
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep -q 'worker-2.*status=ready'
+"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-1.*status=ready' >/dev/null
+"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-2.*status=ready' >/dev/null
 
 echo "==> 3. Remote apply multi-workload cluster (spread + label pinning + before_switch hook)"
 cat > "$TMP_DIR/cluster.dcf" <<DCF
@@ -97,9 +97,9 @@ DCF
 
 APPLY_OUT="$("$DESK" apply "$TMP_DIR/cluster.dcf" --server "$SERVER_URL" --token "$TOKEN")"
 echo "$APPLY_OUT"
-echo "$APPLY_OUT" | grep -q 'app/worker \[replica 0\] -> node worker-1'
-echo "$APPLY_OUT" | grep -q 'app/worker \[replica 1\] -> node worker-2'
-echo "$APPLY_OUT" | grep -q 'app/batch \[replica 0\] -> node worker-2'
+echo "$APPLY_OUT" | grep 'app/worker \[replica 0\] -> node worker-1' >/dev/null
+echo "$APPLY_OUT" | grep 'app/worker \[replica 1\] -> node worker-2' >/dev/null
+echo "$APPLY_OUT" | grep 'app/batch \[replica 0\] -> node worker-2' >/dev/null
 
 echo "==> 4. Verify worker agents reconcile and report healthy=yes to control plane"
 for _ in $(seq 1 40); do
@@ -115,19 +115,19 @@ done
 grep -q 'migrated' "$TMP_DIR/hook.log"
 
 echo "==> 5. Verify cluster DNS service discovery records"
-"$DESK" dns --server "$SERVER_URL" --token "$TOKEN" | grep -q 'worker.app.cluster.local -> 127.0.0.1:'
-"$DESK" dns --server "$SERVER_URL" --token "$TOKEN" | grep -q 'batch.app.cluster.local -> 127.0.0.1:'
+"$DESK" dns --server "$SERVER_URL" --token "$TOKEN" | grep 'worker.app.cluster.local -> 127.0.0.1:' >/dev/null
+"$DESK" dns --server "$SERVER_URL" --token "$TOKEN" | grep 'batch.app.cluster.local -> 127.0.0.1:' >/dev/null
 
 echo "==> 6. Remote down drains both worker agents cleanly"
-"$DESK" down --server "$SERVER_URL" --token "$TOKEN" | grep -q 'cleared 3 scheduled assignment'
+"$DESK" down --server "$SERVER_URL" --token "$TOKEN" | grep 'cleared 3 scheduled assignment' >/dev/null
 for _ in $(seq 1 30); do
-  if "$DESK" status --state "$W1_DB" | grep -q 'No managed instances.' && \
-     "$DESK" status --state "$W2_DB" | grep -q 'No managed instances.'; then
+  if "$DESK" status --state "$W1_DB" | grep 'No managed instances.' >/dev/null && \
+     "$DESK" status --state "$W2_DB" | grep 'No managed instances.' >/dev/null; then
     break
   fi
   sleep 0.15
 done
-"$DESK" status --state "$W1_DB" | grep -q 'No managed instances.'
-"$DESK" status --state "$W2_DB" | grep -q 'No managed instances.'
+"$DESK" status --state "$W1_DB" | grep 'No managed instances.' >/dev/null
+"$DESK" status --state "$W2_DB" | grep 'No managed instances.' >/dev/null
 
 echo "MULTI-NODE SMOKE TEST PASSED!"

@@ -23,7 +23,7 @@ echo "==> 1. Context management (~/.desk/config.dcf via DESK_CONFIG)"
 "$DESK" context set dev --state "$STATE_DB"
 "$DESK" context use dev
 [[ "$("$DESK" context current)" == "dev" ]]
-"$DESK" context list | grep -q '\* dev'
+"$DESK" context list | grep '\* dev' >/dev/null
 
 echo "==> 2. Start live external HTTP Operator plugin (redis CRD)"
 cat > "$TMP_DIR/redis_operator.py" <<'PY'
@@ -86,7 +86,7 @@ OP_PID=$!
 sleep 0.3
 
 "$DESK" operator register redis http://127.0.0.1:17922 --state "$STATE_DB"
-"$DESK" operator list --state "$STATE_DB" | grep -q 'redis.*\[http\]'
+"$DESK" operator list --state "$STATE_DB" | grep 'redis.*\[http\]' >/dev/null
 
 echo "==> 3. Apply cluster with built-in postgres CRD + external HTTP redis CRD (using active context!)"
 cat > "$TMP_DIR/app.dcf" <<DCF
@@ -130,16 +130,16 @@ DCF
 "$DESK" apply "$TMP_DIR/app.dcf"
 
 echo "==> 4. kubectl-style get / describe / exec"
-"$DESK" get workloads | grep -q 'app/web'
-"$DESK" get workloads | grep -q 'data/pg-main'
-"$DESK" get workloads | grep -q 'data/redis-cache'
-"$DESK" get pods | grep -q 'data/pg-main.*running.*healthy=yes'
-"$DESK" get resources | grep -q 'postgres/main.*Ready'
-"$DESK" get resources | grep -q 'redis/cache.*Ready'
-"$DESK" get secrets | grep -q 'data/pg-main-password'
-"$DESK" get secrets | grep -q 'data/redis-cache-auth'
-"$DESK" describe postgres/main | grep -q 'Children:  data/pg-main'
-"$DESK" describe app/web | grep -q 'Workload:  app/web'
+"$DESK" get workloads | grep 'app/web' >/dev/null
+"$DESK" get workloads | grep 'data/pg-main' >/dev/null
+"$DESK" get workloads | grep 'data/redis-cache' >/dev/null
+"$DESK" get pods | grep 'data/pg-main.*running.*healthy=yes' >/dev/null
+"$DESK" get resources | grep 'postgres/main.*Ready' >/dev/null
+"$DESK" get resources | grep 'redis/cache.*Ready' >/dev/null
+"$DESK" get secrets | grep 'data/pg-main-password' >/dev/null
+"$DESK" get secrets | grep 'data/redis-cache-auth' >/dev/null
+"$DESK" describe postgres/main | grep 'Children:  data/pg-main' >/dev/null
+"$DESK" describe app/web | grep 'Workload:  app/web' >/dev/null
 
 EXEC_OUT="$("$DESK" exec app/web -- /bin/echo hello-exec)"
 [[ "$EXEC_OUT" == "hello-exec" ]]
@@ -147,12 +147,12 @@ EXEC_OUT="$("$DESK" exec app/web -- /bin/echo hello-exec)"
 echo "==> 5. Built-in k9s-style TUI snapshot (desk ui --once)"
 UI_OUT="$("$DESK" ui --once)"
 echo "$UI_OUT"
-echo "$UI_OUT" | grep -q 'DESK  cluster=phase3-demo'
-echo "$UI_OUT" | grep -q 'Workloads(3)'
-echo "$UI_OUT" | grep -q 'Resources(2)'
+echo "$UI_OUT" | grep 'DESK  cluster=phase3-demo' >/dev/null
+echo "$UI_OUT" | grep 'Workloads(3)' >/dev/null
+echo "$UI_OUT" | grep 'Resources(2)' >/dev/null
 
 echo "==> 6. Teardown via active context"
-"$DESK" down | grep -q 'stopped 3 managed instance'
+"$DESK" down | grep 'stopped 3 managed instance' >/dev/null
 
 echo "==> 7. DCF Package Manager (desk pkg add / list / install with SHA-256 desk.lock)"
 mkdir -p "$TMP_DIR/pkg_src"
@@ -164,8 +164,8 @@ cmd = [/bin/sh, "-c", "echo from-pkg && sleep 60"]
 replicas = 1
 DCF
 "$DESK" pkg add mypkg "$TMP_DIR/pkg_src" --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages"
-"$DESK" pkg list --lock "$TMP_DIR/desk.lock" | grep -q 'mypkg.*rev=local'
-"$DESK" pkg install --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages" | grep -q 'verified sha256'
+"$DESK" pkg list --lock "$TMP_DIR/desk.lock" | grep 'mypkg.*rev=local' >/dev/null
+"$DESK" pkg install --lock "$TMP_DIR/desk.lock" --dir "$TMP_DIR/packages" | grep 'verified sha256' >/dev/null
 
 echo "==> 8. GitOps sync controller (desk gitops --once against live Git repo)"
 mkdir -p "$TMP_DIR/gitops_repo"
@@ -181,11 +181,11 @@ git -C "$TMP_DIR/gitops_repo" add cluster.dcf
 git -C "$TMP_DIR/gitops_repo" -c user.name="test" -c user.email="test@example.com" commit -m "init" >/dev/null
 
 "$DESK" gitops --repo "file://$TMP_DIR/gitops_repo" --branch main --path cluster.dcf \
-  --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB" | grep -q 'changed=true'
-"$DESK" get pods --state "$STATE_DB" | grep -q 'pkgns/pkg-worker.*running'
+  --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB" | grep 'changed=true' >/dev/null
+"$DESK" get pods --state "$STATE_DB" | grep 'pkgns/pkg-worker.*running' >/dev/null
 # Second sync is idempotent (changed=false)
 "$DESK" gitops --repo "file://$TMP_DIR/gitops_repo" --branch main --path cluster.dcf \
-  --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB" | grep -q 'changed=false'
-"$DESK" down --state "$STATE_DB" | grep -q 'stopped 1 managed instance'
+  --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB" | grep 'changed=false' >/dev/null
+"$DESK" down --state "$STATE_DB" | grep 'stopped 1 managed instance' >/dev/null
 
 echo "PHASE 3 + KUBECTL + TUI + PKG + GITOPS SMOKE TEST PASSED!"
