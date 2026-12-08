@@ -83,3 +83,25 @@ Already have a `docker-compose.yml`? Convert it straight to a schema-checked `cl
 desk import docker-compose.yml -o cluster.dcf
 desk validate cluster.dcf
 ```
+
+## Live External Secrets (`dial://`), Auto-Rollout & Image Locking
+
+Workloads can pull secrets directly from [Dial](https://17robots.github.io/dial/) (`dial://ns/path`), environment variables (`env://VAR`), or mounted files (`file:///run/secrets/...`):
+
+```dcf
+workloads {
+  app {
+    image = "myapp:v1"
+    secrets {
+      DB_PASSWORD = "dial://prod/db_password"
+    }
+  }
+}
+```
+
+Whenever a `dial://` secret rotates (`v1 -> v2`), `desk` automatically detects the version bump and triggers a zero-downtime rolling restart. To pin mutable tags to immutable `@sha256:...` digests before deploying:
+
+```bash
+desk lock cluster.dcf            # writes desk.images.lock
+desk apply cluster.dcf --locked  # refuses to deploy unpinned images
+```

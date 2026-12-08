@@ -11,7 +11,8 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk validate <cluster.dcf>` | Validate against embedded DCF schemas. |
 | `desk resolve <cluster.dcf>` | Print canonical resolved DCF after `use`/`extend` and defaults. |
 | `desk diff <cluster.dcf> [--exit-code]` | Show desired-vs-actual plan (`--exit-code` exits `0` clean, `2` changes, `1` error). |
-| `desk apply <cluster.dcf> [--with-infra] [--build]` | Reconcile locally or push to control plane; optionally pre-bootstraps `infra` (`dam`) and `draw` recipes. |
+| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. |
+| `desk lock <cluster.dcf> [--out desk.images.lock] [--check]` | Resolve mutable OCI tags to immutable `@sha256:...` digests and write/verify `desk.images.lock`. |
 | `desk dev <cluster.dcf> [--port PORT]` | Hot-reload manifests & `draw` recipes, supervise processes, run cron jobs, serve local ingress. |
 | `desk down [--volumes\|-v]` | Stop managed workloads (and remove managed persistent OCI volumes with `--volumes`). |
 
@@ -45,7 +46,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 
 | Command | Description |
 | --- | --- |
-| `desk server [--port 7443] [--node-ttl 30] [--pg-url URL]` | Run the control plane API server. |
+| `desk server [--port 7443] [--ui] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console, `dial://` secret rotation watch, and cron failure webhook alerts. |
 | `desk agent --server URL --token TOK --name NODE [--dns-port P] [--mesh-conf F]` | Join cluster as a worker node with X25519 WireGuard mesh & optional live UDP DNS. |
 | `desk ingress --server URL [--acme-domain D]` | Run edge load balancer (HTTP/1.1, WebSocket, SSE, failover retry, optional ACME v2 TLS). |
 | `desk nodes` / `desk dns` / `desk mesh` / `desk netpol` | Inspect nodes, DNS records, X25519 WireGuard mesh, and L3/L4 network policies (`--nft`). |
