@@ -53,3 +53,12 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk cordon\|uncordon\|drain <node>` | Manage worker scheduling and draining. |
 | `desk token mint <subject> --token MASTER` | Mint signed per-subject RBAC bearer tokens. |
 | `desk gitops <cluster.dcf> [--once]` | Sync cluster state from a Git repository. |
+
+Secrets can come from the environment instead of flags, so they don't show in `ps` or `/proc/<pid>/cmdline`. A flag wins when both are set.
+
+| Variable | Flag | Used by |
+| --- | --- | --- |
+| `DESK_TOKEN` | `--token` | `desk server`, `desk agent`, and client commands that talk to a server |
+| `DESK_PG_URL` | `--pg-url` | `desk server` |
+| `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server` |
+| `DESK_AUDIT_WEBHOOK` | `--audit-webhook` | `desk server` |
