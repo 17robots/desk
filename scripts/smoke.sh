@@ -24,6 +24,9 @@ echo "==> 1. version / validate / resolve"
 
 echo "==> 2. encrypted secrets"
 "$DESK" secret set greeting_secret "hello-from-secret" --ns default --state "$STATE_DB"
+# --value-env keeps the value out of the process arguments.
+SMOKE_SECRET_VALUE="from-env-value" "$DESK" secret set env_secret --value-env SMOKE_SECRET_VALUE --ns default --state "$STATE_DB" >/dev/null
+[ "$("$DESK" secret get env_secret --ns default --state "$STATE_DB" | tail -1)" = "from-env-value" ] || { echo "secret set --value-env failed" >&2; exit 1; }
 "$DESK" secret list --state "$STATE_DB" | grep 'default/greeting_secret' >/dev/null
 GOT_SECRET="$("$DESK" secret get greeting_secret --ns default --state "$STATE_DB")"
 [[ "$GOT_SECRET" == "hello-from-secret" ]]
