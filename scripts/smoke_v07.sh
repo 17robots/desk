@@ -34,7 +34,7 @@ for _ in $(seq 1 40); do
   if curl -fsS "${SRV_URL}/api/v1/health" >/dev/null 2>&1; then break; fi
   sleep 0.1
 done
-curl -fsS "${SRV_URL}/api/v1/health" | grep -q '"ok"'
+curl -fsS "${SRV_URL}/api/v1/health" | grep '"ok"' >/dev/null
 
 "$DESK_BIN" agent --server "$SRV_URL" --token "$TOKEN" --name node-1 --address 127.0.0.1 \
   --dns-port "$DNS_PORT" --wg-key "$TMP/wg-node1.key" --mesh-conf "$TMP/wg-node1.conf" \
@@ -348,7 +348,7 @@ if [[ "$HEALED" -ne 1 ]]; then
   "$DESK_BIN" status --server "$SRV_URL" --token "$TOKEN" >&2 || true
   exit 1
 fi
-curl -fsS "http://127.0.0.1:${ING_PORT}/hello" | grep -q "greeting=hello-v2"
+curl -fsS "http://127.0.0.1:${ING_PORT}/hello" | grep "greeting=hello-v2" >/dev/null
 echo "PASS: Dead node detected & all replicas auto-rescheduled onto surviving node-1 with zero traffic loss!"
 echo ""
 echo "ALL 9 MULTI-NODE PRODUCTION CHECKS PASSED!"

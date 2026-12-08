@@ -35,7 +35,7 @@ for _ in $(seq 1 40); do
   fi
   sleep 0.1
 done
-curl -sf "$SERVER_URL/api/v1/health" | grep -q '"status":"ok"'
+curl -sf "$SERVER_URL/api/v1/health" | grep '"status":"ok"' >/dev/null
 
 echo "==> 2. Join two worker node agents (worker-1 [tier=web], worker-2 [tier=jobs])"
 "$DESK" agent --server "$SERVER_URL" --token "$TOKEN" --name worker-1 --address 127.0.0.1 \

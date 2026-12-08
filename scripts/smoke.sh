@@ -118,8 +118,8 @@ for _ in $(seq 1 30); do
   fi
   sleep 0.1
 done
-curl -sf http://127.0.0.1:18910/_desk/health | grep -q '"status":"ok"'
-curl -sf http://127.0.0.1:18910/hello | grep -q 'version=v1 path=/hello'
+curl -sf http://127.0.0.1:18910/_desk/health | grep '"status":"ok"' >/dev/null
+curl -sf http://127.0.0.1:18910/hello | grep 'version=v1 path=/hello' >/dev/null
 kill "$DEV_PID" 2>/dev/null || true
 wait "$DEV_PID" 2>/dev/null || true
 DEV_PID=""
