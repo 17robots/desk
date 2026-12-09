@@ -87,7 +87,7 @@ if since ---net--- | grep '^\[port\].*\[245[678]\]$' >/dev/null; then fail "host
 grep 'net/game .*port=18962$' "$TMP_DIR/net-instances.out" >/dev/null || fail "game instance port is not the tcp port: $(cat "$TMP_DIR/net-instances.out")"
 grep 'net/udponly .*port=0$' "$TMP_DIR/net-instances.out" >/dev/null || fail "udp-only instance got a port: $(cat "$TMP_DIR/net-instances.out")"
 grep 'net/boxedudp .*port=0$' "$TMP_DIR/net-instances.out" >/dev/null || fail "udp-only crun instance got a port: $(cat "$TMP_DIR/net-instances.out")"
-if "$DESK" pf net/udponly 19999 --state "$NET_DB" >"$TMP_DIR/pf.out" 2>&1; then fail "port-forward to a udp-only workload succeeded"; fi
+if "$DESK" port-forward net/udponly 19999 --state "$NET_DB" >"$TMP_DIR/pf.out" 2>&1; then fail "port-forward to a udp-only workload succeeded"; fi
 grep 'no exposed TCP port' "$TMP_DIR/pf.out" >/dev/null || fail "port-forward message: $(cat "$TMP_DIR/pf.out")"
 "$DESK" down --state "$NET_DB" >/dev/null
 

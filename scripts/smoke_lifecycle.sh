@@ -18,7 +18,7 @@ echo "==> version / validate / resolve"
 echo "==> every subcommand answers --help/-h with usage, exit 0 and no side effects"
 HELP_DIR="$TMP_DIR/help"
 mkdir -p "$HELP_DIR"
-HELP_CMDS="$("$DESK" help | sed -n 's/^  desk \([a-z-]*\).*/\1/p') top pf ctx op snap vol fed"
+HELP_CMDS="$("$DESK" help | sed -n 's/^  desk \([a-z-]*\).*/\1/p')"
 HELP_SUBS="secret_set context_use operator_init snapshot_push federation_apply token_mint pkg_add volumes_expand policy_check rollout_status mesh_config"
 for c in $HELP_CMDS $HELP_SUBS; do
   for flag in --help -h; do

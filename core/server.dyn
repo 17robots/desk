@@ -189,14 +189,12 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
 }
 
 // Authenticates a worker agent endpoint for `node_name`: the caller must present the node credential
-// minted for that node at registration (or the master cluster token, accepted for agents that
-// predate node credentials). Signed per-subject tokens, OIDC tokens and other nodes' credentials
-// are rejected.
-fn node_auth_ok(auth: *const AuthSubject, req: *const http.Request, cp: *const ControlPlane, node_name: str) bool {
+// minted for that node at registration. The master token, signed per-subject tokens, OIDC tokens
+// and other nodes' credentials are rejected.
+fn node_auth_ok(auth: *const AuthSubject, cp: *const ControlPlane, node_name: str) bool {
   if !auth.ok { return false }
   if cp.token.len == 0 && !cp.oidc.enabled { return true }
-  if auth.node.len > 0 { return bytes.equal(auth.node, node_name) }
-  return auth.is_admin && is_master_caller(auth, req)
+  return auth.node.len > 0 && bytes.equal(auth.node, node_name)
 }
 
 // True for the master cluster token used without `X-Desk-Subject` impersonation.
@@ -251,7 +249,7 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
 }
 
 // Resolves the effective subject for RBAC checks:
-// - Signed per-subject tokens (`dsk1.<sub...>.<hmac>`) always bind strictly to their verified subject.
+// - Signed per-subject tokens (`dsk2.<sub>...`) always bind strictly to their verified subject.
 // - Master admin token is allowed everywhere unless admin explicitly impersonates via `X-Desk-Subject`.
 fn effective_rbac_subject(auth: *const AuthSubject, req: *const http.Request) str {
   if !auth.is_admin { return auth.subject }
@@ -776,7 +774,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     try send_json(res, 400, json_err(arena, "missing node name"))
     return
   }
-  if !node_auth_ok(&auth, req, cp, node_name) {
+  if !node_auth_ok(&auth, cp, node_name) {
     try send_json(res, 403, json_err(arena, strings.format(arena, "heartbeats for node '{}' require its node credential", node_name)))
     return
   }
@@ -1963,10 +1961,6 @@ fn cp_test_alert(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   url := cp.store.alert_webhook_url
   if url.len == 0 { url = cp.store.audit_webhook_url }
-  if url.len == 0 {
-    empty_e: []u8
-    url = trim_ascii(process.environment(arena, "DESK_ALERT_WEBHOOK") catch empty_e)
-  }
   if url.len == 0 {
     try send_json(res, 400, json_err(arena, "no alert webhook configured (start desk server with --alert-webhook URL or DESK_ALERT_WEBHOOK)"))
     return
@@ -3256,7 +3250,7 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  if !node_auth_ok(&auth, req, cp, node_name) {
+  if !node_auth_ok(&auth, cp, node_name) {
     try send_json(res, 403, json_err(arena, strings.format(arena, "only node '{}' may report exec results for its jobs", node_name)))
     return
   }
@@ -3480,17 +3474,12 @@ struct ServerAuth {
 }
 
 // Decides the server's credentials at start. Without OIDC (or with --token) there is always a master
-// token (generated and stored on first start). An OIDC server without --token is OIDC-only: no token
-// is generated (one stored by an earlier version is kept, so existing agents keep working), node
-// credentials are signed with a key derived from the master key, and starting with no revision
-// requires `bootstrap_subject`.
+// token (generated and stored on first start). An OIDC server without --token is OIDC-only: it has
+// no master token, node credentials are signed with a key derived from the master key, and starting
+// with no revision requires `bootstrap_subject`.
 fn resolve_server_auth(arena: *mem.Arena, store: *const StateStore, override_token: str, oidc_on: bool, bootstrap_subject: str) ServerAuth {
   token: str = ""
-  if oidc_on && override_token.len == 0 {
-    token = stored_cluster_token(arena, store) catch {
-      return ServerAuth{ ok: false, error: "cannot read the cluster token from the state store" }
-    }
-  } else {
+  if !oidc_on || override_token.len > 0 {
     token = ensure_cluster_token(arena, store, override_token) catch {
       return ServerAuth{ ok: false, error: "cannot store the cluster token in the state store" }
     }
@@ -3560,9 +3549,7 @@ pub fn serve_control_plane_opts(
   }
   warn_invalid_stored_names(tok_arena, store)
 
-  empty_e: []u8
   pol_path := cloud_cfg.policy_file
-  if pol_path.len == 0 { pol_path = trim_ascii(process.environment(tok_arena, "DESK_POLICY_FILE") catch empty_e) }
   srv_pol := PolicySpec{}
   if pol_path.len > 0 {
     pl := load_policy_file(tok_arena, pol_path)
@@ -3574,8 +3561,8 @@ pub fn serve_control_plane_opts(
     console.println("desk server: Policy-as-Code admission guardrails active (file='{}')", pol_path)
   }
 
+  // The CLI fills the webhooks from --audit-webhook/--alert-webhook or DESK_AUDIT_WEBHOOK/DESK_ALERT_WEBHOOK.
   wh_url := cloud_cfg.audit_webhook
-  if wh_url.len == 0 { wh_url = trim_ascii(process.environment(tok_arena, "DESK_AUDIT_WEBHOOK") catch empty_e) }
   if wh_url.len > 0 {
     store.audit_webhook_url = wh_url
     console.println("desk server: SIEM audit webhook enabled -> {}", wh_url)
@@ -3583,7 +3570,6 @@ pub fn serve_control_plane_opts(
   defer { store.audit_webhook_url = "" }
 
   alert_url := cloud_cfg.alert_webhook
-  if alert_url.len == 0 { alert_url = trim_ascii(process.environment(tok_arena, "DESK_ALERT_WEBHOOK") catch empty_e) }
   if alert_url.len > 0 {
     store.alert_webhook_url = alert_url
     console.println("desk server: Alert webhook enabled -> {}", alert_url)
@@ -3591,16 +3577,11 @@ pub fn serve_control_plane_opts(
   defer { store.alert_webhook_url = "" }
 
   otlp_ep := cloud_cfg.otlp_endpoint
-  if otlp_ep.len == 0 { otlp_ep = trim_ascii(process.environment(tok_arena, "DESK_OTLP_ENDPOINT") catch empty_e) }
   if otlp_ep.len > 0 {
     console.println("desk server: OTLP/HTTP metrics export enabled -> {}", otlp_ep)
   }
 
   ui_on := cloud_cfg.enable_ui
-  if !ui_on {
-    env_ui := trim_ascii(process.environment(tok_arena, "DESK_UI") catch empty_e)
-    if bytes.equal(env_ui, "1") || bytes.equal(env_ui, "true") { ui_on = true }
-  }
   if ui_on {
     console.println("desk server: Enterprise Web Console enabled at /ui")
   }

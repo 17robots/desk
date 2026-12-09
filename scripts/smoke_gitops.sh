@@ -52,7 +52,7 @@ gitops_once() {
     --dir "$TMP_DIR/gitops_checkout" --once --state "$STATE_DB"
 }
 gitops_once | grep 'changed=true' >/dev/null || fail "first sync did not apply"
-"$DESK" get pods --state "$STATE_DB" | grep 'pkgns/pkg-worker.*running' >/dev/null || fail "synced workload not running"
+"$DESK" get instances --state "$STATE_DB" | grep 'pkgns/pkg-worker.*running' >/dev/null || fail "synced workload not running"
 # A second sync is idempotent.
 gitops_once | grep 'changed=false' >/dev/null || fail "second sync changed something"
 "$DESK" down --state "$STATE_DB" | grep 'stopped 1 managed instance' >/dev/null || fail "down after gitops"

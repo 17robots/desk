@@ -9,7 +9,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | Command | Description |
 | --- | --- |
 | `desk init [cluster.dcf]` | Scaffold a starter `cluster.dcf` (`//@schema $desk/cluster`). |
-| `desk import <compose.yml> [-o cluster.dcf]` | Convert Docker Compose YAML into typed `cluster.dcf`. |
+| `desk import <compose.yml\|k8s.yaml\|--helm CHART> [-o cluster.dcf]` | Convert Docker Compose, Kubernetes YAML or a Helm chart (`--release NAME`, `-f values.yaml`, `--set k=v`) into typed `cluster.dcf`. |
 | `desk validate <cluster.dcf>` | Validate against embedded DCF schemas. |
 | `desk resolve <cluster.dcf>` | Print canonical resolved DCF after `use`/`extend` and defaults. |
 | `desk diff <cluster.dcf> [--exit-code]` | Show desired-vs-actual plan (`--exit-code` exits `0` clean, `2` changes, `1` error). |
@@ -22,9 +22,9 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 
 | Command | Description |
 | --- | --- |
-| `desk ui` / `desk top` | Interactive k9s-style terminal dashboard (`--once` prints a snapshot). |
+| `desk ui` | Interactive k9s-style terminal dashboard (`--once` prints a snapshot). |
 | `desk status` | Print active revision, nodes, and workload instance table. |
-| `desk get <kind>` | List `workloads`, `instances`/`pods`, `nodes`, `resources`, `dns`, `events`, `secrets`, `operators`, or `all`. |
+| `desk get <kind> [--ns NS]` | List `workloads`, `instances`, `nodes`, `resources`, `dns`, `events`, `secrets`, `operators`, or `all`. |
 | `desk describe <target>` | Inspect full spec, instances, and events (`workload`, `node/NAME`, `KIND/NAME`). |
 | `desk logs <workload> [--ns NS] [--tail N] [-f]` | Read or live-stream (`-f`) local or remote worker logs. |
 | `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command in the workload's first instance, locally or remotely on a worker node (`--server`): inside the container through its runtime CLI (`podman`/`docker`/`nerdctl exec`, `crun`/`runc exec`, `ctr -n desk tasks exec`), on the host only for `runtime = process`. 60s timeout without `-it`. |
@@ -41,7 +41,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk secret set\|get\|list\|rm ...` | Manage AEAD-encrypted cluster secrets (`--ns NS`). `secret set <name> --value-env VAR` reads the value from `VAR` so it stays out of `ps`. |
 | `desk operator list\|register\|rm\|init ...` | List operators, register HTTP CRDs, or scaffold a new Dyn operator (`desk operator init <kind>`). |
 | `desk context list\|set\|use\|current` | Manage cluster contexts in `~/.desk/config.dcf`. |
-| `desk pkg add\|install\|list` | Lock and install reusable DCF packages (`desk.lock` with SHA-256 verification). `install` fetches into a staging directory, checks the digest (which covers relative file paths and contents), and only then replaces the installed copy. A lock entry without `sha256` is an error. Git sources are locked to the full commit SHA and checked out at exactly that commit. Package names may only use `A-Z a-z 0-9 - _`. Locks written before 0.19 used a digest without paths; `desk pkg add` re-locks them. |
+| `desk pkg add\|install\|list` | Lock and install reusable DCF packages (`desk.lock` with SHA-256 verification). `install` fetches into a staging directory, checks the digest (which covers relative file paths and contents), and only then replaces the installed copy. A lock entry without `sha256` is an error. Git sources are locked to the full commit SHA and checked out at exactly that commit. Package names may only use `A-Z a-z 0-9 - _`. |
 | `desk schemas` | Reinstall `~/.desk/schemas` and register `$desk` in `~/.config/dcf/prefixes.dcf`. |
 
 ## Multi-Node Operations
@@ -53,7 +53,10 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk ingress --server URL [--acme-domain D]` | Run edge load balancer (HTTP/1.1, WebSocket, SSE, failover retry, optional ACME v2 TLS). |
 | `desk nodes` / `desk dns` / `desk mesh` / `desk netpol` | Inspect nodes, DNS records, X25519 WireGuard mesh, and L3/L4 network policies (`--nft`). |
 | `desk cordon\|uncordon\|drain <node>` | Manage worker scheduling and draining. |
-| `desk token mint <subject> --token MASTER` | Mint signed per-subject RBAC bearer tokens. |
+| `desk token mint <subject> --token MASTER [--ttl 24h]` | Mint a signed, revocable per-subject RBAC token (`dsk2.`); without `--ttl` it never expires. |
+| `desk token revoke <jti> [--reason TEXT]` | Revoke a minted token by its ID. |
+| `desk audit [--verify] [--limit 50] [--json]` | Read or verify the tamper-evident audit chain. |
+| `desk snapshot push\|restore <src\|s3://b/k> <s3://b/k\|dst>` | AEAD-encrypted S3 volume/directory snapshots (`--region`, `--endpoint`). |
 | `desk gitops <cluster.dcf> [--once]` | Sync cluster state from a Git repository. |
 
 Secrets can come from the environment instead of flags, so they don't show in `ps` or `/proc/<pid>/cmdline`. A flag wins when both are set.

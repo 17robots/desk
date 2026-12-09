@@ -40,7 +40,7 @@ A node credential is bound to its node name:
 - An exec job can only be answered by the node it was dispatched to, and only once.
 - The credential is refused on every user endpoint (status, apply, secrets and so on).
 
-For mixed-version upgrades the master token is still accepted on agent endpoints. Rotating the master token invalidates every node credential. Restart the agents with the new token so they re-register and get new credentials.
+The master token itself is refused on agent endpoints. Rotating the master token invalidates every node credential. Restart the agents with the new token so they re-register and get new credentials.
 
 Exec jobs are bound to the subject that created them. Only that subject (or the master token) can poll the result; anyone else gets `404`.
 
@@ -63,7 +63,6 @@ A server started with `--oidc-issuer`/`--oidc-jwks-url` and without `--token` ha
 2. Join agents with an OIDC token of that subject (later: of any subject with `admin` on `"*"`): `desk agent --server URL --token "$OIDC_JWT" --name worker-1`. Until the first revision exists, the bootstrap subject may register nodes. The agent receives a node credential and heartbeats with it, so the short-lived OIDC token is only needed to join. Node credentials are signed with a key derived from the cluster master key (`master.key`, 0600, created in the state directory on first start, or `DESK_MASTER_KEY` shared by HA replicas), so they survive restarts.
 3. Apply the first manifest as that subject. Give it (or another subject) `admin` on `namespaces = ["*"]` in the manifest's `rbac` block: after the first revision, the bootstrap subject has no special rights and normal RBAC applies, and `--bootstrap-subject` may be dropped.
 
-An OIDC server that already stored a join token (every earlier version generated one when `--token` was not given) keeps using it, so existing agents and node credentials stay valid after an upgrade.
 
 Configure a reusable CLI context in `~/.desk/config.dcf`:
 
@@ -110,27 +109,11 @@ desk ingress \
 
 ## Signed RBAC Tokens
 
-Declare roles and bindings in `cluster.dcf`:
-
-```dcf
-rbac {
-  roles = [
-    { name = deployer, namespaces = [app], permissions = [read, apply] }
-    { name = viewer, namespaces = [app], permissions = [read] }
-  ]
-  bindings = [
-    { subject = "ci-bot", role = deployer }
-  ]
-}
-```
-
-Mint an HMAC-signed per-subject token:
+Bind subjects to roles in the manifest's `rbac` block ([CONFIG.md §5](CONFIG.md#5-role-based-access-control-rbac) has the rules), then mint a token for a subject:
 
 ```bash
-desk token mint ci-bot --token "$MASTER_TOKEN"
+desk token mint ci-bot --token "$MASTER_TOKEN" --ttl 24h
 ```
-
-Every request with a subject token is checked against the namespaces in that subject's roles. Adding `env://` or `file://` secret references needs a cluster-wide admin, and references to the server's own credentials and state directory are refused for everyone (see [CONFIG.md, Secret References](CONFIG.md#secret-references)). Changes made by `desk apply` are authorized against the currently active `rbac` block, not the submitted one. Cluster-wide operations (`desk nodes`, `desk down`, `desk drain`, the audit log) need a role on `namespaces = ["*"]`. Subjects named `admin` or `root` have no implicit privileges. See [CONFIG.md §5](CONFIG.md#5-role-based-access-control-rbac) for the full rules.
 
 ## GitOps Sync Controller
 

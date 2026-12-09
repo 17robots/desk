@@ -75,6 +75,24 @@ desk operator register memcached http://127.0.0.1:17920
 desk operator list
 ```
 
+Any HTTP operator works the same way, including `dam-operator-bridge` for AWS, GCP and Cloudflare resources. Declare the resource with flat properties (or an explicit `spec { ... }`):
+
+```bash
+desk operator register aws.s3_bucket http://127.0.0.1:18990
+```
+
+```dcf
+resources {
+  uploads {
+    kind = aws.s3_bucket
+    bucket = "my-app-uploads"
+    region = us-east-1
+  }
+}
+```
+
+Outputs are stored as encrypted secrets (`uploads-bucket`, `uploads-arn`) and can be consumed via `secrets { ... }` or `bind = ["aws.s3_bucket.uploads"]`.
+
 ### HTTP Operator Protocol
 
 An operator exposes just two endpoints:

@@ -77,7 +77,7 @@ workloads {
 
 Declare workloads as a keyed map (`workloads { api { ... } }`, where the key sets `name`) or an ordered list (`workloads = [...]`), inline or inherited via `extend "./base/api.dcf"`. Every shorthand expands to a full structured table whenever you need finer control:
 
-**Names.** Workload, namespace, resource, volume, quota, cluster network and network-policy names (and the cluster name) must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. Node names (`desk agent --name`) may also use uppercase letters and `.`.
+**Names.** Workload, namespace, resource, volume, quota, cluster network and network-policy names (and the cluster name) must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. A revision desk stored before these rules (e.g. with a workload `Api.v2`) keeps scheduling, routing and scaling; the server logs a warning at start, and the next apply must rename it. Node names (`desk agent --name`) may also use uppercase letters and `.`.
 
 
 ```dcf
@@ -301,42 +301,7 @@ A value in `secrets { ENV = "<ref>" }`, or a `secret = "<ref>"` config file, is 
 
 ## 4. Custom Resources / Operators (`resources { "<kind>.<name>" { ... } }`)
 
-### Built-in `postgres` & `redis` Operators
-```dcf
-resources {
-  "postgres.main" {
-    version = "16"
-    replicas = 1
-    storage = 10GB
-    port = 5432
-    database = appdb
-    user = postgres
-  }
-  "redis.cache" {
-    version = "7-alpine"
-    memory = 256MiB
-    port = 6379
-  }
-}
-```
-Automatically provisions a `pg-main` container with cluster-scoped persistent volume `pg-<cluster>-main`, OCI `exec` `pg_isready` health probe, `oci_network` inheritance, and an AEAD-encrypted random password secret `pg-main-password`. Any workload with `bind = "postgres.main"` receives all connection env vars & secret automatically.
-
-### External HTTP & Cloud CRDs (`dam-operator-bridge`)
-Register any HTTP operator (including `dam-operator-bridge` for AWS/GCP/Cloudflare):
-```bash
-desk operator register aws.s3_bucket http://127.0.0.1:18990
-```
-Then declare it directly in `resources` (flat properties or explicit `spec { ... }`):
-```dcf
-resources {
-  uploads {
-    kind = aws.s3_bucket
-    bucket = "my-app-uploads"
-    region = us-east-1
-  }
-}
-```
-Outputs are stored as encrypted secrets (`uploads-bucket`, `uploads-arn`) and can be consumed via `secrets { ... }` or `bind = ["aws.s3_bucket.uploads"]`.
+A resource is keyed `"<kind>.<name>"` with its spec as the body, or written as `<name> { kind = <kind>, ... }` with flat properties or an explicit `spec { ... }`; `namespace` defaults to the cluster's. The built-in kinds are `postgres` and `redis`; any other kind needs a registered HTTP operator (`desk operator register <kind> <url>`). What each operator provisions, the secrets it stores and the env vars `bind` injects are in [Operators & CRDs](operators.md).
 
 ---
 
@@ -386,28 +351,6 @@ Run `desk gitops cluster.dcf` (or `--once` in CI) to pull and reconcile continuo
 
 ---
 
-## 7. Quick CLI Reference
+## 7. CLI
 
-```bash
-desk init [cluster.dcf]                         # Scaffold starter manifest with //@schema
-desk import docker-compose.yml -o cluster.dcf   # Convert Docker Compose -> DCF
-desk schemas                                    # Install DCF schemas for dcf lsp
-desk validate|resolve|diff|apply <cluster.dcf>  # Validate, inspect, plan, reconcile
-desk apply <cluster.dcf> [--as SUBJ] [--with-infra]
-desk dev <cluster.dcf> [--port 8080]            # Local ingress + hot-reload + autoscale + cron
-desk ui [--once]                                # Built-in k9s-style terminal dashboard
-desk get <workloads|pods|nodes|resources|dns|events|secrets|operators|all>
-desk describe|logs|exec|port-forward|scale|restart|history|rollback|down
-desk secret set|get|list|rm ...
-desk server [--bind 127.0.0.1] [--port 7443] [--tls-cert C --tls-key K] [--tls-client-ca CA] [--pg-url URL] [--oidc-issuer URL --oidc-audience AUD --oidc-claim sub] [--bootstrap-subject SUB]
-desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"] [--enforce-netpol]
-desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--http2] [--http3] [--trust-proxy] [--proxy-protocol] [--acme-auto] [--max-conns 4096] [--rate-limit RPS] [--acme-domain D]
-desk netpol [cluster.dcf] [--nft|--apply|--check] [--server URL]
-desk snapshot push|restore <src|s3://b/k> <s3://b/k|dst> [--region R] [--endpoint URL]
-desk audit [--limit 50] [--json] [--server URL]
-desk cordon|uncordon|drain <node> [--force]
-desk token mint <subject> --token <master> [--ttl 24h]
-desk token revoke <jti> --server URL --token <master> [--reason TEXT]
-desk mesh [config NODE]
-desk context set|use|list|current
-```
+Every command and flag is in the [CLI reference](cli.md); `desk help` and `desk <command> --help` print the same usage lines.

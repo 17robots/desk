@@ -82,22 +82,36 @@ Need custom probe timings, multi-port maps, or persistent volume options? Every 
 
 Desk eliminates YAML templating, separate Helm charts, and external cluster add-ons by using DCF's native `extend` inheritance and shipping ingress, ACME TLS, RBAC, GitOps, and a k9s-style TUI inside the same binary.
 
+Import multi-document Kubernetes YAML or render a Helm chart straight into a manifest:
+
+```bash
+desk import ./k8s/production.yaml -o cluster.dcf
+desk import --helm ./charts/myapp --release myapp -f values-prod.yaml --set image.tag=v2.4.0 -o cluster.dcf
+desk validate cluster.dcf
+```
+
 ### Concept Mapping
 
 | Kubernetes Ecosystem | Desk |
 | --- | --- |
-| `Deployment` / `ReplicaSet` | Workload with `mode = service`, `replicas = N` |
+| `Deployment` / `ReplicaSet` / `StatefulSet` | Workload with `mode = service`, `replicas = N` (and `volumes = [...]`) |
 | `DaemonSet` | Workload with `mode = daemon` |
 | `Job` / `CronJob` | Workload with `mode = job` / `schedules = [{ cron = "...", cmd = [...] }]` |
 | `Service` + CoreDNS | Automatic internal DNS (`<name>.<ns>.<dns_domain>`) + `desk dns` |
 | `Ingress` + NGINX + `cert-manager` | `ingress { host, path, port, tls = true }` + `desk ingress --acme-domain` |
-| `Secret` (base64) / External Secrets | `desk secret` (AEAD-encrypted at rest) + `secrets { ENV = "name" }` |
+| `ConfigMap` | Typed `env { ... }`, `files { ... }` or `use ./config.dcf` |
+| `Secret` (base64) / External Secrets | `desk secret` (AEAD-encrypted at rest, optionally wrapped by `DESK_KMS_KEY`) + `secrets { ENV = "name" }` |
+| `PodDisruptionBudget` | `min_available = N` (enforced by `desk drain` & `desk upgrade`) |
+| `NetworkPolicy` + Cilium/Calico | `allow_from`, `network_policies` + `network.multi_tenant = true` (`nftables`) |
+| `ResourceQuota` | `quotas { <ns> { max_cpu_millicores, max_memory, max_replicas, max_pids } }` |
+| OPA Gatekeeper / Kyverno | Built-in `policies { ... }` & `desk server --policy security.dcf` (HTTP 422) |
 | `HorizontalPodAutoscaler` | `scale { min = 2, max = 10, target_cpu = 65 }` |
 | `securityContext` | `security { run_as_non_root = true, read_only_rootfs = true, drop_caps = [ALL] }` |
 | `Helm` / `Kustomize` overlays | Plain DCF `extend "./base/api.dcf"` (deep-merges nested blocks!) |
 | CRDs + Operators (`Operator SDK`) | Built-in `postgres`/`redis` + `desk operator init <kind>` (2-endpoint HTTP protocol) |
 | `kubectl` + `k9s` | `desk get/describe/logs/exec/port-forward/drain` + built-in `desk ui` |
-| `ArgoCD` / `Flux` | `gitops { repo, branch, path }` + `desk gitops cluster.dcf` |
+| Kubernetes Dashboard / Lens | `desk server --ui` (console at `/ui`) |
+| `ArgoCD` / `Flux` | `gitops { repo, branch, path }` + `desk gitops cluster.dcf`; `desk federation rollout` across regions |
 
 ### Replacing Helm Charts with `extend`
 
@@ -119,6 +133,14 @@ workloads {
   }
 }
 ```
+
+### Cutover Checklist
+
+1. Import your manifests (above) and load secrets: `desk secret set <name> --value-env VAR --ns <ns>`.
+2. Enforce organization guardrails: `desk policy check cluster.dcf --policy org-policy.dcf`.
+3. Preview: `desk diff cluster.dcf`.
+4. Apply to staging, or roll out region by region: `desk federation rollout federation.dcf cluster.dcf`.
+5. Shift edge DNS / load-balancer traffic to `desk ingress` (PROXY protocol v1/v2, HTTP/2, HTTP/3, IPv6 dual-stack).
 
 ## From HashiCorp Nomad
 

@@ -121,7 +121,7 @@ echo "==> kubectl-style get / describe / exec"
 for w in app/web data/pg-main data/redis-cache; do
   grep "$w" "$TMP_DIR/workloads.out" >/dev/null || fail "get workloads lacks $w: $(cat "$TMP_DIR/workloads.out")"
 done
-"$DESK" get pods | grep 'data/pg-main.*running.*healthy=yes' >/dev/null || fail "get pods: pg-main not running and healthy"
+"$DESK" get instances | grep 'data/pg-main.*running.*healthy=yes' >/dev/null || fail "get instances: pg-main not running and healthy"
 "$DESK" get resources > "$TMP_DIR/resources.out"
 grep 'postgres/main.*Ready' "$TMP_DIR/resources.out" >/dev/null || fail "postgres/main not Ready: $(cat "$TMP_DIR/resources.out")"
 grep 'redis/cache.*Ready' "$TMP_DIR/resources.out" >/dev/null || fail "redis/cache not Ready: $(cat "$TMP_DIR/resources.out")"

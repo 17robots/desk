@@ -69,7 +69,7 @@ desk drain worker-1
 
 ---
 
-## Enterprise Capabilities (v0.14–v0.15)
+## Enterprise Capabilities
 
 - **Policy-as-Code Admission Engine**: `policies { ... }` & `desk server --policy` (HTTP 422 + `denied_policy` audit).
 - **Kubernetes YAML & Helm Importer**: `desk import k8s.yaml` and `desk import --helm ./chart -f values.yaml`.
@@ -81,20 +81,18 @@ desk drain worker-1
 
 ## Upgrading
 
-Upgrade the server and agents in place: state databases from earlier releases (revisions, secrets, ingress routes) keep working. Behaviour you may notice:
+Upgrade the server and its agents together: state databases from earlier releases keep working. Removed after 0.21.0:
 
-- **On the server, bare secret names no longer fall back to the server's environment or files; create them with `desk secret set`.** A workload whose secret is missing from desk's store does not start and shows `secret <ns>/<name> not found`. Local mode (`desk apply`, `desk dev`) keeps the environment/file/`dial` fallback.
-- **`env://` and `file://` secret references read the server's host.** Adding or changing one (or a `dial://` reference without a namespace) needs `admin` on `"*"`; `dial://<ns>/...` needs `apply` in `<ns>`. References to the server's own credentials (`env://DESK_TOKEN`, `DESK_PG_URL`, `DESK_*_WEBHOOK`, `DESK_OIDC_*`, `DIAL_*` ...) or to its state directory and `/proc` are refused for everyone. See [Secret References](docs/CONFIG.md#secret-references).
-- **OIDC-only servers** (`--oidc-*` without `--token`) no longer generate a master token; start the first one with `--bootstrap-subject <oidc-subject>`. A server that already stored a token keeps it. See [OIDC-only clusters](docs/multinode.md#oidc-only-clusters).
-- **`DESK_TOKEN` no longer overrides a saved context's token.** Order: `--token`, the context's token, then `DESK_TOKEN`.
-- **Names are validated on submitted manifests only.** A running revision with names the current rules reject (e.g. a workload `Api.v2`) keeps scheduling, routing and scaling; the server logs a warning at start, and the next apply must rename them.
-- **A failed job is not re-run** by later applies or `desk dev` until its spec changes, as on agents.
-- **Namespace-scoped readers** see only their own node/DNS counts in `desk status` and only ids and times in `desk history`.
+- Command aliases `top`, `pf`, `ctx`, `op`, `snap`, `vol` and `fed`, `desk get` kind aliases (`pods`, `po`, `wl`, `no`, `ev`, ...; use `instances`, `workloads`, `nodes`, `events`, ...), `-n` (use `--ns`), `import --output` (use `-o`), and the `delete`/`ls` subcommand spellings (use `rm`/`list`).
+- `dsk1.` tokens: `desk token mint` without `--ttl` now mints a revocable `dsk2.` token that never expires; re-mint any `dsk1.` token.
+- The master token on agent endpoints (agents use their `dskn.` node credential since 0.19), and a join token stored before an OIDC-only server's upgrade.
+- `DESK_KMS_VAULT_ADDR`/`DESK_KMS_VAULT_TOKEN` (use `DIAL_ADDR`/`DIAL_TOKEN`), `GOOGLE_OAUTH_ACCESS_TOKEN` (use `GCP_ACCESS_TOKEN`), and the undocumented `DESK_POLICY_FILE`, `DESK_OTLP_ENDPOINT` and `DESK_UI` (use `--policy`, `--otlp-endpoint`, `--ui`).
+- `ports = <number>` (use `port = <number>`), `canary.image` and the cluster `nodes` list, which desk never read; and the pre-0.19 package-lock hint.
 
 ## Documentation
 
 - **Enterprise Production Guide:** [docs/ENTERPRISE.md](docs/ENTERPRISE.md)
-- **Migrating from Kubernetes & Helm:** [docs/MIGRATING_FROM_KUBERNETES.md](docs/MIGRATING_FROM_KUBERNETES.md)
+- **Migrating from Compose, Kubernetes, Helm & Nomad:** [docs/migrating.md](docs/migrating.md)
 - **Benchmarks & Chaos Engineering Proof:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Configuration & CLI Reference:** [docs/CONFIG.md](docs/CONFIG.md)
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)

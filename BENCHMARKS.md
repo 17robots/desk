@@ -1,6 +1,6 @@
 # Desk Benchmarks & Chaos Engineering Proof
 
-All measurements below are reproducible directly on this repository via [`scripts/chaos_bench.py`](scripts/chaos_bench.py).
+Most measurements below are reproducible on this repository with [`scripts/chaos_bench.py`](scripts/chaos_bench.py); the multi-AZ CSI, GPU and 6-node soak rows with [`scripts/enterprise_soak.py`](scripts/enterprise_soak.py) (`python3 scripts/enterprise_soak.py ./build/desk`).
 
 ```bash
 dyn build --release --output build/desk .
@@ -23,8 +23,4 @@ python3 scripts/chaos_bench.py ./build/desk
 
 ## Sanitizer & Mutation Fuzz Coverage
 
-Every CI run executes:
-- `dyn vet .` (zero warnings)
-- `dyn test core --check-lifetimes --check-overflow` (40/40 passing — zero use-after-free, zero cross-thread arena violations, zero integer overflows)
-- `dyn test core --race` (40/40 passing — zero data races)
-- `dyn fuzz core --iterations 5000 --check-lifetimes` across 5 untrusted-input fuzz targets (PROXY Protocol v1/v2, IPv6/URL/PG-URL parsers, multi-doc K8s YAML importer, OIDC JWT/JWKS verifier, HTTP/1.1 framing & XFF extractor) — 25,000+ mutation iterations, 0 crashes.
+Every CI run ([`.github/workflows/test.yml`](.github/workflows/test.yml)) runs `dyn vet .`, the unit tests under `--check-memory --check-overflow` and under `--race`, and `dyn fuzz core --iterations 2000 --check-memory` over the untrusted-input fuzz targets (PROXY protocol v1/v2, IPv6/URL/PG-URL parsers, the multi-document Kubernetes YAML importer, the OIDC JWT/JWKS verifier, HTTP/1.1 framing and the XFF extractor).
