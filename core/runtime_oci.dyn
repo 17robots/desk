@@ -122,6 +122,26 @@ pub fn gpu_model_matches(node_model: str, requested: str) bool {
 
 // Generates a hardened pure-Dyn OCI Runtime Specification v1.2.0 `config.json` for direct `crun`/`runc` execution.
 pub fn build_oci_runtime_spec_json(arena: *mem.Arena, req: *const StartRequest, rootfs_path: str) str {
+  return build_oci_runtime_spec_json_exit(arena, req, rootfs_path, "", "")
+}
+
+// `p` made absolute against the current directory (bind-mount sources must be absolute).
+fn absolute_path(arena: *mem.Arena, p: str) str {
+  if p.len > 0 && p[0] == '/' { return p }
+  empty_cwd: []u8
+  cwd := process.current_directory(arena) catch empty_cwd
+  if p.len == 0 || bytes.equal(p, ".") { return cwd }
+  return strings.format(arena, "{}/{}", cwd, p)
+}
+
+// Mount point of the host directory holding a crun job's exit file.
+const CrunExitMount: str = "/.desk-exit"
+
+// Like `build_oci_runtime_spec_json`; when `exit_host_dir` is set (one-shot jobs), the command runs
+// under `sh -c` (JobExitWrapperScript) and writes its exit status to `/.desk-exit/<exit_name>`,
+// bind-mounted from `exit_host_dir`, so desk can tell a failed job from a completed one (`crun
+// state` reports no exit status).
+pub fn build_oci_runtime_spec_json_exit(arena: *mem.Arena, req: *const StartRequest, rootfs_path: str, exit_host_dir: str, exit_name: str) str {
   b := strings.Builder{}
   strings.append(arena, &b, "{\"ociVersion\":\"1.2.0\",\"process\":{\"terminal\":false,")
   if req.security.run_as_non_root {
@@ -130,7 +150,17 @@ pub fn build_oci_runtime_spec_json(arena: *mem.Arena, req: *const StartRequest, 
     strings.append(arena, &b, "\"user\":{\"uid\":0,\"gid\":0},")
   }
   strings.append(arena, &b, "\"args\":[")
-  if req.cmd.len > 0 {
+  if exit_host_dir.len > 0 {
+    strings.append(arena, &b, "\"/bin/sh\",\"-c\",")
+    strings.append(arena, &b, json.write_string(arena, JobExitWrapperScript))
+    strings.append(arena, &b, ",")
+    strings.append(arena, &b, json.write_string(arena, strings.format(arena, "{}/{}", CrunExitMount, exit_name)))
+    if req.cmd.len == 0 { strings.append(arena, &b, ",\"/bin/sh\"") }
+    for i in 0..req.cmd.len {
+      strings.append(arena, &b, ",")
+      strings.append(arena, &b, json.write_string(arena, req.cmd[i]))
+    }
+  } else if req.cmd.len > 0 {
     for i in 0..req.cmd.len {
       if i > 0 { strings.append(arena, &b, ",") }
       strings.append(arena, &b, json.write_string(arena, req.cmd[i]))
@@ -176,6 +206,13 @@ pub fn build_oci_runtime_spec_json(arena: *mem.Arena, req: *const StartRequest, 
 
   // Standard + workload volume bind mounts
   strings.append(arena, &b, "\"mounts\":[{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"},{\"destination\":\"/tmp\",\"type\":\"tmpfs\",\"source\":\"tmpfs\"}")
+  if exit_host_dir.len > 0 {
+    strings.append(
+      arena,
+      &b,
+      strings.format(arena, ",{{\"destination\":{},\"type\":\"bind\",\"source\":{},\"options\":[\"rbind\"]}}", json.write_string(arena, CrunExitMount), json.write_string(arena, exit_host_dir)),
+    )
+  }
   for v in req.volumes {
     src := v.source
     if src.len == 0 { src = strings.format(arena, ".desk/volumes/{}/{}", req.namespace, v.name) }
@@ -274,7 +311,24 @@ pub fn crun_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.Io
   if rootfs_dir.len == 0 { rootfs_dir = strings.format(arena, "{}/rootfs", bundle_dir) }
   try fs.make_directory_all(bundle_dir)
   if !fs.exists(rootfs_dir) { try fs.make_directory_all(rootfs_dir) }
-  spec_json := build_oci_runtime_spec_json(arena, req, rootfs_dir)
+  exit_dir: str = ""
+  exit_name: str = ""
+  if req.exit_file.len > 0 {
+    _ = fs.remove(req.exit_file) catch {}
+    sh_in_rootfs := strings.format(arena, "{}/bin/sh", rootfs_dir)
+    if fs.exists(sh_in_rootfs) {
+      exit_dir = absolute_path(arena, parent_dir_of(req.exit_file))
+      exit_name = basename_of(req.exit_file)
+      try fs.make_directory_all(exit_dir)
+      // "running" until the wrapper records the status; a job that dies before that reads as -1.
+      try fs.write_all(req.exit_file, "running\n")
+    } else {
+      // No shell in the rootfs to record the exit status: the job can only be reported as failed
+      // with an unknown exit status, never as completed.
+      try fs.write_all(req.exit_file, "unknown\n")
+    }
+  }
+  spec_json := build_oci_runtime_spec_json_exit(arena, req, rootfs_dir, exit_dir, exit_name)
   try fs.write_all(strings.format(arena, "{}/config.json", bundle_dir), spec_json)
 
   args: [5][]const u8 = [cli, "run", "-d", "--bundle", bundle_dir]
@@ -307,17 +361,24 @@ pub fn crun_stop(arena: *mem.Arena, cid: str) !io.IoErr {
   _ = process.capture(arena, cli, dargs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 8192, error_limit: 8192 }) catch empty_cap
 }
 
-pub fn crun_inspect(arena: *mem.Arena, cid: str) InspectResult {
+// `exit_file` is the job's exit-status file ("" for services). `crun state` only says whether the
+// container runs; a stopped job's status comes from the file its wrapper wrote (-1 when unknown).
+pub fn crun_inspect(arena: *mem.Arena, cid: str, exit_file: str) InspectResult {
   cli := detect_crun_cli(arena)
-  if cli.len == 0 || cid.len == 0 { return InspectResult{ running: false, status: "stopped" } }
+  if cli.len == 0 || cid.len == 0 { return InspectResult{ running: false, status: "stopped", exit_code: read_job_exit_file(arena, exit_file) } }
   sargs: [3][]const u8 = [cli, "state", cid]
-  cap := process.capture(arena, cli, sargs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 32 * 1024, error_limit: 8192 }) catch {
-    return InspectResult{ running: false, status: "stopped" }
-  }
-  if cap.exit.finished && cap.exit.code == 0 && bytes.contains(cap.output, "\"running\"") {
+  empty_cap := process.Captured{}
+  cap := process.capture(arena, cli, sargs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 32 * 1024, error_limit: 8192 }) catch empty_cap
+  if cap.exit.finished && cap.exit.code == 0 && crun_state_is_running(cap.output) {
     return InspectResult{ running: true, status: "running" }
   }
-  return InspectResult{ running: false, status: "stopped" }
+  return InspectResult{ running: false, status: "stopped", exit_code: read_job_exit_file(arena, exit_file) }
+}
+
+// True when `crun state` / `runc state` JSON reports status "running" (or "created"/"paused": the
+// container still exists and has not exited).
+pub fn crun_state_is_running(out: str) bool {
+  return bytes.contains(out, "\"running\"") || bytes.contains(out, "\"paused\"") || bytes.contains(out, "\"created\"")
 }
 
 // Direct containerd execution via `ctr` (with CRI sandboxes `io.containerd.runsc.v1` / `io.containerd.kata.v2`, GPU & RDMA devices).
@@ -326,6 +387,10 @@ pub fn containerd_start(arena: *mem.Arena, req: *const StartRequest) StartResult
   if cli.len == 0 {
     console.eprintln("desk: neither 'ctr' nor 'nerdctl' found on PATH for runtime = containerd")
     fail .NotFound
+  }
+  if req.exit_file.len > 0 {
+    // "running" until `containerd_inspect` records the stopped task's exit status (unknown -> -1).
+    _ = fs.write_all(req.exit_file, "running\n") catch {}
   }
   if bytes.ends_with(cli, "/nerdctl") || bytes.equal(cli, "nerdctl") {
     return try oci_start(arena, req)
@@ -397,15 +462,77 @@ pub fn containerd_stop(arena: *mem.Arena, cid: str) !io.IoErr {
   _ = process.capture(arena, cli, rargs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 8192, error_limit: 8192 }) catch empty_cap
 }
 
-pub fn containerd_inspect(arena: *mem.Arena, cid: str) InspectResult {
+// `exit_file` is the job's exit-status file ("" for services). `ctr tasks ls` gives the task state;
+// a STOPPED task's exit status is read by deleting the task (`ctr tasks delete` exits with it) and is
+// cached in `exit_file`, so it survives later inspections. Unknown -> -1 (failed), never 0.
+pub fn containerd_inspect(arena: *mem.Arena, cid: str, exit_file: str) InspectResult {
   cli := detect_containerd_cli(arena)
-  if cli.len == 0 || cid.len == 0 { return InspectResult{ running: false, status: "stopped" } }
-  largs: [5][]const u8 = [cli, "-n", "desk", "tasks", "ls"]
-  cap := process.capture(arena, cli, largs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 64 * 1024, error_limit: 8192 }) catch {
-    return InspectResult{ running: false, status: "stopped" }
+  if cli.len == 0 || cid.len == 0 { return InspectResult{ running: false, status: "stopped", exit_code: read_job_exit_file(arena, exit_file) } }
+  if bytes.ends_with(cli, "/nerdctl") || bytes.equal(cli, "nerdctl") {
+    // nerdctl runs containers like podman/docker (`containerd_start` uses `oci_start`).
+    return oci_inspect_with(arena, cli, cid)
   }
-  if cap.exit.finished && cap.exit.code == 0 && bytes.contains(cap.output, cid) && bytes.contains(cap.output, "RUNNING") {
+  largs: [5][]const u8 = [cli, "-n", "desk", "tasks", "ls"]
+  empty_cap := process.Captured{}
+  cap := process.capture(arena, cli, largs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 64 * 1024, error_limit: 8192 }) catch empty_cap
+  state: str = ""
+  if cap.exit.finished && cap.exit.code == 0 { state = ctr_task_state(cap.output, cid) }
+  if bytes.equal(state, "RUNNING") || bytes.equal(state, "CREATED") || bytes.equal(state, "PAUSED") || bytes.equal(state, "PAUSING") {
     return InspectResult{ running: true, status: "running" }
   }
-  return InspectResult{ running: false, status: "stopped" }
+  cached := read_job_exit_file(arena, exit_file)
+  if exit_file.len > 0 && fs.exists(exit_file) && cached >= 0 {
+    return InspectResult{ running: false, status: "stopped", exit_code: cached }
+  }
+  ec: i32 = -1
+  if bytes.equal(state, "STOPPED") {
+    dargs: [6][]const u8 = [cli, "-n", "desk", "tasks", "delete", cid]
+    dcap := process.capture(arena, cli, dargs[..], process.Options{ environment: inherit_base_env(arena), group: true }, process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 8192, error_limit: 8192 }) catch empty_cap
+    ec = ctr_delete_exit_code(dcap.exit.finished, dcap.exit.code, dcap.errors)
+    if exit_file.len > 0 && ec >= 0 {
+      _ = fs.write_all(exit_file, strings.format(arena, "{}\n", ec)) catch {}
+    }
+  } else if exit_file.len == 0 {
+    // A service whose task is gone: no exit status to report (kept at 0 as before).
+    ec = 0
+  }
+  return InspectResult{ running: false, status: "stopped", exit_code: ec }
+}
+
+// STATUS column of task `cid` in `ctr tasks ls` output ("TASK PID STATUS" rows), or "".
+pub fn ctr_task_state(out: str, cid: str) str {
+  pos: usize = 0
+  for pos < out.len {
+    end := pos
+    for end < out.len && out[end] != '\n' { end += 1 }
+    line := out[pos..end]
+    pos = end + 1
+    // Fields are separated by runs of spaces/tabs.
+    f0: str = ""
+    last: str = ""
+    n: usize = 0
+    i: usize = 0
+    for i < line.len {
+      for i < line.len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') { i += 1 }
+      j := i
+      for j < line.len && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' { j += 1 }
+      if j > i {
+        if n == 0 { f0 = line[i..j] }
+        last = line[i..j]
+        n += 1
+      }
+      i = j
+    }
+    if n >= 3 && bytes.equal(f0, cid) { return last }
+  }
+  return ""
+}
+
+// Exit status of a task from `ctr tasks delete`: ctr exits with the task's exit code and prints
+// nothing for it, while its own failures print "ctr: <error>" (status unknown -> -1).
+pub fn ctr_delete_exit_code(finished: bool, code: u32, errors: str) i32 {
+  if !finished { return -1 }
+  if code == 0 { return 0 }
+  if trim_ascii(errors).len > 0 || code > 255 { return -1 }
+  return #cast(i32, code)
 }

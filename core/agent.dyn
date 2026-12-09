@@ -255,6 +255,8 @@ struct AgentCache {
   dns_srv: *DnsServer,
   netpol_hash_buf: [64]u8,
   netpol_hash_len: usize,
+  // Set when the server rejected a heartbeat's credential (401/403): `run_agent` registers again.
+  reregister: bool,
 }
 
 fn execute_pending_execs(
@@ -405,6 +407,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   resp := cp_request(arena, cfg.server_url, agent_token(cfg), "POST", hb_path, strings.bytes(&hb))
   if !resp.ok {
     console.eprintln("desk agent [{}]: heartbeat failed: {}", cfg.node_name, resp.error)
+    if resp.status == 401 || resp.status == 403 { cache.reregister = true }
     return
   }
 
@@ -588,11 +591,22 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     // anything else -> failed (reported to the control plane, which keeps the rollout unready).
     if existing != nil && bytes.equal(w.mode, "job") && bytes.equal(existing.spec_hash, d.spec_hash) {
       if bytes.equal(existing.status, "stopped") {
-        if existing.exit_code == 0 {
+        // Container runtimes report the job's real exit status through their own CLI (as in
+        // local mode); a code that cannot be read is -1, i.e. failed, never "completed".
+        ec := existing.exit_code
+        if !bytes.equal(existing.runtime, "process") {
+          insp := runtime_inspect(arena, existing)
+          if !insp.running && insp.exit_code >= 0 { ec = insp.exit_code }
+        }
+        if ec == 0 {
           _ = update_instance_exit(store, existing.id, "completed", true, 0) catch {}
         } else {
-          _ = update_instance_exit(store, existing.id, "failed", false, existing.exit_code) catch {}
-          console.eprintln("desk agent [{}]: job {} failed (exit code {})", cfg.node_name, existing.id, existing.exit_code)
+          _ = update_instance_exit(store, existing.id, "failed", false, ec) catch {}
+          if ec < 0 {
+            console.eprintln("desk agent [{}]: job {} failed (exit status unknown)", cfg.node_name, existing.id)
+          } else {
+            console.eprintln("desk agent [{}]: job {} failed (exit code {})", cfg.node_name, existing.id, ec)
+          }
         }
       }
       continue
@@ -767,6 +781,7 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     if gpu_model.len == 0 { gpu_model = inv.model }
   }
   reg_arena := mem.arena_alloc(0)
+  defer mem.arena_release(reg_arena)
   reg_body := strings.format(
     reg_arena,
     "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"wg_pubkey\":{},\"cpu_total\":{},\"mem_total\":{},\"gpu_total\":{},\"gpu_model\":{}}}",
@@ -779,21 +794,12 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     gpu_total,
     json.write_string(reg_arena, gpu_model),
   )
-  reg_resp := cp_request(reg_arena, cfg.server_url, cfg.token, "POST", "/api/v1/nodes/register", reg_body)
-  overlay_ip: str = ""
   acfg := cfg.*
-  if reg_resp.ok {
-    rp := json.parse(reg_arena, reg_resp.body) catch nil
-    if rp != nil {
-      overlay_ip = strings.clone(key_arena, json.get<str>(rp, "overlay_ip") catch "")
-      acfg.node_token = strings.clone(key_arena, json.get<str>(rp, "node_token") catch "")
-    }
-  }
-  mem.arena_release(reg_arena)
-  if !reg_resp.ok {
-    console.eprintln("desk agent [{}]: failed to join {}: {}", cfg.node_name, cfg.server_url, reg_resp.error)
-    fail .InvalidInput
-  }
+  // Registration is retried with capped backoff until the server accepts it (it may not be up yet).
+  // The agent never heartbeats before a successful registration.
+  reg := agent_register_until_ok(key_arena, cfg, reg_body)
+  acfg.node_token = reg.node_token
+  overlay_ip := reg.overlay_ip
   pk_short := kp.public_key
   if pk_short.len > 12 { pk_short = pk_short[..12] }
   console.println("desk agent [{}]: joined {} (overlay {}, wg_key={}..., {}m CPU, {} bytes RAM)", cfg.node_name, cfg.server_url, overlay_ip, pk_short, cfg.cpu_total, cfg.mem_total)
@@ -827,6 +833,60 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     tick_arena := mem.arena_alloc(0)
     _ = agent_tick_cached(tick_arena, store, &acfg, &cache) catch {}
     mem.arena_release(tick_arena)
+    if cache.reregister {
+      // The server rejected this node's credential (e.g. it was restarted with a new token or a
+      // fresh state): join again and continue with the new credential.
+      cache.reregister = false
+      console.eprintln("desk agent [{}]: heartbeat was rejected; registering again", cfg.node_name)
+      rr := agent_register_until_ok(key_arena, cfg, reg_body)
+      acfg.node_token = rr.node_token
+    }
     time.sleep(interval_ns)
+  }
+}
+
+struct AgentRegistration {
+  ok: bool,
+  node_token: str,
+  overlay_ip: str,
+  error: str,
+}
+
+// One `POST /api/v1/nodes/register` with the join token. Strings are allocated in `out_arena`.
+fn agent_register_once(out_arena: *mem.Arena, cfg: *const AgentConfig, reg_body: str) AgentRegistration {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  resp := cp_request(a, cfg.server_url, cfg.token, "POST", "/api/v1/nodes/register", reg_body)
+  if !resp.ok { return AgentRegistration{ ok: false, error: strings.clone(out_arena, resp.error) } }
+  rp := json.parse(a, resp.body) catch nil
+  if rp == nil { return AgentRegistration{ ok: false, error: "invalid registration response" } }
+  nt := json.get<str>(rp, "node_token") catch ""
+  ip := json.get<str>(rp, "overlay_ip") catch ""
+  // A server that predates node credentials returns none; it accepts the join token on heartbeats.
+  if nt.len == 0 { nt = cfg.token }
+  return AgentRegistration{ ok: true, node_token: strings.clone(out_arena, nt), overlay_ip: strings.clone(out_arena, ip) }
+}
+
+// Delay before registration attempt `attempt` (0-based): 1s, 2s, 4s, ... capped at 30s.
+pub fn agent_register_backoff_ms(attempt: u32) i64 {
+  ms: i64 = 1000
+  i: u32 = 0
+  for i < attempt && ms < 30000 {
+    ms = ms * 2
+    i += 1
+  }
+  if ms > 30000 { ms = 30000 }
+  return ms
+}
+
+fn agent_register_until_ok(out_arena: *mem.Arena, cfg: *const AgentConfig, reg_body: str) AgentRegistration {
+  attempt: u32 = 0
+  for {
+    r := agent_register_once(out_arena, cfg, reg_body)
+    if r.ok { return r }
+    wait_ms := agent_register_backoff_ms(attempt)
+    console.eprintln("desk agent [{}]: failed to join {}: {} (retrying in {}s)", cfg.node_name, cfg.server_url, r.error, wait_ms / 1000)
+    time.sleep(wait_ms * time.Millisecond)
+    if attempt < 16 { attempt += 1 }
   }
 }

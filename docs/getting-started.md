@@ -88,7 +88,7 @@ desk validate cluster.dcf
 
 ## Live External Secrets (`dial://`), Auto-Rollout & Image Locking
 
-Workloads can pull secrets directly from [Dial](https://17robots.github.io/dial/) (`dial://ns/path`), environment variables (`env://VAR`), or mounted files (`file:///run/secrets/...`):
+Workloads can pull secrets directly from [Dial](https://17robots.github.io/dial/) (`dial://ns/path`), environment variables (`env://VAR`), or mounted files (`file:///run/secrets/...`). On a `desk server` control plane these are read on the server's host, so adding `env://` and `file://` references needs cluster-wide admin and the server's own credentials are off limits; bare secret names come only from `desk secret set` there (see [Secret References](CONFIG.md#secret-references)):
 
 ```dcf
 workloads {

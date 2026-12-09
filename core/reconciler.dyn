@@ -144,6 +144,14 @@ fn run_launch_task(t: *LaunchTask) isize {
   return 0
 }
 
+// True for the row of a one-shot job that finished `failed` with the workload's CURRENT spec: it is
+// kept (not cleaned up, not treated as a crash, not re-run) until the spec changes.
+fn is_failed_job_row(cluster: *const ClusterSpec, inst: *const InstanceRecord) bool {
+  if !bytes.equal(inst.status, "failed") { return false }
+  w := find_workload(cluster, inst.namespace, inst.workload)
+  return w != nil && bytes.equal(w.mode, "job") && bytes.equal(inst.spec_hash, w.spec_hash)
+}
+
 // True when a launch failed because a one-shot job ran and exited non-zero (as opposed to a crash
 // or probe failure of a long-running replica). Failed jobs keep their row (status `failed`).
 fn is_failed_job_exit(w: *const WorkloadSpec, exit_code: i64) bool {
@@ -152,7 +160,8 @@ fn is_failed_job_exit(w: *const WorkloadSpec, exit_code: i64) bool {
 
 // Path of the exit-status file a one-shot process job writes next to its log ("" otherwise).
 fn job_exit_file_for(arena: *mem.Arena, w: *const WorkloadSpec, log_path: str) str {
-  if !bytes.equal(w.mode, "job") || w.runtime != .Process { return "" }
+  if !bytes.equal(w.mode, "job") { return "" }
+  if w.runtime != .Process && w.runtime != .Crun && w.runtime != .Containerd { return "" }
   return job_exit_file(arena, log_path)
 }
 
@@ -351,6 +360,11 @@ pub fn refresh_instances(arena: *mem.Arena, store: *const StateStore) []Instance
     exit_code: i64 = inst.exit_code
     if oci_map[i] >= 0 {
       running = oci_alive[#cast(usize, oci_map[i])]
+      // A container that just exited: read its real exit code (the batch inspect only reports
+      // whether it runs), so a failed OCI job is never kept at the row's initial exit_code 0.
+      if !running && !bytes.equal(inst.status, "completed") && !bytes.equal(inst.status, "failed") && !bytes.equal(inst.status, "stopped") {
+        exit_code = oci_inspect(arena, inst.container_id).exit_code
+      }
     } else {
       // Process instances (wait status / job exit file / PID identity) and crun & containerd
       // containers (their own CLI) are each inspected through their runtime driver.
@@ -429,8 +443,8 @@ fn reconcile_cluster_impl(
     return ReconcileResult{ ok: false, error: "failed to inspect existing cluster state" }
   }
   // Transition finished one-shot jobs (`mode = job`): exit code 0 -> `completed`, anything else ->
-  // `failed`. A failed job is re-run by the next apply, and the apply fails (blocking dependents)
-  // while it keeps failing.
+  // `failed`. A failed job keeps its row and is not re-run until its spec changes; while it stays
+  // failed the apply fails at that job (blocking dependents), as on worker agents.
   for i in 0..current.len {
     if !bytes.equal(current[i].status, "stopped") { continue }
     jw := find_workload(cluster, current[i].namespace, current[i].workload)
@@ -442,10 +456,13 @@ fn reconcile_cluster_impl(
       insp := runtime_inspect(arena, &current[i])
       if bytes.equal(insp.status, "completed") {
         code = 0
+      } else if insp.running {
+        continue
       } else if insp.exit_code > 0 {
         code = insp.exit_code
-      } else {
-        continue
+      } else if code == 0 {
+        // The container is gone and no exit status was recorded: unknown, so failed.
+        code = -1
       }
     }
     if code == 0 {
@@ -470,6 +487,7 @@ fn reconcile_cluster_impl(
   // first so leftover members of a process group are signalled and exited OCI containers removed.
   for inst in current {
     if bytes.equal(inst.status, "running") || bytes.equal(inst.status, "completed") { continue }
+    if is_failed_job_row(cluster, &inst) { continue }
     if hold.len > 0 && key_in(hold, workload_key(arena, inst.namespace, inst.workload)) { continue }
     _ = runtime_stop(arena, &inst, 2000000000) catch {}
     _ = delete_instance(store, inst.id) catch {}
@@ -478,7 +496,20 @@ fn reconcile_cluster_impl(
   for act in plan.actions {
     if hold.len > 0 && act.kind != .Delete && key_in(hold, workload_key(arena, act.namespace, act.name)) { continue }
     case act.kind {
-      .Unchanged => {}
+      .Unchanged => {
+        // A job that failed with its current spec is not re-run; the apply fails here, before its
+        // dependents (later in dependency order), until the job's spec changes.
+        for inst in current {
+          if bytes.equal(inst.namespace, act.namespace) && bytes.equal(inst.workload, act.name) && is_failed_job_row(cluster, &inst) {
+            return ReconcileResult{
+              ok: false,
+              started: started,
+              stopped: stopped,
+              error: strings.format(arena, "job {}/{} failed (exit {}); it is not re-run until its spec changes", act.namespace, act.name, inst.exit_code),
+            }
+          }
+        }
+      }
       .Delete => {
         existing := list_workload_instances(arena, store, act.namespace, act.name) catch []
         stopped += parallel_stop_instances(arena, store, existing, 5000000000)
@@ -693,7 +724,7 @@ pub fn rollback_cluster(arena: *mem.Arena, store: *const StateStore, target_rev:
   rev := get_revision(arena, store, rev_num) catch {
     return ReconcileResult{ ok: false, error: strings.format(arena, "revision {} not found", rev_num) }
   }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "rollback.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "rollback.dcf")
   if !loaded.ok {
     return ReconcileResult{ ok: false, error: strings.format(arena, "failed to parse revision {}: {}", rev_num, loaded.error) }
   }
@@ -746,7 +777,7 @@ pub fn scale_workload(arena: *mem.Arena, store: *const StateStore, ns: str, name
   latest := latest_revision(arena, store) catch {
     return ReconcileResult{ ok: false, error: "no active cluster revision in state store" }
   }
-  loaded := parse_cluster_source(arena, latest.canonical_dcf, "scale.dcf")
+  loaded := parse_stored_cluster_source(arena, latest.canonical_dcf, "scale.dcf")
   if !loaded.ok { return ReconcileResult{ ok: false, error: loaded.error } }
   if find_workload(&loaded.cluster, ns, name) == nil {
     return ReconcileResult{ ok: false, error: strings.format(arena, "workload '{}/{}' not found in active revision", ns, name) }
@@ -755,7 +786,7 @@ pub fn scale_workload(arena: *mem.Arena, store: *const StateStore, ns: str, name
   if updated_dcf.len == 0 {
     return ReconcileResult{ ok: false, error: strings.format(arena, "cannot rewrite replicas of '{}/{}' in the active manifest", ns, name) }
   }
-  reparsed := parse_cluster_source(arena, updated_dcf, "scale.dcf")
+  reparsed := parse_stored_cluster_source(arena, updated_dcf, "scale.dcf")
   if !reparsed.ok { return ReconcileResult{ ok: false, error: reparsed.error } }
   note := strings.format(arena, "scale {}/{} -> {}", ns, name, desired_replicas)
   return reconcile_cluster(arena, store, &reparsed.cluster, note)
@@ -766,7 +797,7 @@ pub fn restart_workload(arena: *mem.Arena, store: *const StateStore, ns: str, na
   latest := latest_revision(arena, store) catch {
     return ReconcileResult{ ok: false, error: "no active cluster revision in state store" }
   }
-  loaded := parse_cluster_source(arena, latest.canonical_dcf, "restart.dcf")
+  loaded := parse_stored_cluster_source(arena, latest.canonical_dcf, "restart.dcf")
   if !loaded.ok { return ReconcileResult{ ok: false, error: loaded.error } }
   expanded := expand_cluster_resources(arena, store, &loaded.cluster)
   if !expanded.ok { return ReconcileResult{ ok: false, error: expanded.error } }
@@ -930,7 +961,7 @@ pub fn supervise_cluster_at(arena: *mem.Arena, store: *const StateStore, cluster
   empty_rev := RevisionRecord{}
   latest := latest_revision(arena, store) catch empty_rev
   if latest.canonical_dcf.len > 0 {
-    parsed := parse_cluster_source(arena, latest.canonical_dcf, "supervise.dcf")
+    parsed := parse_stored_cluster_source(arena, latest.canonical_dcf, "supervise.dcf")
     if parsed.ok { eff = parsed.cluster }
   }
   expanded := expand_cluster_resources(arena, store, &eff)
@@ -941,7 +972,9 @@ pub fn supervise_cluster_at(arena: *mem.Arena, store: *const StateStore, cluster
   for inst in current {
     if bytes.equal(inst.status, "running") || bytes.equal(inst.status, "completed") { continue }
     w := find_workload(&expanded.cluster, inst.namespace, inst.workload)
-    if w != nil && bytes.equal(w.mode, "job") && bytes.equal(inst.status, "stopped") && inst.exit_code == 0 { continue }
+    // A finished job is not a crash: one that exited 0 just completed, and a failed one is not re-run
+    // until its spec changes (a stopped job is moved to completed/failed by the next reconcile).
+    if w != nil && bytes.equal(w.mode, "job") && (bytes.equal(inst.status, "stopped") || bytes.equal(inst.status, "failed")) { continue }
     key := workload_key(arena, inst.namespace, inst.workload)
     if !key_in(crashed.items, key) { array.push(&crashed, key) }
   }
@@ -1172,7 +1205,7 @@ pub fn remove_managed_volumes(arena: *mem.Arena, store: *const StateStore) usize
   empty_rev := RevisionRecord{}
   latest := latest_revision(arena, store) catch empty_rev
   if latest.canonical_dcf.len == 0 { return 0 }
-  parsed := parse_cluster_source(arena, latest.canonical_dcf, "teardown.dcf")
+  parsed := parse_stored_cluster_source(arena, latest.canonical_dcf, "teardown.dcf")
   if !parsed.ok { return 0 }
   expanded := expand_cluster_resources(arena, store, &parsed.cluster)
   eff := parsed.cluster

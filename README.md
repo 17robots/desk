@@ -79,6 +79,18 @@ desk drain worker-1
 - **Embedded Enterprise Web Console**: `desk server --ui` serves a zero-dependency management console at `/ui`.
 - **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/desk/main/scripts/install.sh | bash`
 
+## Upgrading
+
+Upgrade the server and agents in place: state databases from earlier releases (revisions, secrets, ingress routes) keep working. Behaviour you may notice:
+
+- **On the server, bare secret names no longer fall back to the server's environment or files; create them with `desk secret set`.** A workload whose secret is missing from desk's store does not start and shows `secret <ns>/<name> not found`. Local mode (`desk apply`, `desk dev`) keeps the environment/file/`dial` fallback.
+- **`env://` and `file://` secret references read the server's host.** Adding or changing one (or a `dial://` reference without a namespace) needs `admin` on `"*"`; `dial://<ns>/...` needs `apply` in `<ns>`. References to the server's own credentials (`env://DESK_TOKEN`, `DESK_PG_URL`, `DESK_*_WEBHOOK`, `DESK_OIDC_*`, `DIAL_*` ...) or to its state directory and `/proc` are refused for everyone. See [Secret References](docs/CONFIG.md#secret-references).
+- **OIDC-only servers** (`--oidc-*` without `--token`) no longer generate a master token; start the first one with `--bootstrap-subject <oidc-subject>`. A server that already stored a token keeps it. See [OIDC-only clusters](docs/multinode.md#oidc-only-clusters).
+- **`DESK_TOKEN` no longer overrides a saved context's token.** Order: `--token`, the context's token, then `DESK_TOKEN`.
+- **Names are validated on submitted manifests only.** A running revision with names the current rules reject (e.g. a workload `Api.v2`) keeps scheduling, routing and scaling; the server logs a warning at start, and the next apply must rename them.
+- **A failed job is not re-run** by later applies or `desk dev` until its spec changes, as on agents.
+- **Namespace-scoped readers** see only their own node/DNS counts in `desk status` and only ids and times in `desk history`.
+
 ## Documentation
 
 - **Enterprise Production Guide:** [docs/ENTERPRISE.md](docs/ENTERPRISE.md)

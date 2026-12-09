@@ -58,7 +58,10 @@ Secrets can come from the environment instead of flags, so they don't show in `p
 
 | Variable | Flag | Used by |
 | --- | --- | --- |
-| `DESK_TOKEN` | `--token` | `desk server`, `desk agent`, and client commands that talk to a server |
+| `DESK_TOKEN` | `--token` | `desk server`, `desk agent`, and client commands that talk to a server (see below) |
 | `DESK_PG_URL` | `--pg-url` | `desk server` |
+| `DESK_BOOTSTRAP_SUBJECT` | `--bootstrap-subject` | `desk server` (OIDC-only clusters, see [multinode.md](multinode.md#oidc-only-clusters)) |
 | `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server` |
 | `DESK_AUDIT_WEBHOOK` | `--audit-webhook` | `desk server` |
+
+Client commands pick the token in this order: `--token`, then the token of the active context when the server comes from that context, then `DESK_TOKEN`. So `DESK_TOKEN` is used with an explicit `--server`, or when the active context has no token, and never replaces a saved context's token: a token exported for one cluster is not sent to another cluster's server.

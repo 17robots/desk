@@ -179,6 +179,23 @@ Inspect the final merged manifest anytime with `desk resolve deploy/prod.dcf`.
 
 ---
 
+### Secret References
+
+A value in `secrets { ENV = "<ref>" }` is one of:
+
+| Reference | Local mode (`desk apply`, `desk dev`) | Control plane (`desk server`) |
+| --- | --- | --- |
+| `name` or `ns/name` | desk's encrypted store, then `DESK_SECRETS_DIR` / `CREDENTIALS_DIRECTORY` files, `DESK_SECRET_<NAME>` / `<NAME>` env vars and a live `dial` server | desk's encrypted store **only** (`desk secret set NAME VALUE --ns NS`). A missing secret is reported as `secret <ns>/<name> not found` on the replica, which does not start. |
+| `env://VAR` | the CLI's environment | the **server's** environment |
+| `file:///path` | a file on your machine | a file on the **server's** host |
+| `dial://ns/path` | the `dial` KV server | the `dial` KV server configured for the server |
+
+`env://`, `file://` and `dial://` references are resolved where desk runs, so on a control plane they read the server's environment and files. The server therefore applies these rules on top of RBAC:
+
+- Adding or changing an `env://` or `file://` reference, or a `dial://` reference without a namespace (`dial://path`), needs `admin` on `namespaces = ["*"]`. A reference that is already in the active revision for the same workload does not block an unrelated change by a namespace user.
+- `dial://<ns>/<path>` is a reference into namespace `<ns>`: it needs `apply` in `<ns>`, like a cross-namespace `ns/name` reference.
+- No one, the master token and cluster admins included, may reference the server's own credentials and files: `env://` naming a variable the server reads (`DESK_*` such as `DESK_TOKEN`, `DESK_PG_URL`, `DESK_ALERT_WEBHOOK`, `DESK_AUDIT_WEBHOOK`, `DESK_OIDC_*`, `DESK_MASTER_KEY`; `DIAL_*` such as `DIAL_TOKEN`; `VAULT_*`; cloud credentials such as `AWS_SECRET_ACCESS_KEY`), or `file://` paths inside the server's state directory (`master.key`, the database), the server's `--tls-key` file, or under `/proc`, `/sys` and `/dev/fd`. Paths are normalized and symlinks resolved before the check. `DESK_SECRET_*` variables stay allowed: that prefix is the convention for values an operator exports for workloads. Such a manifest is rejected with a message that names the rule.
+
 ## 4. Custom Resources / Operators (`resources { "<kind>.<name>" { ... } }`)
 
 ### Built-in `postgres` & `redis` Operators
@@ -240,12 +257,12 @@ Permissions: `read` | `apply` | `exec` | `admin`. `admin` implies every other ve
 
 How the control plane checks a request:
 
-- **The active policy decides.** `desk apply` and `desk rollback` are authorized against the `rbac` block of the manifest that is already active, never the one being submitted, so a subject cannot grant itself a role in the same apply. A non-master subject needs `apply` in every namespace whose workloads, resources, volumes, quotas or network policies change. Changing cluster-scoped settings (`rbac`, `network`, `gitops`, `cluster`, cluster quotas and so on) needs `admin` on `namespaces = ["*"]`. Referencing a secret in another namespace (`secrets { DB = "data/db-password" }`) needs `apply` in that namespace too. The first apply (no active revision) needs the master token.
+- **The active policy decides.** `desk apply` and `desk rollback` are authorized against the `rbac` block of the manifest that is already active, never the one being submitted, so a subject cannot grant itself a role in the same apply. A non-master subject needs `apply` in every namespace whose workloads, resources, volumes, quotas or network policies change. Changing cluster-scoped settings (`rbac`, `network`, `gitops`, `cluster`, cluster quotas and so on) needs `admin` on `namespaces = ["*"]`. Referencing a secret in another namespace (`secrets { DB = "data/db-password" }`), a `dial://<ns>/...` secret or a `bind` to another namespace's resource needs `apply` in that namespace too. Adding or changing an `env://` or `file://` secret reference, or a `dial://` reference without a namespace, needs `admin` on `"*"` (see [Secret References](#secret-references)). The first apply (no active revision) needs the master token or the server's `--bootstrap-subject`. RBAC is checked on the submitted manifest before any resource is expanded, so a denied apply or rollback writes nothing (no generated secrets, no operator calls), and `desk diff` never writes.
 - **Namespaces are checked per request.** A role's verbs apply only to the namespaces it lists, and `"*"` means every namespace. Holding a verb in one namespace grants nothing in another.
 - **Cluster-wide endpoints need `"*"`.** `desk nodes`, `desk mesh`, the active manifest and `desk diff` need `read` on `"*"`. `desk down`, `desk cordon|uncordon|drain`, `desk token revoke`, the audit log and the alert test need `admin` on `"*"`.
-- **Lists are filtered.** `desk status`, events, DNS, routes, resources, volumes and secret listings only show namespaces the subject can `read`.
+- **Lists are filtered.** `desk status`, events, DNS, routes, resources, volumes and secret listings only show namespaces the subject can `read`. Without `read` on `"*"`, the node and DNS counts in `desk status` count only nodes running the subject's replicas and DNS records of its namespaces, and `desk history` shows only each revision's id and time (revision notes can name other namespaces).
 - **Per-namespace verbs.** Logs need `read`, `desk exec` needs `exec`, and scale, restart, secret writes and volume changes need `apply` in the workload's namespace.
-- **No magic subjects.** Subjects named `admin` or `root` get exactly the roles bound to them. Only the master `--token` bypasses RBAC.
+- **No magic subjects.** Subjects named `admin` or `root` get exactly the roles bound to them. Only the master `--token` bypasses RBAC (and `--bootstrap-subject`, for the first apply only).
 - **Node credentials are not users.** The `dskn.` credential an agent receives at registration (see [multinode.md](multinode.md#node-credentials)) works only on that node's own agent endpoints and is refused everywhere else.
 
 Mint short-lived, revocable per-subject tokens (`dsk2`) with `desk token mint ci-bot --token <master> --ttl 24h`, revoke a token ID immediately with `desk token revoke <jti> --server URL --token <master>`, validate external IdP JWTs (`RS256`/`RS384`/`RS512`, `ES256`, `EdDSA`) with `--oidc-issuer` / `--oidc-jwks-url`, or enforce mutual TLS with `--tls-client-ca ca.pem` (clients set `DESK_TLS_CERT`, `DESK_TLS_KEY`, `DESK_TLS_CA`). Secrets are encrypted with per-namespace derived keys (`v2:` envelope) for cryptographic tenant isolation.
@@ -279,7 +296,7 @@ desk ui [--once]                                # Built-in k9s-style terminal da
 desk get <workloads|pods|nodes|resources|dns|events|secrets|operators|all>
 desk describe|logs|exec|port-forward|scale|restart|history|rollback|down
 desk secret set|get|list|rm ...
-desk server [--bind 127.0.0.1] [--port 7443] [--tls-cert C --tls-key K] [--tls-client-ca CA] [--pg-url URL] [--oidc-issuer URL --oidc-audience AUD --oidc-claim sub]
+desk server [--bind 127.0.0.1] [--port 7443] [--tls-cert C --tls-key K] [--tls-client-ca CA] [--pg-url URL] [--oidc-issuer URL --oidc-audience AUD --oidc-claim sub] [--bootstrap-subject SUB]
 desk agent --server URL --token TOK --name NODE [--labels "{ zone = a }"] [--enforce-netpol]
 desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--http2] [--http3] [--trust-proxy] [--proxy-protocol] [--acme-auto] [--max-conns 4096] [--rate-limit RPS] [--acme-domain D]
 desk netpol [cluster.dcf] [--nft|--apply|--check] [--server URL]

@@ -208,4 +208,7 @@ DESK_ABS="$(cd "$(dirname "$DESK")" && pwd)/$(basename "$DESK")"
   "$DESK" down --state "$RT_DB" >/dev/null
 )
 
+echo "==> 10. control-plane security boundaries (scripts/smoke_security.sh)"
+"$(dirname "$0")/smoke_security.sh" "$DESK"
+
 echo "SMOKE TEST PASSED!"

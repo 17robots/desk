@@ -80,6 +80,8 @@ pub struct StateStore {
   db: sq.Database,
   db_path: str,
   state_dir: str,
+  // A file outside state_dir that workload `file://` refs must never read (the server's TLS key).
+  protected_file: str,
   master_key: [32]u8,
   audit_webhook_url: str,
   alert_webhook_url: str,
@@ -164,6 +166,7 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
     db: db,
     db_path: strings.clone(arena, db_path),
     state_dir: strings.clone(arena, state_dir),
+    protected_file: "",
     master_key: key,
     open: true,
   }
@@ -515,15 +518,41 @@ pub fn get_secret(arena: *mem.Arena, store: *const StateStore, namespace: str, n
   if bytes.starts_with(name, "env://") || bytes.starts_with(name, "file://") || bytes.starts_with(name, "dial://") {
     return try resolve_explicit_external_secret(arena, namespace, name)
   }
+  found := true
+  empty_v: str = ""
+  v := get_stored_secret(arena, store, namespace, name) catch err {
+    if err != .NotFound { fail err }
+    found = false
+    break empty_v
+  }
+  if found { return v }
+  return try resolve_external_secret_fallback(arena, namespace, name)
+}
+
+// Fetches and decrypts a secret from desk's own namespace-scoped store only: no `env://`, `file://`
+// or `dial://` handling and no environment/directory fallback. Fails with NotFound when missing.
+pub fn get_stored_secret(arena: *mem.Arena, store: *const StateStore, namespace: str, name: str) str!io.IoErr {
   prep := try sq.prepare(store.db, "SELECT ciphertext FROM secrets WHERE namespace = ? AND name = ?")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, namespace)
   try sq.bind_text(&prep.statement, 2, name)
   has := try sq.next(&prep.statement)
-  if !has { return try resolve_external_secret_fallback(arena, namespace, name) }
+  if !has { fail .NotFound }
   cipher := sq.text(arena, &prep.statement, 0)
   aad := secret_aad(arena, namespace, name)
   return try decrypt_secret(arena, &store.master_key, aad, cipher)
+}
+
+// Resolves a workload secret reference on the control plane (`desk server`). A bare or `ns/name`
+// reference comes ONLY from desk's store (never from the server's environment or files); an explicit
+// `env://`, `file://` or `dial://` reference is resolved unless it names the server's own credentials
+// or files (`server_secret_ref_denial`), which fails with PermissionDenied.
+pub fn resolve_server_secret(arena: *mem.Arena, store: *const StateStore, namespace: str, name: str) str!io.IoErr {
+  if is_external_secret_ref(name) {
+    if server_secret_ref_denial(arena, name, store.state_dir, store.protected_file).len > 0 { fail .PermissionDenied }
+    return try resolve_explicit_external_secret(arena, namespace, name)
+  }
+  return try get_stored_secret(arena, store, namespace, name)
 }
 
 pub fn delete_secret(store: *const StateStore, namespace: str, name: str) !io.IoErr {

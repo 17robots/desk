@@ -10,7 +10,14 @@ Workloads are the core execution unit in Desk. Every workload runs on either an 
 | `daemon` | Runs exactly one replica on every matching worker node (DaemonSet). |
 | `job` | Runs to completion (exit code `0`) once per spec hash. Downstream `depends_on` workloads wait until the job completes cleanly. |
 
-A job that exits non-zero is marked `failed`, not `completed`. Its exit code is stored and `desk status` shows it as `failed (exit N)`. The failure fails the apply and stops dependent workloads from starting, and the job is not retried until its spec changes. This holds for every runtime, including `runtime = process` and crun/containerd.
+A job that exits non-zero is marked `failed`, not `completed`. Its exit code is stored and `desk status` shows it as `failed (exit N)`. The failure fails the apply and stops dependent workloads from starting, and the job is not retried until its spec changes, locally (`desk apply`, the `desk dev` supervisor) and on worker agents alike. This holds for every runtime:
+
+- `process`: a small `sh` wrapper records the exit status next to the job's log.
+- `oci` (podman/docker/nerdctl): the container's `State.ExitCode`, also for a job that outlives `rollout.ready_timeout`.
+- `crun`/`runc`: the job runs under `/bin/sh -c` inside its rootfs, which writes the status to a bind-mounted file. A rootfs without `/bin/sh` cannot record it.
+- `containerd` (`ctr`): read from the stopped task (`ctr tasks delete` exits with the task's status).
+
+When the exit status cannot be determined, the job is reported as `failed (exit status unknown)` (exit code `-1`), never `completed`.
 
 ### Crash-loop backoff
 

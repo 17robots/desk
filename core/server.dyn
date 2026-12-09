@@ -45,7 +45,13 @@ struct ExecJob {
 
 struct ControlPlane {
   store: *StateStore,
+  // Master cluster token ("" on an OIDC-only server).
   token: str,
+  // Secret node credentials are signed with: the master token when there is one (so credentials
+  // minted before stay valid), else a key derived from the master key (`derive_node_credential_key`).
+  node_key: str,
+  // OIDC subject that may apply the first manifest when no revision exists (`--bootstrap-subject`).
+  bootstrap_subject: str,
   assignments_version: u64,
   cloud_cfg: CloudNodeConfig,
   vm_seq: u64,
@@ -73,6 +79,9 @@ struct ControlPlane {
   rollout_timeout_secs: i64,
   last_rollout_state: str,
   last_autoscale_at: i64,
+  // Heartbeat statuses dropped because they named instances not assigned to the reporting node.
+  ignored_status_count: u64,
+  ignored_status_logged: bool,
   lock: sync.Mutex,
 }
 
@@ -136,7 +145,7 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
   if !bytes.starts_with(hdr, "Bearer ") { return AuthSubject{ ok: false } }
   presented := hdr[7..]
   if bytes.starts_with(presented, "dskn.") {
-    node := verify_node_credential(arena, cp.token, presented)
+    node := verify_node_credential(arena, cp.node_key, presented)
     if node.len == 0 { return AuthSubject{ ok: false } }
     return AuthSubject{ ok: true, is_admin: false, subject: strings.format(arena, "node:{}", node), node: node }
   }
@@ -266,7 +275,7 @@ fn rbac_refresh_locked(arena: *mem.Arena, cp: *ControlPlane) {
   pol := RbacPolicy{}
   ns_list := array.make<str>(next_a)
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
-    loaded := parse_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
+    loaded := parse_stored_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
     if loaded.ok && loaded.cluster.rbac.roles.len > 0 {
       has_pol = true
       pol = loaded.cluster.rbac
@@ -368,18 +377,24 @@ fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject
 }
 
 // Authorizes a manifest change (apply or rollback) for RBAC subject `subj` against the policy of the
-// ACTIVE revision `active` (never the submitted manifest's own rbac block):
+// ACTIVE revision `active` (never the submitted manifest's own rbac block). Called on the submitted
+// (unexpanded) manifest BEFORE any resource is expanded, so a denied change writes nothing; called
+// again with `next_refs` = the expanded manifest to cover operator-emitted and bound workloads.
 // - changing cluster-scoped settings (rbac, policies, quotas, namespaces, gitops, verify_key, network,
 //   ...) needs cluster-wide admin;
 // - every namespace whose workloads, resources, volumes or network policies are created, changed or
 //   deleted needs `apply` there;
-// - a cross-namespace secret reference (`other_ns/name`) needs `apply` in the secret's namespace.
+// - a cross-namespace secret reference (`other_ns/name`), a `bind` to another namespace's resource and
+//   a `dial://<ns>/<path>` reference need `apply` in that namespace;
+// - adding or changing an `env://` or `file://` reference, or a `dial://` reference without a
+//   namespace, needs cluster-wide admin (these read the server's environment and files); refs already
+//   present in the active revision for the same workload do not block an unrelated change.
 // Returns "" when allowed, else the denial message.
-fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionRecord, next: *const ClusterSpec, next_expanded: *const ClusterSpec) str {
+fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionRecord, next: *const ClusterSpec, next_refs: *const ClusterSpec) str {
   if active.id == 0 || active.canonical_dcf.len == 0 {
-    return strings.format(arena, "RBAC denied: subject '{}' has no role (no active revision defines an RBAC policy; bootstrap the cluster with the master token)", subj)
+    return strings.format(arena, "RBAC denied: subject '{}' has no role (no active revision defines an RBAC policy; bootstrap the cluster with the master token or --bootstrap-subject)", subj)
   }
-  prev := parse_cluster_source(arena, active.canonical_dcf, "active.dcf")
+  prev := parse_stored_cluster_source(arena, active.canonical_dcf, "active.dcf")
   if !prev.ok {
     return strings.format(arena, "RBAC denied: the active revision cannot be parsed ({}); only the master token may apply", prev.error)
   }
@@ -387,7 +402,8 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
   if pol.roles.len == 0 {
     return strings.format(arena, "RBAC denied: subject '{}' has no role (the active revision defines no RBAC policy)", subj)
   }
-  if !bytes.equal(prev.cluster.scope_dcf, next.scope_dcf) && !rbac_allows(pol, subj, "*", "admin") {
+  is_cluster_admin := rbac_allows(pol, subj, "*", "admin")
+  if !bytes.equal(prev.cluster.scope_dcf, next.scope_dcf) && !is_cluster_admin {
     return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to change cluster-scoped settings (rbac, policies, quotas, namespaces, ...)", subj)
   }
   changed := changed_namespaces(arena, &prev.cluster, next)
@@ -396,7 +412,7 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
       return strings.format(arena, "RBAC denied: subject '{}' cannot create, change or delete objects in namespace '{}'", subj, ns)
     }
   }
-  for w in next_expanded.workloads {
+  for w in next_refs.workloads {
     in_changed := false
     for ns in changed {
       if bytes.equal(ns, w.namespace) {
@@ -406,13 +422,112 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
     }
     if !in_changed { continue }
     for sec in w.secrets {
+      if bytes.starts_with(sec.value, "env://") || bytes.starts_with(sec.value, "file://") || bytes.equal(sec.value, "dial://") || (bytes.starts_with(sec.value, "dial://") && dial_ref_namespace(sec.value).len == 0) {
+        if !is_cluster_admin && !workload_had_secret_ref(&prev.cluster, w.namespace, w.name, sec.value) {
+          return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to add the secret reference '{}' to {}/{} (env://, file:// and dial:// without a namespace read the server's own environment and files)", subj, sec.value, w.namespace, w.name)
+        }
+        continue
+      }
+      if bytes.starts_with(sec.value, "dial://") {
+        dns := dial_ref_namespace(sec.value)
+        if !rbac_allows(pol, subj, dns, "apply") {
+          return strings.format(arena, "RBAC denied: subject '{}' cannot reference dial secret '{}' of namespace '{}' from {}/{}", subj, sec.value, dns, w.namespace, w.name)
+        }
+        continue
+      }
       ref := parse_secret_ref(w.namespace, sec.value)
       if ref.cross_namespace && !rbac_allows(pol, subj, ref.namespace, "apply") {
         return strings.format(arena, "RBAC denied: subject '{}' cannot reference secret '{}' of namespace '{}' from {}/{}", subj, ref.name, ref.namespace, w.namespace, w.name)
       }
     }
+    for b in w.bind {
+      bns := bind_ref_namespace(b)
+      if bns.len > 0 && !bytes.equal(bns, w.namespace) && !rbac_allows(pol, subj, bns, "apply") {
+        return strings.format(arena, "RBAC denied: subject '{}' cannot bind {}/{} to '{}' in namespace '{}'", subj, w.namespace, w.name, b, bns)
+      }
+    }
   }
   return ""
+}
+
+// Namespace segment of `dial://<ns>/<path>` ("" for `dial://<path>`).
+fn dial_ref_namespace(v: str) str {
+  if !bytes.starts_with(v, "dial://") { return "" }
+  rest := v[7..]
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      if i > 0 && i + 1 < rest.len { return rest[..i] }
+      return ""
+    }
+  }
+  return ""
+}
+
+// Namespace prefix of a `bind` entry (`<ns>/<kind>.<name>`), or "" for a same-namespace bind.
+fn bind_ref_namespace(b: str) str {
+  for i in 0..b.len {
+    if b[i] == '/' {
+      if i > 0 { return b[..i] }
+      return ""
+    }
+  }
+  return ""
+}
+
+fn workload_had_secret_ref(prev: *const ClusterSpec, ns: str, name: str, value: str) bool {
+  for w in prev.workloads {
+    if !bytes.equal(w.namespace, ns) || !bytes.equal(w.name, name) { continue }
+    for sec in w.secrets {
+      if bytes.equal(sec.value, value) { return true }
+    }
+  }
+  return false
+}
+
+// Secret references no caller may use on the server, the master token and cluster admins included:
+// `env://` naming the server's own credentials and `file://` into its state directory or /proc.
+fn server_secret_ref_refusal(arena: *mem.Arena, cluster: *const ClusterSpec, state_dir: str, protected_file: str) str {
+  for w in cluster.workloads {
+    for sec in w.secrets {
+      d := server_secret_ref_denial(arena, sec.value, state_dir, protected_file)
+      if d.len > 0 { return strings.format(arena, "{}/{}: {}", w.namespace, w.name, d) }
+    }
+  }
+  return ""
+}
+
+// Applies the `statuses` array of node `node_name`'s heartbeat. Only instances in `own_assigned`
+// (the assignments of that node) are accepted; namespace and workload come from the assignment, not
+// the payload. Returns how many statuses were ignored. Caller holds `cp.lock`.
+fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64) usize {
+  ignored_n: usize = 0
+  if !json.is_array(statuses) { return 0 }
+  item := statuses.first
+  for item != nil {
+    if json.is_object(item) {
+      iid := json.get<str>(item, "instance_id") catch ""
+      st := json.get<str>(item, "status") catch "running"
+      hl := json.get<bool>(item, "healthy") catch false
+      cpu_m := json.get<u32>(item, "cpu_pct") catch 0
+      mem_m := json.get<u64>(item, "mem_mib") catch 0
+      log_t := json.get<str>(item, "log_tail") catch ""
+      owner: *const AssignmentRecord = nil
+      for k in 0..own_assigned.len {
+        if bytes.equal(own_assigned[k].instance_id, iid) {
+          owner = &own_assigned[k]
+          break
+        }
+      }
+      if iid.len > 0 && owner != nil {
+        _ = update_node_assignment_status(cp.store, node_name, iid, st, hl) catch {}
+        upsert_live_metric(cp, iid, node_name, owner.namespace, owner.workload, cpu_m, mem_m, log_t, now)
+      } else if iid.len > 0 {
+        ignored_n += 1
+      }
+    }
+    item = item.next
+  }
+  return ignored_n
 }
 
 fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
@@ -577,13 +692,22 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     may_join = bytes.equal(auth.node, name)
   } else {
     may_join = rbac_permits(arena, cp, &auth, req, "*", "admin")
+    if !may_join && cp.bootstrap_subject.len > 0 {
+      // Before the first apply there is no RBAC policy yet: the bootstrap subject may join nodes so
+      // that its first manifest can be scheduled.
+      sync.lock(&cp.lock)
+      empty_rev := RevisionRecord{ id: 0 }
+      active := latest_revision(arena, cp.store) catch empty_rev
+      sync.unlock(&cp.lock)
+      may_join = is_bootstrap_subject(cp.bootstrap_subject, effective_rbac_subject(&auth, req), active.id)
+    }
   }
   if !may_join {
     try send_json(res, 403, json_err(arena, "node registration requires the cluster join token"))
     return
   }
   node_token: str = ""
-  if cp.token.len > 0 { node_token = mint_node_credential(arena, cp.token, name) }
+  if cp.node_key.len > 0 { node_token = mint_node_credential(arena, cp.node_key, name) }
 
   now := now_unix_secs()
   sync.lock(&cp.lock)
@@ -668,32 +792,21 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   store_begin(cp.store)
   _ = touch_node_heartbeat_full(cp.store, node_name, cpu_used, mem_used, gpu_used, wg_pubkey) catch {}
 
-  // Update status & live CPU/RAM metrics of any instances reported by this worker agent in one batched transaction.
+  // Update status & live CPU/RAM metrics of the instances this worker reports, in one batched
+  // transaction. Only instances assigned to THIS node are accepted, and their namespace and workload
+  // come from the assignment, never from the payload, so a node cannot forge another node's or
+  // namespace's status, logs or CPU metrics (which drive the autoscaler).
   now_hb := now_unix_secs()
-  statuses := json.object_get(parsed, "statuses")
-  if json.is_array(statuses) {
-    item := statuses.first
-    for item != nil {
-      if json.is_object(item) {
-        iid := json.get<str>(item, "instance_id") catch ""
-        st := json.get<str>(item, "status") catch "running"
-        hl := json.get<bool>(item, "healthy") catch false
-        ns_m := json.get<str>(item, "namespace") catch "default"
-        wl_m := json.get<str>(item, "workload") catch ""
-        cpu_m := json.get<u32>(item, "cpu_pct") catch 0
-        mem_m := json.get<u64>(item, "mem_mib") catch 0
-        log_t := json.get<str>(item, "log_tail") catch ""
-        if iid.len > 0 {
-          _ = update_node_assignment_status(cp.store, node_name, iid, st, hl) catch {}
-          if wl_m.len > 0 {
-            upsert_live_metric(cp, iid, node_name, ns_m, wl_m, cpu_m, mem_m, log_t, now_hb)
-          }
-        }
-      }
-      item = item.next
+  own_assigned := list_node_assignments(arena, cp.store, node_name) catch []
+  ignored_n := ingest_node_statuses(cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb)
+  store_commit(cp.store)
+  if ignored_n > 0 {
+    cp.ignored_status_count += ignored_n
+    if !cp.ignored_status_logged {
+      cp.ignored_status_logged = true
+      console.eprintln("desk server: ignored {} heartbeat status(es) from node '{}' for instances not assigned to it (logged once; see desk_ignored_heartbeat_statuses_total)", ignored_n, node_name)
     }
   }
-  store_commit(cp.store)
 
   // Collect any pending remote `desk exec` jobs targeted at this worker node under dedicated exec_lock.
   exec_b := strings.Builder{}
@@ -726,13 +839,15 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   }
 
   // Return all desired assignments currently scheduled to this node + least-privilege resolved secrets + DNS + WireGuard mesh peers.
-  assigned := list_node_assignments(arena, cp.store, node_name) catch []
+  assigned := own_assigned
   dns_recs := list_dns_records(arena, cp.store) catch []
   all_nodes := list_nodes(arena, cp.store) catch []
   peers := build_mesh_topology(arena, all_nodes)
   // Secrets are resolved only for the workloads assigned to THIS node (the caller proved it is that
-  // node), with the same `ns/name` parsing as local mode. A secret that cannot be resolved is reported
-  // in `secret_error` so the agent refuses to start the replica instead of silently omitting it.
+  // node), with the same `ns/name` parsing as local mode. On the server a bare or `ns/name` reference
+  // comes only from desk's own store (`resolve_server_secret`): never from the server's environment
+  // or files. A secret that cannot be resolved is reported in `secret_error` (and as the assignment's
+  // status) so the agent refuses to start the replica instead of silently omitting it.
   resolved_sec_json := mem.push_array<str>(arena, assigned.len)
   secret_errs := mem.push_array<str>(arena, assigned.len)
   for i in 0..assigned.len {
@@ -746,14 +861,22 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       for s in pw.workload.secrets {
         ref := parse_secret_ref(a.namespace, s.value)
         missing := false
+        refused := false
         empty_val: str = ""
-        val := get_secret(arena, cp.store, ref.namespace, ref.name) catch {
+        val := resolve_server_secret(arena, cp.store, ref.namespace, ref.name) catch err {
           missing = true
+          if err == .PermissionDenied { refused = true }
           break empty_val
         }
         if missing {
           if secret_errs[i].len == 0 {
-            secret_errs[i] = strings.format(arena, "secret '{}/{}' (for {}) is not defined", ref.namespace, ref.name, s.key)
+            if refused {
+              secret_errs[i] = server_secret_ref_denial(arena, ref.name, cp.store.state_dir, cp.store.protected_file)
+            } else if is_external_secret_ref(ref.name) {
+              secret_errs[i] = strings.format(arena, "secret {} not found (for {})", ref.name, s.key)
+            } else {
+              secret_errs[i] = strings.format(arena, "secret {}/{} not found (for {}); create it with `desk secret set {} --ns {}`", ref.namespace, ref.name, s.key, ref.name, ref.namespace)
+            }
           }
           continue
         }
@@ -766,6 +889,9 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     }
     strings.append(arena, &sb, "}")
     resolved_sec_json[i] = strings.bytes(&sb)
+    if secret_errs[i].len > 0 && !bytes.equal(a.status, secret_errs[i]) {
+      _ = update_node_assignment_status(cp.store, node_name, a.instance_id, secret_errs[i], false) catch {}
+    }
   }
   sync.unlock(&cp.lock)
 
@@ -846,7 +972,7 @@ pub fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: 
     strings.append(arena, &sb, w.spec_hash)
     for s in w.secrets {
       ref := parse_secret_ref(w.namespace, s.value)
-      val := get_secret(arena, store, ref.namespace, ref.name) catch ""
+      val := resolve_server_secret(arena, store, ref.namespace, ref.name) catch ""
       strings.append(arena, &sb, strings.format(arena, "|{}:{}={}", s.key, s.value, val))
     }
     w.spec_hash = short_hash(arena, strings.bytes(&sb))
@@ -912,7 +1038,8 @@ fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   }
 
   sync.lock(&cp.lock)
-  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  // A preview never writes: generated secrets are not stored and operators are not called.
+  expanded := expand_cluster_resources_dry(arena, cp.store, &loaded.cluster)
   if !expanded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 400, json_err(arena, expanded.error))
@@ -1023,8 +1150,37 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   // RBAC for signed per-subject / OIDC tokens and master-token `X-Desk-Subject` impersonation is
   // evaluated against the ACTIVE revision's policy, never the rbac block of the submitted manifest.
   subj := effective_rbac_subject(&auth, req)
+  refusal := server_secret_ref_refusal(arena, &loaded.cluster, cp.store.state_dir, cp.store.protected_file)
+  if refusal.len > 0 {
+    actor := subj
+    if actor.len == 0 { actor = auth.subject }
+    sync.lock(&cp.lock)
+    _ = record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
+    sync.unlock(&cp.lock)
+    try send_json(res, 403, json_err(arena, refusal))
+    return
+  }
 
   sync.lock(&cp.lock)
+  // Authorize the SUBMITTED manifest before any resource is expanded: expansion stores generated
+  // secrets and calls operators, so a denied change must never reach it.
+  empty_active := RevisionRecord{ id: 0 }
+  active := latest_revision(arena, cp.store) catch empty_active
+  // `--bootstrap-subject` may apply the FIRST manifest (no revision yet), like the master token;
+  // after that the active revision's RBAC policy applies to it as to everyone else.
+  if is_bootstrap_subject(cp.bootstrap_subject, subj, active.id) {
+    _ = record_audit(cp.store, subj, "apply", loaded.cluster.name, "bootstrap", "first apply by --bootstrap-subject") catch {}
+    subj = ""
+  }
+  if subj.len > 0 {
+    deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &loaded.cluster)
+    if deny.len > 0 {
+      _ = record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 403, json_err(arena, deny))
+      return
+    }
+  }
   expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
   if !expanded.ok {
     sync.unlock(&cp.lock)
@@ -1032,8 +1188,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     return
   }
   if subj.len > 0 {
-    empty_active := RevisionRecord{ id: 0 }
-    active := latest_revision(arena, cp.store) catch empty_active
+    // Operator-emitted workloads (secret references, binds) are authorized too.
     deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
     if deny.len > 0 {
       _ = record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
@@ -1084,6 +1239,8 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       vm_name := strings.format(arena, "desk-auto-{}", cp.vm_seq)
       prov_cfg := cp.cloud_cfg
       tok := cp.token
+      // An OIDC-only server has no join token: the VM joins with a node credential minted for it.
+      if tok.len == 0 { tok = mint_node_credential(arena, cp.node_key, vm_name) }
       sync.unlock(&cp.lock)
       pr := provision_cloud_worker(arena, &prov_cfg, tok, vm_name, "")
       if pr.ok {
@@ -1306,7 +1463,7 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
     cp.last_rollout_state = "failed"
     return
   }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "auto_rollback.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "auto_rollback.dcf")
   if !loaded.ok {
     cp.last_rollout_state = "failed"
     return
@@ -1380,6 +1537,26 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
   dns_recs := list_dns_records(arena, cp.store) catch []
   sync.unlock(&cp.lock)
 
+  // Without cluster-wide read, count only what the caller can see: nodes running one of its
+  // namespaces' replicas and DNS records of its namespaces.
+  node_count := nodes.len
+  dns_count := dns_recs.len
+  if !nsf.all {
+    node_count = 0
+    for n in nodes {
+      for a in assignments {
+        if bytes.equal(a.node_name, n.name) && ns_filter_has(&nsf, a.namespace) {
+          node_count += 1
+          break
+        }
+      }
+    }
+    dns_count = 0
+    for d in dns_recs {
+      if ns_filter_has(&nsf, d.namespace) { dns_count += 1 }
+    }
+  }
+
   b := strings.Builder{}
   strings.append(
     arena,
@@ -1390,8 +1567,8 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     json.write_string(arena, rev.cluster_name),
     rev.id,
     json.write_string(arena, rev.cluster_hash),
-    nodes.len,
-    dns_recs.len,
+    node_count,
+    dns_count,
   ),
   )
   n_out: usize = 0
@@ -1940,7 +2117,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\",\"moved\":0}}", json.write_string(arena, node_name)))
     return
   }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "drain.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "drain.dcf")
   if !loaded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, loaded.error))
@@ -2037,7 +2214,7 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
   b := strings.Builder{}
   strings.append(arena, &b, strings.format(arena, "{{\"cluster\":{},\"routes\":[", json.write_string(arena, rev.cluster_name)))
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
-    loaded := parse_cluster_source(arena, rev.canonical_dcf, "routes.dcf")
+    loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "routes.dcf")
     if loaded.ok {
       routes := extract_ingress_routes(arena, &loaded.cluster)
       n_out: usize = 0
@@ -2173,6 +2350,8 @@ fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane)
   strings.append(arena, &b, strings.format(arena, "desk_instances_total {}\n", assignments.len))
   strings.append(arena, &b, strings.format(arena, "desk_instances_healthy {}\n", healthy_i))
   strings.append(arena, &b, strings.format(arena, "desk_revisions_total {}\n", revs.len))
+  strings.append(arena, &b, "# HELP desk_ignored_heartbeat_statuses_total Heartbeat statuses dropped because the reporting node was not assigned the instance\n# TYPE desk_ignored_heartbeat_statuses_total counter\n")
+  strings.append(arena, &b, strings.format(arena, "desk_ignored_heartbeat_statuses_total {}\n", cp.ignored_status_count))
   leader_val: i64 = 1
   if cp.ha.enabled && !cp.ha.is_leader { leader_val = 0 }
   strings.append(arena, &b, strings.format(arena, "desk_ha_is_leader {}\n", leader_val))
@@ -2196,12 +2375,16 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
   empty_rev := RevisionRecord{ id: 0 }
   rev := latest_revision(arena, cp.store) catch empty_rev
   if rev.id == 0 || rev.canonical_dcf.len == 0 { return 0 }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "cp_autoscale.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "cp_autoscale.dcf")
   if !loaded.ok { return 0 }
   now := now_unix_secs()
 
   changed: usize = 0
-  updated_dcf := rev.canonical_dcf
+  // The first candidate whose scale is admissible (within its namespace quota and schedulable) is
+  // applied. A capped candidate is skipped, so it cannot starve the others, and nothing (event,
+  // audit row, cooldown) is recorded for a scale that does not happen.
+  next_loaded := LoadResult{ ok: false }
+  sched := ScheduleResult{ ok: false }
   for w in loaded.cluster.workloads {
     if !w.scale.enabled || bytes.equal(w.mode, "daemon") || bytes.equal(w.mode, "job") { continue }
     cd := w.scale.cooldown_secs
@@ -2234,30 +2417,30 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
     } else if scale_down && w.replicas > w.scale.min {
       desired = w.replicas - 1
     }
-    if desired != w.replicas {
-      updated_dcf = set_workload_replicas_dcf(arena, rev.canonical_dcf, w.namespace, w.name, desired)
-      if updated_dcf.len == 0 { return 0 }
-      _ = record_event(cp.store, w.namespace, w.name, "autoscale", strings.format(arena, "cluster autoscale avg_cpu={}% avg_mem={}MiB ({} -> {})", avg_cpu, avg_mem, w.replicas, desired)) catch {}
-      _ = record_audit(cp.store, "system:hpa", "autoscale", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", strings.format(arena, "{}->{} cpu={}% mem={}MiB", w.replicas, desired, avg_cpu, avg_mem)) catch {}
-      cp.last_autoscale_at = now
-      changed += 1
-      break
-    }
+    if desired == w.replicas { continue }
+    cand_dcf := set_workload_replicas_dcf(arena, rev.canonical_dcf, w.namespace, w.name, desired)
+    if cand_dcf.len == 0 { continue }
+    cand := parse_stored_cluster_source(arena, cand_dcf, "cp_autoscale_next.dcf")
+    if !cand.ok { continue }
+    expanded := expand_cluster_resources(arena, cp.store, &cand.cluster)
+    if !expanded.ok { continue }
+    // Never autoscale past a namespace quota: skip this workload and try the next one.
+    if check_namespace_quotas(arena, &expanded.cluster).len > 0 { continue }
+    fold_secret_hashes(arena, cp.store, &expanded.cluster)
+    nodes := list_nodes(arena, cp.store) catch []
+    ttl := cp.cloud_cfg.node_ttl_secs
+    if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
+    cand_sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
+    if !cand_sched.ok { continue }
+    _ = record_event(cp.store, w.namespace, w.name, "autoscale", strings.format(arena, "cluster autoscale avg_cpu={}% avg_mem={}MiB ({} -> {})", avg_cpu, avg_mem, w.replicas, desired)) catch {}
+    _ = record_audit(cp.store, "system:hpa", "autoscale", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", strings.format(arena, "{}->{} cpu={}% mem={}MiB", w.replicas, desired, avg_cpu, avg_mem)) catch {}
+    cp.last_autoscale_at = now
+    next_loaded = cand
+    sched = cand_sched
+    changed = 1
+    break
   }
   if changed == 0 { return 0 }
-
-  next_loaded := parse_cluster_source(arena, updated_dcf, "cp_autoscale_next.dcf")
-  if !next_loaded.ok { return 0 }
-  expanded := expand_cluster_resources(arena, cp.store, &next_loaded.cluster)
-  if !expanded.ok { return 0 }
-  // Never autoscale past a namespace quota.
-  if check_namespace_quotas(arena, &expanded.cluster).len > 0 { return 0 }
-  fold_secret_hashes(arena, cp.store, &expanded.cluster)
-  nodes := list_nodes(arena, cp.store) catch []
-  ttl := cp.cloud_cfg.node_ttl_secs
-  if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
-  sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
-  if !sched.ok { return 0 }
 
   store_begin(cp.store)
   _ = delete_all_assignments(cp.store) catch {}
@@ -2352,7 +2535,7 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
   pol_json := strings.Builder{}
   strings.append(arena, &pol_json, "[")
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
-    loaded := parse_cluster_source(arena, rev.canonical_dcf, "netpol.dcf")
+    loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "netpol.dcf")
     if loaded.ok {
       pols := collect_cluster_netpols(arena, &loaded.cluster)
       for i in 0..pols.len {
@@ -2453,7 +2636,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   empty_rev := RevisionRecord{ id: 0 }
   rev := latest_revision(arena, cp.store) catch empty_rev
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
-    loaded := parse_cluster_source(arena, rev.canonical_dcf, "secret_rotate.dcf")
+    loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "secret_rotate.dcf")
     if loaded.ok {
       expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
       if expanded.ok {
@@ -2558,7 +2741,7 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, 404, json_err(arena, "no active cluster revision"))
     return
   }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "remote_scale.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "remote_scale.dcf")
   if !loaded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, loaded.error))
@@ -2577,7 +2760,7 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, 500, json_err(arena, strings.format(arena, "cannot rewrite replicas of '{}/{}'", ns, wl)))
     return
   }
-  next_loaded := parse_cluster_source(arena, updated_dcf, "remote_scale_next.dcf")
+  next_loaded := parse_stored_cluster_source(arena, updated_dcf, "remote_scale_next.dcf")
   if !next_loaded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, next_loaded.error))
@@ -2720,6 +2903,12 @@ fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
   for i in 0..revs.len {
     if i > 0 { strings.append(arena, &b, ",") }
     r := &revs[i]
+    if !nsf.all {
+      // Notes name other namespaces' workloads ("scale prod/db -> 3"); a namespace-scoped reader
+      // sees only when revisions happened.
+      strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"created_at\":{}}}", r.id, r.created_at))
+      continue
+    }
     strings.append(
       arena,
       &b,
@@ -2773,10 +2962,30 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     try send_json(res, 404, json_err(arena, strings.format(arena, "revision {} not found", rev_num)))
     return
   }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "remote_rollback.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "remote_rollback.dcf")
   if !loaded.ok {
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, loaded.error))
+    return
+  }
+  // A rollback replaces the active manifest, so it is authorized exactly like an apply of the
+  // target revision, and before any resource of it is expanded (expansion has side effects).
+  empty_active := RevisionRecord{ id: 0 }
+  active := latest_revision(arena, cp.store) catch empty_active
+  if subj.len > 0 {
+    deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &loaded.cluster)
+    if deny.len > 0 {
+      _ = record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 403, json_err(arena, deny))
+      return
+    }
+  }
+  refusal := server_secret_ref_refusal(arena, &loaded.cluster, cp.store.state_dir, cp.store.protected_file)
+  if refusal.len > 0 {
+    _ = record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
+    sync.unlock(&cp.lock)
+    try send_json(res, 403, json_err(arena, refusal))
     return
   }
   expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
@@ -2786,9 +2995,6 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     return
   }
   if subj.len > 0 {
-    // A rollback replaces the active manifest, so it is authorized exactly like an apply of the target revision.
-    empty_active := RevisionRecord{ id: 0 }
-    active := latest_revision(arena, cp.store) catch empty_active
     deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
     if deny.len > 0 {
       _ = record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
@@ -3147,7 +3353,7 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
   empty_rev := RevisionRecord{}
   rev := latest_revision(arena, cp.store) catch empty_rev
   if rev.canonical_dcf.len == 0 { return 0 }
-  loaded := parse_cluster_source(arena, rev.canonical_dcf, "secret_watch.dcf")
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "secret_watch.dcf")
   if !loaded.ok { return 0 }
   expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
   if !expanded.ok { return 0 }
@@ -3255,6 +3461,72 @@ fn cp_dispatch(res: *http.Response, req: *const http.Request, table: *http.Route
   try http.dispatch(table, res, req)
 }
 
+// True when `subj` is the configured `--bootstrap-subject` and no revision exists yet (`active_id`
+// 0): it may then join nodes and apply the first manifest, like the master token.
+fn is_bootstrap_subject(bootstrap_subject: str, subj: str, active_id: i64) bool {
+  return active_id == 0 && bootstrap_subject.len > 0 && bytes.equal(subj, bootstrap_subject)
+}
+
+struct ServerAuth {
+  ok: bool,
+  error: str,
+  // Master cluster token ("" on an OIDC-only server).
+  token: str,
+  // Secret node credentials are signed with.
+  node_key: str,
+  // No revision exists yet: only the master token or the bootstrap subject can apply.
+  needs_bootstrap: bool,
+}
+
+// Decides the server's credentials at start. Without OIDC (or with --token) there is always a master
+// token (generated and stored on first start). An OIDC server without --token is OIDC-only: no token
+// is generated (one stored by an earlier version is kept, so existing agents keep working), node
+// credentials are signed with a key derived from the master key, and starting with no revision
+// requires `bootstrap_subject`.
+fn resolve_server_auth(arena: *mem.Arena, store: *const StateStore, override_token: str, oidc_on: bool, bootstrap_subject: str) ServerAuth {
+  token: str = ""
+  if oidc_on && override_token.len == 0 {
+    token = stored_cluster_token(arena, store) catch {
+      return ServerAuth{ ok: false, error: "cannot read the cluster token from the state store" }
+    }
+  } else {
+    token = ensure_cluster_token(arena, store, override_token) catch {
+      return ServerAuth{ ok: false, error: "cannot store the cluster token in the state store" }
+    }
+  }
+  node_key := token
+  if node_key.len == 0 { node_key = derive_node_credential_key(arena, &store.master_key) }
+  empty_rev := RevisionRecord{ id: 0 }
+  active := latest_revision(arena, store) catch empty_rev
+  needs_bootstrap := active.id == 0
+  if token.len == 0 && needs_bootstrap && bootstrap_subject.len == 0 {
+    return ServerAuth{
+      ok: false,
+      error: "refusing to start: this OIDC-only server (no --token) has no applied revision and no way to apply one. Pass --bootstrap-subject <oidc-subject> (or DESK_BOOTSTRAP_SUBJECT) so that OIDC subject may join nodes and apply the first manifest (give it cluster-wide admin in that manifest's rbac block), or pass --token <secret>.",
+    }
+  }
+  return ServerAuth{ ok: true, token: token, node_key: node_key, needs_bootstrap: needs_bootstrap }
+}
+
+// Logs (once, at server start) the object names of the active revision that the current name rules
+// reject. The revision keeps working (stored revisions are not re-validated); the next apply must
+// rename them.
+fn warn_invalid_stored_names(arena: *mem.Arena, store: *const StateStore) {
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, store) catch empty_rev
+  if rev.id == 0 || rev.canonical_dcf.len == 0 { return }
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "startup.dcf")
+  if !loaded.ok { return }
+  errs := cluster_name_errors(arena, &loaded.cluster, 20)
+  if errs.len == 0 { return }
+  b := strings.Builder{}
+  for i in 0..errs.len {
+    if i > 0 { strings.append(arena, &b, "; ") }
+    strings.append(arena, &b, errs[i])
+  }
+  console.eprintln("desk server: warning: active revision {} has names that are no longer valid ({}). It keeps running, but the next apply must rename them.", rev.id, strings.bytes(&b))
+}
+
 pub fn serve_control_plane(store: *StateStore, port: u16, override_token: str, tls_cert: str, tls_key: str) !io.IoErr {
   default_cloud := CloudNodeConfig{ node_ttl_secs: DefaultHeartbeatTtlSecs }
   try serve_control_plane_opts(store, port, override_token, tls_cert, tls_key, &default_cloud)
@@ -3270,7 +3542,22 @@ pub fn serve_control_plane_opts(
 ) !io.IoErr {
   tok_arena := mem.arena_alloc(0)
   defer mem.arena_release(tok_arena)
-  token := try ensure_cluster_token(tok_arena, store, override_token)
+  oidc_on := cloud_cfg.oidc_issuer.len > 0 || cloud_cfg.oidc_jwks_url.len > 0
+  sa := resolve_server_auth(tok_arena, store, override_token, oidc_on, cloud_cfg.bootstrap_subject)
+  if !sa.ok {
+    console.eprintln("desk server: {}", sa.error)
+    fail .InvalidInput
+  }
+  token := sa.token
+  node_key := sa.node_key
+  bootstrap_subject := cloud_cfg.bootstrap_subject
+  if token.len == 0 {
+    console.println("desk server: OIDC-only mode (no master token); node credentials are signed with a key derived from the cluster master key")
+    if sa.needs_bootstrap {
+      console.println("desk server: bootstrap: OIDC subject '{}' may apply the first manifest", bootstrap_subject)
+    }
+  }
+  warn_invalid_stored_names(tok_arena, store)
 
   empty_e: []u8
   pol_path := cloud_cfg.policy_file
@@ -3324,6 +3611,8 @@ pub fn serve_control_plane_opts(
   cp := ControlPlane{
     store: store,
     token: token,
+    node_key: node_key,
+    bootstrap_subject: bootstrap_subject,
     assignments_version: 1,
     cloud_cfg: cloud_cfg.*,
     ha: ha_init(tok_arena, cloud_cfg.pg_url),

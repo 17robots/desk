@@ -29,7 +29,9 @@ Each agent automatically generates and persists a real RFC 7748 X25519 WireGuard
 
 ### Node Credentials
 
-An agent joins with the cluster `--token` (or a token whose subject has `admin` on `"*"`). On registration the control plane returns a per-node credential, `dskn.<node>.<hmac>`, derived from the master token. The agent then uses it for heartbeats, `desk exec` results and network-policy pulls. Nothing changes on the command line: `desk agent --token "$MASTER_TOKEN"` still works.
+An agent joins with the cluster `--token` (or a token whose subject has `admin` on `"*"`, including an OIDC token). On registration the control plane returns a per-node credential, `dskn.<node>.<hmac>`, derived from the master token (on an OIDC-only server, from a key derived from the cluster master key). The agent then uses it for heartbeats, `desk exec` results and network-policy pulls, and never heartbeats with the join token. Nothing changes on the command line: `desk agent --token "$MASTER_TOKEN"` still works.
+
+If the server is not reachable yet, or rejects the registration, the agent retries with backoff (1s, 2s, 4s ... capped at 30s) until it joins, so agents and the server can start in any order. If the server later rejects a heartbeat's credential (401/403), the agent registers again.
 
 A node credential is bound to its node name:
 
@@ -43,6 +45,25 @@ For mixed-version upgrades the master token is still accepted on agent endpoints
 Exec jobs are bound to the subject that created them. Only that subject (or the master token) can poll the result; anyone else gets `404`.
 
 Re-registering a node (an agent restart) keeps it cordoned if it was cordoned. Run `desk uncordon` to put it back in service.
+
+A heartbeat may only report the instances assigned to the reporting node. Their namespace and workload are taken from the assignment, never from the payload, so one node cannot feed another node's or namespace's logs or CPU metrics (which drive the autoscaler). Other statuses are dropped and counted in `desk_ignored_heartbeat_statuses_total`.
+
+### OIDC-only Clusters
+
+A server started with `--oidc-issuer`/`--oidc-jwks-url` and without `--token` has no master token. To set one up:
+
+1. Start the server with the OIDC subject that may bootstrap the cluster:
+
+   ```bash
+   desk server --oidc-issuer https://idp.example.com --oidc-jwks-url https://idp.example.com/jwks \
+     --oidc-audience desk --bootstrap-subject ops@example.com   # or DESK_BOOTSTRAP_SUBJECT
+   ```
+
+   Without `--token`, without `--bootstrap-subject` and with no applied revision, the server refuses to start and says how to bootstrap.
+2. Join agents with an OIDC token of that subject (later: of any subject with `admin` on `"*"`): `desk agent --server URL --token "$OIDC_JWT" --name worker-1`. Until the first revision exists, the bootstrap subject may register nodes. The agent receives a node credential and heartbeats with it, so the short-lived OIDC token is only needed to join. Node credentials are signed with a key derived from the cluster master key (`master.key`, 0600, created in the state directory on first start, or `DESK_MASTER_KEY` shared by HA replicas), so they survive restarts.
+3. Apply the first manifest as that subject. Give it (or another subject) `admin` on `namespaces = ["*"]` in the manifest's `rbac` block: after the first revision, the bootstrap subject has no special rights and normal RBAC applies, and `--bootstrap-subject` may be dropped.
+
+An OIDC server that already stored a join token (every earlier version generated one when `--token` was not given) keeps using it, so existing agents and node credentials stay valid after an upgrade.
 
 Configure a reusable CLI context in `~/.desk/config.dcf`:
 
@@ -109,7 +130,7 @@ Mint an HMAC-signed per-subject token:
 desk token mint ci-bot --token "$MASTER_TOKEN"
 ```
 
-Every request with a subject token is checked against the namespaces in that subject's roles. Changes made by `desk apply` are authorized against the currently active `rbac` block, not the submitted one. Cluster-wide operations (`desk nodes`, `desk down`, `desk drain`, the audit log) need a role on `namespaces = ["*"]`. Subjects named `admin` or `root` have no implicit privileges. See [CONFIG.md §5](CONFIG.md#5-role-based-access-control-rbac) for the full rules.
+Every request with a subject token is checked against the namespaces in that subject's roles. Adding `env://` or `file://` secret references needs a cluster-wide admin, and references to the server's own credentials and state directory are refused for everyone (see [CONFIG.md, Secret References](CONFIG.md#secret-references)). Changes made by `desk apply` are authorized against the currently active `rbac` block, not the submitted one. Cluster-wide operations (`desk nodes`, `desk down`, `desk drain`, the audit log) need a role on `namespaces = ["*"]`. Subjects named `admin` or `root` have no implicit privileges. See [CONFIG.md §5](CONFIG.md#5-role-based-access-control-rbac) for the full rules.
 
 ## GitOps Sync Controller
 
