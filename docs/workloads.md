@@ -98,6 +98,8 @@ health {
 }
 ```
 
+Exec probes of container workloads (`runtime = oci | containerd | crun`) run **inside the workload's container** through its runtime CLI (`podman exec <container> <cmd...>`, `ctr tasks exec`, `crun exec`), both while a replica starts and on every worker-agent refresh — so `health = "exec:valkey-cli ping"` needs `valkey-cli` in the image, not on the node. `timeout` (default 2s) bounds the whole exec. For `runtime = process` workloads the command runs on the host. `http` and `tcp` probes always dial `127.0.0.1` on the node.
+
 ## Rolling Updates, Rollback & Autoscaling
 
 Configure rolling updates with `rollout { strategy = rolling, max_surge = 1, drain_timeout = 15s, ready_timeout = 45s }`. On multi-node clusters, if a new revision fails to become healthy within `ready_timeout`, the control plane automatically rolls back to the last healthy revision.

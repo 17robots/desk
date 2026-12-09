@@ -13,7 +13,7 @@
    - `OciCliDriver`: auto-detects `podman`, `docker`, or `nerdctl` for OCI containers with memory limits, port bindings, env/secret injection, and host volumes.
 4. **Planner, Probes, Reconciler & Ingress (`core/plan.dyn`, `core/probe.dyn`, `core/reconciler.dyn`, `core/ingress.dyn`)**
    - Computes deterministic desired-vs-actual plans (`Create`, `Update`, `Scale`, `Delete`, `Unchanged`).
-   - Runs `http`, `tcp`, and `exec` readiness probes before cutting over rolling updates.
+   - Runs `http`, `tcp`, and `exec` readiness probes before cutting over rolling updates; exec probes of container workloads run inside the container (`podman exec`), on start and on every agent refresh.
    - Serves built-in local HTTP reverse proxy routing (`Host` + longest `path` prefix) in `desk dev`.
 5. **Phase 2 & 3 Extensibility Seams**
    - **Multi-node (`desk server` + `desk agent`):** mTLS control plane API, bin-packing scheduler, WireGuard mesh, embedded DNS, auto-ACME TLS.

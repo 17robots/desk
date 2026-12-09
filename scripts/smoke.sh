@@ -5,12 +5,16 @@ DESK="${1:-./build/desk}"
 TMP_DIR="$(mktemp -d /tmp/desk-smoke.XXXXXX)"
 STATE_DB="$TMP_DIR/state.db"
 DEV_PID=""
+PROBE_AGENT_PID=""
+PROBE_SRV_PID=""
 
 cleanup() {
-  if [[ -n "$DEV_PID" ]]; then
-    kill "$DEV_PID" 2>/dev/null || true
-    wait "$DEV_PID" 2>/dev/null || true
-  fi
+  for p in "$DEV_PID" "$PROBE_AGENT_PID" "$PROBE_SRV_PID"; do
+    if [[ -n "$p" ]]; then
+      kill "$p" 2>/dev/null || true
+      wait "$p" 2>/dev/null || true
+    fi
+  done
   "$DESK" down --state "$STATE_DB" >/dev/null 2>&1 || true
   rm -rf "$TMP_DIR"
 }
@@ -198,6 +202,10 @@ case "$cmd" in
     exit $rc ;;
   stop) for a in "$@"; do id="$a"; done; [ -f "$FAKE_STATE/oci-$id" ] && echo false > "$FAKE_STATE/oci-$id" ;;
   rm) for a in "$@"; do id="$a"; done; rm -f "$FAKE_STATE/oci-$id" ;;
+  exec)
+    # exec CONTAINER CMD...: fails like podman for a container that is not running.
+    [ "$(cat "$FAKE_STATE/oci-$1" 2>/dev/null)" = true ] || { echo "Error: no such container $1" >&2; exit 125; }
+    [ -f "$FAKE_STATE/exec-fail" ] && exit 1 ;;
   network)
     # network inspect --format F NAME | create [--internal] [--label L]... NAME | rm NAME
     # A network is a file: line 1 its internal flag, line 2 its desk.managed label.
@@ -382,6 +390,80 @@ sed -i.bak 's/networks = \[cahce-net\]/port = 6379, networks = [cache-net]/' "$T
 rm -f "$TMP_DIR/inet_bad.dcf.bak"
 if "$DESK" validate "$TMP_DIR/inet_bad.dcf" >"$TMP_DIR/inet_bad.out" 2>&1; then echo "ports on an internal-only workload accepted" >&2; exit 1; fi
 grep 'joins only internal networks' "$TMP_DIR/inet_bad.out" >/dev/null || { echo "internal ports message: $(cat "$TMP_DIR/inet_bad.out")" >&2; exit 1; }
+
+echo "==> 9d. exec health probes of OCI workloads run inside the container (podman exec), on apply and on agent refresh"
+# A valkey-cli on the host PATH that records every run: the probe must never reach it.
+TRAP_BIN="$TMP_DIR/trapbin"
+mkdir -p "$TRAP_BIN"
+printf '#!/bin/sh\necho "$*" >> "%s/host-probe.log"\nexit 1\n' "$FAKE_STATE" > "$TRAP_BIN/valkey-cli"
+chmod +x "$TRAP_BIN/valkey-cli"
+PROBE_DB="$TMP_DIR/probe/state.db"
+cat > "$TMP_DIR/probe.dcf" <<DCF
+name = probe-smoke
+state = "$PROBE_DB"
+workloads = [
+  { name = valkey, namespace = cache, runtime = oci, image = "localhost/fake:1", health = "exec:valkey-cli ping" }
+]
+DCF
+probe_cid() { { sed -n "/^$1\$/,\$p" "$FAKE_STATE/argv.log" | grep '^\[run\].*\[desk.workload=valkey\]' | tail -n 1 | sed -n 's/.*\[--name\]\[\([^]]*\)\].*/\1/p'; } || true; }
+(
+  DESK="$DESK_ABS"
+  cd "$TMP_DIR"
+  export PATH="$FAKE_BIN:$TRAP_BIN:$PATH"
+  echo "---probe---" >> "$FAKE_STATE/argv.log"
+  "$DESK" apply "$TMP_DIR/probe.dcf" --state "$PROBE_DB" >/dev/null
+  CID="$(probe_cid ---probe---)"
+  [[ -n "$CID" ]] || { echo "valkey container not started: $(sed -n '/^---probe---$/,$p' "$FAKE_STATE/argv.log")" >&2; exit 1; }
+  sed -n '/^---probe---$/,$p' "$FAKE_STATE/argv.log" | grep -Fx "[exec][$CID][valkey-cli][ping]" >/dev/null || { echo "apply did not probe through podman exec: $(sed -n '/^---probe---$/,$p' "$FAKE_STATE/argv.log")" >&2; exit 1; }
+  "$DESK" status --state "$PROBE_DB" | grep 'cache/valkey.*healthy=yes' >/dev/null || { echo "valkey not healthy after apply" >&2; "$DESK" status --state "$PROBE_DB" >&2; exit 1; }
+  [[ ! -e "$FAKE_STATE/host-probe.log" ]] || { echo "exec probe ran on the host during apply: $(cat "$FAKE_STATE/host-probe.log")" >&2; exit 1; }
+  "$DESK" down --state "$PROBE_DB" >/dev/null
+)
+# A worker agent re-probes running replicas on every refresh pass; those probes must use podman exec too.
+PROBE_PORT=17491
+# Worker-side commands inspect containers, so they need the fake podman too.
+pdesk() { PATH="$FAKE_BIN:$TRAP_BIN:$PATH" "$DESK_ABS" "$@"; }
+PROBE_URL="http://127.0.0.1:$PROBE_PORT"
+PROBE_TOKEN="desk_smoke_token_probe"
+PROBE_W_DB="$TMP_DIR/probe/worker.db"
+sed -i.bak '/^state = /d' "$TMP_DIR/probe.dcf"
+rm -f "$TMP_DIR/probe.dcf.bak"
+echo "---probe-agent---" >> "$FAKE_STATE/argv.log"
+(cd "$TMP_DIR" && exec "$DESK_ABS" server --port "$PROBE_PORT" --token "$PROBE_TOKEN" --state "$TMP_DIR/probe/server.db") >"$TMP_DIR/probe-server.log" 2>&1 &
+PROBE_SRV_PID=$!
+for _ in $(seq 1 40); do curl -sf "$PROBE_URL/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+(cd "$TMP_DIR" && PATH="$FAKE_BIN:$TRAP_BIN:$PATH" exec "$DESK_ABS" agent --server "$PROBE_URL" --token "$PROBE_TOKEN" --name probe-worker \
+  --address 127.0.0.1 --interval 250 --state "$PROBE_W_DB") >"$TMP_DIR/probe-agent.log" 2>&1 &
+PROBE_AGENT_PID=$!
+for _ in $(seq 1 40); do "$DESK" nodes --server "$PROBE_URL" --token "$PROBE_TOKEN" | grep 'probe-worker.*status=ready' >/dev/null && break; sleep 0.1; done
+"$DESK" apply "$TMP_DIR/probe.dcf" --server "$PROBE_URL" --token "$PROBE_TOKEN" >/dev/null
+CID=""
+EXECS=0
+for _ in $(seq 1 80); do
+  CID="$(probe_cid ---probe-agent---)"
+  if [[ -n "$CID" ]]; then
+    EXECS="$(sed -n '/^---probe-agent---$/,$p' "$FAKE_STATE/argv.log" | grep -cFx "[exec][$CID][valkey-cli][ping]" || true)"
+    # One probe when the replica starts, then at least two refresh passes.
+    [[ "$EXECS" -ge 3 ]] && break
+  fi
+  sleep 0.15
+done
+[[ "$EXECS" -ge 3 ]] || { echo "agent refresh did not probe through podman exec ($EXECS execs): $(sed -n '/^---probe-agent---$/,$p' "$FAKE_STATE/argv.log")" >&2; cat "$TMP_DIR/probe-agent.log" >&2; exit 1; }
+[[ ! -e "$FAKE_STATE/host-probe.log" ]] || { echo "exec probe ran on the host during agent refresh: $(cat "$FAKE_STATE/host-probe.log")" >&2; exit 1; }
+for _ in $(seq 1 40); do pdesk status --state "$PROBE_W_DB" | grep 'cache/valkey.*running.*healthy=yes' >/dev/null && break; sleep 0.1; done
+pdesk status --state "$PROBE_W_DB" | grep 'cache/valkey.*running.*healthy=yes' >/dev/null || { echo "agent marked valkey unhealthy" >&2; pdesk status --state "$PROBE_W_DB" >&2; exit 1; }
+# The in-container exit status decides health: a failing `podman exec` turns the replica unhealthy.
+touch "$FAKE_STATE/exec-fail"
+for _ in $(seq 1 40); do pdesk status --state "$PROBE_W_DB" | grep 'cache/valkey.*running.*healthy=no' >/dev/null && break; sleep 0.1; done
+pdesk status --state "$PROBE_W_DB" | grep 'cache/valkey.*running.*healthy=no' >/dev/null || { echo "failing in-container probe left valkey healthy" >&2; pdesk status --state "$PROBE_W_DB" >&2; exit 1; }
+rm -f "$FAKE_STATE/exec-fail"
+[[ ! -e "$FAKE_STATE/host-probe.log" ]] || { echo "exec probe ran on the host during agent refresh: $(cat "$FAKE_STATE/host-probe.log")" >&2; exit 1; }
+"$DESK" down --server "$PROBE_URL" --token "$PROBE_TOKEN" >/dev/null
+for _ in $(seq 1 40); do pdesk status --state "$PROBE_W_DB" | grep 'No managed instances.' >/dev/null && break; sleep 0.15; done
+for p in "$PROBE_AGENT_PID" "$PROBE_SRV_PID"; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
+PROBE_AGENT_PID=""
+PROBE_SRV_PID=""
+pdesk down --state "$PROBE_W_DB" >/dev/null 2>&1 || true
 
 echo "==> 10. control-plane security boundaries (scripts/smoke_security.sh)"
 "$(dirname "$0")/smoke_security.sh" "$DESK"

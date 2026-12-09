@@ -166,7 +166,7 @@ security {
 
 // Shorthand: `health = "/healthz"`, `"tcp:5432"`, `"exec:..."`, or full table for custom timings:
 health {
-  kind = http                     // http | tcp | exec
+  kind = http                     // http | tcp | exec (exec runs inside the container; on the host for runtime = process)
   path = /healthz                 // http only
   port = 8080                     // optional: inherits the primary (first TCP) port when omitted
   interval = 2s                   // units: ms, s, m, h, d

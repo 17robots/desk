@@ -1,0 +1,149 @@
+// Exec health probes of container workloads run inside the container (`podman exec <container>
+// <cmd...>`), never on the host: a probe such as `health = "exec:valkey-cli ping"` must not need
+// valkey-cli installed on the node. Exec probes of `runtime = process` workloads still run on the host.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/testing"
+use "std/time"
+
+fn exec_probe_test_dir(arena: *mem.Arena, name: str) str {
+  dir := strings.format(arena, "/tmp/desk-exec-probe-test/{}", name)
+  if fs.exists(dir) {
+    fs.remove_tree_in(arena, dir) catch {}
+  }
+  fs.make_directory_all(dir) catch {}
+  return dir
+}
+
+fn write_exec_script(arena: *mem.Arena, path: str, body: str) {
+  fs.write_all(path, body) catch {}
+  args: [3][]const u8 = ["/bin/chmod", "+x", path]
+  no_cap := process.Captured{}
+  _ = process.capture(arena, "/bin/chmod", args[..], process.Options{ group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 1024, error_limit: 1024 }) catch no_cap
+}
+
+// A fake podman that logs each invocation's argv bracketed (one append per call) to argv.log and
+// exits with the code in `rc` (0 when absent); it hangs while `hang` exists.
+fn write_fake_podman(arena: *mem.Arena, dir: str) str {
+  path := strings.format(arena, "{}/podman", dir)
+  body := strings.format(
+    arena,
+    "#!/bin/sh\nl=; for a in \"$@\"; do l=\"$l[$a]\"; done; echo \"$l\" >> {}/argv.log\n[ -f {}/hang ] && sleep 5\n[ -f {}/rc ] && exit \"$(cat {}/rc)\"\nexit 0\n",
+    dir,
+    dir,
+    dir,
+    dir,
+  )
+  write_exec_script(arena, path, body)
+  return path
+}
+
+// A probe binary that records when it runs on the host.
+fn write_host_trap(arena: *mem.Arena, dir: str) str {
+  path := strings.format(arena, "{}/valkey-cli", dir)
+  write_exec_script(arena, path, strings.format(arena, "#!/bin/sh\necho \"$@\" >> {}/host-ran\nexit 0\n", dir))
+  return path
+}
+
+fn read_text(arena: *mem.Arena, path: str) str {
+  empty: []u8
+  return fs.read_all(arena, path, 64 * 1024) catch empty
+}
+
+fn test_exec_probe_container_exec_argv() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cmd: [2]str = ["valkey-cli", "ping"]
+  pod := container_exec_argv(arena, "/usr/bin/podman", "oci", "desk-cache-valkey-0", "x", cmd[..])
+  testing.expect(bytes.equal(strings.join(arena, pod, " "), "/usr/bin/podman exec desk-cache-valkey-0 valkey-cli ping"), strings.join(arena, pod, " "))
+  nerd := container_exec_argv(arena, "/usr/bin/nerdctl", "containerd", "c1", "x", cmd[..])
+  testing.expect(bytes.equal(strings.join(arena, nerd, " "), "/usr/bin/nerdctl exec c1 valkey-cli ping"), strings.join(arena, nerd, " "))
+  ctr := container_exec_argv(arena, "/usr/bin/ctr", "containerd", "c1", "desk-probe-7", cmd[..])
+  testing.expect(bytes.equal(strings.join(arena, ctr, " "), "/usr/bin/ctr -n desk tasks exec --exec-id desk-probe-7 c1 valkey-cli ping"), strings.join(arena, ctr, " "))
+  crun := container_exec_argv(arena, "/usr/bin/crun", "crun", "c1", "x", cmd[..])
+  testing.expect(bytes.equal(strings.join(arena, crun, " "), "/usr/bin/crun exec c1 valkey-cli ping"), strings.join(arena, crun, " "))
+
+  testing.expect(instance_in_container(&InstanceRecord{ runtime: "oci" }), "oci is a container")
+  testing.expect(instance_in_container(&InstanceRecord{ runtime: "containerd" }), "containerd is a container")
+  testing.expect(instance_in_container(&InstanceRecord{ runtime: "crun" }), "crun is a container")
+  testing.expect(!instance_in_container(&InstanceRecord{ runtime: "process" }), "process is not")
+}
+
+// The probe goes through `podman exec <container> <cmd...>`; the command never runs on the host.
+fn test_exec_probe_runs_inside_container_via_runtime_cli() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := exec_probe_test_dir(arena, "in-container")
+  podman := write_fake_podman(arena, dir)
+  trap := write_host_trap(arena, dir)
+  cmd: [2]str = [trap, "ping"]
+  probe := ProbeSpec{ kind: .Exec, cmd: cmd[..], timeout_ns: 2000000000 }
+  inst := InstanceRecord{ id: "cache-valkey-0", runtime: "oci", container_id: "desk-cache-valkey-0-abc" }
+
+  r := run_container_exec_probe(arena, podman, &inst, &probe)
+  testing.expect(r.ok, r.detail)
+  log := read_text(arena, strings.format(arena, "{}/argv.log", dir))
+  want := strings.format(arena, "[exec][desk-cache-valkey-0-abc][{}][ping]\n", trap)
+  testing.expect(bytes.equal(log, want), log)
+  testing.expect(!fs.exists(strings.format(arena, "{}/host-ran", dir)), "exec probe ran on the host")
+
+  // The container's exit status decides health.
+  fs.write_all(strings.format(arena, "{}/rc", dir), "3\n") catch {}
+  r_fail := run_container_exec_probe(arena, podman, &inst, &probe)
+  testing.expect(!r_fail.ok, "non-zero exit in the container is unhealthy")
+  testing.expect(bytes.contains(r_fail.detail, "exec exit 3"), r_fail.detail)
+  testing.expect(!fs.exists(strings.format(arena, "{}/host-ran", dir)), "failing exec probe ran on the host")
+}
+
+// The probe's own timeout bounds the in-container exec (not the 60s of `desk exec`).
+fn test_exec_probe_in_container_respects_probe_timeout() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := exec_probe_test_dir(arena, "timeout")
+  podman := write_fake_podman(arena, dir)
+  fs.write_all(strings.format(arena, "{}/hang", dir), "1\n") catch {}
+  cmd: [2]str = ["valkey-cli", "ping"]
+  probe := ProbeSpec{ kind: .Exec, cmd: cmd[..], timeout_ns: 300000000 }
+  inst := InstanceRecord{ id: "cache-valkey-0", runtime: "oci", container_id: "desk-cache-valkey-0-abc" }
+  t0 := time.monotonic_now()
+  r := run_container_exec_probe(arena, podman, &inst, &probe)
+  elapsed := time.since(t0)
+  testing.expect(!r.ok, "hung exec probe is unhealthy")
+  testing.expect(bytes.contains(r.detail, "timed out"), r.detail)
+  testing.expect(elapsed < 3 * time.Second, "probe timeout not applied")
+
+  empty_cmd: [0]str
+  r_empty := run_container_exec_probe(arena, podman, &inst, &ProbeSpec{ kind: .Exec, cmd: empty_cmd[..] })
+  testing.expect(!r_empty.ok, "empty exec probe cmd")
+  r_noid := run_container_exec_probe(arena, podman, &InstanceRecord{ runtime: "oci" }, &probe)
+  testing.expect(!r_noid.ok && bytes.contains(r_noid.detail, "no container id"), r_noid.detail)
+}
+
+// Through the public entry point a container instance's exec probe never runs on the host, whatever
+// container CLI (or none) this machine has; process instances keep running theirs on the host.
+fn test_exec_probe_instance_routing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := exec_probe_test_dir(arena, "routing")
+  trap := write_host_trap(arena, dir)
+  cmd: [2]str = [trap, "ping"]
+  probe := ProbeSpec{ kind: .Exec, cmd: cmd[..], timeout_ns: 2000000000 }
+
+  oci := InstanceRecord{ id: "x", runtime: "oci", container_id: "desk-exec-probe-test-no-such-container" }
+  r_oci := run_instance_probe(arena, &oci, &probe)
+  testing.expect(!r_oci.ok, r_oci.detail)
+  testing.expect(!fs.exists(strings.format(arena, "{}/host-ran", dir)), "oci exec probe ran on the host")
+
+  proc := InstanceRecord{ id: "y", runtime: "process", pid: 1 }
+  r_proc := run_instance_probe(arena, &proc, &probe)
+  testing.expect(r_proc.ok, r_proc.detail)
+  testing.expect(bytes.equal(read_text(arena, strings.format(arena, "{}/host-ran", dir)), "ping\n"), "process exec probe runs on the host")
+
+  // tcp probes are unchanged for container instances.
+  tcp := ProbeSpec{ kind: .Tcp, port: 1 }
+  testing.expect(bytes.equal(run_instance_probe(arena, &oci, &tcp).detail, run_probe(arena, &tcp).detail), "tcp probe unchanged")
+}

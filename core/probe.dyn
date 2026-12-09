@@ -45,6 +45,7 @@ pub fn run_probe(arena: *mem.Arena, probe: *const ProbeSpec) ProbeResult {
       return ProbeResult{ ok: false, detail: strings.format(arena, "http status {}", resp.status) }
     }
     .Exec => {
+      // Runs on the host: only right for `runtime = process` (see `run_instance_probe`).
       if probe.cmd.len == 0 { return ProbeResult{ ok: false, detail: "empty exec probe cmd" } }
       exe := resolve_executable(arena, probe.cmd[0])
       if exe.len == 0 {
@@ -55,24 +56,100 @@ pub fn run_probe(arena: *mem.Arena, probe: *const ProbeSpec) ProbeResult {
         argv[i] = probe.cmd[i]
       }
       env := inherit_base_env(arena)
-      timeout_ns := #cast(i64, probe.timeout_ns)
-      if timeout_ns <= 0 { timeout_ns = 2 * time.Second }
       cap := process.capture(
         arena,
         exe,
         argv,
         process.Options{ environment: env, group: true },
-        process.CaptureOptions{ timeout: timeout_ns, output_limit: 4096, error_limit: 4096 },
+        process.CaptureOptions{ timeout: exec_probe_timeout_ns(probe), output_limit: 4096, error_limit: 4096 },
       ) catch {
         return ProbeResult{ ok: false, detail: "exec probe spawn failed" }
       }
-      if cap.timed_out { return ProbeResult{ ok: false, detail: "exec probe timed out" } }
-      if cap.exit.finished && cap.exit.code == 0 {
-        return ProbeResult{ ok: true, detail: "exec exit 0" }
-      }
-      return ProbeResult{ ok: false, detail: strings.format(arena, "exec exit {}", cap.exit.code) }
+      return exec_probe_result(arena, &cap, "")
     }
   }
+}
+
+// Evaluates a health probe of a started instance. Exec probes of container instances (runtime oci,
+// containerd or crun) run INSIDE the container through the runtime CLI (`podman exec <container>
+// <cmd...>`), never on the host, where the probe's binary (e.g. `valkey-cli`) need not exist; exec
+// probes of process instances and http/tcp probes behave exactly as `run_probe`.
+pub fn run_instance_probe(arena: *mem.Arena, inst: *const InstanceRecord, probe: *const ProbeSpec) ProbeResult {
+  if probe.kind != .Exec || !instance_in_container(inst) { return run_probe(arena, probe) }
+  cli := instance_runtime_cli(arena, inst.runtime)
+  if cli.len == 0 {
+    return ProbeResult{ ok: false, detail: strings.format(arena, "exec probe: no CLI found for runtime {}", inst.runtime) }
+  }
+  return run_container_exec_probe(arena, cli, inst, probe)
+}
+
+// True for instances that run in a container (exec probes must enter it).
+pub fn instance_in_container(inst: *const InstanceRecord) bool {
+  return bytes.equal(inst.runtime, "oci") || bytes.equal(inst.runtime, "containerd") || bytes.equal(inst.runtime, "crun")
+}
+
+// The runtime CLI that manages containers of `runtime` (the same one that started them), or "".
+fn instance_runtime_cli(arena: *mem.Arena, runtime: str) str {
+  if bytes.equal(runtime, "oci") { return detect_oci_cli(arena) }
+  if bytes.equal(runtime, "containerd") { return detect_containerd_cli(arena) }
+  if bytes.equal(runtime, "crun") { return detect_crun_cli(arena) }
+  return ""
+}
+
+// Runs exec probe `probe` inside container instance `inst` with runtime CLI `cli`, bounded by the
+// probe's timeout (default 2s).
+fn run_container_exec_probe(arena: *mem.Arena, cli: str, inst: *const InstanceRecord, probe: *const ProbeSpec) ProbeResult {
+  if probe.cmd.len == 0 { return ProbeResult{ ok: false, detail: "empty exec probe cmd" } }
+  if inst.container_id.len == 0 { return ProbeResult{ ok: false, detail: "exec probe: instance has no container id" } }
+  exec_id := strings.format(arena, "desk-probe-{}", time.monotonic_ns())
+  argv := container_exec_argv(arena, cli, inst.runtime, inst.container_id, exec_id, probe.cmd)
+  cap := process.capture(
+    arena,
+    cli,
+    argv,
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: exec_probe_timeout_ns(probe), output_limit: 4096, error_limit: 4096 },
+  ) catch {
+    return ProbeResult{ ok: false, detail: "exec probe spawn failed" }
+  }
+  return exec_probe_result(arena, &cap, " in container")
+}
+
+// Argv that runs `cmd` inside container `container_id`: `<cli> exec <container> <cmd...>` for
+// podman/docker/nerdctl and crun/runc, `ctr -n desk tasks exec --exec-id <id> <container> <cmd...>`
+// for containerd driven by `ctr`.
+pub fn container_exec_argv(arena: *mem.Arena, cli: str, runtime: str, container_id: str, exec_id: str, cmd: []const str) [][]const u8 {
+  args := array.make_in<[]const u8>(arena)
+  array.push(&args, cli)
+  is_ctr := bytes.equal(runtime, "containerd") && !bytes.ends_with(cli, "/nerdctl") && !bytes.equal(cli, "nerdctl")
+  if is_ctr {
+    array.push(&args, "-n")
+    array.push(&args, "desk")
+    array.push(&args, "tasks")
+    array.push(&args, "exec")
+    array.push(&args, "--exec-id")
+    array.push(&args, exec_id)
+  } else {
+    array.push(&args, "exec")
+  }
+  array.push(&args, container_id)
+  for c in cmd { array.push(&args, c) }
+  return args.items
+}
+
+// Exec probe timeout: the probe's `timeout`, 2s when unset.
+fn exec_probe_timeout_ns(probe: *const ProbeSpec) i64 {
+  timeout_ns := #cast(i64, probe.timeout_ns)
+  if timeout_ns <= 0 { timeout_ns = 2 * time.Second }
+  return timeout_ns
+}
+
+fn exec_probe_result(arena: *mem.Arena, cap: *const process.Captured, where: str) ProbeResult {
+  if cap.timed_out { return ProbeResult{ ok: false, detail: strings.format(arena, "exec probe timed out{}", where) } }
+  if cap.exit.finished && cap.exit.code == 0 {
+    return ProbeResult{ ok: true, detail: strings.format(arena, "exec exit 0{}", where) }
+  }
+  return ProbeResult{ ok: false, detail: strings.format(arena, "exec exit {}{}", cap.exit.code, where) }
 }
 
 pub fn resolve_executable(arena: *mem.Arena, name: str) str {
