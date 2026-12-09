@@ -13,7 +13,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk validate <cluster.dcf>` | Validate against embedded DCF schemas. |
 | `desk resolve <cluster.dcf>` | Print canonical resolved DCF after `use`/`extend` and defaults. |
 | `desk diff <cluster.dcf> [--exit-code]` | Show desired-vs-actual plan (`--exit-code` exits `0` clean, `2` changes, `1` error). |
-| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. OCI ports publish on 127.0.0.1 unless a port sets `bind` (`ports { http = { port = 8080, bind = "0.0.0.0" } }`); `network = none` runs a container with no network (see the workload reference in [CONFIG.md](CONFIG.md)). |
+| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. OCI ports publish on 127.0.0.1 unless a port sets `bind` (`ports { http = { port = 8080, bind = "0.0.0.0" } }`), and over TCP unless a port sets `protocol = "udp"` (`ports { game = { port = 2456, protocol = "udp", bind = "0.0.0.0" } }`); `network = none` runs a container with no network (see the workload reference in [CONFIG.md](CONFIG.md)). |
 | `desk lock <cluster.dcf> [--out desk.images.lock] [--check]` | Resolve mutable OCI tags to immutable `@sha256:...` digests and write/verify `desk.images.lock`. |
 | `desk dev <cluster.dcf> [--port PORT]` | Hot-reload manifests & `draw` recipes, supervise processes, run cron jobs, serve local ingress. |
 | `desk down [--volumes\|-v]` | Stop managed workloads (and remove managed persistent OCI volumes with `--volumes`). |
@@ -28,7 +28,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk describe <target>` | Inspect full spec, instances, and events (`workload`, `node/NAME`, `KIND/NAME`). |
 | `desk logs <workload> [--ns NS] [--tail N] [-f]` | Read or live-stream (`-f`) local or remote worker logs. |
 | `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command locally or remotely on a worker node (`--server`). |
-| `desk port-forward <workload> <local>[:<remote>]` | Forward a local TCP port to a local or remote workload instance. |
+| `desk port-forward <workload> <local>[:<remote>]` | Forward a local TCP port to a local or remote workload instance. Without `:<remote>` it targets the workload's first TCP port; UDP ports are not forwarded. |
 | `desk scale <workload> <replicas> [--ns NS]` | Scale a running workload immediately. |
 | `desk restart <workload> [--ns NS]` | Gracefully restart a running workload. |
 | `desk rollout status` | Inspect multi-node rollout progress and auto-rollback state. |

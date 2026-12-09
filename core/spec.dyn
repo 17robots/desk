@@ -71,6 +71,8 @@ pub struct PortMapping {
   port: u16,
   // Host address the OCI runtime publishes this port on. Empty means the default, 127.0.0.1.
   bind: str,
+  // Transport protocol: "udp", or "tcp" (also when empty, the default). Validated at load time.
+  protocol: str,
 }
 
 pub struct VolumeSpec {
@@ -532,6 +534,45 @@ pub fn is_valid_bind_address(addr: str) bool {
   return digits > 0 && octets == 3
 }
 
+pub const PortProtocolTcp: str = "tcp"
+pub const PortProtocolUdp: str = "udp"
+
+pub fn port_is_udp(p: *const PortMapping) bool {
+  return bytes.equal(p.protocol, PortProtocolUdp)
+}
+
+// The first TCP port, or 0 when there is none. This is the workload's primary port: desk's default
+// health probe, ingress, DNS records, port-forward and the service mesh all dial it over TCP, so a
+// UDP port is never chosen even when it is listed first.
+pub fn primary_tcp_port(ports: []const PortMapping) u16 {
+  for p in ports {
+    if !port_is_udp(&p) { return p.port }
+  }
+  return 0
+}
+
+// True when `port` is declared only as UDP: a UDP entry has that number and no TCP entry does.
+// (TCP and UDP on the same number are different sockets, so a TCP entry makes the number dialable.)
+pub fn port_is_udp_only(ports: []const PortMapping, port: u16) bool {
+  udp := false
+  for p in ports {
+    if p.port != port { continue }
+    if port_is_udp(&p) {
+      udp = true
+    } else {
+      return false
+    }
+  }
+  return udp
+}
+
+fn decode_port_protocol(arena: *mem.Arena, v: *const dcf.Value) str {
+  if dcf.kind(v) == .Missing { return "" }
+  if dcf.kind(v) == .String { return v.text }
+  // A non-string value is kept as text so validation can name it instead of defaulting to TCP.
+  return dcf.format_value(arena, v)
+}
+
 fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf.Value) []PortMapping {
   list := array.make<PortMapping>(arena)
   if dcf.kind(port_v) == .Integer && !port_v.negative && port_v.magnitude <= 65535 {
@@ -545,10 +586,15 @@ fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf
       if dcf.kind(child) == .Integer && !child.negative {
         array.push(&list, PortMapping{ name: child.key, port: #cast(u16, child.magnitude) })
       } else if dcf.kind(child) == .Table {
-        // Long form: `name = { port = 8080, bind = "0.0.0.0" }`.
+        // Long form: `name = { port = 8080, bind = "0.0.0.0", protocol = "udp" }`.
         pv := dcf.get(child, "port")
         if dcf.kind(pv) == .Integer && !pv.negative && pv.magnitude <= 65535 {
-          array.push(&list, PortMapping{ name: child.key, port: #cast(u16, pv.magnitude), bind: val_str(dcf.get(child, "bind"), "") })
+          array.push(&list, PortMapping{
+            name: child.key,
+            port: #cast(u16, pv.magnitude),
+            bind: val_str(dcf.get(child, "bind"), ""),
+            protocol: decode_port_protocol(arena, dcf.get(child, "protocol")),
+          })
         }
       }
       child = child.next
@@ -856,6 +902,8 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
   for p in w.ports {
     strings.append(arena, &b, strings.format(arena, "\nport:{}={}", p.name, p.port))
     if p.bind.len > 0 { strings.append(arena, &b, strings.format(arena, "@{}", p.bind)) }
+    // Only UDP adds a suffix: "tcp" and the default hash the same, so existing TCP ports keep their hash.
+    if port_is_udp(&p) { strings.append(arena, &b, "/udp") }
   }
   for e in w.env {
     strings.append(arena, &b, strings.format(arena, "\nenv:{}={}", e.key, e.value))
@@ -1003,8 +1051,8 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   if wns.len == 0 { wns = "default" }
 
   wports := decode_ports(arena, dcf.get(item, "port"), dcf.get(item, "ports"))
-  primary_port: u16 = 0
-  if wports.len > 0 { primary_port = wports[0].port }
+  // The default probe and ingress port is the first TCP port; UDP ports are never dialed.
+  primary_port := primary_tcp_port(wports)
 
   can_val := dcf.get(item, "canary")
   can_spec := CanarySpec{ enabled: false, weight: 10, max_error_rate: 5, min_requests: 10 }
@@ -1118,6 +1166,27 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   for p in w.ports {
     if p.bind.len > 0 && !is_valid_bind_address(p.bind) {
       return strings.format(arena, "workload '{}/{}': port '{}' has an invalid bind address '{}' (use an IPv4 address such as 0.0.0.0 or 10.0.0.5)", w.namespace, w.name, p.name, p.bind)
+    }
+    if p.protocol.len > 0 && !bytes.equal(p.protocol, PortProtocolTcp) && !bytes.equal(p.protocol, PortProtocolUdp) {
+      return strings.format(arena, "workload '{}/{}': port '{}' has an unknown protocol '{}' (use \"tcp\" or \"udp\")", w.namespace, w.name, p.name, p.protocol)
+    }
+  }
+  if w.health.kind == .Http || w.health.kind == .Tcp {
+    probe_kind: str = "tcp"
+    if w.health.kind == .Http { probe_kind = "http" }
+    if w.health.port == 0 && w.ports.len > 0 && primary_tcp_port(w.ports) == 0 {
+      return strings.format(arena, "workload '{}/{}': the {} health probe needs a TCP port, but every port in 'ports' is UDP; add a TCP port or use an exec probe", w.namespace, w.name, probe_kind)
+    }
+    if w.health.port > 0 && port_is_udp_only(w.ports, w.health.port) {
+      return strings.format(arena, "workload '{}/{}': the {} health probe targets port {}, which is a UDP port; tcp and http probes need a TCP port (use an exec probe to check a UDP service)", w.namespace, w.name, probe_kind, w.health.port)
+    }
+  }
+  if w.ingress.enabled {
+    if w.ingress.port == 0 && w.ports.len > 0 && primary_tcp_port(w.ports) == 0 {
+      return strings.format(arena, "workload '{}/{}': HTTP ingress needs a TCP port, but every port in 'ports' is UDP; add a TCP port or remove 'ingress'", w.namespace, w.name)
+    }
+    if w.ingress.port > 0 && port_is_udp_only(w.ports, w.ingress.port) {
+      return strings.format(arena, "workload '{}/{}': HTTP ingress targets port {}, which is a UDP port; ingress needs a TCP port", w.namespace, w.name, w.ingress.port)
     }
   }
   if bytes.equal(w.network, NetworkNone) {

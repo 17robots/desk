@@ -235,7 +235,7 @@ DESK_ABS="$(cd "$(dirname "$DESK")" && pwd)/$(basename "$DESK")"
   "$DESK" down --state "$RT_DB" >/dev/null
 )
 
-echo "==> 9b. OCI publish bind address, empty argv elements and network = none reach the runtime CLI"
+echo "==> 9b. OCI publish bind address, UDP ports, empty argv elements and network = none reach the runtime CLI"
 NET_DB="$TMP_DIR/net/state.db"
 cat > "$TMP_DIR/net.dcf" <<DCF
 name = net-smoke
@@ -243,6 +243,9 @@ state = "$NET_DB"
 workloads = [
   { name = pub, namespace = net, runtime = oci, image = "localhost/fake:1", ports { http = { port = 18950, bind = "0.0.0.0" }, admin = { port = 18951, bind = "10.0.0.5" }, debug = 18952 }, cmd = [valkey-server, "--save", "", "--port", "6379"] }
   { name = sealed, namespace = net, runtime = oci, image = "localhost/fake:1", network = none, cmd = "valkey-server --save ''" }
+  { name = game, namespace = net, runtime = oci, image = "localhost/fake:1", replicas = 2, ports { game = { port = 2456, protocol = "udp", bind = "0.0.0.0" }, query = { port = 2457, protocol = "udp" }, web = { port = 18962, bind = "0.0.0.0" } } }
+  { name = udponly, namespace = net, runtime = oci, image = "localhost/fake:1", ports { game = { port = 2458, protocol = "udp", bind = "0.0.0.0" } } }
+  { name = boxedudp, namespace = net, runtime = crun, image = "localhost/fake:1", cmd = [/bin/sleep, "60"], ports { game = { port = 2459, protocol = "udp" } } }
 ]
 DCF
 # Log each podman argument bracketed, so an empty argument shows as [].
@@ -264,6 +267,22 @@ chmod +x "$FAKE_BIN/podman"
   echo "$SEALED_RUN" | grep -F '[--network][none]' >/dev/null || { echo "network = none not passed: $SEALED_RUN" >&2; exit 1; }
   if echo "$SEALED_RUN" | grep -F '[--network-alias]' >/dev/null; then echo "network = none got aliases: $SEALED_RUN" >&2; exit 1; fi
   echo "$SEALED_RUN" | grep -F '[valkey-server][--save][]' >/dev/null || { echo "quoted empty word dropped: $SEALED_RUN" >&2; exit 1; }
+  # UDP ports publish with /udp; the TCP port next to them keeps the plain form.
+  GAME_RUN0="$(grep '^\[run\].*\[desk.workload=game\]' "$FAKE_STATE/argv.log" | grep -F -- '-game-0-')"
+  GAME_RUN1="$(grep '^\[run\].*\[desk.workload=game\]' "$FAKE_STATE/argv.log" | grep -F -- '-game-1-')"
+  echo "$GAME_RUN0" | grep -F '[-p][0.0.0.0:2456:2456/udp]' >/dev/null || { echo "udp bind 0.0.0.0 not published: $GAME_RUN0" >&2; exit 1; }
+  echo "$GAME_RUN0" | grep -F '[-p][127.0.0.1:2457:2457/udp]' >/dev/null || { echo "default-bind udp not published: $GAME_RUN0" >&2; exit 1; }
+  echo "$GAME_RUN0" | grep -F '[-p][0.0.0.0:18962:18962]' >/dev/null || { echo "tcp port next to udp changed: $GAME_RUN0" >&2; exit 1; }
+  echo "$GAME_RUN1" | grep -F '[-p][0.0.0.0::2456/udp]' >/dev/null || { echo "extra replica udp port not ephemeral: $GAME_RUN1" >&2; exit 1; }
+  # The extra replica's host port is looked up for the TCP port, never the UDP one listed first.
+  grep '^\[port\].*\[18962\]$' "$FAKE_STATE/argv.log" >/dev/null || { echo "host port not queried for the tcp port" >&2; grep '^\[port\]' "$FAKE_STATE/argv.log" >&2; exit 1; }
+  if grep '^\[port\].*\[245[678]\]$' "$FAKE_STATE/argv.log" >/dev/null; then echo "host port queried for a udp port" >&2; exit 1; fi
+  # The instance port (what probes, ingress, DNS and port-forward dial) is the TCP port, or none.
+  "$DESK" get instances --state "$NET_DB" | grep 'net/game .*port=18962$' >/dev/null || { echo "game instance port is not the tcp port" >&2; "$DESK" get instances --state "$NET_DB" >&2; exit 1; }
+  "$DESK" get instances --state "$NET_DB" | grep 'net/udponly .*port=0$' >/dev/null || { echo "udp-only instance got a port" >&2; "$DESK" get instances --state "$NET_DB" >&2; exit 1; }
+  "$DESK" get instances --state "$NET_DB" | grep 'net/boxedudp .*port=0$' >/dev/null || { echo "udp-only crun instance got a port" >&2; "$DESK" get instances --state "$NET_DB" >&2; exit 1; }
+  if "$DESK" pf net/udponly 19999 --state "$NET_DB" >"$TMP_DIR/pf.out" 2>&1; then echo "port-forward to a udp-only workload succeeded" >&2; exit 1; fi
+  grep 'no exposed TCP port' "$TMP_DIR/pf.out" >/dev/null || { echo "port-forward message: $(cat "$TMP_DIR/pf.out")" >&2; exit 1; }
   "$DESK" down --state "$NET_DB" >/dev/null
 )
 

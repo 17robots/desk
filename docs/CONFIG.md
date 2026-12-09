@@ -91,6 +91,20 @@ port = 8080                // single port shorthand, OR `ports { http = 8080, me
 //     metrics = 9090                              // 127.0.0.1
 //   }
 // Extra replicas and surge instances get a random host port on 127.0.0.1 (or 0.0.0.0 with that bind).
+//
+// `protocol = "udp"` publishes a UDP port (`-p ADDR:PORT:PORT/udp`); the default and every short form
+// is "tcp". A game server such as Valheim needs UDP 2456-2457 reachable from outside the node:
+//   ports {
+//     game  = { port = 2456, protocol = "udp", bind = "0.0.0.0" }
+//     query = { port = 2457, protocol = "udp", bind = "0.0.0.0" }
+//   }
+// desk never dials a UDP port: the primary port (the default for `health` and `ingress`, the
+// instance port in `desk get`, DNS records and `desk port-forward`) is the first TCP port, and a
+// workload with only UDP ports has none. A `tcp:`/`http` health probe or an ingress that targets a
+// UDP port is rejected; use an exec probe (`health = "exec:..."`) to check a UDP service. TCP and
+// UDP on the same number are separate sockets, so both may be listed under different names.
+// Extra replicas get random UDP host ports the same way as TCP ones. The process and crun runtimes
+// share the host network, so the program's own UDP socket is the published port.
 
 env {
   APP_ENV = "prod"
@@ -123,7 +137,7 @@ security {
 health {
   kind = http                     // http | tcp | exec
   path = /healthz                 // http only
-  port = 8080                     // optional: inherits primary port when omitted
+  port = 8080                     // optional: inherits the primary (first TCP) port when omitted
   interval = 2s                   // units: ms, s, m, h, d
   timeout = 1s
   unhealthy_after = 3
@@ -147,11 +161,11 @@ schedules = [
   { name = nightly-cleanup, cron = "0 3 * * *", cmd = "./cleanup.sh" }
 ]
 
-// Shorthand: `ingress = "api.example.com"` or `"https://api.example.com/v1"` (inherits primary port)
+// Shorthand: `ingress = "api.example.com"` or `"https://api.example.com/v1"` (inherits the primary, first TCP, port)
 ingress {
   host = api.example.com          // or localhost / "*"
   path = /                        // longest-prefix match (e.g. /api vs /api/pay)
-  port = 8080                     // optional: inherits primary port when omitted
+  port = 8080                     // optional: inherits the primary (first TCP) port when omitted
   tls = false
 }
 

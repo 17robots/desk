@@ -1,0 +1,147 @@
+// UDP port publishing: `protocol = "udp"` in the long port form. UDP ports publish with a `/udp`
+// suffix and are never dialed as TCP (probes, ingress, the instance's primary port).
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn udp_load(arena: *mem.Arena, workload: str) LoadResult {
+  src := strings.format(arena, "name = udp\nworkloads = [\n  {}\n]\n", workload)
+  return parse_cluster_source(arena, src, "udp.dcf")
+}
+
+fn test_udp_ports_long_form_decodes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := udp_load(arena, "{ name = valheim, image = \"localhost/v:1\", ports { game = { port = 2456, protocol = \"udp\", bind = \"0.0.0.0\" }, query = { port = 2457, protocol = udp }, admin = { port = 8080, protocol = \"tcp\" }, metrics = 9090 } }")
+  testing.expect(r.ok, r.error)
+  if !r.ok { return }
+  ports := r.cluster.workloads[0].ports
+  testing.expect(ports.len == 4, "four ports")
+  if ports.len != 4 { return }
+  testing.expect(ports[0].port == 2456 && port_is_udp(&ports[0]) && bytes.equal(ports[0].bind, "0.0.0.0"), "udp with bind")
+  testing.expect(ports[1].port == 2457 && port_is_udp(&ports[1]), "bare udp")
+  testing.expect(ports[2].port == 8080 && !port_is_udp(&ports[2]), "explicit tcp")
+  testing.expect(ports[3].port == 9090 && !port_is_udp(&ports[3]) && ports[3].protocol.len == 0, "short form stays tcp")
+  // The primary port skips the UDP ports listed first.
+  testing.expect(primary_tcp_port(ports) == 8080, "primary port is the first TCP port")
+}
+
+fn test_udp_ports_short_forms_unchanged() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := udp_load(arena, "{ name = web, image = \"localhost/w:1\", port = 8080 }")
+  testing.expect(r.ok, r.error)
+  if r.ok {
+    p := r.cluster.workloads[0].ports
+    testing.expect(p.len == 1 && p[0].port == 8080 && !port_is_udp(&p[0]) && p[0].protocol.len == 0, "port = N is tcp")
+  }
+  r2 := udp_load(arena, "{ name = web, image = \"localhost/w:1\", ports { http = 8080 } }")
+  testing.expect(r2.ok, r2.error)
+  // Spelling out protocol = "tcp" is the default: same hash, so no recreate on upgrade.
+  r3 := udp_load(arena, "{ name = web, image = \"localhost/w:1\", ports { http = { port = 8080, protocol = \"tcp\" } } }")
+  testing.expect(r3.ok, r3.error)
+  if r2.ok && r3.ok {
+    testing.expect(bytes.equal(r2.cluster.workloads[0].spec_hash, r3.cluster.workloads[0].spec_hash), "explicit tcp hashes like the short form")
+  }
+}
+
+fn test_udp_ports_protocol_changes_spec_hash() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tcp := udp_load(arena, "{ name = g, image = \"localhost/g:1\", ports { game = { port = 2456, bind = \"0.0.0.0\" } } }")
+  udp := udp_load(arena, "{ name = g, image = \"localhost/g:1\", ports { game = { port = 2456, bind = \"0.0.0.0\", protocol = \"udp\" } } }")
+  testing.expect(tcp.ok, tcp.error)
+  testing.expect(udp.ok, udp.error)
+  if tcp.ok && udp.ok {
+    testing.expect(!bytes.equal(tcp.cluster.workloads[0].spec_hash, udp.cluster.workloads[0].spec_hash), "protocol is part of the spec hash")
+  }
+}
+
+fn test_udp_ports_bad_protocol_rejected() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bad: [3]str = ["\"sctp\"", "\"UDP\"", "17"]
+  for b in bad {
+    r := udp_load(arena, strings.format(arena, "{{ name = g, image = \"localhost/g:1\", ports {{ game = {{ port = 2456, protocol = {} }} }} }}", b))
+    testing.expect(!r.ok, strings.format(arena, "protocol {} is rejected", b))
+    testing.expect(bytes.contains(r.error, "protocol"), r.error)
+  }
+}
+
+fn test_udp_ports_same_number_tcp_and_udp_allowed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := udp_load(arena, "{ name = dns, image = \"localhost/d:1\", ports { dns_tcp = 5353, dns_udp = { port = 5353, protocol = \"udp\" } }, health = \"tcp:5353\" }")
+  testing.expect(r.ok, r.error)
+  if r.ok {
+    testing.expect(!port_is_udp_only(r.cluster.workloads[0].ports, 5353), "a TCP entry makes the number dialable")
+  }
+  // Two entries with the same name are still an error.
+  r2 := udp_load(arena, "{ name = dns, image = \"localhost/d:1\", ports { dns = 5353, dns = { port = 5353, protocol = \"udp\" } } }")
+  testing.expect(!r2.ok, "duplicate port name is rejected")
+}
+
+fn test_udp_ports_rejected_as_probe_target() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  game := "ports { game = { port = 2456, protocol = \"udp\" } }"
+  cases: [4]str = ["health = \"tcp:2456\"", "health = \"http://:2456/health\"", "health = \"/health\"", "health { kind = tcp, port = 2456 }"]
+  for c in cases {
+    r := udp_load(arena, strings.format(arena, "{{ name = g, image = \"localhost/g:1\", {}, {} }}", game, c))
+    testing.expect(!r.ok, strings.format(arena, "{} on a UDP port is rejected", c))
+    testing.expect(bytes.contains(r.error, "UDP") && bytes.contains(r.error, "probe"), r.error)
+  }
+  // An exec probe is fine, and so is a TCP probe on a TCP port next to UDP ones.
+  ok1 := udp_load(arena, strings.format(arena, "{{ name = g, image = \"localhost/g:1\", {}, health = \"exec:/bin/true\" }}", game))
+  testing.expect(ok1.ok, ok1.error)
+  ok2 := udp_load(arena, "{ name = g, image = \"localhost/g:1\", ports { game = { port = 2456, protocol = \"udp\" }, web = 8080 }, health = \"/health\" }")
+  testing.expect(ok2.ok, ok2.error)
+  if ok2.ok {
+    testing.expect(ok2.cluster.workloads[0].health.port == 8080, "the default probe port skips the UDP port listed first")
+  }
+}
+
+fn test_udp_ports_rejected_as_ingress_target() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := udp_load(arena, "{ name = g, image = \"localhost/g:1\", ports { game = { port = 2456, protocol = \"udp\" } }, ingress = \"game.local\" }")
+  testing.expect(!r.ok && bytes.contains(r.error, "ingress") && bytes.contains(r.error, "UDP"), r.error)
+  r2 := udp_load(arena, "{ name = g, image = \"localhost/g:1\", ports { game = { port = 2456, protocol = \"udp\" }, web = 8080 }, ingress { host = \"g.local\", port = 2456 } }")
+  testing.expect(!r2.ok && bytes.contains(r2.error, "ingress") && bytes.contains(r2.error, "UDP"), r2.error)
+  ok := udp_load(arena, "{ name = g, image = \"localhost/g:1\", ports { game = { port = 2456, protocol = \"udp\" }, web = 8080 }, ingress = \"g.local\" }")
+  testing.expect(ok.ok, ok.error)
+  if ok.ok {
+    testing.expect(ok.cluster.workloads[0].ingress.port == 8080, "the default ingress port skips the UDP port")
+  }
+}
+
+fn test_udp_ports_oci_publish_args() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  any := PortMapping{ name: "game", port: 2456, bind: "0.0.0.0", protocol: "udp" }
+  a := oci_publish_args(arena, &any, false)
+  testing.expect(a.len == 1 && bytes.equal(a[0], "0.0.0.0:2456:2456/udp"), "0.0.0.0 udp")
+  ae := oci_publish_args(arena, &any, true)
+  testing.expect(ae.len == 1 && bytes.equal(ae[0], "0.0.0.0::2456/udp"), "ephemeral udp keeps the suffix")
+  def := PortMapping{ name: "game", port: 2456, protocol: "udp" }
+  d := oci_publish_args(arena, &def, false)
+  testing.expect(d.len == 1 && bytes.equal(d[0], "127.0.0.1:2456:2456/udp"), "default bind udp")
+  priv := PortMapping{ name: "game", port: 2456, bind: "10.0.0.5", protocol: "udp" }
+  p := oci_publish_args(arena, &priv, false)
+  testing.expect(p.len == 2 && bytes.equal(p[0], "127.0.0.1:2456:2456/udp") && bytes.equal(p[1], "10.0.0.5:2456:2456/udp"), "private udp keeps the loopback rule")
+  tcp := PortMapping{ name: "http", port: 8080, bind: "0.0.0.0", protocol: "tcp" }
+  t := oci_publish_args(arena, &tcp, false)
+  testing.expect(t.len == 1 && bytes.equal(t[0], "0.0.0.0:8080:8080"), "explicit tcp has no suffix")
+}
+
+fn test_udp_ports_compose_import() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  yaml := "services:\n  valheim:\n    image: ghcr.io/lloesche/valheim-server\n    ports:\n      - \"2456:2456/udp\"\n      - 2457:2457/udp\n      - \"8080:80\"\n"
+  out := convert_compose_to_dcf(arena, yaml, "c")
+  testing.expect(bytes.contains(out, "p0 = { port = 2456, protocol = \"udp\" }"), out)
+  testing.expect(bytes.contains(out, "p1 = { port = 2457, protocol = \"udp\" }"), out)
+  testing.expect(bytes.contains(out, "p2 = 80\n"), out)
+}
