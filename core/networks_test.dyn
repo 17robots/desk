@@ -1,0 +1,206 @@
+// Cluster networks: `network { networks { cache-net { internal = true } } }` declares networks desk
+// creates, and a workload joins several with `networks = [default, cache-net]`.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn nets_load(arena: *mem.Arena, nets: str, workloads: str) LoadResult {
+  src := strings.format(arena, "name = nets\nnetwork {{\n  networks {{ {} }}\n}}\nworkloads = [\n  {}\n]\n", nets, workloads)
+  return parse_cluster_source(arena, src, "nets.dcf")
+}
+
+fn expect_error(r: *const LoadResult, needle: str, what: str) {
+  testing.expect(!r.ok, what)
+  if !r.ok { testing.expect(bytes.contains(r.error, needle), r.error) }
+}
+
+fn test_networks_parse_cluster_and_workload_lists() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(
+    arena,
+    "\"cache-net\" { internal = true }\n \"app-net\" {}",
+    "{ name = core, image = \"localhost/c:1\", port = 8080, networks = [default, cache-net] }\n  { name = valkey, image = \"localhost/v:1\", networks = [cache-net] }",
+  )
+  testing.expect(r.ok, r.error)
+  if !r.ok { return }
+  testing.expect(r.cluster.networks.len == 2, "two cluster networks")
+  cache := find_cluster_network(&r.cluster, "cache-net")
+  app := find_cluster_network(&r.cluster, "app-net")
+  testing.expect(cache != nil && cache.internal, "cache-net is internal")
+  testing.expect(app != nil && !app.internal, "internal defaults to false")
+  testing.expect(find_cluster_network(&r.cluster, "default") == nil, "default is not a declared network")
+  core := &r.cluster.workloads[0]
+  valkey := &r.cluster.workloads[1]
+  testing.expect(core.networks.len == 2 && bytes.equal(core.networks[0], "default") && bytes.equal(core.networks[1], "cache-net"), "core joins default and cache-net")
+  testing.expect(valkey.networks.len == 1 && bytes.equal(valkey.networks[0], "cache-net"), "valkey joins cache-net only")
+  testing.expect(workload_uses_cluster_network(core, "cache-net") && workload_uses_cluster_network(valkey, "cache-net"), "both use cache-net")
+  testing.expect(!workload_uses_cluster_network(core, "app-net"), "nobody uses app-net")
+  testing.expect(!workload_only_on_internal_networks(&r.cluster, core), "core also has the default network")
+  testing.expect(workload_only_on_internal_networks(&r.cluster, valkey), "valkey is internal-only")
+}
+
+fn test_networks_single_network_may_name_a_cluster_network() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = valkey, image = \"localhost/v:1\", network = cache-net }")
+  testing.expect(r.ok, r.error)
+  if !r.ok { return }
+  w := &r.cluster.workloads[0]
+  testing.expect(workload_uses_cluster_network(w, "cache-net"), "network = cache-net joins it")
+  testing.expect(workload_only_on_internal_networks(&r.cluster, w), "and only it")
+  // `default` resolves to the workload's own `network`.
+  r2 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = v, image = \"localhost/v:1\", network = cache-net, networks = [default] }")
+  testing.expect(r2.ok, r2.error)
+  if r2.ok {
+    testing.expect(workload_uses_cluster_network(&r2.cluster.workloads[0], "cache-net"), "default -> network")
+    testing.expect(workload_only_on_internal_networks(&r2.cluster, &r2.cluster.workloads[0]), "default -> internal network")
+  }
+}
+
+fn test_networks_reject_unknown_names() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = core, image = \"localhost/c:1\", networks = [default, cahce-net] }")
+  expect_error(&r, "unknown network 'cahce-net'", "a typo in networks is rejected")
+  // Without any declarations too.
+  r2 := parse_cluster_source(arena, "name = n\nworkloads = [ { name = c, image = \"localhost/c:1\", networks = [cache-net] } ]\n", "n.dcf")
+  expect_error(&r2, "unknown network 'cache-net'", "undeclared network rejected")
+  r3 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = core, image = \"localhost/c:1\", networks = [default] }")
+  testing.expect(r3.ok, r3.error)
+}
+
+fn test_networks_reject_ports_on_internal_only() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = valkey, image = \"localhost/v:1\", port = 6379, networks = [cache-net] }")
+  expect_error(&r, "joins only internal networks", "ports on an internal-only workload")
+  r2 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = valkey, image = \"localhost/v:1\", port = 6379, network = cache-net }")
+  expect_error(&r2, "joins only internal networks", "ports with network = <internal>")
+  r3 := nets_load(arena, "\"cache-net\" { internal = true }\n back { internal = true }", "{ name = v, image = \"localhost/v:1\", ports { db = 6379 }, networks = [cache-net, back] }")
+  expect_error(&r3, "joins only internal networks", "ports on two internal networks")
+  // A reachable network next to the internal one keeps the ports reachable.
+  r4 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = core, image = \"localhost/c:1\", port = 8080, networks = [default, cache-net] }")
+  testing.expect(r4.ok, r4.error)
+  r5 := nets_load(arena, "\"cache-net\" { internal = true }\n front {}", "{ name = core, image = \"localhost/c:1\", port = 8080, networks = [front, cache-net] }")
+  testing.expect(r5.ok, r5.error)
+}
+
+fn test_networks_reject_runtimes_that_cannot_join() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = p, runtime = process, cmd = \"sleep 60\", networks = [cache-net] }")
+  expect_error(&r, "only supported with runtime = oci", "process runtime with networks")
+  r2 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = c, runtime = crun, image = \"localhost/c:1\", networks = [default, cache-net] }")
+  expect_error(&r2, "only supported with runtime = oci", "crun runtime with networks")
+  r3 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = p, runtime = process, cmd = \"sleep 60\", network = cache-net }")
+  expect_error(&r3, "internal network 'cache-net' is only supported with runtime = oci", "process runtime on an internal network")
+  r4 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = c, runtime = containerd, image = \"localhost/c:1\", network = cache-net }")
+  expect_error(&r4, "internal network 'cache-net' is only supported with runtime = oci", "containerd runtime on an internal network")
+}
+
+fn test_networks_reject_bad_lists_and_names() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = c, image = \"localhost/c:1\", networks = [cache-net, cache-net] }")
+  expect_error(&r, "listed twice", "duplicate network")
+  r2 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = c, image = \"localhost/c:1\", network = none, networks = [cache-net] }")
+  expect_error(&r2, "network = none cannot be combined", "none plus networks")
+  r3 := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = c, image = \"localhost/c:1\", networks = [host] }")
+  expect_error(&r3, "is a network mode", "host in networks")
+  r4 := nets_load(arena, "default { internal = true }", "{ name = c, image = \"localhost/c:1\" }")
+  expect_error(&r4, "'default' is reserved", "declaring default")
+  r5 := nets_load(arena, "\"Cache.Net\" { internal = true }", "{ name = c, image = \"localhost/c:1\" }")
+  expect_error(&r5, "invalid network name", "network name rules")
+}
+
+fn test_networks_change_spec_hash() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  decl := "\"cache-net\" { internal = true }\n back {}"
+  none := nets_load(arena, decl, "{ name = c, image = \"localhost/c:1\" }")
+  dflt := nets_load(arena, decl, "{ name = c, image = \"localhost/c:1\", networks = [default] }")
+  one := nets_load(arena, decl, "{ name = c, image = \"localhost/c:1\", networks = [default, cache-net] }")
+  two := nets_load(arena, decl, "{ name = c, image = \"localhost/c:1\", networks = [default, cache-net, back] }")
+  swapped := nets_load(arena, decl, "{ name = c, image = \"localhost/c:1\", networks = [cache-net, default, back] }")
+  testing.expect(none.ok && dflt.ok && one.ok && two.ok && swapped.ok, "all load")
+  if !(none.ok && dflt.ok && one.ok && two.ok && swapped.ok) { return }
+  h0 := none.cluster.workloads[0].spec_hash
+  hd := dflt.cluster.workloads[0].spec_hash
+  h1 := one.cluster.workloads[0].spec_hash
+  h2 := two.cluster.workloads[0].spec_hash
+  hs := swapped.cluster.workloads[0].spec_hash
+  testing.expect(!bytes.equal(h0, h1), "joining a network changes the hash")
+  testing.expect(!bytes.equal(h1, h2), "joining another network changes the hash")
+  testing.expect(!bytes.equal(h0, hd), "an explicit list changes the hash")
+  // The first network decides the container's default route, so order matters.
+  testing.expect(!bytes.equal(h2, hs), "reordering changes the hash")
+  // A cluster declaring networks does not change the hash of a workload that does not use them.
+  plain := parse_cluster_source(arena, "name = nets\nworkloads = [ { name = c, image = \"localhost/c:1\" } ]\n", "p.dcf")
+  testing.expect(plain.ok, plain.error)
+  if plain.ok { testing.expect(bytes.equal(plain.cluster.workloads[0].spec_hash, h0), "declarations alone keep the hash") }
+}
+
+fn test_networks_assignment_loads_without_declarations() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(arena, "\"cache-net\" { internal = true }", "{ name = valkey, image = \"localhost/v:1\", networks = [cache-net] }")
+  testing.expect(r.ok, r.error)
+  if !r.ok { return }
+  // A node assignment carries the workload alone: its networks are not re-checked against the
+  // cluster's declarations, and its hash matches the control plane's.
+  a := parse_workload_source(arena, r.cluster.workloads[0].canonical_dcf)
+  testing.expect(a.ok, a.error)
+  if a.ok {
+    testing.expect(a.workload.networks.len == 1 && bytes.equal(a.workload.networks[0], "cache-net"), "networks survive")
+    testing.expect(bytes.equal(a.workload.spec_hash, r.cluster.workloads[0].spec_hash), "same hash on the worker")
+  }
+}
+
+fn test_networks_allow_from_still_applies() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := nets_load(
+    arena,
+    "\"cache-net\" { internal = true }",
+    "{ name = core, image = \"localhost/c:1\", networks = [default, cache-net] }\n  { name = valkey, image = \"localhost/v:1\", networks = [cache-net], allow_from = [core] }\n  { name = other, image = \"localhost/o:1\", networks = [cache-net] }",
+  )
+  testing.expect(r.ok, r.error)
+  if !r.ok { return }
+  pols := collect_cluster_netpols(arena, &r.cluster)
+  testing.expect(netpol_allows(pols, "default", "core", "default", "valkey", 6379), "core may reach valkey")
+  testing.expect(!netpol_allows(pols, "default", "other", "default", "valkey", 6379), "a peer on the same internal network is still denied")
+}
+
+fn test_networks_run_args_podman() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  nets: [2]str = ["default", "cache-net"]
+  args := oci_network_args(arena, "/usr/bin/podman", nets[..], "", "core", "app")
+  joined := strings.join(arena, args, " ")
+  testing.expect(bytes.equal(joined, "--network podman --network cache-net --network-alias core --network-alias core.app"), joined)
+  // `default` follows the workload's network (or network.oci_network) when set.
+  args2 := oci_network_args(arena, "podman", nets[..], "app-net", "core", "app")
+  joined2 := strings.join(arena, args2, " ")
+  testing.expect(bytes.equal(joined2, "--network app-net --network cache-net --network-alias core --network-alias core.app"), joined2)
+  // `default` resolving to a network already listed joins it once.
+  args3 := oci_network_args(arena, "podman", nets[..], "cache-net", "valkey", "app")
+  joined3 := strings.join(arena, args3, " ")
+  testing.expect(bytes.equal(joined3, "--network cache-net --network-alias valkey --network-alias valkey.app"), joined3)
+}
+
+fn test_networks_run_args_docker_per_network_aliases() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  nets: [2]str = ["default", "cache-net"]
+  args := oci_network_args(arena, "/usr/bin/docker", nets[..], "app-net", "core", "app")
+  joined := strings.join(arena, args, " ")
+  testing.expect(bytes.equal(joined, "--network name=app-net,alias=core,alias=core.app --network name=cache-net,alias=core,alias=core.app"), joined)
+  args2 := oci_network_args(arena, "docker", nets[..], "", "core", "app")
+  joined2 := strings.join(arena, args2, " ")
+  testing.expect(bytes.equal(joined2, "--network bridge --network name=cache-net,alias=core,alias=core.app"), joined2)
+  testing.expect(bytes.equal(oci_cli_default_network("/usr/local/bin/nerdctl"), "bridge"), "nerdctl default")
+  testing.expect(bytes.equal(oci_cli_default_network("/opt/podman/bin/podman"), "podman"), "podman default")
+}

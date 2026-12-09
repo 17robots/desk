@@ -133,6 +133,9 @@ pub struct WorkloadSpec {
   init_cmd: []str,
   workdir: str,
   network: str,
+  // Networks the workload joins, as written (`networks = [default, cache-net]`): cluster-declared
+  // network names and `default`. Empty means the single `network` (or the runtime default).
+  networks: []str,
   replicas: u32,
   cpu_millicores: u32,
   memory_bytes: u64,
@@ -197,6 +200,13 @@ pub struct PersistentVolumeClaimSpec {
   nfs_path: str,
 }
 
+// A network desk creates for the cluster: `network { networks { cache-net { internal = true } } }`.
+pub struct ClusterNetworkSpec {
+  name: str,
+  // No route out: members reach each other by name, but not the internet or published ports.
+  internal: bool,
+}
+
 pub struct ClusterSpec {
   name: str,
   provider: str,
@@ -208,6 +218,7 @@ pub struct ClusterSpec {
   ingress_port: u16,
   dns_domain: str,
   oci_network: str,
+  networks: []ClusterNetworkSpec,
   mesh: bool,
   multi_tenant: bool,
   namespaces: []str,
@@ -342,6 +353,12 @@ pub fn parse_cluster_source(arena: *mem.Arena, source: []const u8, base_path: st
 // schema is still enforced, but object names are not re-validated, so a revision applied before the
 // name rules existed (e.g. a workload named "Api.v2") still schedules, routes and scales.
 pub fn parse_stored_cluster_source(arena: *mem.Arena, source: []const u8, base_path: str) LoadResult {
+  return parse_stored_source(arena, source, base_path, false)
+}
+
+// `standalone` is set for a lone workload wrapped in a stub cluster (a node assignment): it has no
+// cluster network declarations, so its `networks` are not checked against them.
+fn parse_stored_source(arena: *mem.Arena, source: []const u8, base_path: str, standalone: bool) LoadResult {
   problem: dcf.Problem
   loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
   raw_val := dcf.parse_tree_with_loader(arena, source, base_path, &loader, &problem) catch {
@@ -362,7 +379,7 @@ pub fn parse_stored_cluster_source(arena: *mem.Arena, source: []const u8, base_p
   resolved := dcf.resolve(arena, raw_val, cluster_schema, &problem) catch {
     return LoadResult{ ok: false, error: dcf.describe(arena, &problem) }
   }
-  return decode_cluster_value(arena, resolved)
+  return decode_cluster_value(arena, resolved, standalone)
 }
 
 // Returns the canonical resolved DCF text for a cluster manifest file.
@@ -507,6 +524,84 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
 
 // `network = none` gives an OCI workload no network at all: no egress and no published ports.
 pub const NetworkNone: str = "none"
+// `network = host` shares the host's network namespace.
+pub const NetworkHost: str = "host"
+// In a workload's `networks` list, `default` is the network it joins without one: its `network`,
+// else `network.oci_network`, else the runtime's default bridge.
+pub const NetworkDefault: str = "default"
+
+// The declared cluster network called `name`, or nil.
+pub fn find_cluster_network(cluster: *const ClusterSpec, name: str) *const ClusterNetworkSpec {
+  for i in 0..cluster.networks.len {
+    if bytes.equal(cluster.networks[i].name, name) { return &cluster.networks[i] }
+  }
+  return nil
+}
+
+// Whether every network an OCI workload joins is a declared internal network, so nothing outside
+// them (the host, the internet, a published port) can reach it. `default` counts as internal only
+// when the workload's own network is a declared internal one.
+pub fn workload_only_on_internal_networks(cluster: *const ClusterSpec, w: *const WorkloadSpec) bool {
+  if w.networks.len == 0 {
+    cnet := find_cluster_network(cluster, w.network)
+    return cnet != nil && cnet.internal
+  }
+  for n in w.networks {
+    name := n
+    if bytes.equal(n, NetworkDefault) { name = w.network }
+    cnet := find_cluster_network(cluster, name)
+    if cnet == nil || !cnet.internal { return false }
+  }
+  return true
+}
+
+// Whether an OCI workload joins the declared cluster network `name` (via `networks` or `network`).
+pub fn workload_uses_cluster_network(w: *const WorkloadSpec, name: str) bool {
+  if w.networks.len == 0 { return bytes.equal(w.network, name) }
+  for n in w.networks {
+    if bytes.equal(n, name) { return true }
+    if bytes.equal(n, NetworkDefault) && bytes.equal(w.network, name) { return true }
+  }
+  return false
+}
+
+fn decode_cluster_networks(arena: *mem.Arena, v: *const dcf.Value, out: *array.Array<ClusterNetworkSpec>) str {
+  if dcf.kind(v) != .Table { return "" }
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .Table && item.key.len > 0 {
+      if bytes.equal(item.key, NetworkDefault) || bytes.equal(item.key, NetworkNone) || bytes.equal(item.key, NetworkHost) {
+        return strings.format(arena, "network '{}': '{}' is reserved; pick another name for a cluster network", item.key, item.key)
+      }
+      array.push(out, ClusterNetworkSpec{ name: item.key, internal: val_bool(dcf.get(item, "internal"), false) })
+    }
+    item = item.next
+  }
+  return ""
+}
+
+// Checks a workload's `network`/`networks` against the cluster's declared networks. Skipped for a
+// standalone workload (a node assignment), which carries no cluster network declarations.
+fn check_workload_networks(arena: *mem.Arena, cluster: *const ClusterSpec, w: *const WorkloadSpec, explicit_network: str) str {
+  for n in w.networks {
+    if bytes.equal(n, NetworkDefault) { continue }
+    if find_cluster_network(cluster, n) == nil {
+      return strings.format(arena, "workload '{}/{}': unknown network '{}' in 'networks'; declare it under network {{ networks {{ \"{}\" {{ internal = true }} }} }} or use \"default\"", w.namespace, w.name, n, n)
+    }
+  }
+  if w.runtime != .Oci {
+    // Only the OCI runtime joins container networks; anything else would silently keep host networking.
+    cnet := find_cluster_network(cluster, explicit_network)
+    if cnet != nil && cnet.internal {
+      return strings.format(arena, "workload '{}/{}': internal network '{}' is only supported with runtime = oci ({} cannot join it)", w.namespace, w.name, explicit_network, runtime_name(w.runtime))
+    }
+    return ""
+  }
+  if w.ports.len > 0 && workload_only_on_internal_networks(cluster, w) {
+    return strings.format(arena, "workload '{}/{}': publishes ports but joins only internal networks, so the ports would be unreachable; add \"default\" to 'networks' or remove 'port'/'ports'", w.namespace, w.name)
+  }
+  return ""
+}
 
 // Accepts a bare IPv4 dotted quad (`0.0.0.0`, `10.0.0.5`): the host address an OCI runtime
 // publishes a port on. IPv6 is not accepted yet: desk's probes and ingress reach instances over
@@ -862,6 +957,10 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
     strings.append(arena, &b, "\nnet=")
     strings.append(arena, &b, w.network)
   }
+  for n in w.networks {
+    strings.append(arena, &b, "\nnets=")
+    strings.append(arena, &b, n)
+  }
   strings.append(arena, &b, "\ncpu=")
   strings.append(arena, &b, strings.format(arena, "{}", w.cpu_millicores))
   strings.append(arena, &b, "\nmem=")
@@ -986,7 +1085,7 @@ fn push_unique_ns(list: *array.Array<str>, ns: str) {
   array.push(list, ns)
 }
 
-fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name: str, default_ns: str, cluster: *ClusterSpec, workloads_list: *array.Array<WorkloadSpec>) str {
+fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name: str, default_ns: str, cluster: *ClusterSpec, workloads_list: *array.Array<WorkloadSpec>, standalone: bool) str {
   rt_str := val_str(dcf.get(item, "runtime"), "oci")
   rt := RuntimeKind.Oci
   if bytes.equal(rt_str, "process") {
@@ -1027,7 +1126,8 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
     sc.cooldown_secs = cd_s
   }
 
-  wl_net := val_str(dcf.get(item, "network"), "")
+  explicit_net := val_str(dcf.get(item, "network"), "")
+  wl_net := explicit_net
   if wl_net.len == 0 { wl_net = cluster.oci_network }
 
   sec_val := dcf.get(item, "security")
@@ -1078,6 +1178,7 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
     init_cmd: decode_cmd_list(arena, dcf.get(item, "init_cmd")),
     workdir: val_str(dcf.get(item, "workdir"), ""),
     network: wl_net,
+    networks: decode_string_list(arena, dcf.get(item, "networks")),
     replicas: val_u32(dcf.get(item, "replicas"), 1),
     cpu_millicores: cpu_mc,
     memory_bytes: mem_bytes,
@@ -1197,6 +1298,29 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
       return strings.format(arena, "workload '{}/{}': network = none has no network to publish ports on; remove 'port'/'ports'", w.namespace, w.name)
     }
   }
+  if w.networks.len > 0 {
+    if w.runtime != .Oci {
+      return strings.format(arena, "workload '{}/{}': 'networks' is only supported with runtime = oci ({} cannot join container networks)", w.namespace, w.name, runtime_name(w.runtime))
+    }
+    if bytes.equal(w.network, NetworkNone) || bytes.equal(w.network, NetworkHost) {
+      return strings.format(arena, "workload '{}/{}': network = {} cannot be combined with 'networks'", w.namespace, w.name, w.network)
+    }
+    for i in 0..w.networks.len {
+      n := w.networks[i]
+      if bytes.equal(n, NetworkNone) || bytes.equal(n, NetworkHost) {
+        return strings.format(arena, "workload '{}/{}': '{}' is a network mode, not a network; use network = {} instead of 'networks'", w.namespace, w.name, n, n)
+      }
+      for j in 0..i {
+        if bytes.equal(w.networks[j], n) {
+          return strings.format(arena, "workload '{}/{}': network '{}' is listed twice in 'networks'", w.namespace, w.name, n)
+        }
+      }
+    }
+  }
+  if !standalone {
+    net_err := check_workload_networks(arena, cluster, &w, explicit_net)
+    if net_err.len > 0 { return net_err }
+  }
 
   // Check duplicate (namespace, name):
   for existing in workloads_list.items {
@@ -1241,7 +1365,7 @@ fn decode_resource_item(arena: *mem.Arena, item: *const dcf.Value, map_key: str,
   return ""
 }
 
-fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
+fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value, standalone: bool) LoadResult {
   canonical := dcf.format_value(arena, root)
   cluster := ClusterSpec{
     name: val_str(dcf.get(root, "name"), "default"),
@@ -1280,6 +1404,10 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     cluster.ingress_port = val_u16(dcf.get(net_val, "ingress_port"), 8080)
     cluster.dns_domain = val_str(dcf.get(net_val, "dns_domain"), "cluster.local")
     cluster.oci_network = val_str(dcf.get(net_val, "oci_network"), "")
+    nets := array.make<ClusterNetworkSpec>(arena)
+    nets_err := decode_cluster_networks(arena, dcf.get(net_val, "networks"), &nets)
+    if nets_err.len > 0 { return LoadResult{ ok: false, error: nets_err } }
+    cluster.networks = nets.items
     cluster.mesh = val_bool(dcf.get(net_val, "mesh"), false)
     cluster.multi_tenant = val_bool(dcf.get(net_val, "multi_tenant"), false)
   }
@@ -1379,7 +1507,7 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
   if dcf.kind(w_node) == .List {
     item := w_node.first
     for item != nil {
-      err := decode_workload_item(arena, item, "", default_ns, &cluster, &workloads_list)
+      err := decode_workload_item(arena, item, "", default_ns, &cluster, &workloads_list, standalone)
       if err.len > 0 { return LoadResult{ ok: false, error: err } }
       item = item.next
     }
@@ -1387,7 +1515,7 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value) LoadResult {
     item := w_node.first
     for item != nil {
       if dcf.kind(item) == .Table && item.key.len > 0 {
-        err := decode_workload_item(arena, item, item.key, default_ns, &cluster, &workloads_list)
+        err := decode_workload_item(arena, item, item.key, default_ns, &cluster, &workloads_list, standalone)
         if err.len > 0 { return LoadResult{ ok: false, error: err } }
       }
       item = item.next
@@ -1495,7 +1623,7 @@ pub struct WorkloadLoadResult {
 // Assignments are stored (or operator-generated) workloads, so names are not re-validated here.
 pub fn parse_workload_source(arena: *mem.Arena, source: []const u8) WorkloadLoadResult {
   wrapped := strings.format(arena, "name = agent\nworkloads = [\n{{\n{}\n}}\n]\n", source)
-  loaded := parse_stored_cluster_source(arena, wrapped, "assignment.dcf")
+  loaded := parse_stored_source(arena, wrapped, "assignment.dcf", true)
   if !loaded.ok || loaded.cluster.workloads.len == 0 {
     return WorkloadLoadResult{ ok: false, error: loaded.error }
   }

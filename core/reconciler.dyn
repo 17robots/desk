@@ -241,6 +241,7 @@ fn parallel_launch_replicas(
           cmd: w.cmd,
           workdir: w.workdir,
           oci_network: w.network,
+          oci_networks: w.networks,
           ephemeral_port: ephemeral_port,
           env: env,
           ports: w.ports,
@@ -479,6 +480,8 @@ fn reconcile_cluster_impl(
   }
   quota_err := check_namespace_quotas(arena, cluster)
   if quota_err.len > 0 { return ReconcileResult{ ok: false, error: quota_err } }
+  net_err := ensure_cluster_networks(arena, cluster)
+  if net_err.len > 0 { return ReconcileResult{ ok: false, error: net_err } }
   plan := build_plan(arena, cluster, current)
   started: usize = 0
   stopped: usize = 0
@@ -744,6 +747,51 @@ pub fn teardown_cluster(arena: *mem.Arena, store: *const StateStore) usize!io.Io
     store_commit(store)
   }
   return stopped
+}
+
+// Creates (or adopts) the declared cluster networks that OCI workloads join, before any workload
+// starts. Networks no OCI workload uses are left alone, so a manifest without them runs no extra
+// runtime commands. Returns "" or an error message.
+pub fn ensure_cluster_networks(arena: *mem.Arena, cluster: *const ClusterSpec) str {
+  if cluster.networks.len == 0 { return "" }
+  cli: str = ""
+  for cnet in cluster.networks {
+    used := false
+    for i in 0..cluster.workloads.len {
+      w := &cluster.workloads[i]
+      if w.runtime == .Oci && workload_uses_cluster_network(w, cnet.name) {
+        used = true
+        break
+      }
+    }
+    if !used { continue }
+    if cli.len == 0 {
+      cli = detect_oci_cli(arena)
+      if cli.len == 0 {
+        return strings.format(arena, "network '{}': no OCI runtime CLI (podman, docker or nerdctl) found to create it", cnet.name)
+      }
+    }
+    err := oci_ensure_network(arena, cli, cnet.name, cnet.internal)
+    if err.len > 0 { return err }
+  }
+  return ""
+}
+
+// Removes the latest revision's declared cluster networks that desk created (for `desk down`),
+// after their workloads have stopped. A network still in use, or made by hand, is kept.
+pub fn remove_managed_networks(arena: *mem.Arena, store: *const StateStore) usize {
+  empty_rev := RevisionRecord{}
+  latest := latest_revision(arena, store) catch empty_rev
+  if latest.canonical_dcf.len == 0 { return 0 }
+  parsed := parse_stored_cluster_source(arena, latest.canonical_dcf, "teardown.dcf")
+  if !parsed.ok || parsed.cluster.networks.len == 0 { return 0 }
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 { return 0 }
+  removed: usize = 0
+  for cnet in parsed.cluster.networks {
+    if oci_remove_managed_network(arena, cli, cnet.name) { removed += 1 }
+  }
+  return removed
 }
 
 fn find_workload(cluster: *const ClusterSpec, namespace: str, name: str) *const WorkloadSpec {
@@ -1083,6 +1131,7 @@ fn launch_replica_opts(arena: *mem.Arena, store: *const StateStore, w: *const Wo
     cmd: w.cmd,
     workdir: w.workdir,
     oci_network: w.network,
+    oci_networks: w.networks,
     ephemeral_port: ephemeral_port,
     env: env,
     ports: w.ports,

@@ -198,6 +198,24 @@ case "$cmd" in
     exit $rc ;;
   stop) for a in "$@"; do id="$a"; done; [ -f "$FAKE_STATE/oci-$id" ] && echo false > "$FAKE_STATE/oci-$id" ;;
   rm) for a in "$@"; do id="$a"; done; rm -f "$FAKE_STATE/oci-$id" ;;
+  network)
+    # network inspect --format F NAME | create [--internal] [--label L]... NAME | rm NAME
+    # A network is a file: line 1 its internal flag, line 2 its desk.managed label.
+    sub="$1"; shift
+    for a in "$@"; do net="$a"; done
+    case "$sub" in
+      inspect)
+        [ -f "$FAKE_STATE/net-$net" ] || { echo "Error: network $net: no such network" >&2; exit 125; }
+        case "$2" in *Labels*) sed -n 2p "$FAKE_STATE/net-$net" ;; *) sed -n 1p "$FAKE_STATE/net-$net" ;; esac ;;
+      create)
+        internal=false; managed=""
+        for a in "$@"; do
+          [ "$a" = --internal ] && internal=true
+          [ "$a" = desk.managed=true ] && managed=true
+        done
+        printf '%s\n%s\n' "$internal" "$managed" > "$FAKE_STATE/net-$net"; echo "$net" ;;
+      rm) rm -f "$FAKE_STATE/net-$net"; echo "$net" ;;
+    esac ;;
 esac
 exit 0
 SH
@@ -286,6 +304,84 @@ chmod +x "$FAKE_BIN/podman"
   grep 'no exposed TCP port' "$TMP_DIR/pf.out" >/dev/null || { echo "port-forward message: $(cat "$TMP_DIR/pf.out")" >&2; exit 1; }
   "$DESK" down --state "$NET_DB" >/dev/null
 )
+
+echo "==> 9c. internal cluster networks: created before their workloads, joined by name, removed on down"
+INET_DB="$TMP_DIR/inet/state.db"
+cat > "$TMP_DIR/inet.dcf" <<DCF
+name = inet-smoke
+namespace = inet
+state = "$INET_DB"
+network {
+  networks {
+    "cache-net" { internal = true }
+    "hand-net" { internal = true }
+    "spare-net" { internal = true }
+  }
+}
+workloads = [
+  { name = core, runtime = oci, image = "localhost/fake:1", port = 18970, networks = [default, cache-net] }
+  { name = valkey, runtime = oci, image = "localhost/fake:1", networks = [cache-net], allow_from = [core] }
+  { name = handy, runtime = oci, image = "localhost/fake:1", network = hand-net }
+]
+DCF
+(
+  DESK="$DESK_ABS"
+  cd "$TMP_DIR"
+  export PATH="$FAKE_BIN:$PATH"
+  # hand-net was made by hand (no desk.managed label): desk adopts it and never removes it.
+  printf 'true\n\n' > "$FAKE_STATE/net-hand-net"
+  echo "---inet---" >> "$FAKE_STATE/argv.log"
+  "$DESK" apply "$TMP_DIR/inet.dcf" --state "$INET_DB" >/dev/null
+  INET_LOG="$(sed -n '/^---inet---$/,$p' "$FAKE_STATE/argv.log")"
+  echo "$INET_LOG" | grep -Fx '[network][create][--internal][--label][desk.managed=true][cache-net]' >/dev/null || { echo "internal network not created: $INET_LOG" >&2; exit 1; }
+  [[ "$(echo "$INET_LOG" | grep -c '^\[network\]\[create\]')" -eq 1 ]] || { echo "unexpected network creates: $INET_LOG" >&2; exit 1; }
+  # The network exists before the first workload that joins it starts.
+  CREATE_AT="$(echo "$INET_LOG" | grep -n '^\[network\]\[create\]' | cut -d: -f1)"
+  FIRST_RUN_AT="$(echo "$INET_LOG" | grep -n '^\[run\]' | head -n 1 | cut -d: -f1)"
+  [[ "$CREATE_AT" -lt "$FIRST_RUN_AT" ]] || { echo "network created after a workload started: $INET_LOG" >&2; exit 1; }
+  CORE_RUN="$(echo "$INET_LOG" | grep '^\[run\].*\[desk.workload=core\]')"
+  VALKEY_RUN="$(echo "$INET_LOG" | grep '^\[run\].*\[desk.workload=valkey\]')"
+  HANDY_RUN="$(echo "$INET_LOG" | grep '^\[run\].*\[desk.workload=handy\]')"
+  echo "$CORE_RUN" | grep -F '[--network][podman][--network][cache-net][--network-alias][core][--network-alias][core.inet]' >/dev/null || { echo "core not on both networks: $CORE_RUN" >&2; exit 1; }
+  echo "$CORE_RUN" | grep -F '[-p][127.0.0.1:18970:18970]' >/dev/null || { echo "core port not published: $CORE_RUN" >&2; exit 1; }
+  echo "$VALKEY_RUN" | grep -F '[--network][cache-net][--network-alias][valkey][--network-alias][valkey.inet]' >/dev/null || { echo "valkey not on cache-net by name: $VALKEY_RUN" >&2; exit 1; }
+  if echo "$VALKEY_RUN" | grep -F '[--network][podman]' >/dev/null; then echo "valkey joined the default network: $VALKEY_RUN" >&2; exit 1; fi
+  echo "$HANDY_RUN" | grep -F '[--network][hand-net]' >/dev/null || { echo "network = hand-net not passed: $HANDY_RUN" >&2; exit 1; }
+  # Re-applying finds the network and creates nothing.
+  echo "---inet2---" >> "$FAKE_STATE/argv.log"
+  "$DESK" apply "$TMP_DIR/inet.dcf" --state "$INET_DB" >/dev/null
+  if sed -n '/^---inet2---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[network\]\[create\]' >/dev/null; then echo "re-apply created a network again" >&2; exit 1; fi
+  # down removes the network desk made, keeps the hand-made one, and never touches an unused one.
+  echo "---inet-down---" >> "$FAKE_STATE/argv.log"
+  "$DESK" down --state "$INET_DB" | grep 'removed 1 network(s)' >/dev/null || { echo "down did not report the removed network" >&2; exit 1; }
+  DOWN_LOG="$(sed -n '/^---inet-down---$/,$p' "$FAKE_STATE/argv.log")"
+  echo "$DOWN_LOG" | grep -Fx '[network][rm][cache-net]' >/dev/null || { echo "cache-net not removed on down: $DOWN_LOG" >&2; exit 1; }
+  if echo "$DOWN_LOG" | grep -F '[network][rm][hand-net]' >/dev/null; then echo "hand-made network removed: $DOWN_LOG" >&2; exit 1; fi
+  # The network goes only after its workloads are stopped.
+  RM_AT="$(echo "$DOWN_LOG" | grep -n '^\[network\]\[rm\]' | cut -d: -f1)"
+  LAST_STOP_AT="$(echo "$DOWN_LOG" | grep -n '^\[stop\]\|^\[rm\]' | tail -n 1 | cut -d: -f1)"
+  [[ "$RM_AT" -gt "$LAST_STOP_AT" ]] || { echo "network removed before its workloads stopped: $DOWN_LOG" >&2; exit 1; }
+  [[ ! -f "$FAKE_STATE/net-cache-net" && -f "$FAKE_STATE/net-hand-net" ]] || { echo "network files after down: $(ls "$FAKE_STATE")" >&2; exit 1; }
+  # A network that already exists WITHOUT --internal is never adopted as internal.
+  printf 'false\n\n' > "$FAKE_STATE/net-cache-net"
+  if "$DESK" apply "$TMP_DIR/inet.dcf" --state "$INET_DB" >"$TMP_DIR/inet.out" 2>&1; then echo "apply adopted a non-internal network" >&2; exit 1; fi
+  grep "network 'cache-net' already exists with internal = false" "$TMP_DIR/inet.out" >/dev/null || { echo "mismatch message: $(cat "$TMP_DIR/inet.out")" >&2; exit 1; }
+  if sed -n '/^---inet-down---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[run\]' >/dev/null; then echo "workloads started on a non-internal network" >&2; exit 1; fi
+  rm -f "$FAKE_STATE/net-cache-net" "$FAKE_STATE/net-hand-net"
+  "$DESK" down --state "$INET_DB" >/dev/null
+)
+# Load-time checks: unknown network names and ports on internal-only workloads.
+cat > "$TMP_DIR/inet_bad.dcf" <<'DCF'
+name = inet-bad
+network { networks { "cache-net" { internal = true } } }
+workloads = [ { name = valkey, image = "localhost/fake:1", networks = [cahce-net] } ]
+DCF
+if "$DESK" validate "$TMP_DIR/inet_bad.dcf" >"$TMP_DIR/inet_bad.out" 2>&1; then echo "unknown network accepted" >&2; exit 1; fi
+grep "unknown network 'cahce-net'" "$TMP_DIR/inet_bad.out" >/dev/null || { echo "unknown network message: $(cat "$TMP_DIR/inet_bad.out")" >&2; exit 1; }
+sed -i.bak 's/networks = \[cahce-net\]/port = 6379, networks = [cache-net]/' "$TMP_DIR/inet_bad.dcf"
+rm -f "$TMP_DIR/inet_bad.dcf.bak"
+if "$DESK" validate "$TMP_DIR/inet_bad.dcf" >"$TMP_DIR/inet_bad.out" 2>&1; then echo "ports on an internal-only workload accepted" >&2; exit 1; fi
+grep 'joins only internal networks' "$TMP_DIR/inet_bad.out" >/dev/null || { echo "internal ports message: $(cat "$TMP_DIR/inet_bad.out")" >&2; exit 1; }
 
 echo "==> 10. control-plane security boundaries (scripts/smoke_security.sh)"
 "$(dirname "$0")/smoke_security.sh" "$DESK"

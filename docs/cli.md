@@ -13,10 +13,10 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk validate <cluster.dcf>` | Validate against embedded DCF schemas. |
 | `desk resolve <cluster.dcf>` | Print canonical resolved DCF after `use`/`extend` and defaults. |
 | `desk diff <cluster.dcf> [--exit-code]` | Show desired-vs-actual plan (`--exit-code` exits `0` clean, `2` changes, `1` error). |
-| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. OCI ports publish on 127.0.0.1 unless a port sets `bind` (`ports { http = { port = 8080, bind = "0.0.0.0" } }`), and over TCP unless a port sets `protocol = "udp"` (`ports { game = { port = 2456, protocol = "udp", bind = "0.0.0.0" } }`); `network = none` runs a container with no network (see the workload reference in [CONFIG.md](CONFIG.md)). |
+| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. OCI ports publish on 127.0.0.1 unless a port sets `bind` (`ports { http = { port = 8080, bind = "0.0.0.0" } }`), and over TCP unless a port sets `protocol = "udp"` (`ports { game = { port = 2456, protocol = "udp", bind = "0.0.0.0" } }`); `network = none` runs a container with no network, and `networks = [default, cache-net]` joins several, creating the cluster's declared networks (`network { networks { "cache-net" { internal = true } } }`) first (see [CONFIG.md](CONFIG.md)). |
 | `desk lock <cluster.dcf> [--out desk.images.lock] [--check]` | Resolve mutable OCI tags to immutable `@sha256:...` digests and write/verify `desk.images.lock`. |
 | `desk dev <cluster.dcf> [--port PORT]` | Hot-reload manifests & `draw` recipes, supervise processes, run cron jobs, serve local ingress. |
-| `desk down [--volumes\|-v]` | Stop managed workloads (and remove managed persistent OCI volumes with `--volumes`). |
+| `desk down [--volumes\|-v]` | Stop managed workloads, remove the cluster networks desk created (label `desk.managed=true`), and remove managed persistent OCI volumes with `--volumes`. |
 
 ## Inspection, Debugging & TUI
 

@@ -24,6 +24,9 @@ pub struct StartRequest {
   cmd: []str,
   workdir: str,
   oci_network: str,
+  // The workload's `networks` list; when set it replaces `oci_network`, and `default` in it
+  // resolves to `oci_network` (or the runtime's default bridge).
+  oci_networks: []str,
   extra_hosts: []KvPair,
   ephemeral_port: bool,
   env: []KvPair,
@@ -627,6 +630,111 @@ pub fn oci_publish_args(arena: *mem.Arena, p: *const PortMapping, ephemeral: boo
   return out.items
 }
 
+fn oci_cli_is(cli: str, name: str) bool {
+  if bytes.equal(cli, name) { return true }
+  return cli.len > name.len && cli[cli.len - name.len - 1] == '/' && bytes.ends_with(cli, name)
+}
+
+// The network an OCI CLI attaches a container to when given no `--network`, by name.
+pub fn oci_cli_default_network(cli: str) str {
+  if oci_cli_is(cli, "podman") { return "podman" }
+  return "bridge"
+}
+
+// `run` arguments joining a container to several networks (`networks = [default, cache-net]`),
+// with the workload's DNS aliases on each, so peers on any of them reach it by name. `default`
+// resolves to `default_net` (the workload's `network` or `network.oci_network`), else the CLI's
+// default bridge. Podman and nerdctl apply `--network-alias` to every network; Docker applies it to
+// the first network only, so Docker gets the per-network form `--network name=NET,alias=...` (its
+// default `bridge` takes no aliases).
+pub fn oci_network_args(arena: *mem.Arena, cli: str, networks: []const str, default_net: str, workload: str, namespace: str) [][]const u8 {
+  out := array.make<[]const u8>(arena)
+  docker := oci_cli_is(cli, "docker")
+  seen := array.make<str>(arena)
+  for n in networks {
+    name := n
+    if bytes.equal(n, NetworkDefault) {
+      name = default_net
+      if name.len == 0 { name = oci_cli_default_network(cli) }
+    }
+    dup := false
+    for prev in seen.items {
+      if bytes.equal(prev, name) { dup = true }
+    }
+    if dup { continue }
+    array.push(&seen, name)
+    array.push(&out, "--network")
+    if docker && !bytes.equal(name, "bridge") {
+      array.push(&out, strings.format(arena, "name={},alias={},alias={}.{}", name, workload, workload, namespace))
+    } else {
+      array.push(&out, name)
+    }
+  }
+  if !docker {
+    array.push(&out, "--network-alias")
+    array.push(&out, workload)
+    array.push(&out, "--network-alias")
+    array.push(&out, strings.format(arena, "{}.{}", workload, namespace))
+  }
+  return out.items
+}
+
+fn oci_network_cmd(arena: *mem.Arena, cli: str, args: [][]const u8) process.Captured {
+  no_cap := process.Captured{}
+  cap := process.capture(
+    arena,
+    cli,
+    args,
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch no_cap
+  return cap
+}
+
+fn oci_cmd_ok(cap: *const process.Captured) bool {
+  return !cap.timed_out && cap.exit.finished && cap.exit.code == 0
+}
+
+// Makes sure the container network `name` exists with the given `internal` setting, creating it
+// (labelled `desk.managed=true`, so `desk down` knows desk made it) when missing. An existing
+// network is adopted only when its internal setting matches: an internal network that already
+// exists without `--internal` would silently allow egress. Returns "" or an error message.
+pub fn oci_ensure_network(arena: *mem.Arena, cli: str, name: str, internal: bool) str {
+  want: str = "false"
+  if internal { want = "true" }
+  insp_args: [6][]const u8 = [cli, "network", "inspect", "--format", "{{.Internal}}", name]
+  insp := oci_network_cmd(arena, cli, insp_args[..])
+  if oci_cmd_ok(&insp) {
+    got := trim_ascii(insp.output)
+    if bytes.equal(got, want) { return "" }
+    return strings.format(arena, "network '{}' already exists with internal = {}, but the manifest declares internal = {}; remove it (`{} network rm {}`) so desk can recreate it", name, got, want, cli, name)
+  }
+  args := array.make<[]const u8>(arena)
+  array.push(&args, cli)
+  array.push(&args, "network")
+  array.push(&args, "create")
+  if internal { array.push(&args, "--internal") }
+  array.push(&args, "--label")
+  array.push(&args, "desk.managed=true")
+  array.push(&args, name)
+  cr := oci_network_cmd(arena, cli, args.items)
+  if oci_cmd_ok(&cr) { return "" }
+  msg := trim_ascii(cr.errors)
+  if msg.len == 0 { msg = trim_ascii(cr.output) }
+  return strings.format(arena, "cannot create network '{}': {}", name, msg)
+}
+
+// Removes the container network `name` if desk created it (label `desk.managed=true`); a network
+// made by hand is left alone. Returns whether it was removed.
+pub fn oci_remove_managed_network(arena: *mem.Arena, cli: str, name: str) bool {
+  insp_args: [6][]const u8 = [cli, "network", "inspect", "--format", "{{index .Labels \"desk.managed\"}}", name]
+  insp := oci_network_cmd(arena, cli, insp_args[..])
+  if !oci_cmd_ok(&insp) || !bytes.equal(trim_ascii(insp.output), "true") { return false }
+  rm_args: [4][]const u8 = [cli, "network", "rm", name]
+  rm := oci_network_cmd(arena, cli, rm_args[..])
+  return oci_cmd_ok(&rm)
+}
+
 fn oci_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoErr {
   cli := detect_oci_cli(arena)
   if cli.len == 0 { fail .NotFound }
@@ -645,7 +753,11 @@ fn oci_start(arena: *mem.Arena, req: *const StartRequest) StartResult!io.IoErr {
   array.push(&args, "--label")
   array.push(&args, strings.format(arena, "desk.workload={}", req.workload))
 
-  if bytes.equal(req.oci_network, NetworkNone) {
+  if req.oci_networks.len > 0 {
+    for net_arg in oci_network_args(arena, cli, req.oci_networks, req.oci_network, req.workload, req.namespace) {
+      array.push(&args, net_arg)
+    }
+  } else if bytes.equal(req.oci_network, NetworkNone) {
     // No network namespace peers, no egress: aliases and published ports don't apply.
     array.push(&args, "--network")
     array.push(&args, NetworkNone)

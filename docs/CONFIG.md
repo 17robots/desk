@@ -36,6 +36,9 @@ network {
   mesh = false             // enable WireGuard mesh metadata (`desk mesh`)
   oci_network = my_net     // shared Podman/Docker network for all OCI workloads & CRDs
   multi_tenant = false     // strict cross-namespace default-deny nftables + cloud IMDS drops
+  networks {               // networks desk creates for workloads to join with `networks = [...]`
+    "cache-net" { internal = true }   // quote names with '-'; internal = no route out
+  }
 }
 
 quotas {
@@ -54,13 +57,27 @@ workloads { ... }          // keyed map (or list `[ ... ]`) — see Section 3
 gitops { ... }             // see Section 6
 ```
 
+**Cluster networks.** `network { networks { ... } }` declares container networks (OCI runtime), keyed by name. `internal = true` makes a network with no route out: its members reach each other by name, but not the internet, and nothing outside can reach them through a published port. On `desk apply`, desk creates each declared network that an OCI workload joins before any workload starts (`podman network create --internal --label desk.managed=true cache-net`; Docker and nerdctl take the same arguments). A network that already exists is adopted when its internal setting matches, and the apply fails when it doesn't, so a network made without `--internal` never passes for an internal one. `desk down` removes the declared networks desk created (label `desk.managed=true`) once their workloads have stopped; a network made by hand, or still in use, is kept. The names `default`, `none` and `host` are reserved. Changing `internal` on a network that already exists fails the apply until you remove the network (`desk down` first). On a multi-node cluster, worker agents don't create networks: a workload's networks must already exist on its node, or its start fails.
+
+A typical stack keeps a cache off the internet while the app still reaches it by name:
+
+```dcf
+network {
+  networks { "cache-net" { internal = true } }
+}
+workloads {
+  core   { image = "localhost/core:1", port = 8080, networks = [default, cache-net] }  // reaches valkey:6379
+  valkey { image = "docker.io/valkey/valkey:8", networks = [cache-net], allow_from = [core] }
+}
+```
+
 ---
 
 ## 3. Workload Reference (`workloads { <name> { ... } }`)
 
 Declare workloads as a keyed map (`workloads { api { ... } }`, where the key sets `name`) or an ordered list (`workloads = [...]`), inline or inherited via `extend "./base/api.dcf"`. Every shorthand expands to a full structured table whenever you need finer control:
 
-**Names.** Workload, namespace, resource, volume, quota and network-policy names (and the cluster name) must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. Node names (`desk agent --name`) may also use uppercase letters and `.`.
+**Names.** Workload, namespace, resource, volume, quota, cluster network and network-policy names (and the cluster name) must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. Node names (`desk agent --name`) may also use uppercase letters and `.`.
 
 
 ```dcf
@@ -75,6 +92,7 @@ init_cmd = "./migrate.sh"  // optional pre-start hook (string or argv list)
 workdir = "/app"
 network = my_net           // optional override for cluster.network.oci_network
                            // `none`: no network at all, so no egress and no published ports (oci only)
+networks = [default, cache-net]  // join several networks instead (oci only); see "Cluster networks" above
 replicas = 2               // 0..1000 (ignored when mode = daemon)
 
 resources {
@@ -105,6 +123,19 @@ port = 8080                // single port shorthand, OR `ports { http = 8080, me
 // UDP on the same number are separate sockets, so both may be listed under different names.
 // Extra replicas get random UDP host ports the same way as TCP ones. The process and crun runtimes
 // share the host network, so the program's own UDP socket is the published port.
+//
+// `networks = [...]` joins every listed network, replacing the single `network`. Entries are names
+// declared under the cluster's `network { networks { ... } }` (an unknown name is rejected) and
+// `default`: the network the workload joins without the list (its `network`, else
+// `network.oci_network`, else the runtime's default bridge, `podman` or `bridge`). The workload's
+// DNS aliases (`<name>` and `<name>.<namespace>`) apply on every network, so peers on an internal
+// network reach it by name; `allow_from` and network policies still apply on top. A workload whose
+// networks are all internal cannot publish ports (they would be unreachable): add `default` or drop
+// the ports. `network = cache-net` alone also works for a declared network. Only runtime = oci
+// joins networks: `networks` on another runtime, or `network` naming an internal network, is
+// rejected. Adding, removing or reordering networks changes the spec hash, so the workload is
+// recreated. Docker gets per-network aliases (`--network name=NET,alias=...`); its default
+// `bridge` takes no aliases, so with Docker give `default` a user-defined `network`/`oci_network`.
 
 env {
   APP_ENV = "prod"
