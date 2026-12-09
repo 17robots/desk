@@ -204,6 +204,10 @@ fn parallel_launch_replicas(
   env := resolve_workload_env(arena, store, w) catch {
     return BatchLaunchResult{ ok: false, error: strings.format(arena, "failed to resolve secrets/env for {}/{}", w.namespace, w.name) }
   }
+  fprep := prepare_workload_files(arena, store, w, w.spec_hash)
+  if fprep.error.len > 0 {
+    return BatchLaunchResult{ ok: false, error: strings.format(arena, "{}/{}: {}", w.namespace, w.name, fprep.error) }
+  }
   if w.init_cmd.len > 0 {
     ir := run_rollout_hook(arena, w.init_cmd, env, w.workdir)
     if !ir.ok {
@@ -248,6 +252,7 @@ fn parallel_launch_replicas(
           env: env,
           ports: w.ports,
           volumes: w.volumes,
+          files: fprep.mounts,
           log_path: log_path,
           cpu_millicores: w.cpu_millicores,
           memory_bytes: w.memory_bytes,
@@ -518,6 +523,7 @@ fn reconcile_cluster_impl(
       .Delete => {
         existing := list_workload_instances(arena, store, act.namespace, act.name) catch []
         stopped += parallel_stop_instances(arena, store, existing, 5000000000)
+        remove_workload_config_files(arena, config_files_root(arena, store.state_dir), act.namespace, act.name)
         record_event(store, act.namespace, act.name, "delete", act.summary) catch {}
       }
       .Create => {
@@ -690,6 +696,7 @@ fn reconcile_cluster_impl(
             stopped += 1
           }
         }
+        if w.files.len > 0 { prune_unused_config_files(arena, store, w) }
         record_event(store, act.namespace, act.name, "update", act.summary) catch {}
       }
     }
@@ -747,6 +754,10 @@ pub fn teardown_cluster(arena: *mem.Arena, store: *const StateStore) usize!io.Io
       record_event(store, inst.namespace, inst.workload, "down", strings.format(arena, "stopped {}", inst.id)) catch {}
     }
     store_commit(store)
+    files_root := config_files_root(arena, store.state_dir)
+    for inst in instances {
+      remove_workload_config_files(arena, files_root, inst.namespace, inst.workload)
+    }
   }
   return stopped
 }
@@ -1093,6 +1104,56 @@ fn resolve_workload_env(arena: *mem.Arena, store: *const StateStore, w: *const W
   return list.items
 }
 
+struct FilesPrep {
+  mounts: []FileMount,
+  error: str,
+}
+
+// Writes `w`'s config files for revision `rev` under the state directory, resolving `secret` files
+// from desk's secret store, and returns their mounts. An error names the file and the secret
+// reference, never a secret's value.
+fn prepare_workload_files(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, rev: str) FilesPrep {
+  if w.files.len == 0 { return FilesPrep{} }
+  values := array.make_borrowing<KvPair>(arena)
+  for f in w.files {
+    if !bytes.equal(f.source, FileSourceSecret) { continue }
+    ref := parse_secret_ref(w.namespace, f.secret)
+    missing := false
+    empty_v: str = ""
+    v := get_secret(arena, store, ref.namespace, ref.name) catch {
+      missing = true
+      break empty_v
+    }
+    if missing {
+      return FilesPrep{ error: strings.format(arena, "secret '{}' for file {} could not be resolved", f.secret, f.path) }
+    }
+    array.push(&values, KvPair{ key: f.path, value: v })
+  }
+  keep := array.make_borrowing<str>(arena)
+  insts := list_workload_instances(arena, store, w.namespace, w.name) catch []
+  for inst in insts { array.push(&keep, inst.spec_hash) }
+  root := config_files_root(arena, store.state_dir)
+  failed := false
+  no_mounts: []FileMount
+  mounts := write_config_files(arena, root, w.namespace, w.name, rev, w.files, values.items, keep.items) catch {
+    failed = true
+    break no_mounts
+  }
+  if failed {
+    return FilesPrep{ error: strings.format(arena, "could not write its config files under {}/{}/{}", root, w.namespace, w.name) }
+  }
+  return FilesPrep{ mounts: mounts }
+}
+
+// After a rollout: removes `w`'s config file revisions that no replica runs any more.
+fn prune_unused_config_files(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec) {
+  insts := list_workload_instances(arena, store, w.namespace, w.name) catch { return }
+  keep := array.make_borrowing<str>(arena)
+  for inst in insts { array.push(&keep, inst.spec_hash) }
+  if keep.items.len == 0 { return }
+  prune_config_revisions(arena, strings.format(arena, "{}/{}/{}", config_files_root(arena, store.state_dir), w.namespace, w.name), keep.items[0], keep.items)
+}
+
 fn primary_port(w: *const WorkloadSpec) i64 {
   if w.ingress.enabled && w.ingress.port > 0 { return w.ingress.port }
   if w.health.port > 0 { return w.health.port }
@@ -1106,6 +1167,11 @@ fn launch_replica(arena: *mem.Arena, store: *const StateStore, w: *const Workloa
 
 fn launch_replica_opts(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, replica_idx: i64, ephemeral_port: bool) InstanceRecord!io.IoErr {
   env := try resolve_workload_env(arena, store, w)
+  fprep := prepare_workload_files(arena, store, w, w.spec_hash)
+  if fprep.error.len > 0 {
+    console.eprintln("{}/{}: {}", w.namespace, w.name, fprep.error)
+    fail .InvalidInput
+  }
   if w.init_cmd.len > 0 {
     ir := run_rollout_hook(arena, w.init_cmd, env, w.workdir)
     if !ir.ok {
@@ -1138,6 +1204,7 @@ fn launch_replica_opts(arena: *mem.Arena, store: *const StateStore, w: *const Wo
     env: env,
     ports: w.ports,
     volumes: w.volumes,
+    files: fprep.mounts,
     log_path: log_path,
     cpu_millicores: w.cpu_millicores,
     memory_bytes: w.memory_bytes,

@@ -551,6 +551,144 @@ TGT_LISTEN_PID=""
 rm -f "$FAKE_STATE/port-map"
 pdesk down --state "$TGT_W_DB" >/dev/null 2>&1 || true
 
+echo "==> 9f. config files: rendered, written read-only per revision, mounted into the container, rolled out on change"
+CFG_DB="$TMP_DIR/cfg/state.db"
+CFG_SECRET="$(printf 'line one\nk3y-%s' "$$")"
+CFG_SECRET="$CFG_SECRET" "$DESK" secret set cfg_key --value-env CFG_SECRET --ns cfg --state "$CFG_DB" >/dev/null
+write_cfg_manifest() {
+  cat > "$TMP_DIR/cfg.dcf" <<DCF
+name = cfg-smoke
+state = "$CFG_DB"
+workloads = [
+  { name = web, namespace = cfg, runtime = oci, image = "localhost/fake:1", files {
+    "/etc/searxng/settings.yml" { yaml { use_default_settings = true, server { limiter = true, port = 8080, secret_key = "$1" }, search { formats = [html] } } }
+    "/etc/searxng/limiter.toml" { toml { botdetection { trusted_proxies = ["127.0.0.0/8", "::1"], ip_limit { link_token = false } } } }
+    "/etc/app/raw.conf" { content = "raw: \"as is\"\nno = rendering", mode = "0640", owner = "$(id -u):$(id -g)" }
+    "/etc/app/app.json" { json { name = app, ports = [8080] } }
+    "/run/secrets/key" { secret = cfg_key }
+  } }
+  { name = boxed, namespace = cfg, runtime = crun, image = "localhost/fake:1", cmd = [/bin/sleep, "60"], files {
+    "/etc/boxed.yml" { yaml { a = "1" } }
+  } }
+]
+DCF
+}
+write_cfg_manifest v1
+echo "---cfg---" >> "$FAKE_STATE/argv.log"
+(
+  DESK="$DESK_ABS"
+  cd "$TMP_DIR"
+  export PATH="$FAKE_BIN:$PATH"
+  "$DESK" apply "$TMP_DIR/cfg.dcf" --state "$CFG_DB" >"$TMP_DIR/cfg-apply.log" 2>&1 || { cat "$TMP_DIR/cfg-apply.log" >&2; exit 1; }
+  RUN1="$(sed -n '/^---cfg---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[run\].*\[desk.workload=web\]')"
+  [[ "$(echo "$RUN1" | wc -l)" -eq 1 ]] || { echo "expected one web run: $RUN1" >&2; exit 1; }
+  REV1="$(ls "$TMP_DIR/cfg/files/cfg/web")"
+  [[ "$(echo "$REV1" | wc -l)" -eq 1 ]] || { echo "expected one revision directory: $REV1" >&2; exit 1; }
+  ROOT1="$TMP_DIR/cfg/files/cfg/web/$REV1/root"
+  for f in /etc/searxng/settings.yml /etc/searxng/limiter.toml /etc/app/raw.conf /etc/app/app.json /run/secrets/key; do
+    echo "$RUN1" | grep -F "[-v][$ROOT1$f:$f:ro]" >/dev/null || { echo "$f not mounted read-only: $RUN1" >&2; exit 1; }
+  done
+  printf 'use_default_settings: true\nserver:\n  limiter: true\n  port: 8080\n  secret_key: v1\nsearch:\n  formats:\n    - html\n' > "$TMP_DIR/want.yml"
+  cmp "$TMP_DIR/want.yml" "$ROOT1/etc/searxng/settings.yml" || { echo "settings.yml differs:" >&2; cat "$ROOT1/etc/searxng/settings.yml" >&2; exit 1; }
+  printf '[botdetection]\ntrusted_proxies = ["127.0.0.0/8", "::1"]\n\n[botdetection.ip_limit]\nlink_token = false\n' > "$TMP_DIR/want.toml"
+  cmp "$TMP_DIR/want.toml" "$ROOT1/etc/searxng/limiter.toml" || { echo "limiter.toml differs:" >&2; cat "$ROOT1/etc/searxng/limiter.toml" >&2; exit 1; }
+  printf 'raw: "as is"\nno = rendering' > "$TMP_DIR/want.raw"
+  cmp "$TMP_DIR/want.raw" "$ROOT1/etc/app/raw.conf" || { echo "raw.conf differs" >&2; exit 1; }
+  printf '{\n  "name": "app",\n  "ports": [\n    8080\n  ]\n}\n' > "$TMP_DIR/want.json"
+  cmp "$TMP_DIR/want.json" "$ROOT1/etc/app/app.json" || { echo "app.json differs" >&2; exit 1; }
+  printf '%s' "$CFG_SECRET" > "$TMP_DIR/want.key"
+  cmp "$TMP_DIR/want.key" "$ROOT1/run/secrets/key" || { echo "secret file differs" >&2; exit 1; }
+  # Modes: 0644 by default, as declared, 0600 for a secret; owner as declared; the files root is private.
+  [[ "$(ls -l "$ROOT1/etc/searxng/settings.yml" | cut -c1-10)" == "-rw-r--r--" ]] || { ls -l "$ROOT1/etc/searxng/settings.yml" >&2; exit 1; }
+  [[ "$(ls -l "$ROOT1/etc/app/raw.conf" | cut -c1-10)" == "-rw-r-----" ]] || { ls -l "$ROOT1/etc/app/raw.conf" >&2; exit 1; }
+  [[ "$(ls -l "$ROOT1/run/secrets/key" | cut -c1-10)" == "-rw-------" ]] || { ls -l "$ROOT1/run/secrets/key" >&2; exit 1; }
+  [[ "$(ls -ln "$ROOT1/etc/app/raw.conf" | awk '{print $3":"$4}')" == "$(id -u):$(id -g)" ]] || { ls -ln "$ROOT1/etc/app/raw.conf" >&2; exit 1; }
+  [[ "$(ls -ld "$TMP_DIR/cfg/files" | cut -c1-10)" == "drwx------" ]] || { ls -ld "$TMP_DIR/cfg/files" >&2; exit 1; }
+  # The secret's value never shows in desk's output, status, events or the runtime's arguments.
+  KEY_PART="k3y-$$"
+  for out in "$TMP_DIR/cfg-apply.log" "$FAKE_STATE/argv.log"; do
+    if grep -F "$KEY_PART" "$out" >/dev/null; then echo "secret value leaked into $out" >&2; exit 1; fi
+  done
+  for sub in "status" "get instances" "get events" "get workloads" "describe web"; do
+    if "$DESK" $sub --state "$CFG_DB" 2>&1 | grep -F "$KEY_PART" >/dev/null; then echo "secret value shown by desk $sub" >&2; exit 1; fi
+  done
+  # crun: the bundle's config.json bind-mounts the file read-only.
+  BUNDLE="$(ls -d "$TMP_DIR"/.desk/bundles/desk-cfg-boxed-* | head -n 1)"
+  BOXED_SRC="$(ls -d "$TMP_DIR"/cfg/files/cfg/boxed/*/root/etc/boxed.yml)"
+  grep -F "{\"destination\":\"/etc/boxed.yml\",\"type\":\"bind\",\"source\":\"$BOXED_SRC\",\"options\":[\"rbind\",\"ro\"]}" "$BUNDLE/config.json" >/dev/null || { echo "crun bundle lacks the file mount: $(cat "$BUNDLE/config.json")" >&2; exit 1; }
+  # The same manifest again: nothing to roll out.
+  echo "---cfg-same---" >> "$FAKE_STATE/argv.log"
+  "$DESK" apply "$TMP_DIR/cfg.dcf" --state "$CFG_DB" >/dev/null
+  if sed -n '/^---cfg-same---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[run\]' >/dev/null; then echo "unchanged files restarted a replica" >&2; exit 1; fi
+  # A change to one file's content is a new revision: a new replica mounts the new file, the old one
+  # is removed, and the old revision's directory with it.
+  OLD_CID="$(echo "$RUN1" | sed -n 's/.*\[--name\]\[\([^]]*\)\].*/\1/p')"
+  write_cfg_manifest v2
+  echo "---cfg-v2---" >> "$FAKE_STATE/argv.log"
+  "$DESK" apply "$TMP_DIR/cfg.dcf" --state "$CFG_DB" >/dev/null
+  RUN2="$(sed -n '/^---cfg-v2---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[run\].*\[desk.workload=web\]')"
+  [[ -n "$RUN2" ]] || { echo "a file content change did not roll out web" >&2; exit 1; }
+  if sed -n '/^---cfg-v2---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[run\].*\[desk.workload=boxed\]' >/dev/null; then echo "boxed restarted though its files did not change" >&2; exit 1; fi
+  sed -n '/^---cfg-v2---$/,$p' "$FAKE_STATE/argv.log" | grep -Fx "[rm][-f][$OLD_CID]" >/dev/null || { echo "old replica $OLD_CID not removed: $(sed -n '/^---cfg-v2---$/,$p' "$FAKE_STATE/argv.log")" >&2; exit 1; }
+  REV2="$(ls "$TMP_DIR/cfg/files/cfg/web")"
+  [[ "$(echo "$REV2" | wc -l)" -eq 1 && "$REV2" != "$REV1" ]] || { echo "revision directories after rollout: $REV2 (was $REV1)" >&2; exit 1; }
+  echo "$RUN2" | grep -F "[-v][$TMP_DIR/cfg/files/cfg/web/$REV2/root/etc/searxng/settings.yml:/etc/searxng/settings.yml:ro]" >/dev/null || { echo "new replica does not mount the new revision: $RUN2" >&2; exit 1; }
+  grep -x '  secret_key: v2' "$TMP_DIR/cfg/files/cfg/web/$REV2/root/etc/searxng/settings.yml" >/dev/null || { echo "new content not written" >&2; exit 1; }
+  # Process workloads have no container to mount files into: refused before anything starts.
+  printf 'name = cfg-proc\nworkloads = [ { name = p, runtime = process, cmd = [/bin/true], files { "/etc/x" { content = x } } } ]\n' > "$TMP_DIR/cfg-proc.dcf"
+  if "$DESK" validate "$TMP_DIR/cfg-proc.dcf" >"$TMP_DIR/cfg-proc.out" 2>&1; then echo "files on a process workload validated" >&2; exit 1; fi
+  grep -F "runtime = process has none" "$TMP_DIR/cfg-proc.out" >/dev/null || { echo "process refusal message: $(cat "$TMP_DIR/cfg-proc.out")" >&2; exit 1; }
+  "$DESK" down --state "$CFG_DB" >/dev/null
+  [[ ! -e "$TMP_DIR/cfg/files/cfg/web" ]] || { echo "desk down left the config files behind" >&2; ls -R "$TMP_DIR/cfg/files" >&2; exit 1; }
+)
+
+# On a worker agent: the server resolves the secret file's value for this node only, the agent writes
+# the files under its own state directory and mounts them; the value stays out of both logs.
+CFG_PORT=17493
+CFG_URL="http://127.0.0.1:$CFG_PORT"
+CFG_W_DB="$TMP_DIR/cfgmn/worker.db"
+mkdir -p "$TMP_DIR/cfgmn"
+(cd "$TMP_DIR" && exec "$DESK_ABS" server --port "$CFG_PORT" --token "$PROBE_TOKEN" --state "$TMP_DIR/cfgmn/server.db") >"$TMP_DIR/cfg-server.log" 2>&1 &
+PROBE_SRV_PID=$!
+for _ in $(seq 1 40); do curl -sf "$CFG_URL/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+(cd "$TMP_DIR" && PATH="$FAKE_BIN:$PATH" exec "$DESK_ABS" agent --server "$CFG_URL" --token "$PROBE_TOKEN" --name cfg-worker \
+  --address 127.0.0.1 --interval 250 --state "$CFG_W_DB") >"$TMP_DIR/cfg-agent.log" 2>&1 &
+PROBE_AGENT_PID=$!
+for _ in $(seq 1 40); do "$DESK" nodes --server "$CFG_URL" --token "$PROBE_TOKEN" | grep 'cfg-worker.*status=ready' >/dev/null && break; sleep 0.1; done
+CFG_SECRET="$CFG_SECRET" "$DESK" secret set cfg_key --value-env CFG_SECRET --ns cfg --server "$CFG_URL" --token "$PROBE_TOKEN" >/dev/null
+cat > "$TMP_DIR/cfgmn.dcf" <<DCF
+name = cfgmn-smoke
+workloads = [
+  { name = web, namespace = cfg, runtime = oci, image = "localhost/fake:1", files {
+    "/etc/app/app.yml" { yaml { greeting = "hello", port = 8080 } }
+    "/run/secrets/key" { secret = cfg_key }
+  } }
+]
+DCF
+echo "---cfgmn---" >> "$FAKE_STATE/argv.log"
+"$DESK" apply "$TMP_DIR/cfgmn.dcf" --server "$CFG_URL" --token "$PROBE_TOKEN" >/dev/null
+MN_RUN=""
+for _ in $(seq 1 80); do
+  MN_RUN="$(sed -n '/^---cfgmn---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[run\].*\[desk.workload=web\]' || true)"
+  [[ -n "$MN_RUN" ]] && break
+  sleep 0.1
+done
+[[ -n "$MN_RUN" ]] || { echo "agent did not start the workload with files" >&2; cat "$TMP_DIR/cfg-agent.log" >&2; exit 1; }
+MN_KEY="$(ls -d "$TMP_DIR"/cfgmn/files/cfg/web/*/root/run/secrets/key | head -n 1)"
+[[ -n "$MN_KEY" ]] || { echo "agent wrote no secret file" >&2; exit 1; }
+printf '%s' "$CFG_SECRET" | cmp - "$MN_KEY" || { echo "agent secret file differs" >&2; exit 1; }
+printf 'greeting: hello\nport: 8080\n' | cmp - "$(dirname "$(dirname "$(dirname "$MN_KEY")")")/etc/app/app.yml" || { echo "agent yaml file differs" >&2; exit 1; }
+echo "$MN_RUN" | grep -F "[-v][$MN_KEY:/run/secrets/key:ro]" >/dev/null || { echo "agent did not mount the secret file: $MN_RUN" >&2; exit 1; }
+for out in "$TMP_DIR/cfg-server.log" "$TMP_DIR/cfg-agent.log" "$FAKE_STATE/argv.log"; do
+  if grep -F "k3y-$$" "$out" >/dev/null; then echo "secret value leaked into $out" >&2; exit 1; fi
+done
+"$DESK" down --server "$CFG_URL" --token "$PROBE_TOKEN" >/dev/null
+for _ in $(seq 1 40); do pdesk status --state "$CFG_W_DB" | grep 'No managed instances.' >/dev/null && break; sleep 0.15; done
+for p in "$PROBE_AGENT_PID" "$PROBE_SRV_PID"; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
+PROBE_AGENT_PID=""
+PROBE_SRV_PID=""
+pdesk down --state "$CFG_W_DB" >/dev/null 2>&1 || true
+
 echo "==> 10. control-plane security boundaries (scripts/smoke_security.sh)"
 "$(dirname "$0")/smoke_security.sh" "$DESK"
 

@@ -155,6 +155,21 @@ volumes = [
   "/tmp/scratch"                  // ephemeral volume shorthand (or full { kind = ephemeral, ... })
 ]
 
+// Config files desk writes and mounts read-only into the container (see "Config Files" below)
+files {
+  "/etc/app/app.yml"  { yaml { server { port = 8080, limiter = true } } }
+  "/etc/app/app.toml" { toml { botdetection { ip_limit { link_token = true } } } }
+  "/etc/app/app.json" { json { features = [search, images] } }
+  "/etc/app/raw.conf" {
+    content = """
+      listen 8080
+      """
+    mode = "0640"
+    owner = "1000:1000"
+  }
+  "/run/secrets/tls.key" { secret = tls_key }   // a secret reference, written 0600
+}
+
 security {
   run_as_non_root = true          // --user 1000:1000
   read_only_rootfs = true         // --read-only
@@ -235,11 +250,41 @@ Instead of Helm templates or Kustomize YAML patches, DCF has native composition:
   ```
 Inspect the final merged manifest anytime with `desk resolve deploy/prod.dcf`.
 
+### Config Files (`files`)
+
+`files` makes a workload self-contained: instead of copying config files onto the host and bind-mounting them with a `host` volume, declare them on the workload. Each key is the absolute path inside the container; each value gives exactly one source:
+
+| Source | The file holds |
+| --- | --- |
+| `content = "..."` | the string, byte for byte (a `"""` block string strips the common indent) |
+| `yaml { ... }` (or `yaml = [ ... ]`) | the table or list rendered as YAML |
+| `toml { ... }` | the table rendered as TOML |
+| `json { ... }` (or `json = [ ... ]`) | the table or list rendered as indented JSON |
+| `secret = "<ref>"` | the value of a secret reference, the same forms as in `secrets` |
+
+Optional per file: `mode`, octal permission bits as a string (`"0640"`) or a number (`0o640`), at most `0777`, default `"0644"` (`"0600"` for `secret`); and `owner`, a numeric host uid (`1000`) or `"uid:gid"`, default desk's own user. desk sets the owner with `fchown`, so a different owner needs desk to run as root; under rootless podman the host uid is mapped into the container's user namespace, so leave `owner` unset there (the files belong to your user, which is root in the container).
+
+**Rendering.** Keys come out in the order the manifest gives them, so the same manifest always renders the same bytes. DCF values map directly: strings, integers, floats, bools, lists and tables (DCF has no null; write a string if the program wants one). Durations (`30s`) and sizes (`64MiB`) are rejected: write the number or a quoted string the program expects.
+
+- YAML is block style with a two-space indent. A string is written plain only when every YAML 1.1 and 1.2 reader takes it for that string: `"123"`, `"true"`, `"yes"`, `"null"`, `"1:20"`, `"2026-11-30"`, `"0x1F"` and anything with `: `, `#` or other indicators are double-quoted. A multi-line string becomes a literal block (`|`, `|-` or `|+`, keeping its trailing newlines) when that keeps it exact, else a double-quoted string with `\n`. Control characters, NEL and the Unicode line separators are escaped. Floats are written as `1.0e+5`, the form PyYAML reads as a float.
+- TOML: within each table, plain keys (scalars, arrays, inline tables) come first in their written order, then sub-tables as `[a.b]` sections and lists of tables as `[[a.b]]` sections, also in written order, because TOML cannot put a plain key after a section. Tables inside arrays are inline (`{ k = v }`). An integer must fit TOML's signed 64 bits. A multi-line string at a table's top level is written as a `"""` string.
+- JSON is indented by two spaces, with a final newline; U+2028/2029 are escaped.
+
+The emitters are checked against PyYAML, `tomllib` and `json` by `scripts/config_files_roundtrip.py` (random values, parsed back and compared).
+
+**Where the files live.** desk writes each file under its state directory, `<state dir>/files/<namespace>/<workload>/<spec hash>/root/<path>` (the `files` directory is `0700`), and bind-mounts each one read-only at its path: `-v SRC:PATH:ro` for podman, docker and nerdctl, `--mount type=bind,...,options=rbind:ro` for `ctr`, and an `rbind,ro` mount in the bundle for crun/runc. Missing directories are created on the host and by the runtime in the container. A file under a volume's mount point is mounted on top of the volume. On a cluster, each agent writes the files of its own replicas under its own state directory.
+
+**Rollouts.** Every file's path, source, content, mode and owner (and a secret file's reference) is part of the workload's spec hash, so changing any of them rolls the workload out like any other change, into a new revision directory. A running replica keeps the files it started with; a revision directory is removed once no replica runs it, and a workload's files are removed when it is deleted or by `desk down`.
+
+**Secrets.** A `secret` file's value is resolved when a replica starts, exactly like a `secrets` env var and under the same RBAC and server rules (see [Secret References](#secret-references)); on a cluster the server resolves it for the node that runs the replica. The value is never part of the manifest, the spec hash, `desk status`, events, logs or the runtime's arguments: only the file has it. On a control plane a rotated secret's value is folded into the replica's hash, as for env secrets, so it rolls out. Secret references are not interpolated into `content`, `yaml`, `toml` or `json`; pass a secret as an env var the program reads (as SearXNG's `SEARXNG_SECRET` does) or as its own `secret` file.
+
+**Rules.** Paths must be absolute and normalized (no `..`, `.` or empty segments, no trailing `/`), without control characters, `:` or `,` (container runtimes split mount options on them), and not under `/proc`, `/sys` or `/dev`. A path may be declared once, cannot also be a directory of another file, and cannot equal a volume's mount point or contain one. A file is at most 1 MiB after rendering, and a workload declares at most 256 files. `files` needs a container runtime (`oci`, `containerd`, `crun`): `runtime = process` and `sandbox = firecracker` are rejected, since desk does not write files onto the host for process workloads. Like `host` volumes, the mounts carry no SELinux relabel option.
+
 ---
 
 ### Secret References
 
-A value in `secrets { ENV = "<ref>" }` is one of:
+A value in `secrets { ENV = "<ref>" }`, or a `secret = "<ref>"` config file, is one of:
 
 | Reference | Local mode (`desk apply`, `desk dev`) | Control plane (`desk server`) |
 | --- | --- | --- |

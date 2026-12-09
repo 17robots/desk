@@ -118,6 +118,73 @@ workloads = [
 ]
 ```
 
+## Config Files
+
+A workload can carry its own config files, so its manifest is self-contained. desk renders structured `yaml`, `toml` and `json` tables (keys in the order written), writes each file under its state directory per revision and bind-mounts it read-only into the container at the given path:
+
+```dcf
+workloads {
+  core {
+    image = "docker.io/searxng/searxng:2026.11.1-8b35dcd2e"
+    port = 8080
+    secrets { SEARXNG_SECRET = searxng_secret }
+    files {
+      "/etc/searxng/settings.yml" {
+        yaml {
+          use_default_settings = true
+          general { debug = false, instance_name = "Private search" }
+          search { formats = [html] }
+          server { limiter = true, public_instance = false, image_proxy = false }
+          valkey { url = "valkey://valkey:6379/0" }
+        }
+      }
+      "/etc/searxng/limiter.toml" {
+        toml {
+          botdetection {
+            trusted_proxies = ["127.0.0.0/8", "::1"]
+            ip_limit { link_token = false }
+            ip_lists { pass_searxng_org = false }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+`settings.yml` comes out as
+
+```yaml
+use_default_settings: true
+general:
+  debug: false
+  instance_name: Private search
+search:
+  formats:
+    - html
+server:
+  limiter: true
+  public_instance: false
+  image_proxy: false
+valkey:
+  url: valkey://valkey:6379/0
+```
+
+and `limiter.toml` as
+
+```toml
+[botdetection]
+trusted_proxies = ["127.0.0.0/8", "::1"]
+
+[botdetection.ip_limit]
+link_token = false
+
+[botdetection.ip_lists]
+pass_searxng_org = false
+```
+
+A file can also take `content = "..."` (verbatim) or `secret = "<ref>"` (a secret's value, written `0600`), and `mode`/`owner`. Changing any file rolls the workload out like any other spec change. Process workloads cannot take `files`. See [Config Files](CONFIG.md#config-files-files) for the rendering rules, permissions, secrets and validation.
+
 ## Rolling Updates, Rollback & Autoscaling
 
 Configure rolling updates with `rollout { strategy = rolling, max_surge = 1, drain_timeout = 15s, ready_timeout = 45s }`. On multi-node clusters, if a new revision fails to become healthy within `ready_timeout`, the control plane automatically rolls back to the last healthy revision.

@@ -1,0 +1,1070 @@
+// Config files a workload declares (`files { "/etc/app/app.yml" { yaml { ... } } }`): decoding and
+// validation, the YAML, TOML and JSON emitters that render structured sources, and writing the
+// files under desk's state directory for a read-only bind mount into the container.
+//
+// The emitters write keys in the order the manifest gives them, so the same manifest always renders
+// the same bytes (and the same spec hash). TOML is the one exception it has to make: a table's plain
+// keys come before its sub-tables, which is what TOML requires; within each group the order stays.
+
+use "core/bytes"
+use "core/io"
+use "core/unicode/utf8"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+
+// The largest file desk writes for a workload (after rendering), and the most files one may declare.
+pub const MaxConfigFileBytes: usize = 1048576
+pub const MaxConfigFiles: usize = 256
+// Permission bits of a file that gives no `mode`; a `secret` file defaults to owner-only.
+pub const ConfigFileDefaultMode: u32 = 0o644
+pub const ConfigFileSecretMode: u32 = 0o600
+
+// The sources a file can take, exactly one per file.
+pub const FileSourceContent: str = "content"
+pub const FileSourceYaml: str = "yaml"
+pub const FileSourceToml: str = "toml"
+pub const FileSourceJson: str = "json"
+pub const FileSourceSecret: str = "secret"
+
+pub struct ConfigFileSpec {
+  // Absolute path inside the container.
+  path: str,
+  // One of the FileSource* names.
+  source: str,
+  // The file's bytes: verbatim `content`, or the rendered `yaml`/`toml`/`json` table. Empty for a
+  // `secret` file, whose value is resolved only when a replica starts and never kept in the spec.
+  content: str,
+  // The secret reference of a `secret` file (same forms as the `secrets` map).
+  secret: str,
+  mode: u32,
+  // Numeric owner on the host, -1 to keep desk's own user (and group).
+  uid: i64,
+  gid: i64,
+}
+
+// A file desk wrote, as the runtime mounts it: `source` on the host, read-only at `target`.
+pub struct FileMount {
+  source: str,
+  target: str,
+}
+
+pub struct RenderResult {
+  text: str,
+  error: str,
+}
+
+// --- Emitters --------------------------------------------------------------------------------------
+
+struct Emitter {
+  arena: *mem.Arena,
+  out: strings.Builder,
+  lang: str,
+  err: str,
+}
+
+fn emit_fail(e: *Emitter, path: str, msg: str) {
+  if e.err.len > 0 { return }
+  if path.len == 0 {
+    e.err = strings.format(e.arena, "{}: {}", e.lang, msg)
+  } else {
+    e.err = strings.format(e.arena, "{} at {}: {}", e.lang, path, msg)
+  }
+}
+
+fn child_path(arena: *mem.Arena, path: str, key: str) str {
+  if path.len == 0 { return key }
+  return strings.format(arena, "{}.{}", path, key)
+}
+
+fn index_path(arena: *mem.Arena, path: str, i: usize) str {
+  return strings.format(arena, "{}[{}]", path, i)
+}
+
+fn push_indent(e: *Emitter, n: usize) {
+  for _ in 0..n { strings.push_byte(&e.out, ' ') }
+}
+
+const CfHexDigits: str = "0123456789ABCDEF"
+
+fn push_hex(e: *Emitter, cp: u32, digits: usize) {
+  i := digits
+  for i > 0 {
+    i -= 1
+    strings.push_byte(&e.out, CfHexDigits[(cp >> #cast(u32, i * 4)) & 15])
+  }
+}
+
+// The decimal text of an integer value.
+fn int_text(arena: *mem.Arena, v: *const dcf.Value) str {
+  if v.negative && v.magnitude > 0 { return strings.format(arena, "-{}", v.magnitude) }
+  return strings.format(arena, "{}", v.magnitude)
+}
+
+// A scalar kind no config format has a form for.
+fn unit_problem(v: *const dcf.Value) str {
+  if dcf.kind(v) == .Duration {
+    return "a duration (such as 30s) has no form in this format; write a number or a quoted string (\"30s\")"
+  }
+  return "a byte size (such as 64MiB) has no form in this format; write a number or a quoted string (\"64MiB\")"
+}
+
+fn is_alpha(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_digit(c: u8) bool {
+  return c >= '0' && c <= '9'
+}
+
+fn equal_fold(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+  }
+  return true
+}
+
+// --- YAML ------------------------------------------------------------------------------------------
+//
+// Block style, two-space indent. A string is written plain only when no YAML 1.1 or 1.2 reader can
+// take it for anything but a string; a multi-line string becomes a literal block (`|`) when that
+// keeps it exact, and everything else is double-quoted with escapes.
+
+// Words YAML 1.1 (PyYAML) or 1.2 reads as a bool or null when written plain, compared ignoring case.
+const YamlReservedWords: [10]str = ["y", "n", "yes", "no", "on", "off", "true", "false", "null", "~"]
+
+// True when code point `cp` can be written as is inside a YAML scalar: printable for YAML 1.1 and 1.2
+// alike, and never a line break (NEL, LS and PS are line breaks in YAML 1.1) or a byte order mark.
+fn yaml_printable(cp: u32) bool {
+  if cp < 0x20 || cp == 0x7f { return false }
+  if cp >= 0x80 && cp <= 0x9f { return false }
+  if cp == 0x2028 || cp == 0x2029 || cp == 0xfeff { return false }
+  if cp >= 0xd800 && cp <= 0xdfff { return false }
+  if cp == 0xfffe || cp == 0xffff { return false }
+  return true
+}
+
+// True when `s` can be written as a plain (unquoted) YAML scalar that reads back as the same string.
+// Conservative: ASCII words and paths that start with a letter or `/`, with no indicator that could
+// end or change the scalar, and none of the words YAML reads as a bool or null.
+pub fn yaml_plain_ok(s: str) bool {
+  if s.len == 0 { return false }
+  if !is_alpha(s[0]) && s[0] != '/' { return false }
+  if s[s.len - 1] == ' ' { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if is_alpha(c) || is_digit(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == '@' || c == '+' || c == ' ' { continue }
+    // `:` ends a plain scalar only before a space or at the end.
+    if c == ':' && i + 1 < s.len && s[i + 1] != ' ' { continue }
+    return false
+  }
+  for w in YamlReservedWords {
+    if equal_fold(s, w) { return false }
+  }
+  return true
+}
+
+// True when multi-line `s` can be written as a literal block scalar and read back exactly: valid
+// UTF-8 of printable characters, a first line that starts with neither a space nor a tab (block
+// indentation is detected from it) and is not empty, and no line made only of blanks.
+pub fn yaml_literal_ok(s: str) bool {
+  if !bytes.contains(s, "\n") { return false }
+  if s[0] == '\n' || s[0] == ' ' || s[0] == '\t' { return false }
+  line_start: usize = 0
+  blank_only := true
+  i: usize = 0
+  for i < s.len {
+    d := utf8.decode(s, i)
+    if !d.valid { return false }
+    cp := d.codepoint
+    if cp == '\n' {
+      if i > line_start && blank_only { return false }
+      line_start = i + 1
+      blank_only = true
+    } else if cp == ' ' || cp == '\t' {
+      // Blanks inside a line are content.
+    } else {
+      blank_only = false
+      if !yaml_printable(cp) { return false }
+    }
+    i += d.width
+  }
+  if s.len > line_start && blank_only { return false }
+  return true
+}
+
+fn yaml_quoted(e: *Emitter, s: str, path: str) {
+  strings.push_byte(&e.out, '"')
+  i: usize = 0
+  for i < s.len {
+    d := utf8.decode(s, i)
+    if !d.valid {
+      emit_fail(e, path, "a string is not valid UTF-8")
+      return
+    }
+    cp := d.codepoint
+    if cp == '"' {
+      strings.push(&e.out, "\\\"")
+    } else if cp == '\\' {
+      strings.push(&e.out, "\\\\")
+    } else if cp == '\n' {
+      strings.push(&e.out, "\\n")
+    } else if cp == '\t' {
+      strings.push(&e.out, "\\t")
+    } else if cp == '\r' {
+      strings.push(&e.out, "\\r")
+    } else if cp == 0 {
+      strings.push(&e.out, "\\0")
+    } else if !yaml_printable(cp) {
+      if cp <= 0xff {
+        strings.push(&e.out, "\\x")
+        push_hex(e, cp, 2)
+      } else {
+        strings.push(&e.out, "\\u")
+        push_hex(e, cp, 4)
+      }
+    } else {
+      strings.push(&e.out, s[i..i + d.width])
+    }
+    i += d.width
+  }
+  strings.push_byte(&e.out, '"')
+}
+
+fn yaml_string(e: *Emitter, s: str, path: str) {
+  if yaml_plain_ok(s) {
+    strings.push(&e.out, s)
+    return
+  }
+  yaml_quoted(e, s, path)
+}
+
+// PyYAML reads a float only with a `.` in it and a signed exponent (`1.0e+5`, not `1e5`); YAML 1.2
+// readers take that form too.
+pub fn yaml_float_text(arena: *mem.Arena, t: str) str {
+  m := t.len
+  for i in 0..t.len {
+    if t[i] == 'e' || t[i] == 'E' {
+      m = i
+      break
+    }
+  }
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, t[..m])
+  if !bytes.contains(t[..m], ".") { strings.push(&b, ".0") }
+  if m < t.len {
+    strings.push(&b, "e")
+    rest := t[m + 1..]
+    if rest.len > 0 && rest[0] != '+' && rest[0] != '-' { strings.push(&b, "+") }
+    strings.push(&b, rest)
+  }
+  return strings.bytes(&b)
+}
+
+// Writes a scalar after `key:` or `-` (the caller wrote no space yet).
+fn yaml_scalar(e: *Emitter, v: *const dcf.Value, path: str) {
+  case dcf.kind(v) {
+    .String => yaml_string(e, v.text, path)
+    .Integer => strings.push(&e.out, int_text(e.arena, v))
+    .Float => strings.push(&e.out, yaml_float_text(e.arena, v.text))
+    .Bool => {
+      if v.boolean { strings.push(&e.out, "true") } else { strings.push(&e.out, "false") }
+    }
+    _ => emit_fail(e, path, unit_problem(v))
+  }
+}
+
+fn yaml_literal(e: *Emitter, s: str, indent: usize) {
+  k: usize = 0
+  for k < s.len && s[s.len - 1 - k] == '\n' { k += 1 }
+  body := s[..s.len - k]
+  if k == 0 {
+    strings.push(&e.out, " |-\n")
+  } else if k == 1 {
+    strings.push(&e.out, " |\n")
+  } else {
+    strings.push(&e.out, " |+\n")
+  }
+  start: usize = 0
+  for i in 0..body.len + 1 {
+    if i == body.len || body[i] == '\n' {
+      line := body[start..i]
+      if line.len > 0 {
+        push_indent(e, indent)
+        strings.push(&e.out, line)
+      }
+      strings.push_byte(&e.out, '\n')
+      start = i + 1
+    }
+  }
+  if k >= 2 {
+    for _ in 0..k - 1 { strings.push_byte(&e.out, '\n') }
+  }
+}
+
+// Writes the value of a mapping entry (`after_dash` false: the caller wrote `key:`) or of a sequence
+// item (`after_dash` true: the caller wrote `-`). A nested collection is indented by `indent`.
+fn yaml_node(e: *Emitter, v: *const dcf.Value, indent: usize, after_dash: bool, path: str) {
+  if e.err.len > 0 { return }
+  k := dcf.kind(v)
+  if k == .Table {
+    if v.count == 0 {
+      strings.push(&e.out, " {}\n")
+      return
+    }
+    if after_dash {
+      strings.push_byte(&e.out, ' ')
+    } else {
+      strings.push_byte(&e.out, '\n')
+    }
+    yaml_mapping(e, v, indent, after_dash, path)
+    return
+  }
+  if k == .List {
+    if v.count == 0 {
+      strings.push(&e.out, " []\n")
+      return
+    }
+    if after_dash {
+      strings.push_byte(&e.out, ' ')
+    } else {
+      strings.push_byte(&e.out, '\n')
+    }
+    yaml_sequence(e, v, indent, after_dash, path)
+    return
+  }
+  if k == .String && yaml_literal_ok(v.text) {
+    yaml_literal(e, v.text, indent)
+    return
+  }
+  strings.push_byte(&e.out, ' ')
+  yaml_scalar(e, v, path)
+  strings.push_byte(&e.out, '\n')
+}
+
+// PyYAML reads a key without `?` only when it is at most 1024 characters long.
+const YamlMaxKeyChars: usize = 1000
+
+fn yaml_mapping(e: *Emitter, t: *const dcf.Value, indent: usize, inline_first: bool, path: str) {
+  c := t.first
+  first := true
+  for c != nil {
+    if e.err.len > 0 { return }
+    cpath := child_path(e.arena, path, c.key)
+    if !first || !inline_first { push_indent(e, indent) }
+    first = false
+    before := strings.len(&e.out)
+    yaml_string(e, c.key, cpath)
+    if strings.len(&e.out) - before > YamlMaxKeyChars {
+      emit_fail(e, cpath, "a key longer than 1000 characters cannot be written as a YAML key")
+      return
+    }
+    strings.push_byte(&e.out, ':')
+    yaml_node(e, c, indent + 2, false, cpath)
+    c = c.next
+  }
+}
+
+fn yaml_sequence(e: *Emitter, l: *const dcf.Value, indent: usize, inline_first: bool, path: str) {
+  c := l.first
+  i: usize = 0
+  for c != nil {
+    if e.err.len > 0 { return }
+    if i > 0 || !inline_first { push_indent(e, indent) }
+    strings.push_byte(&e.out, '-')
+    yaml_node(e, c, indent + 2, true, index_path(e.arena, path, i))
+    c = c.next
+    i += 1
+  }
+}
+
+// Renders a `yaml` source (a table, or a list) as a YAML document.
+pub fn render_yaml(arena: *mem.Arena, v: *const dcf.Value) RenderResult {
+  e := Emitter{ arena: arena, out: strings.Builder{ arena: arena }, lang: "yaml" }
+  k := dcf.kind(v)
+  if k == .Table {
+    if v.count == 0 {
+      strings.push(&e.out, "{}\n")
+    } else {
+      yaml_mapping(&e, v, 0, false, "")
+    }
+  } else if k == .List {
+    if v.count == 0 {
+      strings.push(&e.out, "[]\n")
+    } else {
+      yaml_sequence(&e, v, 0, false, "")
+    }
+  } else {
+    emit_fail(&e, "", "the document must be a table (yaml { ... }) or a list (yaml = [ ... ])")
+  }
+  if e.err.len > 0 { return RenderResult{ error: e.err } }
+  return RenderResult{ text: strings.bytes(&e.out) }
+}
+
+// --- TOML ------------------------------------------------------------------------------------------
+//
+// TOML 1.0. A table's plain keys (scalars, arrays, inline values) come first, then its sub-tables as
+// `[a.b]` sections and its lists of tables as `[[a.b]]` sections. Tables inside an array are inline.
+
+fn toml_bare_key_ok(s: str) bool {
+  if s.len == 0 { return false }
+  for c in s {
+    if !(is_alpha(c) || is_digit(c) || c == '_' || c == '-') { return false }
+  }
+  return true
+}
+
+fn toml_needs_escape(cp: u32) bool {
+  return cp < 0x20 || cp == 0x7f
+}
+
+// A basic string `"..."`, or with `multiline` a multi-line basic string `"""` ... `"""` that keeps
+// newlines and tabs as they are.
+fn toml_string(e: *Emitter, s: str, multiline: bool, path: str) {
+  if multiline {
+    strings.push(&e.out, "\"\"\"\n")
+  } else {
+    strings.push_byte(&e.out, '"')
+  }
+  i: usize = 0
+  for i < s.len {
+    d := utf8.decode(s, i)
+    if !d.valid {
+      emit_fail(e, path, "a string is not valid UTF-8")
+      return
+    }
+    cp := d.codepoint
+    if cp == '"' {
+      strings.push(&e.out, "\\\"")
+    } else if cp == '\\' {
+      strings.push(&e.out, "\\\\")
+    } else if cp == '\n' {
+      if multiline { strings.push_byte(&e.out, '\n') } else { strings.push(&e.out, "\\n") }
+    } else if cp == '\t' {
+      if multiline { strings.push_byte(&e.out, '\t') } else { strings.push(&e.out, "\\t") }
+    } else if cp == '\r' {
+      strings.push(&e.out, "\\r")
+    } else if toml_needs_escape(cp) {
+      strings.push(&e.out, "\\u")
+      push_hex(e, cp, 4)
+    } else {
+      strings.push(&e.out, s[i..i + d.width])
+    }
+    i += d.width
+  }
+  if multiline {
+    strings.push(&e.out, "\"\"\"")
+  } else {
+    strings.push_byte(&e.out, '"')
+  }
+}
+
+fn toml_key(e: *Emitter, k: str, path: str) {
+  if toml_bare_key_ok(k) {
+    strings.push(&e.out, k)
+    return
+  }
+  toml_string(e, k, false, path)
+}
+
+// The text of key `k` as it appears in a section header.
+fn toml_key_text(arena: *mem.Arena, k: str) str {
+  if toml_bare_key_ok(k) { return k }
+  e := Emitter{ arena: arena, out: strings.Builder{ arena: arena }, lang: "toml" }
+  toml_string(&e, k, false, "")
+  return strings.bytes(&e.out)
+}
+
+// A list every item of which is a table: written as `[[name]]` sections.
+fn toml_is_table_array(v: *const dcf.Value) bool {
+  if dcf.kind(v) != .List || v.count == 0 { return false }
+  c := v.first
+  for c != nil {
+    if dcf.kind(c) != .Table { return false }
+    c = c.next
+  }
+  return true
+}
+
+fn toml_is_section(v: *const dcf.Value) bool {
+  return dcf.kind(v) == .Table || toml_is_table_array(v)
+}
+
+const TomlMaxInt: u64 = 9223372036854775807
+
+fn toml_inline(e: *Emitter, v: *const dcf.Value, top: bool, path: str) {
+  if e.err.len > 0 { return }
+  case dcf.kind(v) {
+    .String => toml_string(e, v.text, top && bytes.contains(v.text, "\n"), path)
+    .Integer => {
+      if !v.negative && v.magnitude > TomlMaxInt {
+        emit_fail(e, path, strings.format(e.arena, "{} is larger than a TOML integer can be (at most 9223372036854775807)", v.magnitude))
+        return
+      }
+      strings.push(&e.out, int_text(e.arena, v))
+    }
+    .Float => strings.push(&e.out, v.text)
+    .Bool => {
+      if v.boolean { strings.push(&e.out, "true") } else { strings.push(&e.out, "false") }
+    }
+    .List => {
+      strings.push_byte(&e.out, '[')
+      c := v.first
+      i: usize = 0
+      for c != nil {
+        if i > 0 { strings.push(&e.out, ", ") }
+        toml_inline(e, c, false, index_path(e.arena, path, i))
+        c = c.next
+        i += 1
+      }
+      strings.push_byte(&e.out, ']')
+    }
+    .Table => {
+      if v.count == 0 {
+        strings.push(&e.out, "{}")
+        return
+      }
+      strings.push(&e.out, "{ ")
+      c := v.first
+      first := true
+      for c != nil {
+        if !first { strings.push(&e.out, ", ") }
+        first = false
+        cpath := child_path(e.arena, path, c.key)
+        toml_key(e, c.key, cpath)
+        strings.push(&e.out, " = ")
+        toml_inline(e, c, false, cpath)
+        c = c.next
+      }
+      strings.push(&e.out, " }")
+    }
+    _ => emit_fail(e, path, unit_problem(v))
+  }
+}
+
+// Writes the members of table `t`, whose section header (if any) the caller wrote. `header` is the
+// dotted header text of `t` ("" at the root).
+fn toml_table_body(e: *Emitter, t: *const dcf.Value, header: str, path: str) {
+  c := t.first
+  for c != nil {
+    if e.err.len > 0 { return }
+    if !toml_is_section(c) {
+      cpath := child_path(e.arena, path, c.key)
+      toml_key(e, c.key, cpath)
+      strings.push(&e.out, " = ")
+      toml_inline(e, c, true, cpath)
+      strings.push_byte(&e.out, '\n')
+    }
+    c = c.next
+  }
+  c = t.first
+  for c != nil {
+    if e.err.len > 0 { return }
+    if toml_is_section(c) {
+      cpath := child_path(e.arena, path, c.key)
+      sub := toml_key_text(e.arena, c.key)
+      if header.len > 0 { sub = strings.format(e.arena, "{}.{}", header, sub) }
+      if dcf.kind(c) == .Table {
+        // A table holding only sub-tables needs no header of its own: theirs define it.
+        has_plain := c.count == 0
+        m := c.first
+        for m != nil {
+          if !toml_is_section(m) { has_plain = true }
+          m = m.next
+        }
+        if has_plain {
+          if strings.len(&e.out) > 0 { strings.push_byte(&e.out, '\n') }
+          strings.push(&e.out, strings.format(e.arena, "[{}]\n", sub))
+        }
+        toml_table_body(e, c, sub, cpath)
+      } else {
+        item := c.first
+        i: usize = 0
+        for item != nil {
+          if strings.len(&e.out) > 0 { strings.push_byte(&e.out, '\n') }
+          strings.push(&e.out, strings.format(e.arena, "[[{}]]\n", sub))
+          toml_table_body(e, item, sub, index_path(e.arena, cpath, i))
+          item = item.next
+          i += 1
+        }
+      }
+    }
+    c = c.next
+  }
+}
+
+// Renders a `toml` source table as a TOML document.
+pub fn render_toml(arena: *mem.Arena, v: *const dcf.Value) RenderResult {
+  e := Emitter{ arena: arena, out: strings.Builder{ arena: arena }, lang: "toml" }
+  if dcf.kind(v) != .Table {
+    emit_fail(&e, "", "the document must be a table (toml { ... })")
+    return RenderResult{ error: e.err }
+  }
+  toml_table_body(&e, v, "", "")
+  if e.err.len > 0 { return RenderResult{ error: e.err } }
+  return RenderResult{ text: strings.bytes(&e.out) }
+}
+
+// --- JSON ------------------------------------------------------------------------------------------
+
+fn json_string_out(e: *Emitter, s: str, path: str) {
+  strings.push_byte(&e.out, '"')
+  i: usize = 0
+  for i < s.len {
+    d := utf8.decode(s, i)
+    if !d.valid {
+      emit_fail(e, path, "a string is not valid UTF-8")
+      return
+    }
+    cp := d.codepoint
+    if cp == '"' {
+      strings.push(&e.out, "\\\"")
+    } else if cp == '\\' {
+      strings.push(&e.out, "\\\\")
+    } else if cp == '\n' {
+      strings.push(&e.out, "\\n")
+    } else if cp == '\r' {
+      strings.push(&e.out, "\\r")
+    } else if cp == '\t' {
+      strings.push(&e.out, "\\t")
+    } else if cp < 0x20 || cp == 0x7f || cp == 0x2028 || cp == 0x2029 {
+      // U+2028/2029 are valid JSON, but escaping them keeps the file safe to embed in JavaScript.
+      strings.push(&e.out, "\\u")
+      push_hex(e, cp, 4)
+    } else {
+      strings.push(&e.out, s[i..i + d.width])
+    }
+    i += d.width
+  }
+  strings.push_byte(&e.out, '"')
+}
+
+fn json_node(e: *Emitter, v: *const dcf.Value, indent: usize, path: str) {
+  if e.err.len > 0 { return }
+  case dcf.kind(v) {
+    .String => json_string_out(e, v.text, path)
+    .Integer => strings.push(&e.out, int_text(e.arena, v))
+    .Float => strings.push(&e.out, v.text)
+    .Bool => {
+      if v.boolean { strings.push(&e.out, "true") } else { strings.push(&e.out, "false") }
+    }
+    .List => {
+      if v.count == 0 {
+        strings.push(&e.out, "[]")
+        return
+      }
+      strings.push(&e.out, "[\n")
+      c := v.first
+      i: usize = 0
+      for c != nil {
+        if i > 0 { strings.push(&e.out, ",\n") }
+        push_indent(e, indent + 2)
+        json_node(e, c, indent + 2, index_path(e.arena, path, i))
+        c = c.next
+        i += 1
+      }
+      strings.push_byte(&e.out, '\n')
+      push_indent(e, indent)
+      strings.push_byte(&e.out, ']')
+    }
+    .Table => {
+      if v.count == 0 {
+        strings.push(&e.out, "{}")
+        return
+      }
+      strings.push(&e.out, "{\n")
+      c := v.first
+      first := true
+      for c != nil {
+        if !first { strings.push(&e.out, ",\n") }
+        first = false
+        cpath := child_path(e.arena, path, c.key)
+        push_indent(e, indent + 2)
+        json_string_out(e, c.key, cpath)
+        strings.push(&e.out, ": ")
+        json_node(e, c, indent + 2, cpath)
+        c = c.next
+      }
+      strings.push_byte(&e.out, '\n')
+      push_indent(e, indent)
+      strings.push_byte(&e.out, '}')
+    }
+    _ => emit_fail(e, path, unit_problem(v))
+  }
+}
+
+// Renders a `json` source (a table, or a list) as an indented JSON document.
+pub fn render_json(arena: *mem.Arena, v: *const dcf.Value) RenderResult {
+  e := Emitter{ arena: arena, out: strings.Builder{ arena: arena }, lang: "json" }
+  k := dcf.kind(v)
+  if k != .Table && k != .List {
+    emit_fail(&e, "", "the document must be a table (json { ... }) or a list (json = [ ... ])")
+    return RenderResult{ error: e.err }
+  }
+  json_node(&e, v, 0, "")
+  if e.err.len > 0 { return RenderResult{ error: e.err } }
+  strings.push_byte(&e.out, '\n')
+  return RenderResult{ text: strings.bytes(&e.out) }
+}
+
+// --- Decoding and validation -----------------------------------------------------------------------
+
+// Why `p` cannot be a config file's container path ("" when it can): absolute, normalized (no empty,
+// `.` or `..` segment, no trailing `/`), no control characters, and no `:` or `,`, which runtimes
+// read as separators in their mount options. /proc, /sys and /dev belong to the runtime.
+pub fn config_file_path_problem(p: str) str {
+  if p.len == 0 || p[0] != '/' { return "the path must be absolute (start with /)" }
+  if p.len == 1 { return "the path must name a file, not /" }
+  if p[p.len - 1] == '/' { return "the path must name a file, not end with /" }
+  if p.len > 4096 { return "the path is longer than 4096 bytes" }
+  for c in p {
+    if c < 0x20 || c == 0x7f { return "the path must not contain control characters" }
+    if c == ':' || c == ',' { return "the path must not contain ':' or ',' (container runtimes split mount options on them)" }
+  }
+  start: usize = 1
+  first_seg: str = ""
+  for i in 1..p.len + 1 {
+    if i == p.len || p[i] == '/' {
+      seg := p[start..i]
+      if seg.len == 0 { return "the path must not contain an empty segment (//)" }
+      if bytes.equal(seg, ".") || bytes.equal(seg, "..") { return "the path must not contain '.' or '..' segments" }
+      if first_seg.len == 0 { first_seg = seg }
+      start = i + 1
+    }
+  }
+  if bytes.equal(first_seg, "proc") || bytes.equal(first_seg, "sys") || bytes.equal(first_seg, "dev") {
+    return "files cannot be mounted under /proc, /sys or /dev"
+  }
+  return ""
+}
+
+// Parses `mode`: octal permission bits as a string (`"0640"`, `"640"`) or an integer (`0o640`).
+fn decode_file_mode(v: *const dcf.Value, out: *u32) bool {
+  k := dcf.kind(v)
+  if k == .Integer {
+    if v.negative || v.magnitude > 0o777 { return false }
+    out.* = #cast(u32, v.magnitude)
+    return true
+  }
+  if k != .String { return false }
+  s := v.text
+  if s.len < 3 || s.len > 4 { return false }
+  acc: u32 = 0
+  for c in s {
+    if c < '0' || c > '7' { return false }
+    acc = acc * 8 + (c - '0')
+  }
+  if acc > 0o777 { return false }
+  out.* = acc
+  return true
+}
+
+fn parse_id(s: str, out: *i64) bool {
+  if s.len == 0 || s.len > 10 { return false }
+  acc: i64 = 0
+  for c in s {
+    if !is_digit(c) { return false }
+    acc = acc * 10 + (c - '0')
+  }
+  // 4294967295 is (uid_t)-1, "leave unchanged".
+  if acc >= 4294967295 { return false }
+  out.* = acc
+  return true
+}
+
+// Parses `owner`: a numeric host uid, as an integer (`1000`) or a string `"uid"` / `"uid:gid"`.
+fn decode_file_owner(v: *const dcf.Value, uid: *i64, gid: *i64) bool {
+  k := dcf.kind(v)
+  if k == .Integer {
+    if v.negative || v.magnitude >= 4294967295 { return false }
+    uid.* = #cast(i64, v.magnitude)
+    return true
+  }
+  if k != .String { return false }
+  s := v.text
+  for i in 0..s.len {
+    if s[i] == ':' { return parse_id(s[..i], uid) && parse_id(s[i + 1..], gid) }
+  }
+  return parse_id(s, uid)
+}
+
+// Decodes a workload's `files` table. The first problem found sets `problem` to a message naming the
+// file and stops decoding.
+pub fn decode_config_files(arena: *mem.Arena, v: *const dcf.Value, problem: *str) []ConfigFileSpec {
+  if dcf.kind(v) != .Table { return [] }
+  list := array.make_borrowing<ConfigFileSpec>(arena)
+  sources: [5]str = [FileSourceContent, FileSourceYaml, FileSourceToml, FileSourceJson, FileSourceSecret]
+  child := v.first
+  for child != nil {
+    p := child.key
+    if list.items.len >= MaxConfigFiles {
+      problem.* = strings.format(arena, "'files' declares more than {} files", MaxConfigFiles)
+      return list.items
+    }
+    pp := config_file_path_problem(p)
+    if pp.len > 0 {
+      problem.* = strings.format(arena, "file '{}': {}", p, pp)
+      return list.items
+    }
+    if dcf.kind(child) != .Table {
+      problem.* = strings.format(arena, "file '{}': must be a table with one of content, yaml, toml, json or secret", p)
+      return list.items
+    }
+    found: usize = 0
+    source: str = ""
+    for s in sources {
+      if !dcf.is_missing(dcf.get(child, s)) {
+        found += 1
+        source = s
+      }
+    }
+    if found != 1 {
+      problem.* = strings.format(arena, "file '{}': give exactly one of content, yaml, toml, json or secret ({} given)", p, found)
+      return list.items
+    }
+    f := ConfigFileSpec{ path: p, source: source, mode: ConfigFileDefaultMode, uid: -1, gid: -1 }
+    sv := dcf.get(child, source)
+    if bytes.equal(source, FileSourceContent) {
+      if dcf.kind(sv) != .String {
+        problem.* = strings.format(arena, "file '{}': content must be a string", p)
+        return list.items
+      }
+      f.content = sv.text
+    } else if bytes.equal(source, FileSourceSecret) {
+      if dcf.kind(sv) != .String || sv.text.len == 0 {
+        problem.* = strings.format(arena, "file '{}': secret must name a secret (as in the 'secrets' map)", p)
+        return list.items
+      }
+      f.secret = sv.text
+      f.mode = ConfigFileSecretMode
+    } else {
+      r := RenderResult{}
+      if bytes.equal(source, FileSourceYaml) {
+        r = render_yaml(arena, sv)
+      } else if bytes.equal(source, FileSourceToml) {
+        r = render_toml(arena, sv)
+      } else {
+        r = render_json(arena, sv)
+      }
+      if r.error.len > 0 {
+        problem.* = strings.format(arena, "file '{}': {}", p, r.error)
+        return list.items
+      }
+      f.content = r.text
+    }
+    mode_v := dcf.get(child, "mode")
+    if !dcf.is_missing(mode_v) && !decode_file_mode(mode_v, &f.mode) {
+      problem.* = strings.format(arena, "file '{}': mode must be octal permission bits such as \"0640\" or 0o640 (at most 0777)", p)
+      return list.items
+    }
+    owner_v := dcf.get(child, "owner")
+    if !dcf.is_missing(owner_v) && !decode_file_owner(owner_v, &f.uid, &f.gid) {
+      problem.* = strings.format(arena, "file '{}': owner must be a numeric host uid, or \"uid:gid\" (such as \"1000:1000\")", p)
+      return list.items
+    }
+    if f.content.len > MaxConfigFileBytes {
+      problem.* = strings.format(arena, "file '{}': {} bytes is more than the {} bytes a file may hold", p, f.content.len, MaxConfigFileBytes)
+      return list.items
+    }
+    for prev in list.items {
+      if bytes.equal(prev.path, p) {
+        problem.* = strings.format(arena, "file '{}' is declared twice", p)
+        return list.items
+      }
+      if path_is_under(p, prev.path) || path_is_under(prev.path, p) {
+        problem.* = strings.format(arena, "files '{}' and '{}' conflict: a file cannot also be a directory", prev.path, p)
+        return list.items
+      }
+    }
+    array.push(&list, f)
+    child = child.next
+  }
+  return list.items
+}
+
+// True when `p` lies inside directory `dir` (`/etc/app/x.conf` is under `/etc/app`).
+pub fn path_is_under(p: str, dir: str) bool {
+  return p.len > dir.len && bytes.starts_with(p, dir) && p[dir.len] == '/'
+}
+
+fn strip_trailing_slashes(p: str) str {
+  n := p.len
+  for n > 1 && p[n - 1] == '/' { n -= 1 }
+  return p[..n]
+}
+
+// Why `files` cannot be used with this workload's runtime and volumes ("" when they can).
+pub fn config_files_workload_problem(arena: *mem.Arena, files: []const ConfigFileSpec, runtime: RuntimeKind, sandbox: str, volumes: []const VolumeSpec) str {
+  if files.len == 0 { return "" }
+  if runtime == .Process {
+    return "'files' are mounted into the workload's container, and runtime = process has none (desk does not write files onto the host for process workloads); run it in a container, or write the files yourself"
+  }
+  if bytes.equal(sandbox, "firecracker") {
+    return "'files' cannot be mounted into a firecracker microVM (security.sandbox = firecracker)"
+  }
+  for f in files {
+    for vol in volumes {
+      m := strip_trailing_slashes(vol.mount)
+      if m.len == 0 { continue }
+      if bytes.equal(m, f.path) {
+        return strings.format(arena, "file '{}' is also a volume mount; declare it once (remove the volume, or the file)", f.path)
+      }
+      if path_is_under(m, f.path) {
+        return strings.format(arena, "file '{}' conflicts with the volume mounted at '{}' inside it: a file cannot also be a directory", f.path, vol.mount)
+      }
+    }
+  }
+  return ""
+}
+
+// The text the spec hash folds in for `files`: every field that changes what the container sees.
+pub fn config_files_fingerprint(arena: *mem.Arena, b: *strings.Builder, files: []const ConfigFileSpec) {
+  for f in files {
+    strings.push(b, strings.format(arena, "\nfile:{}:{}:{}:{}:{}:{}:{}:", f.path, f.source, f.mode, f.uid, f.gid, f.secret, f.content.len))
+    strings.push(b, f.content)
+  }
+}
+
+// Every secret reference of `w`: its `secrets` (ENV name -> reference), then each `secret` file
+// (container path -> reference). RBAC, the server's refusals, secret rotation and resolution go
+// through this so a file can never reach a secret an env var could not.
+pub fn workload_secret_refs(arena: *mem.Arena, w: *const WorkloadSpec) []KvPair {
+  has_file := false
+  for f in w.files {
+    if bytes.equal(f.source, FileSourceSecret) { has_file = true }
+  }
+  if !has_file { return w.secrets }
+  list := array.make_borrowing<KvPair>(arena)
+  for s in w.secrets { array.push(&list, s) }
+  for f in w.files {
+    if bytes.equal(f.source, FileSourceSecret) { array.push(&list, KvPair{ key: f.path, value: f.secret }) }
+  }
+  return list.items
+}
+
+// True when `key` (from workload_secret_refs) names a secret file rather than an env var: file
+// paths start with `/`, which no env var name does.
+pub fn secret_ref_is_file(key: str) bool {
+  return key.len > 0 && key[0] == '/'
+}
+
+// --- Writing ---------------------------------------------------------------------------------------
+
+// Where desk keeps the config files of every workload: `<state dir>/files`.
+pub fn config_files_root(arena: *mem.Arena, state_dir: str) str {
+  if state_dir.len == 0 || bytes.equal(state_dir, ":memory:") { return "/tmp/desk-files" }
+  return absolute_path(arena, strings.format(arena, "{}/files", state_dir))
+}
+
+fn lookup_kv(list: []const KvPair, key: str, found: *bool) str {
+  for kv in list {
+    if bytes.equal(kv.key, key) {
+      found.* = true
+      return kv.value
+    }
+  }
+  found.* = false
+  return ""
+}
+
+fn parent_path(p: str) str {
+  i := p.len
+  for i > 0 {
+    i -= 1
+    if p[i] == '/' {
+      if i == 0 { return "/" }
+      return p[..i]
+    }
+  }
+  return "."
+}
+
+// Creates `dir` owner-only when it does not exist yet (it holds secret files).
+fn ensure_private_dir(dir: str) !io.IoErr {
+  if fs.exists(dir) { return }
+  try fs.make_directory_all(parent_path(dir))
+  fs.make_directory_mode(dir, 0o700) catch err {
+    if err != .AlreadyExists { fail err }
+  }
+}
+
+// Writes `content` to `dest` through a sibling temporary file renamed into place, with `mode` and
+// (when uid >= 0) the owner set before any byte is written. A running replica keeps the file it
+// mounted; the next one mounts the new file.
+fn write_config_file(arena: *mem.Arena, dest: str, content: str, mode: u32, uid: i64, gid: i64) !io.IoErr {
+  tmp := strings.format(arena, "{}.desk-tmp", dest)
+  fs.remove(tmp) catch {}
+  tx := try fs.atomic_begin(dest, tmp)
+  defer fs.atomic_abort(&tx)
+  try fs.set_permissions(&tx.file, mode)
+  if uid >= 0 {
+    if !chown_descriptor(tx.file.descriptor, uid, gid) { fail .PermissionDenied }
+  }
+  try fs.write(&tx.file, content)
+  try fs.atomic_commit(&tx)
+}
+
+// Writes `files` of workload `ns`/`name` for revision `rev` under `root` (see config_files_root) as
+// `<root>/<ns>/<name>/<rev>/root/<container path>`, and returns their mounts. `secret_values` holds
+// the resolved value of each `secret` file (key: its container path); a missing one fails with
+// NotFound. Revision directories other than `rev` and those in `keep` (the revisions replicas still
+// run) are removed.
+pub fn write_config_files(
+  arena: *mem.Arena,
+  root: str,
+  ns: str,
+  name: str,
+  rev: str,
+  files: []const ConfigFileSpec,
+  secret_values: []const KvPair,
+  keep: []const str,
+) []FileMount!io.IoErr {
+  if files.len == 0 { return [] }
+  if rev.len == 0 || bytes.contains(rev, "/") || bytes.equal(rev, ".") || bytes.equal(rev, "..") { fail .InvalidInput }
+  // The host path is part of a `-v source:target:ro` argument.
+  if bytes.contains(root, ":") || bytes.contains(root, ",") { fail .InvalidInput }
+  try ensure_private_dir(root)
+  wdir := strings.format(arena, "{}/{}/{}", root, ns, name)
+  rdir := strings.format(arena, "{}/{}", wdir, rev)
+  mounts := array.make_borrowing<FileMount>(arena)
+  for f in files {
+    content := f.content
+    if bytes.equal(f.source, FileSourceSecret) {
+      found := false
+      content = lookup_kv(secret_values, f.path, &found)
+      if !found { fail .NotFound }
+    }
+    if content.len > MaxConfigFileBytes { fail .Capacity }
+    dest := strings.format(arena, "{}/root{}", rdir, f.path)
+    try fs.make_directory_all(parent_path(dest))
+    try write_config_file(arena, dest, content, f.mode, f.uid, f.gid)
+    array.push(&mounts, FileMount{ source: dest, target: f.path })
+  }
+  prune_config_revisions(arena, wdir, rev, keep)
+  return mounts.items
+}
+
+// Removes the revision directories under `wdir` that are neither `rev` nor in `keep`.
+fn prune_config_revisions(arena: *mem.Arena, wdir: str, rev: str, keep: []const str) {
+  entries := fs.list(arena, wdir) catch { return }
+  for ent in entries {
+    if bytes.equal(ent.name, ".") || bytes.equal(ent.name, "..") || bytes.equal(ent.name, rev) { continue }
+    kept := false
+    for k in keep {
+      if bytes.equal(k, ent.name) { kept = true }
+    }
+    if kept { continue }
+    fs.remove_tree_in(arena, strings.format(arena, "{}/{}", wdir, ent.name)) catch {}
+  }
+}
+
+// Removes every config file desk wrote for workload `ns`/`name`.
+pub fn remove_workload_config_files(arena: *mem.Arena, root: str, ns: str, name: str) {
+  wdir := strings.format(arena, "{}/{}/{}", root, ns, name)
+  if fs.exists(wdir) {
+    fs.remove_tree_in(arena, wdir) catch {}
+  }
+}

@@ -422,7 +422,7 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
       }
     }
     if !in_changed { continue }
-    for sec in w.secrets {
+    for sec in workload_secret_refs(arena, &w) {
       if bytes.starts_with(sec.value, "env://") || bytes.starts_with(sec.value, "file://") || bytes.equal(sec.value, "dial://") || (bytes.starts_with(sec.value, "dial://") && dial_ref_namespace(sec.value).len == 0) {
         if !is_cluster_admin && !workload_had_secret_ref(&prev.cluster, w.namespace, w.name, sec.value) {
           return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to add the secret reference '{}' to {}/{} (env://, file:// and dial:// without a namespace read the server's own environment and files)", subj, sec.value, w.namespace, w.name)
@@ -481,6 +481,9 @@ fn workload_had_secret_ref(prev: *const ClusterSpec, ns: str, name: str, value: 
     for sec in w.secrets {
       if bytes.equal(sec.value, value) { return true }
     }
+    for f in w.files {
+      if bytes.equal(f.source, FileSourceSecret) && bytes.equal(f.secret, value) { return true }
+    }
   }
   return false
 }
@@ -489,7 +492,7 @@ fn workload_had_secret_ref(prev: *const ClusterSpec, ns: str, name: str, value: 
 // `env://` naming the server's own credentials and `file://` into its state directory or /proc.
 fn server_secret_ref_refusal(arena: *mem.Arena, cluster: *const ClusterSpec, state_dir: str, protected_file: str) str {
   for w in cluster.workloads {
-    for sec in w.secrets {
+    for sec in workload_secret_refs(arena, &w) {
       d := server_secret_ref_denial(arena, sec.value, state_dir, protected_file)
       if d.len > 0 { return strings.format(arena, "{}/{}: {}", w.namespace, w.name, d) }
     }
@@ -848,17 +851,25 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   // comes only from desk's own store (`resolve_server_secret`): never from the server's environment
   // or files. A secret that cannot be resolved is reported in `secret_error` (and as the assignment's
   // status) so the agent refuses to start the replica instead of silently omitting it.
+  // Secret-backed config files (`files { "/x" { secret = ... } }`) resolve the same way into
+  // `resolved_files` (container path -> value); the agent writes them, never into the environment.
   resolved_sec_json := mem.push_array<str>(arena, assigned.len)
+  resolved_files_json := mem.push_array<str>(arena, assigned.len)
   secret_errs := mem.push_array<str>(arena, assigned.len)
   for i in 0..assigned.len {
     a := &assigned[i]
     sb := strings.Builder{ arena: arena }
     strings.push(&sb, "{")
+    fb := strings.Builder{ arena: arena }
+    strings.push(&fb, "{")
     secret_errs[i] = ""
     pw := parse_workload_source(arena, a.workload_dcf)
-    if pw.ok && pw.workload.secrets.len > 0 {
+    refs: []KvPair
+    if pw.ok { refs = workload_secret_refs(arena, &pw.workload) }
+    if refs.len > 0 {
       first_s := true
-      for s in pw.workload.secrets {
+      first_f := true
+      for s in refs {
         ref := parse_secret_ref(a.namespace, s.value)
         missing := false
         refused := false
@@ -880,6 +891,14 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
           }
           continue
         }
+        if secret_ref_is_file(s.key) {
+          if !first_f { strings.push(&fb, ",") }
+          strings.push(&fb, json.write_string(arena, s.key))
+          strings.push(&fb, ":")
+          strings.push(&fb, json.write_string(arena, val))
+          first_f = false
+          continue
+        }
         if !first_s { strings.push(&sb, ",") }
         strings.push(&sb, json.write_string(arena, s.key))
         strings.push(&sb, ":")
@@ -888,7 +907,9 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       }
     }
     strings.push(&sb, "}")
+    strings.push(&fb, "}")
     resolved_sec_json[i] = strings.bytes(&sb)
+    resolved_files_json[i] = strings.bytes(&fb)
     if secret_errs[i].len > 0 && !bytes.equal(a.status, secret_errs[i]) {
       update_node_assignment_status(cp.store, node_name, a.instance_id, secret_errs[i], false) catch {}
     }
@@ -904,7 +925,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       &b,
       strings.format(
       arena,
-      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"spec_hash\":{},\"workload_dcf\":{},\"port\":{},\"gpu_indices\":{},\"resolved_secrets\":{},\"secret_error\":{}}}",
+      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"spec_hash\":{},\"workload_dcf\":{},\"port\":{},\"gpu_indices\":{},\"resolved_secrets\":{},\"resolved_files\":{},\"secret_error\":{}}}",
       json.write_string(arena, a.instance_id),
       json.write_string(arena, a.namespace),
       json.write_string(arena, a.workload),
@@ -914,6 +935,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       a.port,
       json.write_string(arena, a.gpu_indices),
       resolved_sec_json[i],
+      resolved_files_json[i],
       json.write_string(arena, secret_errs[i]),
     ),
     )
@@ -964,10 +986,11 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 pub fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: *ClusterSpec) {
   for i in 0..cluster.workloads.len {
     w := &cluster.workloads[i]
-    if w.secrets.len == 0 { continue }
+    refs := workload_secret_refs(arena, w)
+    if refs.len == 0 { continue }
     sb := strings.Builder{ arena: arena }
     strings.push(&sb, w.spec_hash)
-    for s in w.secrets {
+    for s in refs {
       ref := parse_secret_ref(w.namespace, s.value)
       val := resolve_server_secret(arena, store, ref.namespace, ref.name) catch ""
       strings.push(&sb, strings.format(arena, "|{}:{}={}", s.key, s.value, val))

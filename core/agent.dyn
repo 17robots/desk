@@ -226,6 +226,8 @@ struct DesiredAssignment {
   port: i64,
   gpu_indices: str,
   resolved_secrets: []KvPair,
+  // Values of the workload's `secret` config files, keyed by container path.
+  resolved_files: []KvPair,
   // Set by the server when a referenced secret cannot be resolved: the replica must not start.
   secret_error: str,
 }
@@ -441,6 +443,20 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
               sc = sc.next
             }
           }
+          rfiles := array.make_borrowing<KvPair>(next_arena)
+          rf_obj := json.object_get(item, "resolved_files")
+          if json.is_object(rf_obj) {
+            fc := rf_obj.first
+            for fc != nil {
+              if json.is_string(fc) && fc.key.len > 0 {
+                array.push(&rfiles, KvPair{
+                  key: strings.clone(next_arena, fc.key),
+                  value: strings.clone(next_arena, fc.text),
+                })
+              }
+              fc = fc.next
+            }
+          }
           array.push(&next_desired, DesiredAssignment{
             instance_id: strings.format(next_arena, "{}", json.get<str>(item, "instance_id") catch ""),
             namespace: strings.format(next_arena, "{}", json.get<str>(item, "namespace") catch "default"),
@@ -451,6 +467,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
             port: json.get<i64>(item, "port") catch 0,
             gpu_indices: strings.format(next_arena, "{}", json.get<str>(item, "gpu_indices") catch ""),
             resolved_secrets: rsecs.items,
+            resolved_files: rfiles.items,
             secret_error: strings.format(next_arena, "{}", json.get<str>(item, "secret_error") catch ""),
           })
         }
@@ -696,6 +713,31 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     if bytes.equal(log_dir, ":memory:") || log_dir.len == 0 { log_dir = "/tmp/desk-agent-logs" }
     log_path := strings.format(arena, "{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, d.instance_id)
 
+    // Config files, per assignment revision (the server's spec hash, which folds in secret values,
+    // so a rotated secret file gets a fresh directory). Revisions this node still runs are kept.
+    file_mounts: []FileMount
+    if w.files.len > 0 {
+      keep := array.make_borrowing<str>(arena)
+      for li in local_insts {
+        if bytes.equal(li.namespace, w.namespace) && bytes.equal(li.workload, w.name) { array.push(&keep, li.spec_hash) }
+      }
+      for od in desired_slice {
+        if bytes.equal(od.namespace, w.namespace) && bytes.equal(od.workload, w.name) { array.push(&keep, od.spec_hash) }
+      }
+      files_failed := false
+      no_mounts: []FileMount
+      rev := d.spec_hash
+      if rev.len == 0 { rev = w.spec_hash }
+      file_mounts = write_config_files(arena, config_files_root(arena, store.state_dir), w.namespace, w.name, rev, w.files, d.resolved_files, keep.items) catch {
+        files_failed = true
+        break no_mounts
+      }
+      if files_failed {
+        console.eprintln("desk agent [{}]: not starting {}: could not write its config files", cfg.node_name, d.instance_id)
+        continue
+      }
+    }
+
     req := StartRequest{
       instance_id: d.instance_id,
       namespace: w.namespace,
@@ -711,6 +753,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       env: env,
       ports: w.ports,
       volumes: w.volumes,
+      files: file_mounts,
       log_path: log_path,
       cpu_millicores: w.cpu_millicores,
       memory_bytes: w.memory_bytes,
