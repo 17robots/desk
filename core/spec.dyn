@@ -3,6 +3,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -490,23 +491,45 @@ fn parse_u16_str(s: str) u16 {
   return #cast(u16, acc)
 }
 
-fn parse_size_str(s: str) u64 {
+// The largest byte size a manifest may give (memory, volume sizes). desk keeps sizes as i64 in the
+// state store and the scheduler, so a larger size is rejected when the manifest is loaded.
+pub const MaxSizeBytes: u64 = 9223372036854775807
+
+fn size_unit_factor(unit: str) u64 {
+  if bytes.equal(unit, "GiB") || bytes.equal(unit, "G") { return 1024 * 1024 * 1024 }
+  if bytes.equal(unit, "GB") { return 1000 * 1000 * 1000 }
+  if bytes.equal(unit, "MiB") || bytes.equal(unit, "M") { return 1024 * 1024 }
+  if bytes.equal(unit, "MB") { return 1000 * 1000 }
+  if bytes.equal(unit, "KiB") || bytes.equal(unit, "K") { return 1024 }
+  if bytes.equal(unit, "KB") { return 1000 }
+  return 1
+}
+
+// Parses the size of a volume shorthand (`10GiB`, `512M`, `1048576`). Fails with TooLarge when
+// the digits or the digits times the unit pass MaxSizeBytes, checked before each multiply.
+fn parse_size_str(s: str) u64!parse.ParseErr {
   if s.len == 0 { return 1024 * 1024 * 1024 }
   i: usize = 0
   acc: u64 = 0
   for i < s.len && s[i] >= '0' && s[i] <= '9' {
-    acc = acc * 10 + (s[i] - '0')
+    digit: u64 = s[i] - '0'
+    if acc > (MaxSizeBytes - digit) / 10 { fail .TooLarge(i) }
+    acc = acc * 10 + digit
     i += 1
   }
   if i == 0 { return 1024 * 1024 * 1024 }
-  unit := s[i..]
-  if bytes.equal(unit, "GiB") || bytes.equal(unit, "G") { return acc * 1024 * 1024 * 1024 }
-  if bytes.equal(unit, "GB") { return acc * 1000 * 1000 * 1000 }
-  if bytes.equal(unit, "MiB") || bytes.equal(unit, "M") { return acc * 1024 * 1024 }
-  if bytes.equal(unit, "MB") { return acc * 1000 * 1000 }
-  if bytes.equal(unit, "KiB") || bytes.equal(unit, "K") { return acc * 1024 }
-  if bytes.equal(unit, "KB") { return acc * 1000 }
-  return acc
+  factor := size_unit_factor(s[i..])
+  if acc > MaxSizeBytes / factor { fail .TooLarge(0) }
+  return acc * factor
+}
+
+// Parses a whole number that the caller multiplies by `unit` (a CLI `--interval` in ms times
+// time.Millisecond, say). Fails with Invalid for malformed text and TooLarge when the number, or
+// the number times `unit`, does not fit i64, so the caller's multiply cannot overflow.
+pub fn parse_scaled_int(text: str, unit: i64) i64!parse.ParseErr {
+  n := try parse.value<i64>(text)
+  if n > #max(i64) / unit || n < #min(i64) / unit { fail .TooLarge(0) }
+  return n
 }
 
 fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
@@ -698,7 +721,7 @@ fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf
   return list.items
 }
 
-fn parse_volume_shorthand(raw: str) VolumeSpec {
+fn parse_volume_shorthand(raw: str) VolumeSpec!parse.ParseErr {
   // Formats:
   //   "/tmp/cache"                    -> ephemeral
   //   "./data:/var/lib/data[:ro|rw]"  -> host
@@ -724,25 +747,39 @@ fn parse_volume_shorthand(raw: str) VolumeSpec {
   if is_host {
     return VolumeSpec{ kind: "host", source: p0, mount: p1, readonly: bytes.equal(p2, "ro") }
   }
-  return VolumeSpec{ kind: "persistent", name: p0, mount: p1, size_bytes: parse_size_str(p2) }
+  size := try parse_size_str(p2)
+  return VolumeSpec{ kind: "persistent", name: p0, mount: p1, size_bytes: size }
 }
 
-fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value) []VolumeSpec {
+// Decodes `volumes`. A size past MaxSizeBytes sets `problem` to a message naming the volume and
+// stops decoding.
+fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value, problem: *str) []VolumeSpec {
   if dcf.kind(v) != .List { return [] }
   list := array.make_borrowing<VolumeSpec>(arena)
   item := v.first
   for item != nil {
     if dcf.kind(item) == .String && item.text.len > 0 {
-      array.push(&list, parse_volume_shorthand(item.text))
+      vol := parse_volume_shorthand(item.text) catch {
+        problem.* = strings.format(arena, "volume '{}': size is too large (at most {} bytes)", item.text, MaxSizeBytes)
+        return list.items
+      }
+      array.push(&list, vol)
     } else if dcf.kind(item) == .Table {
-      array.push(&list, VolumeSpec{
+      vol := VolumeSpec{
         kind: val_str(dcf.get(item, "kind"), "ephemeral"),
         name: val_str(dcf.get(item, "name"), ""),
         source: val_str(dcf.get(item, "source"), ""),
         mount: val_str(dcf.get(item, "mount"), ""),
         size_bytes: val_u64(dcf.get(item, "size"), 0),
         readonly: val_bool(dcf.get(item, "readonly"), false),
-      })
+      }
+      if vol.size_bytes > MaxSizeBytes {
+        label := vol.name
+        if label.len == 0 { label = vol.mount }
+        problem.* = strings.format(arena, "volume '{}': size is too large (at most {} bytes)", label, MaxSizeBytes)
+        return list.items
+      }
+      array.push(&list, vol)
     }
     item = item.next
   }
@@ -1166,6 +1203,8 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   }
   vkey := val_str(dcf.get(item, "verify_key"), "")
   if vkey.len == 0 { vkey = cluster.verify_key }
+  vol_problem: str = ""
+  wvols := decode_volumes(arena, dcf.get(item, "volumes"), &vol_problem)
 
   w := WorkloadSpec{
     name: wname,
@@ -1192,7 +1231,7 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
     bind: decode_string_list(arena, dcf.get(item, "bind")),
     depends_on: decode_string_list(arena, dcf.get(item, "depends_on")),
     security: sec_spec,
-    volumes: decode_volumes(arena, dcf.get(item, "volumes")),
+    volumes: wvols,
     health: decode_probe(arena, dcf.get(item, "health"), primary_port),
     scale: sc,
     min_available: val_u32(dcf.get(item, "min_available"), 0),
@@ -1249,6 +1288,12 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   }
 
   // Semantic checks beyond structural DCF schema:
+  if w.memory_bytes > MaxSizeBytes {
+    return strings.format(arena, "workload '{}/{}': resources.memory is too large (at most {} bytes)", w.namespace, w.name, MaxSizeBytes)
+  }
+  if vol_problem.len > 0 {
+    return strings.format(arena, "workload '{}/{}': {}", w.namespace, w.name, vol_problem)
+  }
   if (w.runtime == .Oci || w.runtime == .Containerd) && w.image.len == 0 {
     return strings.format(arena, "workload '{}/{}': runtime = {} requires an 'image' field", w.namespace, w.name, runtime_name(w.runtime))
   }
@@ -1484,11 +1529,15 @@ fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value, standalone: b
         vns := val_str(dcf.get(vi, "namespace"), default_ns)
         if vns.len == 0 { vns = "default" }
         push_unique_ns(&ns_list, vns)
+        pvc_size := val_u64(dcf.get(vi, "size"), 10 * 1024 * 1024 * 1024)
+        if pvc_size > MaxSizeBytes {
+          return LoadResult{ ok: false, error: strings.format(arena, "volume '{}/{}': size is too large (at most {} bytes)", vns, vi.key, MaxSizeBytes) }
+        }
         array.push(&pvc_list, PersistentVolumeClaimSpec{
           namespace: vns,
           name: vi.key,
           driver: val_str(dcf.get(vi, "driver"), "local"),
-          size_bytes: val_u64(dcf.get(vi, "size"), 10 * 1024 * 1024 * 1024),
+          size_bytes: pvc_size,
           access_mode: val_str(dcf.get(vi, "access_mode"), "ReadWriteOnce"),
           zone: val_str(dcf.get(vi, "zone"), ""),
           storage_class: val_str(dcf.get(vi, "storage_class"), ""),
@@ -1588,23 +1637,50 @@ pub fn check_namespace_quotas(arena: *mem.Arena, cluster: *const ClusterSpec) st
   for q in cluster.quotas {
     total_cpu: u64 = 0
     total_mem: u64 = 0
-    total_reps: u32 = 0
+    total_reps: u64 = 0
     total_wls: u32 = 0
+    // A total that would pass u64 is over every quota; it is flagged before the add overflows.
+    cpu_too_large := false
+    mem_too_large := false
+    reps_too_large := false
     for w in cluster.workloads {
       if !bytes.equal(w.namespace, q.namespace) { continue }
       total_wls += 1
-      total_reps += w.replicas
-      total_cpu += #cast(u64, w.cpu_millicores) * #cast(u64, w.replicas)
-      total_mem += w.memory_bytes * w.replicas
+      reps := #cast(u64, w.replicas)
+      if total_reps > #max(u64) - reps {
+        reps_too_large = true
+      } else {
+        total_reps += reps
+      }
+      cpu := w.cpu_millicores * reps
+      if total_cpu > #max(u64) - cpu {
+        cpu_too_large = true
+      } else {
+        total_cpu += cpu
+      }
+      if reps > 0 && w.memory_bytes > (#max(u64) - total_mem) / reps {
+        mem_too_large = true
+      } else {
+        total_mem += w.memory_bytes * reps
+      }
     }
     if q.max_workloads > 0 && total_wls > q.max_workloads {
       return strings.format(arena, "quota exceeded in namespace '{}': {} workloads > max_workloads={}", q.namespace, total_wls, q.max_workloads)
     }
+    if q.max_replicas > 0 && reps_too_large {
+      return strings.format(arena, "quota exceeded in namespace '{}': total replicas is too large to count > max_replicas={}", q.namespace, q.max_replicas)
+    }
     if q.max_replicas > 0 && total_reps > q.max_replicas {
       return strings.format(arena, "quota exceeded in namespace '{}': {} replicas > max_replicas={}", q.namespace, total_reps, q.max_replicas)
     }
+    if q.max_cpu_millicores > 0 && cpu_too_large {
+      return strings.format(arena, "quota exceeded in namespace '{}': total CPU is too large to count > max_cpu_millicores={}m", q.namespace, q.max_cpu_millicores)
+    }
     if q.max_cpu_millicores > 0 && total_cpu > q.max_cpu_millicores {
       return strings.format(arena, "quota exceeded in namespace '{}': {}m CPU > max_cpu_millicores={}m", q.namespace, total_cpu, q.max_cpu_millicores)
+    }
+    if q.max_memory_bytes > 0 && mem_too_large {
+      return strings.format(arena, "quota exceeded in namespace '{}': total memory is too large to count > max_memory={} MiB", q.namespace, q.max_memory_bytes / (1024 * 1024))
     }
     if q.max_memory_bytes > 0 && total_mem > q.max_memory_bytes {
       return strings.format(arena, "quota exceeded in namespace '{}': {} MiB memory > max_memory={} MiB", q.namespace, total_mem / (1024 * 1024), q.max_memory_bytes / (1024 * 1024))

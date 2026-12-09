@@ -72,6 +72,8 @@ struct K8sWorkload {
   ingress_path: str,
   ingress_port: u16,
   ingress_tls: bool,
+  // The first value too large to import (a resource quantity); import fails with it.
+  error: str,
 }
 
 fn k8s_strip_quotes(s: []const u8) []const u8 {
@@ -124,42 +126,71 @@ fn k8s_split_kv(line: []const u8) K8sKv {
   return K8sKv{ key: k, val: v, ok: true }
 }
 
-fn k8s_parse_cpu_millicores(raw: str) u32 {
+// Kubernetes CPU (`250m`, `2`, `0.5`) in millicores. Malformed text gives 0 (not set), as before;
+// fails with TooLarge when the millicores do not fit u32 (the workload schema's `cpu_millicores`).
+fn k8s_parse_cpu_millicores(raw: str) u32!parse.ParseErr {
   s := trim_ascii(raw)
   if s.len == 0 { return 0 }
   if bytes.ends_with(s, "m") {
-    v := parse.value<u32>(s[..s.len - 1]) catch 0
-    if v > 0 && v < 10 { return 10 }
-    return v
+    v := k8s_parse_u32(s[..s.len - 1])
+    if v.too_large { fail .TooLarge(0) }
+    if v.value > 0 && v.value < 10 { return 10 }
+    return v.value
   }
   // Core units (e.g. "1", "2", "0.5")
   dot := find_byte(s, '.')
+  whole_s := s
+  frac_s: str = ""
   if dot < s.len {
-    whole := parse.value<u32>(s[..dot]) catch 0
-    frac_s := s[dot + 1..]
-    frac: u32 = 0
-    if frac_s.len == 1 {
-      frac = (parse.value<u32>(frac_s) catch 0) * 100
-    } else if frac_s.len == 2 {
-      frac = (parse.value<u32>(frac_s) catch 0) * 10
-    } else if frac_s.len >= 3 {
-      frac = parse.value<u32>(frac_s[..3]) catch 0
-    }
-    res := whole * 1000 + frac
-    if res > 0 && res < 10 { return 10 }
-    return res
+    whole_s = s[..dot]
+    frac_s = s[dot + 1..]
   }
-  cores := parse.value<u32>(s) catch 0
-  return cores * 1000
+  whole := k8s_parse_u32(whole_s)
+  if whole.too_large { fail .TooLarge(0) }
+  frac: u32 = 0
+  if frac_s.len == 1 {
+    frac = (parse.value<u32>(frac_s) catch 0) * 100
+  } else if frac_s.len == 2 {
+    frac = (parse.value<u32>(frac_s) catch 0) * 10
+  } else if frac_s.len >= 3 {
+    frac = parse.value<u32>(frac_s[..3]) catch 0
+  }
+  if whole.value > (#max(u32) - frac) / 1000 { fail .TooLarge(0) }
+  res := whole.value * 1000 + frac
+  if res > 0 && res < 10 { return 10 }
+  return res
 }
 
-fn k8s_normalize_memory(arena: *mem.Arena, raw: str) str {
+struct K8sNumber {
+  value: u32,
+  too_large: bool,
+}
+
+// A u32 from text: malformed text is 0, digits past u32 are too_large.
+fn k8s_parse_u32(text: str) K8sNumber {
+  v := parse.value<u32>(text) catch err {
+    case err {
+      .TooLarge(_) => { return K8sNumber{ too_large: true } }
+      _ => { return K8sNumber{} }
+    }
+  }
+  return K8sNumber{ value: v }
+}
+
+// Kubernetes memory (`512Mi`, `2Gi`, `65536Ki`, `1G`) as a DCF size. Fails with TooLarge for a
+// `Ki` count past u64; the other units pass their digits through and DCF range-checks them.
+fn k8s_normalize_memory(arena: *mem.Arena, raw: str) str!parse.ParseErr {
   s := trim_ascii(raw)
   if s.len == 0 { return "" }
   if bytes.ends_with(s, "Mi") { return strings.format(arena, "{}MiB", s[..s.len - 2]) }
   if bytes.ends_with(s, "Gi") { return strings.format(arena, "{}GiB", s[..s.len - 2]) }
   if bytes.ends_with(s, "Ki") {
-    kib := parse.value<u64>(s[..s.len - 2]) catch 0
+    kib := parse.value<u64>(s[..s.len - 2]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "4MiB" }
+      }
+    }
     mib := kib / 1024
     if mib < 4 { mib = 4 }
     return strings.format(arena, "{}MiB", mib)
@@ -559,11 +590,17 @@ fn parse_k8s_doc(
     }
 
     if bytes.equal(k, "cpu") && wl.cpu_millicores == 0 {
-      wl.cpu_millicores = k8s_parse_cpu_millicores(v)
+      wl.cpu_millicores = k8s_parse_cpu_millicores(v) catch {
+        if wl.error.len == 0 { wl.error = strings.format(arena, "resources cpu '{}' is too large (at most {}m)", v, #max(u32)) }
+        continue
+      }
       continue
     }
     if bytes.equal(k, "memory") && wl.memory_str.len == 0 {
-      wl.memory_str = k8s_normalize_memory(arena, v)
+      wl.memory_str = k8s_normalize_memory(arena, v) catch {
+        if wl.error.len == 0 { wl.error = strings.format(arena, "resources memory '{}' is too large", v) }
+        continue
+      }
       continue
     }
     if bytes.equal(k, "readinessProbe") || bytes.equal(k, "livenessProbe") {
@@ -621,6 +658,12 @@ pub fn import_k8s_yaml_source(arena: *mem.Arena, src: []const u8, default_cluste
 
   if workloads.items.len == 0 {
     return K8sImportResult{ ok: false, error: "no Kubernetes workloads (Deployment, StatefulSet, DaemonSet, Job, CronJob) found in YAML" }
+  }
+
+  for w in workloads.items {
+    if w.error.len > 0 {
+      return K8sImportResult{ ok: false, error: strings.format(arena, "{} '{}': {}", w.kind, w.name, w.error) }
+    }
   }
 
   // Resolve ConfigMap env refs, Service ports, and Ingress routes onto target workloads

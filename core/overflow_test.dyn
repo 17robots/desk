@@ -1,0 +1,192 @@
+// Overflow tests for desk's unit parsers: a size, CPU, duration or count that does not fit is
+// rejected with the parser's normal error instead of panicking (integer overflow panics since
+// Dyn preview 71). Each parser is tried at its largest valid value, one past it, a huge digit
+// string and a large number times a large unit.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+const HugeDigits: str = "99999999999999999999999999999999999999999999"
+
+fn size_too_large(text: str) bool {
+  _ = parse_size_str(text) catch err {
+    case err {
+      .TooLarge(_) => { return true }
+      _ => { return false }
+    }
+  }
+  return false
+}
+
+fn size_of(text: str) u64 {
+  return parse_size_str(text) catch 0
+}
+
+fn test_volume_size_shorthand_rejects_overflow() {
+  // Largest valid value: i64's maximum, with and without a unit.
+  testing.expect(size_of("9223372036854775807") == MaxSizeBytes, "largest plain size")
+  testing.expect(size_of("8589934591GiB") == 8589934591 * 1073741824, "largest whole GiB")
+  testing.expect(size_of("9223372036854775KB") == 9223372036854775000, "largest whole KB")
+  testing.expect(size_of("10GiB") == 10737418240, "ordinary size")
+  // One past it.
+  testing.expect(size_too_large("9223372036854775808"), "one past the largest plain size")
+  testing.expect(size_too_large("8589934592GiB"), "one GiB past the largest")
+  testing.expect(size_too_large("9223372036854776KB"), "one KB past the largest")
+  // A huge digit string, with and without a unit.
+  testing.expect(size_too_large(HugeDigits), "huge digit string")
+  testing.expect(size_too_large("99999999999999999999999999999999GiB"), "huge digit string with unit")
+  // A large number times a large unit (each fits, the product does not).
+  testing.expect(size_too_large("18446744073GiB"), "large number times GiB")
+  testing.expect(size_too_large("17179869184GiB"), "2^64 bytes, which wrapped u64 before")
+  testing.expect(size_too_large("9999999999999GB"), "large number times GB")
+}
+
+fn load_error(arena: *mem.Arena, src: str) str {
+  res := parse_cluster_source(arena, src, "overflow.dcf")
+  if res.ok { return "" }
+  return res.error
+}
+
+fn test_manifest_with_huge_sizes_is_a_load_error() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  ok_src := "name = c\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true], volumes = [\"pgdata:/data:8589934591GiB\"] }\n]\n"
+  testing.expect(load_error(arena, ok_src).len == 0, "largest volume shorthand size loads")
+
+  past := "name = c\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true], volumes = [\"pgdata:/data:8589934592GiB\"] }\n]\n"
+  err := load_error(arena, past)
+  testing.expect(bytes.contains(err, "workload 'default/db'"), err)
+  testing.expect(bytes.contains(err, "volume 'pgdata:/data:8589934592GiB': size is too large"), err)
+
+  huge := "name = c\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true], volumes = [\"pgdata:/data:99999999999999999999999999999999GiB\"] }\n]\n"
+  testing.expect(bytes.contains(load_error(arena, huge), "size is too large"), "huge shorthand digits")
+
+  // DCF range-checks size literals; desk then rejects sizes past i64 (the store and scheduler type).
+  mem_ok := "name = c\nworkloads = [\n  { name = api, runtime = process, cmd = [/bin/true], resources { memory = 8388607TiB } }\n]\n"
+  testing.expect(load_error(arena, mem_ok).len == 0, "largest memory loads")
+  mem_past := "name = c\nworkloads = [\n  { name = api, runtime = process, cmd = [/bin/true], resources { memory = 8388608TiB } }\n]\n"
+  testing.expect(bytes.contains(load_error(arena, mem_past), "workload 'default/api': resources.memory is too large"), "memory one TiB past i64")
+
+  tbl_past := "name = c\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true], volumes = [{ kind = persistent, name = pg, mount = /data, size = 16000000TiB }] }\n]\n"
+  testing.expect(bytes.contains(load_error(arena, tbl_past), "volume 'pg': size is too large"), "volume table size past i64")
+
+  pvc_past := "name = c\nvolumes {\n  pg { size = 9000000TiB }\n}\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true] }\n]\n"
+  testing.expect(bytes.contains(load_error(arena, pvc_past), "volume 'default/pg': size is too large"), "cluster volume size past i64")
+}
+
+fn test_quota_totals_reject_overflow() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // Each workload is valid, but 1000 replicas of 8 EiB passes u64 when summed.
+  src := "name = c\nnamespaces = [dev]\nquotas {\n  dev { max_memory = 1TiB }\n}\nworkloads = [\n  { name = big, namespace = dev, runtime = process, cmd = [/bin/true], replicas = 1000, resources { memory = 8388607TiB } }\n]\n"
+  res := parse_cluster_source(arena, src, "quota.dcf")
+  testing.expect(res.ok, res.error)
+  err := check_namespace_quotas(arena, &res.cluster)
+  testing.expect(bytes.contains(err, "quota exceeded in namespace 'dev': total memory is too large to count"), err)
+}
+
+fn scaled_too_large(text: str, unit: i64) bool {
+  _ = parse_scaled_int(text, unit) catch err {
+    case err {
+      .TooLarge(_) => { return true }
+      _ => { return false }
+    }
+  }
+  return false
+}
+
+fn test_scaled_cli_numbers_reject_overflow() {
+  // `--interval` in ms is multiplied by 1_000_000 for nanoseconds.
+  testing.expect((parse_scaled_int("9223372036854", 1000000) catch 0) == 9223372036854, "largest ms")
+  testing.expect(scaled_too_large("9223372036855", 1000000), "one ms past")
+  testing.expect(scaled_too_large(HugeDigits, 1000000), "huge digit string")
+  testing.expect(scaled_too_large("-9223372036855", 1000000), "negative past the minimum")
+  testing.expect((parse_scaled_int("abc", 1000000) catch -1) == -1, "malformed stays malformed")
+  // `--settle` in seconds times 1_000_000_000.
+  testing.expect((parse_scaled_int("9223372036", 1000000000) catch 0) == 9223372036, "largest s")
+  testing.expect(scaled_too_large("9223372037", 1000000000), "large seconds times ns per second")
+}
+
+fn ttl_err(text: str) str {
+  _ = parse_ttl_secs(text) catch err {
+    case err {
+      .TooLarge(_) => { return "too large" }
+      _ => { return "invalid" }
+    }
+  }
+  return ""
+}
+
+fn test_token_ttl_rejects_overflow() {
+  testing.expect((parse_ttl_secs("24h") catch 0) == 86400, "24h")
+  testing.expect((parse_ttl_secs("90") catch 0) == 90, "bare seconds")
+  // Largest valid value: the expiry (now + TTL) must still fit i64.
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  room := #max(i64) - now_unix_secs() - 3600
+  largest := parse_ttl_secs(strings.format(arena, "{}", room)) catch 0
+  testing.expect(largest == room, "TTL with room for now + TTL")
+  // One past it: n * 86400 overflows.
+  testing.expect(bytes.equal(ttl_err("106751991167301d"), "too large"), "days past i64")
+  testing.expect(bytes.equal(ttl_err("9223372036854775807"), "too large"), "now + TTL past i64")
+  testing.expect(bytes.equal(ttl_err(HugeDigits), "too large"), "huge digit string")
+  testing.expect(bytes.equal(ttl_err("99999999999999999h"), "too large"), "large number times hours")
+  // Malformed or negative TTLs used to give 0, a token that never expires.
+  testing.expect(bytes.equal(ttl_err("soon"), "invalid"), "malformed")
+  testing.expect(bytes.equal(ttl_err("-5m"), "invalid"), "negative")
+}
+
+fn cpu_too_large(text: str) bool {
+  _ = k8s_parse_cpu_millicores(text) catch err {
+    case err {
+      .TooLarge(_) => { return true }
+      _ => { return false }
+    }
+  }
+  return false
+}
+
+fn test_k8s_cpu_and_memory_reject_overflow() {
+  testing.expect((k8s_parse_cpu_millicores("4294967295m") catch 0) == 4294967295, "largest millicores")
+  testing.expect((k8s_parse_cpu_millicores("4294967.295") catch 0) == 4294967295, "largest fractional cores")
+  testing.expect((k8s_parse_cpu_millicores("0.5") catch 0) == 500, "half a core")
+  testing.expect(cpu_too_large("4294967296m"), "one millicore past")
+  testing.expect(cpu_too_large("4294967.296"), "one millicore past in cores")
+  testing.expect(cpu_too_large("4294968"), "cores times 1000 past u32")
+  testing.expect(cpu_too_large(HugeDigits), "huge digit string")
+  testing.expect((k8s_parse_cpu_millicores("lots") catch 1) == 0, "malformed stays 0")
+
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  mem_huge := k8s_normalize_memory(arena, "99999999999999999999999Ki") catch "too large"
+  testing.expect(bytes.equal(mem_huge, "too large"), "huge Ki count")
+
+  yaml := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: 1\n  template:\n    spec:\n      containers:\n        - name: api\n          image: nginx\n          resources:\n            limits:\n              cpu: \"5000000\"\n"
+  imp := import_k8s_yaml_source(arena, yaml, "c")
+  testing.expect(!imp.ok, "import fails")
+  testing.expect(bytes.contains(imp.error, "Deployment 'api': resources cpu '5000000' is too large"), imp.error)
+}
+
+fn test_other_accumulators_do_not_overflow() {
+  // Version parts compare by digits, so a part past u64 compares instead of panicking.
+  testing.expect(self_update_compare("1.99999999999999999999999", "1.99999999999999999999998") == 1, "huge parts")
+  testing.expect(self_update_compare("1.2", HugeDigits) == -1, "huge major")
+  testing.expect(self_update_compare("1.007", "1.7") == 0, "leading zeros")
+  testing.expect(self_update_compare("0.10.0", "0.9.9") == 1, "numeric, not lexical")
+  // CSI rounds up to whole GiB without adding first.
+  testing.expect(csi_bytes_to_gib(#max(i64)) == 8589934592, "largest i64 bytes")
+  testing.expect(csi_bytes_to_gib(1073741824) == 1, "exactly 1 GiB")
+  testing.expect(csi_bytes_to_gib(1073741825) == 2, "one byte past 1 GiB")
+  // The mesh's IPv4 parser checks each octet as it reads digits.
+  out: [4]u8
+  testing.expect(parse_ipv4_octets("10.0.0.255", &out), "largest octet")
+  testing.expect(!parse_ipv4_octets("10.0.0.256", &out), "one past")
+  testing.expect(!parse_ipv4_octets(HugeDigits, &out), "huge digit string")
+  // Runtime stats in GiB past what MiB can hold read as 0, like a malformed line.
+  testing.expect(parse_mem_usage_mib("18014398509481983GiB / 1GiB") == 18014398509481983 * 1024, "largest GiB")
+  testing.expect(parse_mem_usage_mib("18014398509481984GiB / 1GiB") == 0, "one GiB past")
+  testing.expect(parse_mem_usage_mib("99999999999999999999GiB / 1GiB") == 0, "huge digit string")
+}
