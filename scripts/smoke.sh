@@ -7,9 +7,10 @@ STATE_DB="$TMP_DIR/state.db"
 DEV_PID=""
 PROBE_AGENT_PID=""
 PROBE_SRV_PID=""
+TGT_LISTEN_PID=""
 
 cleanup() {
-  for p in "$DEV_PID" "$PROBE_AGENT_PID" "$PROBE_SRV_PID"; do
+  for p in "$DEV_PID" "$PROBE_AGENT_PID" "$PROBE_SRV_PID" "$TGT_LISTEN_PID"; do
     if [[ -n "$p" ]]; then
       kill "$p" 2>/dev/null || true
       wait "$p" 2>/dev/null || true
@@ -168,13 +169,14 @@ FAKE_STATE="$TMP_DIR/fakestate"
 mkdir -p "$FAKE_BIN" "$FAKE_STATE"
 cat > "$FAKE_BIN/crun" <<'SH'
 #!/bin/sh
-# Minimal fake crun: run -d --bundle DIR ID | state ID | kill ID SIG | delete -f ID
+# Minimal fake crun: run -d --bundle DIR ID | state ID | kill ID SIG | delete -f ID | exec ID CMD...
 echo "crun $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   run) for a in "$@"; do id="$a"; done; echo running > "$FAKE_STATE/crun-$id" ;;
   state) [ -f "$FAKE_STATE/crun-$2" ] || exit 1; printf '{"id":"%s","status":"%s"}\n' "$2" "$(cat "$FAKE_STATE/crun-$2")" ;;
   kill) [ -f "$FAKE_STATE/crun-$2" ] && echo stopped > "$FAKE_STATE/crun-$2" ;;
   delete) for a in "$@"; do id="$a"; done; rm -f "$FAKE_STATE/crun-$id" ;;
+  exec) [ "$(cat "$FAKE_STATE/crun-$2" 2>/dev/null)" = running ] || { echo "container $2 does not exist" >&2; exit 1; }; echo "in-crun-container" ;;
 esac
 exit 0
 SH
@@ -202,6 +204,9 @@ case "$cmd" in
     exit $rc ;;
   stop) for a in "$@"; do id="$a"; done; [ -f "$FAKE_STATE/oci-$id" ] && echo false > "$FAKE_STATE/oci-$id" ;;
   rm) for a in "$@"; do id="$a"; done; rm -f "$FAKE_STATE/oci-$id" ;;
+  port)
+    # port CONTAINER PORT: the host address from port-map (one "PORT HOST:HOSTPORT" per line).
+    [ -f "$FAKE_STATE/port-map" ] && sed -n "s/^$2 //p" "$FAKE_STATE/port-map" ;;
   exec)
     # exec CONTAINER CMD...: fails like podman for a container that is not running.
     [ "$(cat "$FAKE_STATE/oci-$1" 2>/dev/null)" = true ] || { echo "Error: no such container $1" >&2; exit 125; }
@@ -250,6 +255,12 @@ DESK_ABS="$(cd "$(dirname "$DESK")" && pwd)/$(basename "$DESK")"
   "$DESK" apply "$TMP_DIR/rt.dcf" --state "$RT_DB" >/dev/null
   [[ "$(grep -c '^crun run' "$FAKE_STATE/calls.log")" -eq 1 ]]
   [[ "$("$DESK" status --state "$RT_DB" | grep -c 'rt/boxed')" -eq 1 ]]
+  # `desk exec` of a crun instance runs `crun exec <container> <cmd...>`, never the command on the host.
+  printf '#!/bin/sh\necho "$*" >> "%s/host-exec.log"\n' "$FAKE_STATE" > "$FAKE_BIN/exec-trap"
+  chmod +x "$FAKE_BIN/exec-trap"
+  "$DESK" exec rt/boxed --state "$RT_DB" -- exec-trap now | grep -x 'in-crun-container' >/dev/null || { echo "desk exec did not run in the crun container" >&2; exit 1; }
+  grep -E '^crun exec [^ ]*boxed[^ ]* exec-trap now$' "$FAKE_STATE/calls.log" >/dev/null || { echo "desk exec did not use crun exec: $(grep '^crun exec' "$FAKE_STATE/calls.log")" >&2; exit 1; }
+  [[ ! -e "$FAKE_STATE/host-exec.log" ]] || { echo "desk exec ran on the host: $(cat "$FAKE_STATE/host-exec.log")" >&2; exit 1; }
   # Crash the OCI container: the next apply removes it before forgetting its row.
   OLD_CID="$(ls "$FAKE_STATE" | sed -n 's/^oci-//p' | head -n 1)"
   [[ -n "$OLD_CID" ]]
@@ -464,6 +475,81 @@ for p in "$PROBE_AGENT_PID" "$PROBE_SRV_PID"; do kill "$p" 2>/dev/null || true; 
 PROBE_AGENT_PID=""
 PROBE_SRV_PID=""
 pdesk down --state "$PROBE_W_DB" >/dev/null 2>&1 || true
+
+echo "==> 9e. tcp/http probes: the agent refresh pass uses the start path's target (published host port, or in the container)"
+# web publishes 18991; its extra replica gets an ephemeral host port, which the fake `podman port`
+# reports as 18992. A listener on each logs every connection, so the probes' targets are visible.
+# valkey sits only on an internal network and publishes nothing: its tcp probe must run inside the
+# container (`podman exec <container> sh -c ...`), at start and on every refresh pass alike.
+TGT_LOG="$FAKE_STATE/tgt-conns.log"
+cat > "$TMP_DIR/tgt_listen.py" <<'PY'
+import socket, sys, threading
+log = sys.argv[1]
+def serve(port):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port)); s.listen(16)
+    while True:
+        c, _ = s.accept()
+        with open(log, "a") as f: f.write("%d\n" % port)
+        c.close()
+for p in sys.argv[2:]: threading.Thread(target=serve, args=(int(p),), daemon=True).start()
+threading.Event().wait()
+PY
+python3 "$TMP_DIR/tgt_listen.py" "$TGT_LOG" 18991 18992 &
+TGT_LISTEN_PID=$!
+echo "18991 127.0.0.1:18992" > "$FAKE_STATE/port-map"
+cat > "$TMP_DIR/tgt.dcf" <<DCF
+name = tgt-smoke
+network { networks { "cache-net" { internal = true } } }
+workloads = [
+  { name = web, namespace = tgt, runtime = oci, image = "localhost/fake:1", replicas = 2, port = 18991, health = "tcp:18991" }
+  { name = valkey, namespace = tgt, runtime = oci, image = "localhost/fake:1", networks = [cache-net], health = "tcp:6379" }
+]
+DCF
+TGT_PORT=17492
+TGT_URL="http://127.0.0.1:$TGT_PORT"
+TGT_W_DB="$TMP_DIR/tgt/worker.db"
+mkdir -p "$TMP_DIR/tgt"
+echo "---tgt-agent---" >> "$FAKE_STATE/argv.log"
+(cd "$TMP_DIR" && exec "$DESK_ABS" server --port "$TGT_PORT" --token "$PROBE_TOKEN" --state "$TMP_DIR/tgt/server.db") >"$TMP_DIR/tgt-server.log" 2>&1 &
+PROBE_SRV_PID=$!
+for _ in $(seq 1 40); do curl -sf "$TGT_URL/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+(cd "$TMP_DIR" && PATH="$FAKE_BIN:$TRAP_BIN:$PATH" exec "$DESK_ABS" agent --server "$TGT_URL" --token "$PROBE_TOKEN" --name tgt-worker \
+  --address 127.0.0.1 --interval 250 --state "$TGT_W_DB") >"$TMP_DIR/tgt-agent.log" 2>&1 &
+PROBE_AGENT_PID=$!
+for _ in $(seq 1 40); do "$DESK" nodes --server "$TGT_URL" --token "$PROBE_TOKEN" | grep 'tgt-worker.*status=ready' >/dev/null && break; sleep 0.1; done
+"$DESK" apply "$TMP_DIR/tgt.dcf" --server "$TGT_URL" --token "$PROBE_TOKEN" >/dev/null
+tgt_cid() { { sed -n '/^---tgt-agent---$/,$p' "$FAKE_STATE/argv.log" | grep "^\[run\].*\[desk.workload=$1\]" | tail -n 1 | sed -n 's/.*\[--name\]\[\([^]]*\)\].*/\1/p'; } || true; }
+tgt_in_container_probes() { sed -n '/^---tgt-agent---$/,$p' "$FAKE_STATE/argv.log" | grep -F "[exec][$1][sh][-c][" | grep -cF '][desk-probe][6379][2]' || true; }
+EPH=0
+VK_EXECS=0
+for _ in $(seq 1 80); do
+  EPH="$(grep -cx 18992 "$TGT_LOG" 2>/dev/null || true)"
+  VK_CID="$(tgt_cid valkey)"
+  [[ -n "$VK_CID" ]] && VK_EXECS="$(tgt_in_container_probes "$VK_CID")"
+  # One probe when each replica starts, then at least two refresh passes.
+  [[ "$EPH" -ge 3 && "$VK_EXECS" -ge 3 ]] && break
+  sleep 0.15
+done
+[[ "$EPH" -ge 3 ]] || { echo "refresh did not probe web's extra replica at its host port 18992 ($EPH connections): $(sort "$TGT_LOG" 2>/dev/null | uniq -c)" >&2; cat "$TMP_DIR/tgt-agent.log" >&2; exit 1; }
+[[ "$VK_EXECS" -ge 3 ]] || { echo "valkey's unpublished tcp probe did not run in the container on start and refresh ($VK_EXECS): $(sed -n '/^---tgt-agent---$/,$p' "$FAKE_STATE/argv.log" | grep '^\[exec\]')" >&2; cat "$TMP_DIR/tgt-agent.log" >&2; exit 1; }
+# The extra replica records its host port, and every replica stays healthy across refresh passes.
+pdesk get instances --state "$TGT_W_DB" | grep 'tgt/web .*port=18992$' >/dev/null || { echo "web replica 1 host port not recorded" >&2; pdesk get instances --state "$TGT_W_DB" >&2; exit 1; }
+sleep 1
+[[ "$(pdesk status --state "$TGT_W_DB" | grep -c 'tgt/.*running.*healthy=yes')" -eq 3 ]] || { echo "a replica turned unhealthy on refresh" >&2; pdesk status --state "$TGT_W_DB" >&2; exit 1; }
+# The in-container check decides valkey's health, as for exec probes.
+touch "$FAKE_STATE/exec-fail"
+for _ in $(seq 1 40); do pdesk status --state "$TGT_W_DB" | grep 'tgt/valkey.*running.*healthy=no' >/dev/null && break; sleep 0.1; done
+pdesk status --state "$TGT_W_DB" | grep 'tgt/valkey.*running.*healthy=no' >/dev/null || { echo "failing in-container tcp probe left valkey healthy" >&2; pdesk status --state "$TGT_W_DB" >&2; exit 1; }
+rm -f "$FAKE_STATE/exec-fail"
+"$DESK" down --server "$TGT_URL" --token "$PROBE_TOKEN" >/dev/null
+for _ in $(seq 1 40); do pdesk status --state "$TGT_W_DB" | grep 'No managed instances.' >/dev/null && break; sleep 0.15; done
+for p in "$PROBE_AGENT_PID" "$PROBE_SRV_PID" "$TGT_LISTEN_PID"; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
+PROBE_AGENT_PID=""
+PROBE_SRV_PID=""
+TGT_LISTEN_PID=""
+rm -f "$FAKE_STATE/port-map"
+pdesk down --state "$TGT_W_DB" >/dev/null 2>&1 || true
 
 echo "==> 10. control-plane security boundaries (scripts/smoke_security.sh)"
 "$(dirname "$0")/smoke_security.sh" "$DESK"

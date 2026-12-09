@@ -98,7 +98,25 @@ health {
 }
 ```
 
-Exec probes of container workloads (`runtime = oci | containerd | crun`) run **inside the workload's container** through its runtime CLI (`podman exec <container> <cmd...>`, `ctr tasks exec`, `crun exec`), both while a replica starts and on every worker-agent refresh — so `health = "exec:valkey-cli ping"` needs `valkey-cli` in the image, not on the node. `timeout` (default 2s) bounds the whole exec. For `runtime = process` workloads the command runs on the host. `http` and `tcp` probes always dial `127.0.0.1` on the node.
+Exec probes of container workloads (`runtime = oci | containerd | crun`) run **inside the workload's container** through its runtime CLI (`podman exec <container> <cmd...>`, `ctr tasks exec`, `crun exec`), both while a replica starts and on every worker-agent refresh — so `health = "exec:valkey-cli ping"` needs `valkey-cli` in the image, not on the node. `timeout` (default 2s) bounds the whole exec. For `runtime = process` workloads the command runs on the host.
+
+`http` and `tcp` probes connect to the same target while a replica starts (and during rollouts) and on every worker-agent refresh:
+
+| Workload | Probe target |
+| --- | --- |
+| `runtime = process`, `runtime = crun` (host network), `network = host` | `127.0.0.1:<port>` on the node |
+| OCI container, probe port **published** (listed under `port`/`ports`) | `127.0.0.1:<host port>` on the node: the port itself for replica 0, the replica's own ephemeral host port for extra and surge replicas (recorded at start, or looked up with `<cli> port <container> <port>`) |
+| OCI container, probe port **not published** (internal-only `networks`, `network = none`, a port not in `ports`), and every `ctr` container | **inside the container**, through its runtime CLI: `podman exec <container> sh -c '...'` (or `nerdctl exec`, `ctr tasks exec`) checks `127.0.0.1:<port>` in the container's own network namespace |
+
+The in-container check needs `sh` plus `bash` (its `/dev/tcp`) or `nc` for `tcp`, and `curl`, `wget` or `bash` for `http` (a 2xx/3xx status is healthy; `wget` follows redirects). Most images have one; for a distroless or `scratch` image use an `exec` probe of the service's own client, or publish the port. desk does not dial container IPs: rootless podman/nerdctl, podman `internal` networks and Docker Desktop do not route them to the host.
+
+```dcf
+network { networks { "cache-net" { internal = true } } }
+workloads = [
+  // Nothing is published: the probe runs `nc`/bash inside the valkey container against 127.0.0.1:6379.
+  { name = valkey, image = "docker.io/valkey/valkey:8", networks = [cache-net], health = "tcp:6379" }
+]
+```
 
 ## Rolling Updates, Rollback & Autoscaling
 

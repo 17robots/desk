@@ -27,7 +27,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk get <kind>` | List `workloads`, `instances`/`pods`, `nodes`, `resources`, `dns`, `events`, `secrets`, `operators`, or `all`. |
 | `desk describe <target>` | Inspect full spec, instances, and events (`workload`, `node/NAME`, `KIND/NAME`). |
 | `desk logs <workload> [--ns NS] [--tail N] [-f]` | Read or live-stream (`-f`) local or remote worker logs. |
-| `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command locally or remotely on a worker node (`--server`). |
+| `desk exec [-it] <workload> [--ns NS] -- <cmd...>` | Execute a command in the workload's first instance, locally or remotely on a worker node (`--server`): inside the container through its runtime CLI (`podman`/`docker`/`nerdctl exec`, `crun`/`runc exec`, `ctr -n desk tasks exec`), on the host only for `runtime = process`. 60s timeout without `-it`. |
 | `desk port-forward <workload> <local>[:<remote>]` | Forward a local TCP port to a local or remote workload instance. Without `:<remote>` it targets the workload's first TCP port; UDP ports are not forwarded. |
 | `desk scale <workload> <replicas> [--ns NS]` | Scale a running workload immediately. |
 | `desk restart <workload> [--ns NS]` | Gracefully restart a running workload. |

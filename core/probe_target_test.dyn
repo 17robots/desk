@@ -1,0 +1,293 @@
+// tcp/http health probes resolve their target the same way on the start/rollout path and on the
+// agent's refresh pass (`resolve_probe_target`, used by `run_instance_probe`): a published port is
+// dialed at the instance's host port, an unpublished one is checked inside the container, and
+// process instances keep 127.0.0.1:<port>. `desk exec` of container instances runs through the
+// runtime CLI, never on the host.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/process"
+use "std/testing"
+use "std/time"
+
+fn target_is(t: ProbeTarget, kind: ProbeTargetKind, port: u16) bool {
+  return t.kind == kind && t.port == port
+}
+
+fn tcp_workload(arena: *mem.Arena, probe_port: u16, ports: []const u16) WorkloadSpec {
+  list := mem.push_array<PortMapping>(arena, ports.len)
+  for i in 0..ports.len { list[i] = PortMapping{ port: ports[i] } }
+  return WorkloadSpec{ name: "web", namespace: "app", runtime: .Oci, ports: list, health: ProbeSpec{ kind: .Tcp, port: probe_port } }
+}
+
+// A published probe port is dialed at the replica's host port: the port itself for replica 0, the
+// recorded ephemeral host port for extra and surge replicas, a runtime lookup when none is recorded.
+fn test_probe_target_published_port_remaps_to_host_port() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ports: [2]u16 = [8080, 9090]
+  w := tcp_workload(arena, 8080, ports[..])
+
+  r0 := InstanceRecord{ runtime: "oci", replica_index: 0, port: 8080 }
+  testing.expect(target_is(resolve_probe_target(&r0, &w, "/usr/bin/podman"), .Host, 8080), "replica 0: same host port")
+  r1 := InstanceRecord{ runtime: "oci", replica_index: 1, port: 41234 }
+  testing.expect(target_is(resolve_probe_target(&r1, &w, "/usr/bin/podman"), .Host, 41234), "replica 1: its ephemeral host port, not 8080")
+  surge := InstanceRecord{ runtime: "oci", replica_index: 0, port: 41235 }
+  testing.expect(target_is(resolve_probe_target(&surge, &w, "/usr/bin/podman"), .Host, 41235), "surge replica: its ephemeral host port")
+  // The host-port lookup at start failed (inst.port fell back to the container port): ask again.
+  lost := InstanceRecord{ runtime: "oci", replica_index: 1, port: 8080 }
+  testing.expect(target_is(resolve_probe_target(&lost, &w, "/usr/bin/podman"), .HostLookup, 8080), "unrecorded host port is looked up")
+
+  // A non-primary published port: replica 0 publishes it as-is, an extra replica's is looked up.
+  w9 := tcp_workload(arena, 9090, ports[..])
+  testing.expect(target_is(resolve_probe_target(&r0, &w9, "/usr/bin/podman"), .Host, 9090), "replica 0 non-primary port")
+  testing.expect(target_is(resolve_probe_target(&r1, &w9, "/usr/bin/podman"), .HostLookup, 9090), "replica 1 non-primary port")
+
+  // nerdctl publishes like podman; http probes resolve like tcp ones.
+  n1 := InstanceRecord{ runtime: "containerd", replica_index: 1, port: 41236 }
+  testing.expect(target_is(resolve_probe_target(&n1, &w, "/usr/local/bin/nerdctl"), .Host, 41236), "nerdctl replica 1")
+  wh := w
+  wh.health = ProbeSpec{ kind: .Http, port: 8080, path: "/healthz" }
+  testing.expect(target_is(resolve_probe_target(&r1, &wh, "docker"), .Host, 41234), "http probe remapped too")
+
+  // `network = host`: the container listens on the host itself.
+  wn := w
+  wn.network = NetworkHost
+  testing.expect(target_is(resolve_probe_target(&r1, &wn, "/usr/bin/podman"), .Host, 8080), "network = host dials the port")
+}
+
+// A port the container does not publish is checked inside the container's own network namespace.
+fn test_probe_target_unpublished_port_probes_in_container() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  no_ports: [0]u16
+  // valkey on an internal-only network: no ports may be published at all.
+  valkey := tcp_workload(arena, 6379, no_ports[..])
+  valkey.networks = mem.push_array<str>(arena, 1)
+  valkey.networks[0] = "cache-net"
+  inst := InstanceRecord{ runtime: "oci", replica_index: 0, port: 6379 }
+  testing.expect(target_is(resolve_probe_target(&inst, &valkey, "/usr/bin/podman"), .Container, 6379), "internal-only valkey")
+  inst1 := InstanceRecord{ runtime: "oci", replica_index: 1, port: 6379 }
+  testing.expect(target_is(resolve_probe_target(&inst1, &valkey, "/usr/bin/podman"), .Container, 6379), "every replica")
+
+  // A port outside `ports`, and anything under `network = none`.
+  ports: [1]u16 = [8080]
+  admin := tcp_workload(arena, 9000, ports[..])
+  testing.expect(target_is(resolve_probe_target(&inst, &admin, "/usr/bin/podman"), .Container, 9000), "port not in ports")
+  sealed := tcp_workload(arena, 8080, ports[..])
+  sealed.network = NetworkNone
+  testing.expect(target_is(resolve_probe_target(&inst, &sealed, "/usr/bin/podman"), .Container, 8080), "network = none")
+
+  // A UDP entry with the probe's number publishes nothing dialable over TCP.
+  udp := tcp_workload(arena, 5353, no_ports[..])
+  udp.ports = mem.push_array<PortMapping>(arena, 1)
+  udp.ports[0] = PortMapping{ port: 5353, protocol: "udp" }
+  testing.expect(target_is(resolve_probe_target(&inst, &udp, "/usr/bin/podman"), .Container, 5353), "udp-only number")
+
+  // `ctr run` publishes nothing: always inside the container.
+  web := tcp_workload(arena, 8080, ports[..])
+  ctr := InstanceRecord{ runtime: "containerd", replica_index: 0, port: 8080 }
+  testing.expect(target_is(resolve_probe_target(&ctr, &web, "/usr/bin/ctr"), .Container, 8080), "ctr container")
+}
+
+// Process instances (and crun containers, which share the host network) keep 127.0.0.1:<port>.
+fn test_probe_target_process_and_crun_dial_loopback() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ports: [1]u16 = [8080]
+  w := tcp_workload(arena, 8080, ports[..])
+  w.runtime = .Process
+  proc := InstanceRecord{ runtime: "process", replica_index: 1, port: 41234 }
+  testing.expect(target_is(resolve_probe_target(&proc, &w, ""), .Host, 8080), "process keeps its port")
+  no_ports: [0]u16
+  bare := tcp_workload(arena, 7000, no_ports[..])
+  testing.expect(target_is(resolve_probe_target(&proc, &bare, ""), .Host, 7000), "process, unpublished port")
+  crun := InstanceRecord{ runtime: "crun", replica_index: 0, port: 8080 }
+  testing.expect(target_is(resolve_probe_target(&crun, &bare, "/usr/bin/crun"), .Host, 7000), "crun is on the host network")
+}
+
+// The in-container check gets port, path and timeout as arguments, never spliced into the script.
+fn test_container_port_probe_cmd_shape() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tcp := container_port_probe_cmd(arena, &ProbeSpec{ kind: .Tcp, port: 1, timeout_ns: 3000000000 }, 6379)
+  testing.expect(tcp.len == 6 && bytes.equal(tcp[0], "sh") && bytes.equal(tcp[1], "-c"), "tcp check runs under sh -c")
+  testing.expect(bytes.equal(tcp[2], ContainerTcpProbeScript) && bytes.equal(tcp[4], "6379") && bytes.equal(tcp[5], "3"), strings.join(arena, tcp, " "))
+  hcmd := container_port_probe_cmd(arena, &ProbeSpec{ kind: .Http, port: 1, path: "/h'; rm -rf /" }, 8080)
+  testing.expect(hcmd.len == 7 && bytes.equal(hcmd[2], ContainerHttpProbeScript), "http script")
+  testing.expect(bytes.equal(hcmd[4], "8080") && bytes.equal(hcmd[5], "/h'; rm -rf /") && bytes.equal(hcmd[6], "2"), strings.join(arena, hcmd, " "))
+  testing.expect(!bytes.contains(ContainerHttpProbeScript, "rm -rf"), "path not spliced")
+}
+
+fn probe_target_test_dir(arena: *mem.Arena, name: str) str {
+  dir := strings.format(arena, "/tmp/desk-probe-target-test/{}", name)
+  if fs.exists(dir) {
+    fs.remove_tree_in(arena, dir) catch {}
+  }
+  fs.make_directory_all(dir) catch {}
+  return dir
+}
+
+fn write_script(arena: *mem.Arena, path: str, body: str) {
+  fs.write_all(path, body) catch {}
+  args: [3][]const u8 = ["/bin/chmod", "+x", path]
+  no_cap := process.Captured{}
+  _ = process.capture(arena, "/bin/chmod", args[..], process.Options{ group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 1024, error_limit: 1024 }) catch no_cap
+}
+
+// A container CLI stand-in that logs its argv bracketed and then runs the in-container command on
+// this machine (`<cli> exec <container> <cmd...>`), so the real check script runs against a real
+// listener on 127.0.0.1.
+fn write_passthrough_cli(arena: *mem.Arena, dir: str) str {
+  path := strings.format(arena, "{}/podman", dir)
+  body := strings.format(arena, "#!/bin/sh\nl=; for a in \"$@\"; do l=\"$l[$a]\"; done; echo \"$l\" >> {}/argv.log\nshift 2\nexec \"$@\"\n", dir)
+  write_script(arena, path, body)
+  return path
+}
+
+fn log_lines(arena: *mem.Arena, text: str) []str {
+  n: usize = 0
+  for c in text {
+    if c == '\n' { n += 1 }
+  }
+  out := mem.push_array<str>(arena, n)
+  start: usize = 0
+  k: usize = 0
+  for i in 0..text.len {
+    if text[i] == '\n' {
+      out[k] = text[start..i]
+      k += 1
+      start = i + 1
+    }
+  }
+  return out
+}
+
+fn read_log(arena: *mem.Arena, path: str) str {
+  empty: []u8
+  return fs.read_all(arena, path, 64 * 1024) catch empty
+}
+
+// The in-container tcp check goes through `<cli> exec <container> sh -c ...` and its exit status
+// decides health: open port healthy, closed port unhealthy.
+fn test_container_port_probe_runs_through_runtime_exec() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := probe_target_test_dir(arena, "port-probe")
+  cli := write_passthrough_cli(arena, dir)
+  port: u16 = 19437
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  ln := net.listen_tcp_ipv4(&addr, 8) catch {
+    testing.expect(false, "listen failed")
+    return
+  }
+  inst := InstanceRecord{ runtime: "oci", container_id: "desk-cache-valkey-0-abc" }
+  probe := ProbeSpec{ kind: .Tcp, port: port, timeout_ns: 2000000000 }
+  ok := run_container_port_probe(arena, cli, &inst, &probe, port)
+  testing.expect(ok.ok, ok.detail)
+  testing.expect(bytes.contains(ok.detail, "in container"), ok.detail)
+  log := read_log(arena, strings.format(arena, "{}/argv.log", dir))
+  want := strings.format(arena, "[exec][desk-cache-valkey-0-abc][sh][-c][{}][desk-probe][{}][2]\n", ContainerTcpProbeScript, port)
+  testing.expect(bytes.equal(log, want), log)
+
+  net.listener_close(&ln)
+  closed := run_container_port_probe(arena, cli, &inst, &probe, port)
+  testing.expect(!closed.ok, closed.detail)
+  testing.expect(bytes.contains(closed.detail, "failed"), closed.detail)
+
+  r_noid := run_container_port_probe(arena, cli, &InstanceRecord{ runtime: "oci" }, &probe, port)
+  testing.expect(!r_noid.ok && bytes.contains(r_noid.detail, "no container id"), r_noid.detail)
+}
+
+// `desk exec` and `desk exec -it` build the same per-runtime exec argv as the probes.
+fn test_desk_exec_argv_per_runtime() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cmd: [2]str = ["cat", "/etc/hostname"]
+  ctr := container_exec_argv_opts(arena, "/usr/bin/ctr", "containerd", "c1", "desk-exec-1", cmd[..], true, true)
+  testing.expect(bytes.equal(strings.join(arena, ctr, " "), "/usr/bin/ctr -n desk tasks exec --exec-id desk-exec-1 -t c1 cat /etc/hostname"), strings.join(arena, ctr, " "))
+  crun := container_exec_argv_opts(arena, "/usr/bin/crun", "crun", "c1", "x", cmd[..], true, false)
+  testing.expect(bytes.equal(strings.join(arena, crun, " "), "/usr/bin/crun exec c1 cat /etc/hostname"), strings.join(arena, crun, " "))
+  runc := container_exec_argv_opts(arena, "/usr/sbin/runc", "crun", "c1", "x", cmd[..], true, true)
+  testing.expect(bytes.equal(strings.join(arena, runc, " "), "/usr/sbin/runc exec -t c1 cat /etc/hostname"), strings.join(arena, runc, " "))
+  pod := container_exec_argv_opts(arena, "/usr/bin/podman", "oci", "c1", "x", cmd[..], true, true)
+  testing.expect(bytes.equal(strings.join(arena, pod, " "), "/usr/bin/podman exec -i -t c1 cat /etc/hostname"), strings.join(arena, pod, " "))
+  nerd := container_exec_argv_opts(arena, "/usr/bin/nerdctl", "containerd", "c1", "x", cmd[..], true, false)
+  testing.expect(bytes.equal(strings.join(arena, nerd, " "), "/usr/bin/nerdctl exec -i c1 cat /etc/hostname"), strings.join(arena, nerd, " "))
+}
+
+// A fake runtime CLI that logs its argv bracketed, prints to stdout/stderr and exits 7.
+fn write_fake_runtime_cli(arena: *mem.Arena, dir: str, name: str) str {
+  path := strings.format(arena, "{}/{}", dir, name)
+  body := strings.format(arena, "#!/bin/sh\nl=; for a in \"$@\"; do l=\"$l[$a]\"; done; echo \"$l\" >> {}/argv.log\necho in-container-out\necho in-container-err >&2\nexit 7\n", dir)
+  write_script(arena, path, body)
+  return path
+}
+
+// A command that records when it runs on the host.
+fn write_exec_trap(arena: *mem.Arena, dir: str) str {
+  path := strings.format(arena, "{}/hostname-trap", dir)
+  write_script(arena, path, strings.format(arena, "#!/bin/sh\necho \"$@\" >> {}/host-ran\nexit 0\n", dir))
+  return path
+}
+
+// `desk exec` of containerd (`ctr`) and crun instances runs `<cli> ... exec <container> <cmd...>`
+// with desk exec's capture (stdout, stderr, exit status); the command never runs on the host.
+fn test_desk_exec_containerd_and_crun_run_in_container() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := probe_target_test_dir(arena, "desk-exec")
+  ctr := write_fake_runtime_cli(arena, dir, "ctr")
+  crun := write_fake_runtime_cli(arena, dir, "crun")
+  trap := write_exec_trap(arena, dir)
+  cmd: [2]str = [trap, "now"]
+
+  ctr_inst := InstanceRecord{ id: "app-db-0", runtime: "containerd", container_id: "desk-app-db-0-abc" }
+  empty_cap := process.Captured{}
+  c1 := runtime_exec_in_container(arena, ctr, &ctr_inst, cmd[..]) catch empty_cap
+  testing.expect(c1.exit.finished && c1.exit.code == 7, "ctr exit status propagated")
+  testing.expect(bytes.equal(c1.output, "in-container-out\n") && bytes.equal(c1.errors, "in-container-err\n"), c1.output)
+  crun_inst := InstanceRecord{ id: "app-box-0", runtime: "crun", container_id: "app-box-0" }
+  c2 := runtime_exec_in_container(arena, crun, &crun_inst, cmd[..]) catch empty_cap
+  testing.expect(c2.exit.finished && c2.exit.code == 7, "crun exit status propagated")
+
+  log := read_log(arena, strings.format(arena, "{}/argv.log", dir))
+  lines := log_lines(arena, log)
+  testing.expect(lines.len >= 2, log)
+  if lines.len >= 2 {
+    testing.expect(bytes.starts_with(lines[0], "[-n][desk][tasks][exec][--exec-id][desk-exec-"), lines[0])
+    testing.expect(bytes.ends_with(lines[0], strings.format(arena, "][desk-app-db-0-abc][{}][now]", trap)), lines[0])
+    testing.expect(bytes.equal(lines[1], strings.format(arena, "[exec][app-box-0][{}][now]", trap)), lines[1])
+  }
+  testing.expect(!fs.exists(strings.format(arena, "{}/host-ran", dir)), "desk exec ran on the host")
+
+  // Without a container id there is nothing to exec into.
+  c3 := runtime_exec_in_container(arena, crun, &InstanceRecord{ runtime: "crun" }, cmd[..]) catch empty_cap
+  testing.expect(!c3.exit.finished, "exec without a container id")
+  testing.expect(bytes.equal(read_log(arena, strings.format(arena, "{}/argv.log", dir)), log), "no exec without a container id")
+}
+
+// Through the public entry point, a containerd or crun instance never runs the command on the host,
+// whatever runtime CLI (or none) this machine has; a process instance still does.
+fn test_desk_exec_never_falls_back_to_host() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := probe_target_test_dir(arena, "no-host-fallback")
+  trap := write_exec_trap(arena, dir)
+  cmd: [2]str = [trap, "x"]
+  empty_cap := process.Captured{}
+  runtimes: [3]str = ["containerd", "crun", "oci"]
+  for rt in runtimes {
+    inst := InstanceRecord{ id: "x", runtime: rt, container_id: "desk-probe-target-test-no-such-container" }
+    _ = runtime_exec(arena, &inst, cmd[..]) catch empty_cap
+    testing.expect(!fs.exists(strings.format(arena, "{}/host-ran", dir)), rt)
+  }
+  proc := InstanceRecord{ id: "y", runtime: "process", pid: 1 }
+  pc := runtime_exec(arena, &proc, cmd[..]) catch empty_cap
+  testing.expect(pc.exit.finished && pc.exit.code == 0, "process exec")
+  testing.expect(bytes.equal(read_log(arena, strings.format(arena, "{}/host-ran", dir)), "x\n"), "process exec runs on the host")
+}

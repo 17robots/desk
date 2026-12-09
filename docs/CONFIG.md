@@ -169,6 +169,9 @@ health {
   kind = http                     // http | tcp | exec (exec runs inside the container; on the host for runtime = process)
   path = /healthz                 // http only
   port = 8080                     // optional: inherits the primary (first TCP) port when omitted
+                                  // http/tcp: a published port is dialed at the replica's host port on
+                                  // 127.0.0.1; an unpublished one (internal-only networks, network = none)
+                                  // is checked inside the container (needs sh + bash/nc, or curl/wget for http)
   interval = 2s                   // units: ms, s, m, h, d
   timeout = 1s
   unhealthy_after = 3

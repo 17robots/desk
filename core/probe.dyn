@@ -70,17 +70,180 @@ pub fn run_probe(arena: *mem.Arena, probe: *const ProbeSpec) ProbeResult {
   }
 }
 
-// Evaluates a health probe of a started instance. Exec probes of container instances (runtime oci,
-// containerd or crun) run INSIDE the container through the runtime CLI (`podman exec <container>
-// <cmd...>`), never on the host, where the probe's binary (e.g. `valkey-cli`) need not exist; exec
-// probes of process instances and http/tcp probes behave exactly as `run_probe`.
-pub fn run_instance_probe(arena: *mem.Arena, inst: *const InstanceRecord, probe: *const ProbeSpec) ProbeResult {
-  if probe.kind != .Exec || !instance_in_container(inst) { return run_probe(arena, probe) }
-  cli := instance_runtime_cli(arena, inst.runtime)
-  if cli.len == 0 {
-    return ProbeResult{ ok: false, detail: strings.format(arena, "exec probe: no CLI found for runtime {}", inst.runtime) }
+// Evaluates the health probe (`w.health`) of a started instance `inst` of workload `w`. The start
+// / rollout path (`wait_instance_ready_ex`) and the agent's refresh pass both call this, so a
+// replica is always probed at the same target:
+// - exec probes of container instances (runtime oci, containerd or crun) run INSIDE the container
+//   through the runtime CLI (`podman exec <container> <cmd...>`), never on the host, where the
+//   probe's binary (e.g. `valkey-cli`) need not exist; exec probes of process instances run on the
+//   host;
+// - tcp/http probes connect where `resolve_probe_target` says: the instance's published host port
+//   on 127.0.0.1, or, for a port the container does not publish, from inside the container.
+pub fn run_instance_probe(arena: *mem.Arena, inst: *const InstanceRecord, w: *const WorkloadSpec) ProbeResult {
+  probe := &w.health
+  if probe.kind == .None { return run_probe(arena, probe) }
+  in_container := instance_in_container(inst)
+  if probe.kind == .Exec {
+    if !in_container { return run_probe(arena, probe) }
+    cli := instance_runtime_cli(arena, inst.runtime)
+    if cli.len == 0 {
+      return ProbeResult{ ok: false, detail: strings.format(arena, "exec probe: no CLI found for runtime {}", inst.runtime) }
+    }
+    return run_container_exec_probe(arena, cli, inst, probe)
   }
-  return run_container_exec_probe(arena, cli, inst, probe)
+  cli: str = ""
+  if in_container { cli = instance_runtime_cli(arena, inst.runtime) }
+  target := resolve_probe_target(inst, w, cli)
+  case target.kind {
+    .Host => {
+      host_probe := w.health
+      host_probe.port = target.port
+      return run_probe(arena, &host_probe)
+    }
+    .HostLookup => {
+      if cli.len == 0 {
+        return ProbeResult{ ok: false, detail: strings.format(arena, "probe: no CLI found for runtime {}", inst.runtime) }
+      }
+      host_port := oci_query_host_port(arena, cli, inst.container_id, target.port)
+      if host_port <= 0 || host_port > 65535 {
+        return ProbeResult{ ok: false, detail: strings.format(arena, "probe: no host port found for published port {} of {}", target.port, inst.container_id) }
+      }
+      host_probe := w.health
+      host_probe.port = #cast(u16, host_port)
+      return run_probe(arena, &host_probe)
+    }
+    .Container => {
+      if cli.len == 0 {
+        return ProbeResult{ ok: false, detail: strings.format(arena, "probe: no CLI found for runtime {}", inst.runtime) }
+      }
+      return run_container_port_probe(arena, cli, inst, probe, target.port)
+    }
+  }
+}
+
+// Where a tcp/http probe of an instance connects.
+pub enum ProbeTargetKind {
+  // 127.0.0.1:<port> on the node: process and crun instances (host network), `network = host`,
+  // and a published port of a container at its known host port.
+  Host,
+  // A published port whose host port was not recorded (an extra replica's non-primary port, on an
+  // ephemeral host port): ask the runtime (`<cli> port <container> <port>`), then dial 127.0.0.1.
+  HostLookup,
+  // A port the container does not publish (internal-only networks, `network = none`, a port not in
+  // `ports`, `ctr` containers): the check runs inside the container through the runtime CLI
+  // (`<cli> exec <container> sh -c ...`) against 127.0.0.1:<port> in the container's own network
+  // namespace. Container IPs are not used: they are unreachable from the host with rootless
+  // podman/nerdctl, on podman `internal` networks and with Docker Desktop.
+  Container,
+}
+
+pub struct ProbeTarget {
+  kind: ProbeTargetKind,
+  // Host: the host port to dial. HostLookup and Container: the port inside the container.
+  port: u16,
+}
+
+// Resolves where the tcp/http probe of instance `inst` of workload `w` connects. `cli` is the
+// runtime CLI managing the instance ("" for process instances); it tells whether a containerd
+// instance runs under `nerdctl` (ports published like podman) or `ctr` (nothing published).
+// A pure function of the instance record and the spec, so the start path and the agent's refresh
+// pass resolve the same target for the same replica.
+pub fn resolve_probe_target(inst: *const InstanceRecord, w: *const WorkloadSpec, cli: str) ProbeTarget {
+  tcp := primary_tcp_port(w.ports)
+  port := w.health.port
+  if port == 0 { port = tcp }
+  host := ProbeTarget{ kind: .Host, port: port }
+  // Process instances and crun containers (no network namespace of their own) listen on the host.
+  if !instance_in_container(inst) || bytes.equal(inst.runtime, "crun") { return host }
+  if bytes.equal(inst.runtime, "containerd") && !oci_cli_is(cli, "nerdctl") {
+    // `ctr run` gives the container its own network namespace and publishes nothing.
+    return ProbeTarget{ kind: .Container, port: port }
+  }
+  if w.networks.len == 0 && bytes.equal(w.network, NetworkHost) { return host }
+  if !port_is_published(w, port) { return ProbeTarget{ kind: .Container, port: port } }
+  // Replica 0 publishes every port on the same host port; extra replicas and surge replicas get
+  // ephemeral host ports, and only the primary TCP port's one is recorded (as `inst.port`).
+  ephemeral := inst.replica_index > 0 || (inst.port > 0 && inst.port != tcp)
+  if !ephemeral { return host }
+  // `inst.port` falls back to the workload's primary port when the host-port lookup at start
+  // failed; only a port other than that is a recorded host port.
+  recorded := inst.port > 0 && inst.port <= 65535 && inst.port != tcp && inst.port != primary_port(w)
+  if port == tcp && recorded { return ProbeTarget{ kind: .Host, port: #cast(u16, inst.port) } }
+  return ProbeTarget{ kind: .HostLookup, port: port }
+}
+
+// Whether the OCI runtime publishes TCP port `port` of workload `w` on the host (`-p`).
+fn port_is_published(w: *const WorkloadSpec, port: u16) bool {
+  if port == 0 || bytes.equal(w.network, NetworkNone) { return false }
+  for p in w.ports {
+    if p.port == port && !port_is_udp(&p) { return true }
+  }
+  return false
+}
+
+// tcp check run by `sh` inside a container: $1 = port, $2 = timeout seconds. Uses bash's
+// /dev/tcp, else `nc -z`; exits 127 when the image has neither.
+const ContainerTcpProbeScript: str = "p=\"$1\"; t=\"$2\"; tried=; if command -v bash >/dev/null 2>&1; then bash -c 'exec 3<>\"/dev/tcp/127.0.0.1/$1\"' desk-probe \"$p\" 2>/dev/null && exit 0; tried=1; fi; if command -v nc >/dev/null 2>&1; then nc -z -w \"$t\" 127.0.0.1 \"$p\" </dev/null >/dev/null 2>&1 && exit 0; tried=1; fi; [ -n \"$tried\" ] && exit 1; exit 127"
+
+// http check run by `sh` inside a container: $1 = port, $2 = path, $3 = timeout seconds. A 2xx or
+// 3xx status is healthy, as for a probe from the host. Uses curl, else wget (which follows
+// redirects and fails on 4xx/5xx), else bash's /dev/tcp; exits 127 when the image has none.
+const ContainerHttpProbeScript: str = "p=\"$1\"; u=\"http://127.0.0.1:$1$2\"; t=\"$3\"; if command -v curl >/dev/null 2>&1; then c=$(curl -s -o /dev/null -w '%{http_code}' -m \"$t\" \"$u\" 2>/dev/null); case \"$c\" in 2??|3??) exit 0 ;; esac; exit 1; fi; if command -v wget >/dev/null 2>&1; then wget -q -O /dev/null -T \"$t\" \"$u\" >/dev/null 2>&1; exit $?; fi; if command -v bash >/dev/null 2>&1; then exec bash -c 'exec 3<>\"/dev/tcp/127.0.0.1/$1\" || exit 1; printf \"GET %s HTTP/1.0\\r\\nHost: 127.0.0.1:%s\\r\\nConnection: close\\r\\n\\r\\n\" \"$2\" \"$1\" >&3; read -r -t \"$3\" _ c _ <&3 || exit 1; case \"$c\" in 2??|3??) exit 0 ;; esac; exit 1' desk-probe \"$p\" \"$2\" \"$t\" 2>/dev/null; fi; exit 127"
+
+// The command that checks tcp/http probe `probe` against `port` inside a container. Port, path and
+// timeout are passed as arguments, never spliced into the script.
+pub fn container_port_probe_cmd(arena: *mem.Arena, probe: *const ProbeSpec, port: u16) []str {
+  secs := exec_probe_timeout_ns(probe) / time.Second
+  if secs < 1 { secs = 1 }
+  port_s := strings.format(arena, "{}", port)
+  secs_s := strings.format(arena, "{}", secs)
+  if probe.kind == .Http {
+    path := probe.path
+    if path.len == 0 { path = "/" }
+    cmd := mem.push_array<str>(arena, 7)
+    cmd[0] = "sh"
+    cmd[1] = "-c"
+    cmd[2] = ContainerHttpProbeScript
+    cmd[3] = "desk-probe"
+    cmd[4] = port_s
+    cmd[5] = path
+    cmd[6] = secs_s
+    return cmd
+  }
+  cmd := mem.push_array<str>(arena, 6)
+  cmd[0] = "sh"
+  cmd[1] = "-c"
+  cmd[2] = ContainerTcpProbeScript
+  cmd[3] = "desk-probe"
+  cmd[4] = port_s
+  cmd[5] = secs_s
+  return cmd
+}
+
+// Runs tcp/http probe `probe` against 127.0.0.1:`port` inside container instance `inst` with
+// runtime CLI `cli`, bounded by the probe's timeout (default 2s) plus a second for the exec.
+fn run_container_port_probe(arena: *mem.Arena, cli: str, inst: *const InstanceRecord, probe: *const ProbeSpec, port: u16) ProbeResult {
+  kind: str = "tcp"
+  if probe.kind == .Http { kind = "http" }
+  if inst.container_id.len == 0 { return ProbeResult{ ok: false, detail: strings.format(arena, "{} probe: instance has no container id", kind) } }
+  exec_id := strings.format(arena, "desk-probe-{}", time.monotonic_ns())
+  argv := container_exec_argv(arena, cli, inst.runtime, inst.container_id, exec_id, container_port_probe_cmd(arena, probe, port))
+  cap := process.capture(
+    arena,
+    cli,
+    argv,
+    process.Options{ environment: inherit_base_env(arena), group: true },
+    process.CaptureOptions{ timeout: exec_probe_timeout_ns(probe) + time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch {
+    return ProbeResult{ ok: false, detail: strings.format(arena, "{} probe spawn failed", kind) }
+  }
+  where := strings.format(arena, "{} 127.0.0.1:{} in container", kind, port)
+  if cap.timed_out { return ProbeResult{ ok: false, detail: strings.format(arena, "{} timed out", where) } }
+  if cap.exit.finished && cap.exit.code == 0 { return ProbeResult{ ok: true, detail: strings.format(arena, "{} OK", where) } }
+  if cap.exit.finished && cap.exit.code == 127 {
+    return ProbeResult{ ok: false, detail: strings.format(arena, "{}: no sh with bash, nc, curl or wget in the image to probe with (use an exec probe or publish the port)", where) }
+  }
+  return ProbeResult{ ok: false, detail: strings.format(arena, "{} failed (exit {})", where, cap.exit.code) }
 }
 
 // True for instances that run in a container (exec probes must enter it).
@@ -117,11 +280,19 @@ fn run_container_exec_probe(arena: *mem.Arena, cli: str, inst: *const InstanceRe
 
 // Argv that runs `cmd` inside container `container_id`: `<cli> exec <container> <cmd...>` for
 // podman/docker/nerdctl and crun/runc, `ctr -n desk tasks exec --exec-id <id> <container> <cmd...>`
-// for containerd driven by `ctr`.
+// for containerd driven by `ctr`. Health probes and `desk exec` both build their argv here.
 pub fn container_exec_argv(arena: *mem.Arena, cli: str, runtime: str, container_id: str, exec_id: str, cmd: []const str) [][]const u8 {
+  return container_exec_argv_opts(arena, cli, runtime, container_id, exec_id, cmd, false, false)
+}
+
+// `container_exec_argv` with stdin attached (`interactive`, `desk exec -i`) and/or a terminal
+// (`tty`, `desk exec -t`): podman/docker/nerdctl take `-i`/`-t`; crun/runc and `ctr tasks exec`
+// always attach stdin and take only `-t`.
+pub fn container_exec_argv_opts(arena: *mem.Arena, cli: str, runtime: str, container_id: str, exec_id: str, cmd: []const str, interactive: bool, tty: bool) [][]const u8 {
   args := array.make_in<[]const u8>(arena)
   array.push(&args, cli)
-  is_ctr := bytes.equal(runtime, "containerd") && !bytes.ends_with(cli, "/nerdctl") && !bytes.equal(cli, "nerdctl")
+  is_ctr := bytes.equal(runtime, "containerd") && !oci_cli_is(cli, "nerdctl")
+  is_oci_cli := !is_ctr && !bytes.equal(runtime, "crun")
   if is_ctr {
     array.push(&args, "-n")
     array.push(&args, "desk")
@@ -132,6 +303,8 @@ pub fn container_exec_argv(arena: *mem.Arena, cli: str, runtime: str, container_
   } else {
     array.push(&args, "exec")
   }
+  if interactive && is_oci_cli { array.push(&args, "-i") }
+  if tty { array.push(&args, "-t") }
   array.push(&args, container_id)
   for c in cmd { array.push(&args, c) }
   return args.items
