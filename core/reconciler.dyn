@@ -10,6 +10,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/sync"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -30,16 +31,15 @@ struct StopTask {
   worker_arena: *mem.Arena,
 }
 
-fn run_stop_task(t: *StopTask) isize {
-  _ = runtime_stop(t.worker_arena, t.inst, t.drain_ns) catch {}
-  return 0
+fn run_stop_task(t: *StopTask) {
+  runtime_stop(t.worker_arena, t.inst, t.drain_ns) catch {}
 }
 
 fn parallel_stop_instances(arena: *mem.Arena, store: *const StateStore, instances: []const InstanceRecord, drain_ns: u64) usize {
   if instances.len == 0 { return 0 }
   if instances.len == 1 {
-    _ = runtime_stop(arena, &instances[0], drain_ns) catch {}
-    _ = delete_instance(store, instances[0].id) catch {}
+    runtime_stop(arena, &instances[0], drain_ns) catch {}
+    delete_instance(store, instances[0].id) catch {}
     return 1
   }
   offset: usize = 0
@@ -56,13 +56,13 @@ fn parallel_stop_instances(arena: *mem.Arena, store: *const StateStore, instance
         worker_arena: mem.arena_alloc(0),
       }
       no_t: *posix.Thread = nil
-      th := posix.spawn<StopTask>(arena, 256 * mem.KiB, run_stop_task, &tasks[i]) catch no_t
+      th := posix.spawn<StopTask>(arena, run_stop_task, &tasks[i], thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
       threads[i] = th
-      if th == nil { _ = run_stop_task(&tasks[i]) }
+      if th == nil { run_stop_task(&tasks[i]) }
     }
     for i in 0..batch_len {
       if threads[i] != nil {
-        _ = posix.join(threads[i]) catch {}
+        posix.join(threads[i]) catch {}
       }
       mem.arena_release(tasks[i].worker_arena)
     }
@@ -70,7 +70,7 @@ fn parallel_stop_instances(arena: *mem.Arena, store: *const StateStore, instance
   }
   store_begin(store)
   for inst in instances {
-    _ = delete_instance(store, inst.id) catch {}
+    delete_instance(store, inst.id) catch {}
   }
   store_commit(store)
   return instances.len
@@ -95,10 +95,10 @@ struct LaunchTask {
   exit_code: i64,
 }
 
-fn run_launch_task(t: *LaunchTask) isize {
+fn run_launch_task(t: *LaunchTask) {
   started := runtime_start(t.worker_arena, &t.req) catch {
     t.started_ok = false
-    return 0
+    return
   }
   t.started_ok = true
   t.runtime_id = started.runtime_id
@@ -128,7 +128,7 @@ fn run_launch_task(t: *LaunchTask) isize {
   // Record the instance as soon as it exists so a crash mid-apply never orphans the process:
   // the next apply sees the `starting` row and adopts or stops it.
   sync.lock(t.db_lock)
-  _ = upsert_instance(t.store, &tmp_rec) catch {}
+  upsert_instance(t.store, &tmp_rec) catch {}
   sync.unlock(t.db_lock)
   exit_code: i64 = 0
   probe := wait_instance_ready_ex(t.worker_arena, &tmp_rec, t.w, &exit_code)
@@ -138,10 +138,9 @@ fn run_launch_task(t: *LaunchTask) isize {
   if !probe.ok {
     t.job_failed = is_failed_job_exit(t.w, exit_code)
     if !t.job_failed || bytes.equal(tmp_rec.runtime, "process") {
-      _ = runtime_stop(t.worker_arena, &tmp_rec, 2000000000) catch {}
+      runtime_stop(t.worker_arena, &tmp_rec, 2000000000) catch {}
     }
   }
-  return 0
 }
 
 // True for the row of a one-shot job that finished `failed` with the workload's CURRENT spec: it is
@@ -177,13 +176,15 @@ fn key_in(list: []const str, key: str) bool {
 // and its row removed.
 fn finish_failed_launch(arena: *mem.Arena, store: *const StateStore, inst: *const InstanceRecord, w: *const WorkloadSpec, exit_code: i64) {
   if is_failed_job_exit(w, exit_code) {
-    if bytes.equal(inst.runtime, "process") { _ = runtime_stop(arena, inst, 2000000000) catch {} }
-    _ = update_instance_exit(store, inst.id, "failed", false, exit_code) catch {}
-    _ = record_event(store, w.namespace, w.name, "job_failed", strings.format(arena, "job {} exited with code {}", inst.id, exit_code)) catch {}
+    if bytes.equal(inst.runtime, "process") {
+      runtime_stop(arena, inst, 2000000000) catch {}
+    }
+    update_instance_exit(store, inst.id, "failed", false, exit_code) catch {}
+    record_event(store, w.namespace, w.name, "job_failed", strings.format(arena, "job {} exited with code {}", inst.id, exit_code)) catch {}
     return
   }
-  _ = runtime_stop(arena, inst, 2000000000) catch {}
-  _ = delete_instance(store, inst.id) catch {}
+  runtime_stop(arena, inst, 2000000000) catch {}
+  delete_instance(store, inst.id) catch {}
 }
 
 struct BatchLaunchResult {
@@ -215,8 +216,9 @@ fn parallel_launch_replicas(
   if bytes.equal(log_dir, ":memory:") || log_dir.len == 0 { log_dir = "/tmp/desk-logs" }
   ts := now_unix_secs()
 
-  launched := array.make<InstanceRecord>(arena)
-  db_lock := sync.mutex()
+  launched := array.make_borrowing<InstanceRecord>(arena)
+  db_lock := mem.push<sync.Mutex>(arena)
+  db_lock.* = sync.mutex()
   offset: usize = 0
   for offset < indices.len {
     end := offset + MaxParallelWorkers
@@ -259,22 +261,22 @@ fn parallel_launch_replicas(
         ts: ts,
         worker_arena: mem.arena_alloc(0),
         store: store,
-        db_lock: &db_lock,
+        db_lock: db_lock,
       }
       if batch_len == 1 {
-        _ = run_launch_task(&tasks[i])
+        run_launch_task(&tasks[i])
       } else {
         no_t: *posix.Thread = nil
-        th := posix.spawn<LaunchTask>(arena, 512 * mem.KiB, run_launch_task, &tasks[i]) catch no_t
+        th := posix.spawn<LaunchTask>(arena, run_launch_task, &tasks[i], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
         threads[i] = th
-        if th == nil { _ = run_launch_task(&tasks[i]) }
+        if th == nil { run_launch_task(&tasks[i]) }
       }
     }
 
     batch_err: str = ""
     for i in 0..batch_len {
       if threads[i] != nil {
-        _ = posix.join(threads[i]) catch {}
+        posix.join(threads[i]) catch {}
       }
     }
     store_begin(store)
@@ -290,13 +292,13 @@ fn parallel_launch_replicas(
       if !t.probe_ok {
         detail := strings.format(arena, "{}", t.probe_detail)
         if t.job_failed {
-          _ = update_instance_exit(store, t.req.instance_id, "failed", false, t.exit_code) catch {}
-          _ = record_event(store, w.namespace, w.name, "job_failed", strings.format(arena, "job {} exited with code {}", t.req.instance_id, t.exit_code)) catch {}
+          update_instance_exit(store, t.req.instance_id, "failed", false, t.exit_code) catch {}
+          record_event(store, w.namespace, w.name, "job_failed", strings.format(arena, "job {} exited with code {}", t.req.instance_id, t.exit_code)) catch {}
           if batch_err.len == 0 {
             batch_err = strings.format(arena, "job {}/{} failed: {}", w.namespace, w.name, detail)
           }
         } else {
-          _ = delete_instance(store, t.req.instance_id) catch {}
+          delete_instance(store, t.req.instance_id) catch {}
           if batch_err.len == 0 {
             batch_err = strings.format(arena, "workload {}/{} failed health check: {}", w.namespace, w.name, detail)
           }
@@ -325,7 +327,7 @@ fn parallel_launch_replicas(
         started_at: t.ts,
         updated_at: t.ts,
       }
-      _ = upsert_instance(store, &rec) catch {}
+      upsert_instance(store, &rec) catch {}
       array.push(&launched, rec)
     }
     store_commit(store)
@@ -342,7 +344,7 @@ fn parallel_launch_replicas(
 // Refreshes live status & health of every stored instance via RuntimeDriver (batching OCI inspects).
 pub fn refresh_instances(arena: *mem.Arena, store: *const StateStore) []InstanceRecord!io.IoErr {
   stored := try list_instances(arena, store)
-  oci_cids := array.make<str>(arena)
+  oci_cids := array.make_in<str>(arena)
   oci_map := mem.push_array<isize>(arena, stored.len)
   for i in 0..stored.len {
     oci_map[i] = -1
@@ -353,7 +355,7 @@ pub fn refresh_instances(arena: *mem.Arena, store: *const StateStore) []Instance
   }
   oci_alive := oci_inspect_batch(arena, oci_cids.items)
 
-  out := array.make<InstanceRecord>(arena)
+  out := array.make_borrowing<InstanceRecord>(arena)
   any_stopped := false
   for i in 0..stored.len {
     inst := stored[i]
@@ -393,7 +395,7 @@ pub fn refresh_instances(arena: *mem.Arena, store: *const StateStore) []Instance
     store_begin(store)
     for u in out.items {
       if bytes.equal(u.status, "stopped") {
-        _ = update_instance_exit(store, u.id, "stopped", false, u.exit_code) catch {}
+        update_instance_exit(store, u.id, "stopped", false, u.exit_code) catch {}
       }
     }
     store_commit(store)
@@ -434,10 +436,10 @@ fn reconcile_cluster_impl(
   if !expanded.ok { return ReconcileResult{ ok: false, error: expanded.error } }
   cluster := &expanded.cluster
 
-  _ = clear_custom_resources(store) catch {}
+  clear_custom_resources(store) catch {}
   for cr in expanded.resources {
-    _ = upsert_custom_resource(store, &cr) catch {}
-    _ = record_event(store, cr.namespace, cr.name, "resource", strings.format(arena, "{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
+    upsert_custom_resource(store, &cr) catch {}
+    record_event(store, cr.namespace, cr.name, "resource", strings.format(arena, "{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
   }
 
   current := refresh_instances(arena, store) catch {
@@ -469,13 +471,13 @@ fn reconcile_cluster_impl(
     if code == 0 {
       current[i].status = "completed"
       current[i].healthy = true
-      _ = update_instance_exit(store, current[i].id, "completed", true, 0) catch {}
+      update_instance_exit(store, current[i].id, "completed", true, 0) catch {}
     } else {
       current[i].status = "failed"
       current[i].healthy = false
       current[i].exit_code = code
-      _ = update_instance_exit(store, current[i].id, "failed", false, code) catch {}
-      _ = record_event(store, current[i].namespace, current[i].workload, "job_failed", strings.format(arena, "job {} exited with code {}", current[i].id, code)) catch {}
+      update_instance_exit(store, current[i].id, "failed", false, code) catch {}
+      record_event(store, current[i].namespace, current[i].workload, "job_failed", strings.format(arena, "job {} exited with code {}", current[i].id, code)) catch {}
     }
   }
   quota_err := check_namespace_quotas(arena, cluster)
@@ -492,8 +494,8 @@ fn reconcile_cluster_impl(
     if bytes.equal(inst.status, "running") || bytes.equal(inst.status, "completed") { continue }
     if is_failed_job_row(cluster, &inst) { continue }
     if hold.len > 0 && key_in(hold, workload_key(arena, inst.namespace, inst.workload)) { continue }
-    _ = runtime_stop(arena, &inst, 2000000000) catch {}
-    _ = delete_instance(store, inst.id) catch {}
+    runtime_stop(arena, &inst, 2000000000) catch {}
+    delete_instance(store, inst.id) catch {}
   }
 
   for act in plan.actions {
@@ -516,7 +518,7 @@ fn reconcile_cluster_impl(
       .Delete => {
         existing := list_workload_instances(arena, store, act.namespace, act.name) catch []
         stopped += parallel_stop_instances(arena, store, existing, 5000000000)
-        _ = record_event(store, act.namespace, act.name, "delete", act.summary) catch {}
+        record_event(store, act.namespace, act.name, "delete", act.summary) catch {}
       }
       .Create => {
         w := find_workload(cluster, act.namespace, act.name)
@@ -553,7 +555,7 @@ fn reconcile_cluster_impl(
           return ReconcileResult{ ok: false, plan: plan, started: started, stopped: stopped, error: bl.error }
         }
         started += bl.instances.len
-        _ = record_event(store, act.namespace, act.name, "create", act.summary) catch {}
+        record_event(store, act.namespace, act.name, "create", act.summary) catch {}
       }
       .Scale => {
         w := find_workload(cluster, act.namespace, act.name)
@@ -561,7 +563,7 @@ fn reconcile_cluster_impl(
         existing := list_workload_instances(arena, store, act.namespace, act.name) catch []
         if w.replicas > act.current_replicas {
           needed := #cast(usize, w.replicas - act.current_replicas)
-          used_indices := array.make<i64>(arena)
+          used_indices := array.make_in<i64>(arena)
           for ex in existing {
             array.push(&used_indices, ex.replica_index)
           }
@@ -585,7 +587,7 @@ fn reconcile_cluster_impl(
             stopped += parallel_stop_instances(arena, store, slice, w.rollout.drain_timeout_ns)
           }
         }
-        _ = record_event(store, act.namespace, act.name, "scale", act.summary) catch {}
+        record_event(store, act.namespace, act.name, "scale", act.summary) catch {}
       }
       .Update => {
         w := find_workload(cluster, act.namespace, act.name)
@@ -611,8 +613,8 @@ fn reconcile_cluster_impl(
 
         if use_recreate {
           for old in old_instances {
-            _ = runtime_stop(arena, &old, w.rollout.drain_timeout_ns) catch {}
-            _ = delete_instance(store, old.id) catch {}
+            runtime_stop(arena, &old, w.rollout.drain_timeout_ns) catch {}
+            delete_instance(store, old.id) catch {}
             stopped += 1
           }
           for idx in 0..w.replicas {
@@ -639,18 +641,18 @@ fn reconcile_cluster_impl(
             }
             final_st: str = "running"
             if bytes.equal(probe.detail, "completed") { final_st = "completed" }
-            _ = update_instance_health(store, inst.id, final_st, true) catch {}
+            update_instance_health(store, inst.id, final_st, true) catch {}
             started += 1
           }
         } else {
           // Zero-downtime rolling replacement: start new healthy replicas first, then drain old ones.
-          new_instances := array.make<InstanceRecord>(arena)
+          new_instances := array.make_borrowing<InstanceRecord>(arena)
           for idx in 0..w.replicas {
             inst := launch_replica_opts(arena, store, w, idx, oci_zero_dt) catch {
               // Rollback newly started instances on error.
               for ni in new_instances.items {
-                _ = runtime_stop(arena, &ni, 2000000000) catch {}
-                _ = delete_instance(store, ni.id) catch {}
+                runtime_stop(arena, &ni, 2000000000) catch {}
+                delete_instance(store, ni.id) catch {}
               }
               return ReconcileResult{
                 ok: false,
@@ -665,8 +667,8 @@ fn reconcile_cluster_impl(
             if !probe.ok {
               finish_failed_launch(arena, store, &inst, w, r_exit)
               for ni in new_instances.items {
-                _ = runtime_stop(arena, &ni, 2000000000) catch {}
-                _ = delete_instance(store, ni.id) catch {}
+                runtime_stop(arena, &ni, 2000000000) catch {}
+                delete_instance(store, ni.id) catch {}
               }
               return ReconcileResult{
                 ok: false,
@@ -678,17 +680,17 @@ fn reconcile_cluster_impl(
             }
             final_st2: str = "running"
             if bytes.equal(probe.detail, "completed") { final_st2 = "completed" }
-            _ = update_instance_health(store, inst.id, final_st2, true) catch {}
+            update_instance_health(store, inst.id, final_st2, true) catch {}
             array.push(&new_instances, inst)
             started += 1
           }
           for old in old_instances {
-            _ = runtime_stop(arena, &old, w.rollout.drain_timeout_ns) catch {}
-            _ = delete_instance(store, old.id) catch {}
+            runtime_stop(arena, &old, w.rollout.drain_timeout_ns) catch {}
+            delete_instance(store, old.id) catch {}
             stopped += 1
           }
         }
-        _ = record_event(store, act.namespace, act.name, "update", act.summary) catch {}
+        record_event(store, act.namespace, act.name, "update", act.summary) catch {}
       }
     }
   }
@@ -742,7 +744,7 @@ pub fn teardown_cluster(arena: *mem.Arena, store: *const StateStore) usize!io.Io
   if stopped > 0 {
     store_begin(store)
     for inst in instances {
-      _ = record_event(store, inst.namespace, inst.workload, "down", strings.format(arena, "stopped {}", inst.id)) catch {}
+      record_event(store, inst.namespace, inst.workload, "down", strings.format(arena, "stopped {}", inst.id)) catch {}
     }
     store_commit(store)
   }
@@ -856,8 +858,8 @@ pub fn restart_workload(arena: *mem.Arena, store: *const StateStore, ns: str, na
   existing := list_workload_instances(arena, store, ns, name) catch []
   stopped: usize = 0
   for inst in existing {
-    _ = runtime_stop(arena, &inst, w.rollout.drain_timeout_ns) catch {}
-    _ = delete_instance(store, inst.id) catch {}
+    runtime_stop(arena, &inst, w.rollout.drain_timeout_ns) catch {}
+    delete_instance(store, inst.id) catch {}
     stopped += 1
   }
   started: usize = 0
@@ -873,10 +875,10 @@ pub fn restart_workload(arena: *mem.Arena, store: *const StateStore, ns: str, na
     }
     final_st: str = "running"
     if bytes.equal(probe.detail, "completed") { final_st = "completed" }
-    _ = update_instance_health(store, inst.id, final_st, true) catch {}
+    update_instance_health(store, inst.id, final_st, true) catch {}
     started += 1
   }
-  _ = record_event(store, ns, name, "restart", strings.format(arena, "restarted {} instance(s)", started)) catch {}
+  record_event(store, ns, name, "restart", strings.format(arena, "restarted {} instance(s)", started)) catch {}
   return ReconcileResult{ revision_id: latest.id, started: started, stopped: stopped, ok: true }
 }
 
@@ -895,8 +897,8 @@ pub fn run_due_schedules(arena: *mem.Arena, store: *const StateStore, cluster: *
         if detail.len > 240 { detail = detail[..240] }
         full_msg := msg
         if detail.len > 0 { full_msg = strings.format(arena, "{} output={}", msg, detail) }
-        _ = record_event(store, w.namespace, w.name, "cron_failed", full_msg) catch {}
-        _ = record_audit(store, "cron", "cron_failed", strings.format(arena, "{}/{}:{}", w.namespace, w.name, sch.name), "error", full_msg) catch {}
+        record_event(store, w.namespace, w.name, "cron_failed", full_msg) catch {}
+        record_audit(store, "cron", "cron_failed", strings.format(arena, "{}/{}:{}", w.namespace, w.name, sch.name), "error", full_msg) catch {}
         alert_url := store.alert_webhook_url
         if alert_url.len == 0 { alert_url = store.audit_webhook_url }
         dispatch_alert_webhook(
@@ -906,7 +908,7 @@ pub fn run_due_schedules(arena: *mem.Arena, store: *const StateStore, cluster: *
           full_msg,
         )
       } else {
-        _ = record_event(store, w.namespace, w.name, "cron", msg) catch {}
+        record_event(store, w.namespace, w.name, "cron", msg) catch {}
       }
       ran += 1
     }
@@ -925,13 +927,13 @@ pub fn check_dial_secret_rotations_once(arena: *mem.Arena, store: *const StateSt
     if fp.len == 0 { continue }
     prev := get_secret_version_fp(arena, store, w.namespace, w.name)
     if prev.len == 0 {
-      _ = put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
+      put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
       continue
     }
     if bytes.equal(prev, fp) { continue }
-    _ = put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
+    put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
     msg := strings.format(arena, "dial:// secret rotated ({} -> {}); rolling restart triggered", prev, fp)
-    _ = record_event(store, w.namespace, w.name, "secret_rotated", msg) catch {}
+    record_event(store, w.namespace, w.name, "secret_rotated", msg) catch {}
     res := restart_workload(arena, store, w.namespace, w.name)
     if res.ok { restarted += 1 }
   }
@@ -945,8 +947,8 @@ pub fn autoscale_cluster_once(arena: *mem.Arena, store: *const StateStore, clust
     w := &cluster.workloads[i]
     if !w.scale.enabled { continue }
     insts := list_workload_instances(arena, store, w.namespace, w.name) catch []
-    oci_cids := array.make<str>(arena)
-    proc_insts := array.make<InstanceRecord>(arena)
+    oci_cids := array.make_in<str>(arena)
+    proc_insts := array.make_borrowing<InstanceRecord>(arena)
     for inst in insts {
       if !bytes.equal(inst.status, "running") { continue }
       if bytes.equal(inst.runtime, "oci") {
@@ -987,7 +989,7 @@ pub fn autoscale_cluster_once(arena: *mem.Arena, store: *const StateStore, clust
     if desired != running_n {
       res := scale_workload(arena, store, w.namespace, w.name, desired)
       if res.ok {
-        _ = record_event(store, w.namespace, w.name, "autoscale", strings.format(arena, "avg_cpu={}% target={}% scaled {} -> {}", avg_cpu, target, running_n, desired)) catch {}
+        record_event(store, w.namespace, w.name, "autoscale", strings.format(arena, "avg_cpu={}% target={}% scaled {} -> {}", avg_cpu, target, running_n, desired)) catch {}
         changes += 1
       }
     }
@@ -1016,7 +1018,7 @@ pub fn supervise_cluster_at(arena: *mem.Arena, store: *const StateStore, cluster
   if !expanded.ok { return 0 }
 
   // Workloads with crashed replicas (a stopped job that exited 0 just completed: not a crash).
-  crashed := array.make<str>(arena)
+  crashed := array.make_in<str>(arena)
   for inst in current {
     if bytes.equal(inst.status, "running") || bytes.equal(inst.status, "completed") { continue }
     w := find_workload(&expanded.cluster, inst.namespace, inst.workload)
@@ -1026,7 +1028,7 @@ pub fn supervise_cluster_at(arena: *mem.Arena, store: *const StateStore, cluster
     key := workload_key(arena, inst.namespace, inst.workload)
     if !key_in(crashed.items, key) { array.push(&crashed, key) }
   }
-  hold := array.make<str>(arena)
+  hold := array.make_in<str>(arena)
   restarting: usize = 0
   for key in crashed.items {
     b := get_crash_backoff(arena, store, key)
@@ -1038,7 +1040,7 @@ pub fn supervise_cluster_at(arena: *mem.Arena, store: *const StateStore, cluster
     wl := key_name(key)
     nb := record_crash_failure(arena, store, key, ns, wl, "crashed", now)
     if nb.restarts > 1 {
-      _ = record_event(store, ns, wl, "crash_backoff", strings.format(arena, "restart #{} after crash; next restart no sooner than {}s", nb.restarts, nb.next_restart_at - now)) catch {}
+      record_event(store, ns, wl, "crash_backoff", strings.format(arena, "restart #{} after crash; next restart no sooner than {}s", nb.restarts, nb.next_restart_at - now)) catch {}
     }
     restarting += 1
   }
@@ -1079,7 +1081,7 @@ fn key_name(key: str) str {
 }
 
 fn resolve_workload_env(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec) []KvPair!io.IoErr {
-  list := array.make<KvPair>(arena)
+  list := array.make_borrowing<KvPair>(arena)
   for kv in w.env {
     array.push(&list, kv)
   }
@@ -1263,7 +1265,7 @@ pub fn remove_managed_volumes(arena: *mem.Arena, store: *const StateStore) usize
   cli := detect_oci_cli(arena)
   if cli.len == 0 { return 0 }
   removed: usize = 0
-  seen := array.make<str>(arena)
+  seen := array.make_in<str>(arena)
   for w in eff.workloads {
     for v in w.volumes {
       if v.name.len == 0 || v.name[0] == '/' || v.name[0] == '.' { continue }

@@ -18,6 +18,7 @@ use "std/net/socket"
 use "std/net/tls"
 use "std/sync"
 use "core/sync/atomic"
+use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
@@ -80,7 +81,7 @@ fn tls_mtls_http_do(
   }
   tconn := try tls.client_connection_alloc(arena, ctx, #cast(i32, conn.descriptor), host)
   defer {
-    _ = tls.shutdown(tconn) catch tls.Want.Nothing
+    _ = tls.shutdown(tconn) catch .Nothing
     tls.connection_release(&tconn)
   }
   if is_ipv4_literal(host) {
@@ -118,7 +119,7 @@ fn serve_control_plane_listener(
   tls_tr: evented.Transport
   if has_tls {
     tls_ctx = try tls.server_config_alloc(tok_arena, tls_cert, tls_key)
-    _ = evented_tls.offer_http2(tls_ctx) catch {}
+    evented_tls.offer_http2(tls_ctx) catch {}
     if tls_client_ca.len > 0 {
       if c_ssl_ctx_load_verify_locations(tls_ctx, c_path_z(tok_arena, tls_client_ca), nil) != 1 {
         tls.config_release(&tls_ctx)
@@ -255,7 +256,7 @@ fn attach_sni_callback(ctx: tls.Context, holder: *TlsContextHolder) {
 fn sni_dir_fingerprint(arena: *mem.Arena, tls_dir: str) str {
   if tls_dir.len == 0 { return "" }
   entries := fs.list(arena, tls_dir) catch { return "" }
-  b := strings.Builder{}
+  b := strings.Builder{ arena: arena }
   for e in entries {
     if !bytes.ends_with(e.name, ".crt") && !bytes.ends_with(e.name, ".pem") { continue }
     base := e.name[..e.name.len - 4]
@@ -264,10 +265,10 @@ fn sni_dir_fingerprint(arena: *mem.Arena, tls_dir: str) str {
     kpath := strings.format(arena, "{}/{}.key", tls_dir, base)
     if !fs.exists(kpath) { continue }
     fp := tls_cert_fingerprint(arena, cpath, kpath)
-    strings.append(arena, &b, base)
-    strings.append(arena, &b, ":")
-    strings.append(arena, &b, fp)
-    strings.append(arena, &b, ";")
+    strings.push(&b, base)
+    strings.push(&b, ":")
+    strings.push(&b, fp)
+    strings.push(&b, ";")
   }
   raw := strings.bytes(&b)
   if raw.len == 0 { return "" }
@@ -275,7 +276,7 @@ fn sni_dir_fingerprint(arena: *mem.Arena, tls_dir: str) str {
 }
 
 fn load_sni_dir_entries(arena: *mem.Arena, tls_dir: str) []SniCertEntry {
-  out := array.make<SniCertEntry>(arena)
+  out := array.make_borrowing<SniCertEntry>(arena)
   if tls_dir.len == 0 { return out.items }
   entries := fs.list(arena, tls_dir) catch { return out.items }
   for e in entries {
@@ -336,7 +337,7 @@ fn tls_write_http_response(arena: *mem.Arena, tconn: tls.Connection, status: u16
     body.len,
     body,
   )
-  _ = tls_write_all(tconn, resp) catch {}
+  tls_write_all(tconn, resp) catch {}
 }
 
 struct TlsPipeC2U {
@@ -344,14 +345,13 @@ struct TlsPipeC2U {
   upstream: *net.Connection,
 }
 
-fn tls_pipe_c2u_loop(p: *TlsPipeC2U) isize {
+fn tls_pipe_c2u_loop(p: *TlsPipeC2U) {
   buf: [16384]u8
   for {
     n := tls_read_some(p.tconn, buf[..])
     if n == 0 { break }
     write_all_conn(p.upstream, buf[..n]) catch { break }
   }
-  return 0
 }
 
 fn tls_proxy_stream_to_endpoints(
@@ -438,17 +438,17 @@ fn tls_proxy_stream_to_endpoints(
       defer net.connection_close(&upstream)
       p_c2u := TlsPipeC2U{ tconn: tconn, upstream: &upstream }
       no_t: *posix.Thread = nil
-      th := posix.spawn<TlsPipeC2U>(arena, 256 * mem.KiB, tls_pipe_c2u_loop, &p_c2u) catch no_t
+      th := posix.spawn<TlsPipeC2U>(arena, tls_pipe_c2u_loop, &p_c2u, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
       ubuf: [16384]u8
       for {
         n := net.connection_read(&upstream, ubuf[..]) catch 0
         if n == 0 { break }
         tls_write_all(tconn, ubuf[..n]) catch { break }
       }
-      _ = socket.shutdown(client_fd, socket.ShutdownBoth) catch {}
-      _ = socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+      socket.shutdown(client_fd, socket.ShutdownBoth) catch {}
+      socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
       if th != nil {
-        _ = posix.join(th) catch {}
+        posix.join(th) catch {}
       }
       return
     }
@@ -570,7 +570,7 @@ struct RemoteTlsStreamConnCtx {
   ready_lock: sync.Mutex,
 }
 
-fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
+fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
   arena := ctx.arena
@@ -580,7 +580,7 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
     _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
     mem.arena_release(arena)
   }
-  _ = socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
+  socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
   pp_ip: u32 = 0
   if ctx.proxy.proxy_protocol {
     _ = consume_proxy_protocol_on_socket(&ctx.client, &pp_ip)
@@ -590,16 +590,16 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
   sync.lock(&ctx.holder.lock)
   tconn_res := tls.server_connection_alloc(ctx.holder.ctx, #cast(i32, ctx.client.descriptor)) catch {
     sync.unlock(&ctx.holder.lock)
-    return 0
+    return
   }
   sync.unlock(&ctx.holder.lock)
   tconn := tconn_res
   defer {
-    _ = tls.shutdown(tconn) catch tls.Want.Nothing
+    _ = tls.shutdown(tconn) catch .Nothing
     tls.connection_release(&tconn)
   }
 
-  _ = tls.server_handshake(tconn) catch { return 0 }
+  _ = tls.server_handshake(tconn) catch { return }
 
   buf := mem.push_array<u8>(arena, 65536)
   total: usize = 0
@@ -611,19 +611,19 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
     hdr_end = find_header_end(buf[..total])
     if hdr_end > 0 { break }
   }
-  if hdr_end == 0 { return 0 }
+  if hdr_end == 0 { return }
   if ctx.proxy.rate_limiter.rps > 0 {
     ip_k := resolve_rate_limit_client_ip(ctx.client.descriptor, pp_ip, buf[..hdr_end], ctx.proxy.trust_proxy)
     if !edge_rate_limit_allow(&ctx.proxy.rate_limiter, ip_k, now_unix_ms()) {
       resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
-      _ = tls_write_all(tconn, resp) catch {}
-      return 0
+      tls_write_all(tconn, resp) catch {}
+      return
     }
   }
   parsed := parse_raw_http_headers(buf[..total], hdr_end)
   if !parsed.ok {
     tls_write_http_response(arena, tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
-    return 0
+    return
   }
   if bytes.equal(parsed.path, "/_desk/health") {
     sync.lock(&ctx.proxy.lock)
@@ -642,7 +642,7 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
       "application/json",
       strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node-tls\",\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n", json.write_string(arena, cn), rc, ph, pm),
     )
-    return 0
+    return
   }
 
   wl_ns: str = ""
@@ -658,13 +658,12 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) isize {
       "text/plain",
       strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
     )
-    return 0
+    return
   }
   if parsed.is_upgrade {
-    _ = socket.receive_timeout(ctx.client.descriptor, 0) catch {}
+    socket.receive_timeout(ctx.client.descriptor, 0) catch {}
   }
   tls_proxy_stream_to_endpoints(arena, ctx.client.descriptor, tconn, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
-  return 0
 }
 
 fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
@@ -727,7 +726,7 @@ fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
       if next_entries.len > 0 {
         if holder.offer_h2 {
           for i in 0..next_entries.len {
-            _ = evented_tls.offer_http2(next_entries[i].ctx) catch {}
+            evented_tls.offer_http2(next_entries[i].ctx) catch {}
           }
         }
         sync.lock(&holder.lock)
@@ -749,14 +748,13 @@ fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
   }
 }
 
-fn tls_hot_reload_watch_loop(holder: *TlsContextHolder) isize {
+fn tls_hot_reload_watch_loop(holder: *TlsContextHolder) {
   ticks: u64 = 0
   for {
     time.sleep(2 * time.Second)
     ticks += 1
     tls_hot_reload_tick(holder, ticks)
   }
-  return 0
 }
 
 fn serve_remote_ingress_tls_loop(
@@ -802,7 +800,8 @@ fn serve_remote_ingress_tls_loop(
     fail .NotFound
   }
 
-  holder := TlsContextHolder{
+  holder := mem.push<TlsContextHolder>(bg_arena)
+  holder.* = TlsContextHolder{
     ctx: tls_ctx,
     ctx_arena: init_ctx_arena,
     cert_path: tls_cert,
@@ -816,10 +815,10 @@ fn serve_remote_ingress_tls_loop(
     gen: 1,
     lock: sync.mutex(),
   }
-  tls_holder_set_fp(&holder, init_fp)
-  tls_holder_set_sni_fp(&holder, init_sni_fp)
+  tls_holder_set_fp(holder, init_fp)
+  tls_holder_set_sni_fp(holder, init_sni_fp)
   if tls_dir.len > 0 {
-    attach_sni_callback(holder.ctx, &holder)
+    attach_sni_callback(holder.ctx, holder)
   }
   defer {
     tls.config_release(&holder.ctx)
@@ -827,7 +826,7 @@ fn serve_remote_ingress_tls_loop(
     if holder.sni_arena != nil { mem.arena_release(holder.sni_arena) }
     if holder.ctx_arena != nil { mem.arena_release(holder.ctx_arena) }
   }
-  _ = posix.spawn<TlsContextHolder>(bg_arena, 512 * mem.KiB, tls_hot_reload_watch_loop, &holder) catch no_t
+  _ = posix.spawn<TlsContextHolder>(bg_arena, tls_hot_reload_watch_loop, holder, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
   console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS + WSS + SSE, sni_certs={}, max_conns={}, rate_limit={}/s, hot-reload=on)", listen_port, server_url, proxy.routes.len, holder.sni_entries.len, proxy.max_conns, proxy.rate_limiter.rps)
 
   for {
@@ -840,15 +839,15 @@ fn serve_remote_ingress_tls_loop(
     }
     ca := mem.arena_alloc(0)
     ctx := mem.push<RemoteTlsStreamConnCtx>(ca)
-    ctx.* = RemoteTlsStreamConnCtx{ client: client, proxy: proxy, holder: &holder, arena: ca, ready_lock: sync.mutex() }
+    ctx.* = RemoteTlsStreamConnCtx{ client: client, proxy: proxy, holder: holder, arena: ca, ready_lock: sync.mutex() }
     sync.lock(&ctx.ready_lock)
-    th := posix.spawn<RemoteTlsStreamConnCtx>(ca, 256 * mem.KiB, remote_tls_stream_handle_conn, ctx) catch no_t
+    th := posix.spawn<RemoteTlsStreamConnCtx>(ca, remote_tls_stream_handle_conn, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
     if th != nil {
       detach_posix_thread(th)
       sync.unlock(&ctx.ready_lock)
     } else {
       sync.unlock(&ctx.ready_lock)
-      _ = remote_tls_stream_handle_conn(ctx)
+      remote_tls_stream_handle_conn(ctx)
     }
   }
 }
@@ -859,7 +858,7 @@ struct EventedH2IngressApp {
 }
 
 fn copy_upstream_resp_headers(arena: *mem.Arena, raw_resp: []const u8, ctype_out: *str) []http.Header {
-  out := array.make<http.Header>(arena)
+  out := array.make_borrowing<http.Header>(arena)
   hdr_end := find_header_end(raw_resp)
   if hdr_end < 4 { return out.items }
   hdrs := raw_resp[..hdr_end - 2]
@@ -949,7 +948,7 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     if ip_k == 0 {
       // Fallback key derived from Host when no trusted proxy client IP header is present.
       h: u32 = 2166136261
-      for i in 0..host.len { h = (h ^ host[i]) * 16777619 }
+      for i in 0..host.len { h = #wrapping((h ^ host[i]) * 16777619) }
       ip_k = h
     }
     if !edge_rate_limit_allow(&proxy.rate_limiter, ip_k, now_unix_ms()) {
@@ -984,7 +983,7 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     return
   }
 
-  fwd_hdrs := array.make<http.Header>(arena)
+  fwd_hdrs := array.make_borrowing<http.Header>(arena)
   array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Proto", value: "https" })
   array.push(&fwd_hdrs, http.Header{ name: "X-Forwarded-Host", value: host })
   xff_in := http.header(req.raw, "X-Forwarded-For") catch ""
@@ -1107,7 +1106,7 @@ fn serve_remote_ingress_evented_h2(
 
   try evented_tls.offer_http2(tls_ctx)
   for i in 0..init_sni_entries.len {
-    _ = evented_tls.offer_http2(init_sni_entries[i].ctx) catch {}
+    evented_tls.offer_http2(init_sni_entries[i].ctx) catch {}
   }
 
   holder := TlsContextHolder{
@@ -1135,7 +1134,7 @@ fn serve_remote_ingress_evented_h2(
     if holder.sni_arena != nil { mem.arena_release(holder.sni_arena) }
     if holder.ctx_arena != nil { mem.arena_release(holder.ctx_arena) }
   }
-  _ = posix.spawn<TlsContextHolder>(bg_arena, 512 * mem.KiB, tls_hot_reload_watch_loop, &holder) catch no_t
+  _ = posix.spawn<TlsContextHolder>(bg_arena, tls_hot_reload_watch_loop, &holder, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
 
   spawner := posix.spawner()
   tls_tr := evented_tls.transport(holder.ctx)
