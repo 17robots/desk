@@ -1,65 +1,59 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# A control plane with two worker agents on this host: scheduling (spread, label pinning, the
+# before_switch hook), the WireGuard mesh and overlay IPAM, DNS records and the agents' UDP DNS
+# server, network policies, cordon across re-registration, cross-namespace secret references,
+# remote exec and logs, the edge ingress (HTTP headers, SSE, WebSocket), secret rotation without
+# a re-apply, remote down, and rescheduling off a dead node.
+# Usage: scripts/smoke_multinode.sh [path/to/desk]
+. "$(dirname "$0")/smoke_lib.sh" "$@"
 
-DESK="${1:-./build/desk}"
-TMP_DIR="$(mktemp -d /tmp/desk-multinode.XXXXXX)"
-SERVER_DB="$TMP_DIR/server.db"
+TOKEN="desk_smoke_token_multinode"
+PORT=17443
+URL="http://127.0.0.1:$PORT"
+ING_PORT=18080
+DNS_PORT=15354
+APP_PORT=19081
 W1_DB="$TMP_DIR/worker1.db"
 W2_DB="$TMP_DIR/worker2.db"
-TOKEN="desk_smoke_token_phase2"
-PORT="17443"
-SERVER_URL="http://127.0.0.1:$PORT"
-SRV_PID=""
-W1_PID=""
-W2_PID=""
+# Workload processes an agent killed with -9 leaves behind (paths are unique to this run).
+kill_apps() { pkill -f "$TMP_DIR/app_server.py" 2>/dev/null || true; }
+SMOKE_CLEANUP=kill_apps
+# Runs a desk command against the control plane (flags go last, so never use it with `--`).
+cli() { "$DESK" "$@" --server "$URL" --token "$TOKEN"; }
+nodes_has() { cli nodes 2>/dev/null | grep -- "$1" >/dev/null; }
 
-cleanup() {
-  for p in "$W1_PID" "$W2_PID" "$SRV_PID"; do
-    if [[ -n "$p" ]]; then
-      kill "$p" 2>/dev/null || true
-      wait "$p" 2>/dev/null || true
-    fi
-  done
-  "$DESK" down --state "$W1_DB" >/dev/null 2>&1 || true
-  "$DESK" down --state "$W2_DB" >/dev/null 2>&1 || true
-  rm -rf "$TMP_DIR"
+echo "==> control plane and two worker agents (worker-1 tier=web with the DNS server, worker-2 tier=jobs)"
+start_server "$PORT" "$TMP_DIR/server.log" --token "$TOKEN" --node-ttl 4 --state "$TMP_DIR/server.db"
+curl -sf "$URL/api/v1/health" | grep '"status":"ok"' >/dev/null || fail "health"
+start_worker1() {
+  start_agent "$W1_DB" "$TMP_DIR/$1" --server "$URL" --token "$TOKEN" --name worker-1 --address 127.0.0.1 \
+    --labels "tier = web" --cpu 4000 --interval 250 --dns-port "$DNS_PORT" \
+    --wg-key "$TMP_DIR/wg-node1.key" --mesh-conf "$TMP_DIR/wg-node1.conf"
+  W1_PID=$LAST_PID
 }
-trap cleanup EXIT
+start_worker1 w1.log
+start_agent "$W2_DB" "$TMP_DIR/w2.log" --server "$URL" --token "$TOKEN" --name worker-2 --address 127.0.0.1 \
+  --labels "tier = jobs" --cpu 4000 --interval 250 \
+  --wg-key "$TMP_DIR/wg-node2.key" --mesh-conf "$TMP_DIR/wg-node2.conf"
+W2_PID=$LAST_PID
+wait_for 4 nodes_has 'worker-1.*status=ready' || fail "worker-1 not ready"
+wait_for 4 nodes_has 'worker-2.*status=ready' || fail "worker-2 not ready"
 
-echo "==> 1. Start desk control plane server on $SERVER_URL"
-"$DESK" server --port "$PORT" --token "$TOKEN" --state "$SERVER_DB" >"$TMP_DIR/server.log" 2>&1 &
-SRV_PID=$!
-for _ in $(seq 1 40); do
-  if curl -sf "$SERVER_URL/api/v1/health" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
+echo "==> WireGuard X25519 mesh and overlay IPAM"
+MESH_OUT="$(cli mesh)"
+echo "$MESH_OUT"
+for want in worker-1 worker-2 "overlay=10.200." "pubkey="; do
+  echo "$MESH_OUT" | grep -- "$want" >/dev/null || fail "mesh output lacks $want"
 done
-curl -sf "$SERVER_URL/api/v1/health" | grep '"status":"ok"' >/dev/null
+echo "$MESH_OUT" | grep -i "PLACEHOLDER" >/dev/null && fail "mesh output contains a placeholder"
+wait_for 6 grep -q "PublicKey = " "$TMP_DIR/wg-node1.conf" || true
+grep -q "PrivateKey = " "$TMP_DIR/wg-node1.conf" || fail "wg-node1.conf has no PrivateKey"
+grep -q "PublicKey = " "$TMP_DIR/wg-node1.conf" || fail "wg-node1.conf has no peer PublicKey"
+grep -qi "PLACEHOLDER" "$TMP_DIR/wg-node1.conf" && fail "wg-node1.conf contains a placeholder"
 
-echo "==> 2. Join two worker node agents (worker-1 [tier=web], worker-2 [tier=jobs])"
-"$DESK" agent --server "$SERVER_URL" --token "$TOKEN" --name worker-1 --address 127.0.0.1 \
-  --labels "tier = web" --cpu 4000 --interval 250 --state "$W1_DB" >"$TMP_DIR/w1.log" 2>&1 &
-W1_PID=$!
-
-"$DESK" agent --server "$SERVER_URL" --token "$TOKEN" --name worker-2 --address 127.0.0.1 \
-  --labels "tier = jobs" --cpu 4000 --interval 250 --state "$W2_DB" >"$TMP_DIR/w2.log" 2>&1 &
-W2_PID=$!
-
-for _ in $(seq 1 40); do
-  if "$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-1' >/dev/null && \
-     "$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-2' >/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-1.*status=ready' >/dev/null
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-2.*status=ready' >/dev/null
-
-echo "==> 3. Remote apply multi-workload cluster (spread + label pinning + before_switch hook)"
+echo "==> remote apply: spread, label pinning and the before_switch hook"
 cat > "$TMP_DIR/cluster.dcf" <<DCF
-name = phase2-cluster
-provider = local
+name = multinode
 network {
   dns_domain = cluster.local
 }
@@ -94,105 +88,44 @@ workloads = [
   }
 ]
 DCF
-
-APPLY_OUT="$("$DESK" apply "$TMP_DIR/cluster.dcf" --server "$SERVER_URL" --token "$TOKEN")"
+APPLY_OUT="$(cli apply "$TMP_DIR/cluster.dcf")"
 echo "$APPLY_OUT"
-echo "$APPLY_OUT" | grep 'app/worker \[replica 0\] -> node worker-1' >/dev/null
-echo "$APPLY_OUT" | grep 'app/worker \[replica 1\] -> node worker-2' >/dev/null
-echo "$APPLY_OUT" | grep 'app/batch \[replica 0\] -> node worker-2' >/dev/null
+echo "$APPLY_OUT" | grep 'app/worker \[replica 0\] -> node worker-1' >/dev/null || fail "worker replica 0 placement"
+echo "$APPLY_OUT" | grep 'app/worker \[replica 1\] -> node worker-2' >/dev/null || fail "worker replica 1 placement"
+echo "$APPLY_OUT" | grep 'app/batch \[replica 0\] -> node worker-2' >/dev/null || fail "batch not pinned to tier=jobs"
 
-echo "==> 4. Verify worker agents reconcile and report healthy=yes to control plane"
-for _ in $(seq 1 40); do
-  ST="$("$DESK" status --server "$SERVER_URL" --token "$TOKEN")"
-  HEALTHY_COUNT="$(echo "$ST" | grep -c 'running  healthy=yes' || true)"
-  if [[ "$HEALTHY_COUNT" -eq 3 ]]; then
-    break
-  fi
-  sleep 0.15
-done
-"$DESK" status --server "$SERVER_URL" --token "$TOKEN"
-[[ "$( "$DESK" status --server "$SERVER_URL" --token "$TOKEN" | grep -c 'running  healthy=yes' )" -eq 3 ]]
-grep -q 'migrated' "$TMP_DIR/hook.log"
+echo "==> agents reconcile and report healthy=yes to the control plane"
+healthy3() { [[ "$(cli status | grep -c 'running  healthy=yes')" -eq 3 ]]; }
+wait_for 6 healthy3 || fail "expected 3 healthy replicas: $(cli status)"
+grep -q 'migrated' "$TMP_DIR/hook.log" || fail "before_switch hook did not run"
 
-echo "==> 5. Verify cluster DNS service discovery records"
-"$DESK" dns --server "$SERVER_URL" --token "$TOKEN" | grep 'worker.app.cluster.local -> 127.0.0.1:' >/dev/null
-"$DESK" dns --server "$SERVER_URL" --token "$TOKEN" | grep 'batch.app.cluster.local -> 127.0.0.1:' >/dev/null
+echo "==> cluster DNS service discovery records"
+cli dns > "$TMP_DIR/dns.out"
+grep 'worker.app.cluster.local -> 127.0.0.1:' "$TMP_DIR/dns.out" >/dev/null || fail "no DNS record for worker"
+grep 'batch.app.cluster.local -> 127.0.0.1:' "$TMP_DIR/dns.out" >/dev/null || fail "no DNS record for batch"
 
-echo "==> 6. Remote down drains both worker agents cleanly"
-"$DESK" down --server "$SERVER_URL" --token "$TOKEN" | grep 'cleared 3 scheduled assignment' >/dev/null
-for _ in $(seq 1 30); do
-  if "$DESK" status --state "$W1_DB" | grep 'No managed instances.' >/dev/null && \
-     "$DESK" status --state "$W2_DB" | grep 'No managed instances.' >/dev/null; then
-    break
-  fi
-  sleep 0.15
-done
-"$DESK" status --state "$W1_DB" | grep 'No managed instances.' >/dev/null
-"$DESK" status --state "$W2_DB" | grep 'No managed instances.' >/dev/null
-
-http_code() {
-  # usage: http_code METHOD PATH TOKEN [BODY]
-  local method="$1" path="$2" tok="$3" body="${4:-}"
-  if [[ -n "$body" ]]; then
-    curl -s -o "$TMP_DIR/http_body" -w '%{http_code}' -X "$method" -H "Authorization: Bearer $tok" \
-      -H 'Content-Type: application/json' --data "$body" "$SERVER_URL$path" || true
-  else
-    curl -s -o "$TMP_DIR/http_body" -w '%{http_code}' -X "$method" -H "Authorization: Bearer $tok" "$SERVER_URL$path" || true
-  fi
+echo "==> remote down drains both worker agents"
+cli down | grep 'cleared 3 scheduled assignment' >/dev/null || fail "remote down"
+drained() {
+  "$DESK" status --state "$W1_DB" | grep 'No managed instances.' >/dev/null &&
+    "$DESK" status --state "$W2_DB" | grep 'No managed instances.' >/dev/null
 }
+wait_for 5 drained || fail "agents still run replicas after down"
 
-echo "==> 7. Node credentials: agents join with the cluster token, node endpoints reject other tokens"
-ROLELESS="$("$DESK" token mint mallory --token "$TOKEN" | tail -n 1)"
-[[ "$(http_code POST /api/v1/nodes/worker-1/heartbeat "$ROLELESS" '{"statuses":[]}')" == "403" ]]
-[[ "$(http_code POST /api/v1/nodes/register "$ROLELESS" '{"name":"evil-node"}')" == "403" ]]
-[[ "$(http_code POST /api/v1/nodes/worker-1/exec_result "$ROLELESS" '{"req_id":"exec-1","exit_code":0,"output":"x"}')" == "403" ]]
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'evil-node' >/dev/null && { echo "roleless token registered a node"; exit 1; }
-# Re-registering with the cluster token returns this node's credential ...
-[[ "$(http_code POST /api/v1/nodes/register "$TOKEN" '{"name":"worker-1","address":"127.0.0.1","labels_dcf":"tier = web","cpu_total":4000}')" == "200" ]]
-W1_CRED="$(sed -e 's/.*"node_token":"\([^"]*\)".*/\1/' "$TMP_DIR/http_body")"
-[[ "$W1_CRED" == dskn.worker-1.* ]]
-# ... which works for worker-1's heartbeat only, and is not an API token.
-[[ "$(http_code POST /api/v1/nodes/worker-1/heartbeat "$W1_CRED" '{"statuses":[]}')" == "200" ]]
-[[ "$(http_code POST /api/v1/nodes/worker-2/heartbeat "$W1_CRED" '{"statuses":[]}')" == "403" ]]
-[[ "$(http_code GET /api/v1/status "$W1_CRED")" == "403" ]]
-[[ "$(http_code GET /api/v1/manifest "$W1_CRED")" == "403" ]]
-
-echo "==> 8. RBAC: roleless tokens can't read, self-grant admin or wipe namespaces"
-[[ "$(http_code GET /api/v1/status "$ROLELESS")" == "403" ]]
-[[ "$(http_code GET /api/v1/nodes "$ROLELESS")" == "403" ]]
-[[ "$(http_code GET /api/v1/audit "$ROLELESS")" == "403" ]]
-[[ "$(http_code GET /api/v1/events "$ROLELESS")" == "403" ]]
-cat > "$TMP_DIR/escalate.dcf" <<DCF
-name = phase2-cluster
-rbac {
-  roles = [{ name = owner, namespaces = ["*"], permissions = [admin] }]
-  bindings = [{ subject = mallory, role = owner }]
-}
-workloads = []
-DCF
-ESC_BODY="$(python3 -c 'import json,sys; print(json.dumps({"manifest_dcf": open(sys.argv[1]).read()}))' "$TMP_DIR/escalate.dcf")"
-[[ "$(http_code POST /api/v1/apply "$ROLELESS" "$ESC_BODY")" == "403" ]]
-grep 'RBAC denied' "$TMP_DIR/http_body" >/dev/null
-
-echo "==> 9. Re-registration keeps a cordoned node cordoned"
-"$DESK" cordon worker-1 --server "$SERVER_URL" --token "$TOKEN" >/dev/null
-kill "$W1_PID"; wait "$W1_PID" 2>/dev/null || true
-"$DESK" agent --server "$SERVER_URL" --token "$TOKEN" --name worker-1 --address 127.0.0.1 \
-  --labels "tier = web" --cpu 4000 --interval 250 --state "$W1_DB" >"$TMP_DIR/w1b.log" 2>&1 &
-W1_PID=$!
-for _ in $(seq 1 40); do
-  grep 'joined' "$TMP_DIR/w1b.log" >/dev/null 2>&1 && break
-  sleep 0.1
-done
+echo "==> re-registration keeps a cordoned node cordoned"
+cli cordon worker-1 >/dev/null
+stop_pid "$W1_PID"
+start_worker1 w1b.log
+wait_for 4 grep 'joined' "$TMP_DIR/w1b.log" || true
 sleep 0.6
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-1.*status=cordoned' >/dev/null
-"$DESK" uncordon worker-1 --server "$SERVER_URL" --token "$TOKEN" >/dev/null
-"$DESK" nodes --server "$SERVER_URL" --token "$TOKEN" | grep 'worker-1.*status=ready' >/dev/null
+nodes_has 'worker-1.*status=cordoned' || fail "worker-1 lost its cordon on re-registration"
+cli uncordon worker-1 >/dev/null
+nodes_has 'worker-1.*status=ready' || fail "worker-1 not ready after uncordon"
 
-echo "==> 10. Cross-namespace secret refs reach agents; missing secrets block the replica"
-"$DESK" secret set db_password s3cr3t-from-prod --ns prod --server "$SERVER_URL" --token "$TOKEN" >/dev/null
+echo "==> cross-namespace secret refs reach agents; missing secrets block the replica"
+"$DESK" secret set db_password s3cr3t-from-prod --ns prod --server "$URL" --token "$TOKEN" >/dev/null
 cat > "$TMP_DIR/secrets.dcf" <<DCF
-name = phase2-cluster
+name = multinode
 workloads = [
   {
     name = reader
@@ -212,33 +145,224 @@ workloads = [
   }
 ]
 DCF
-"$DESK" apply "$TMP_DIR/secrets.dcf" --server "$SERVER_URL" --token "$TOKEN" >/dev/null
-for _ in $(seq 1 60); do
-  grep -r 'PW=s3cr3t-from-prod' "$TMP_DIR/logs" >/dev/null 2>&1 && break
-  sleep 0.15
-done
-grep -r 'PW=s3cr3t-from-prod' "$TMP_DIR/logs" >/dev/null
-grep "not starting .*broken.*prod/missing_secret" "$TMP_DIR/w1b.log" >/dev/null
-grep -r 'should-not-run' "$TMP_DIR/logs" >/dev/null 2>&1 && { echo "replica with a missing secret started"; exit 1; }
+cli apply "$TMP_DIR/secrets.dcf" >/dev/null
+wait_for 9 grep -r 'PW=s3cr3t-from-prod' "$TMP_DIR/logs" || fail "the cross-namespace secret did not reach the replica"
+grep "not starting .*broken.*prod/missing_secret" "$TMP_DIR/w1b.log" >/dev/null || fail "agent did not refuse the replica with a missing secret"
+grep -r 'should-not-run' "$TMP_DIR/logs" >/dev/null 2>&1 && fail "replica with a missing secret started"
 
-echo "==> 11. Exec jobs are bound to their creator and to the node that runs them"
-[[ "$(http_code POST /api/v1/exec/app/reader "$TOKEN" '{"cmd":["/bin/echo","exec-ok"]}')" == "200" ]]
-REQ_ID="$(sed -e 's/.*"req_id":"\([^"]*\)".*/\1/' "$TMP_DIR/http_body")"
-[[ "$REQ_ID" == exec-* ]]
-# worker-2 cannot answer worker-1's job (forged result is ignored) ...
-W2_CRED="$(curl -s -X POST -H "Authorization: Bearer $TOKEN" --data '{"name":"worker-2","address":"127.0.0.1","labels_dcf":"tier = jobs","cpu_total":4000}' "$SERVER_URL/api/v1/nodes/register" | sed -e 's/.*"node_token":"\([^"]*\)".*/\1/')"
-[[ "$(http_code POST /api/v1/nodes/worker-2/exec_result "$W2_CRED" "{\"req_id\":\"$REQ_ID\",\"exit_code\":0,\"output\":\"forged\"}")" == "200" ]]
-grep '"ok":false' "$TMP_DIR/http_body" >/dev/null
-[[ "$(http_code POST /api/v1/nodes/worker-1/exec_result "$W2_CRED" "{\"req_id\":\"$REQ_ID\",\"exit_code\":0,\"output\":\"forged\"}")" == "403" ]]
-# ... other subjects cannot read the result, and the creator gets the real output.
-[[ "$(http_code GET "/api/v1/exec/result/$REQ_ID" "$ROLELESS")" == "404" ]]
-for _ in $(seq 1 40); do
-  [[ "$(http_code GET "/api/v1/exec/result/$REQ_ID" "$TOKEN")" == "200" ]] && grep '"done":true' "$TMP_DIR/http_body" >/dev/null && break
-  sleep 0.15
-done
-grep '"done":true' "$TMP_DIR/http_body" >/dev/null
-grep 'exec-ok' "$TMP_DIR/http_body" >/dev/null
-grep 'forged' "$TMP_DIR/http_body" >/dev/null && { echo "forged exec result accepted"; exit 1; }
-"$DESK" down --server "$SERVER_URL" --token "$TOKEN" >/dev/null
+echo "==> an HTTP + WebSocket + SSE workload on both nodes"
+cat >"$TMP_DIR/app_server.py" <<'PY'
+import base64, hashlib, os, socket, struct, sys, threading
 
-echo "MULTI-NODE SMOKE TEST PASSED!"
+PORT = int(os.environ.get("PORT", "19081"))
+GREETING = os.environ.get("API_GREETING", "unset")
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+print(f"app-boot greeting={GREETING} port={PORT}", flush=True)
+
+def handle_client(conn):
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        hdr_block = data.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        lines = hdr_block.split("\r\n")
+        parts = lines[0].split(" ")
+        path = parts[1] if len(parts) > 1 else "/"
+        headers = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            ws_key = headers.get("sec-websocket-key", "")
+            accept = base64.b64encode(hashlib.sha1((ws_key + WS_MAGIC).encode()).digest()).decode()
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            conn.sendall(resp.encode())
+            # Read one client-masked RFC 6455 text frame and echo it back unmasked
+            h = conn.recv(2)
+            if len(h) < 2:
+                return
+            plen = h[1] & 0x7f
+            masked = (h[1] & 0x80) != 0
+            mask = conn.recv(4) if masked else b"\x00\x00\x00\x00"
+            payload = bytearray()
+            while len(payload) < plen:
+                c = conn.recv(plen - len(payload))
+                if not c:
+                    break
+                payload.extend(c)
+            if masked:
+                for i in range(len(payload)):
+                    payload[i] ^= mask[i % 4]
+            reply = b"ws-echo:" + bytes(payload)
+            frame = bytes([0x81, len(reply)]) + reply
+            conn.sendall(frame)
+            return
+
+        if path == "/sse":
+            hdr = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            conn.sendall(hdr.encode())
+            conn.sendall(f"data: sse-1-{GREETING}\n\n".encode())
+            conn.sendall(f"data: sse-2-{GREETING}\n\n".encode())
+            return
+
+        custom = headers.get("x-custom-test", "")
+        xfp = headers.get("x-forwarded-proto", "")
+        body = f"greeting={GREETING};custom={custom};xfp={xfp}\n".encode()
+        resp = (
+            f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode() + body
+        conn.sendall(resp)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+srv.bind(("127.0.0.1", PORT))
+srv.listen(32)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+PY
+"$DESK" secret set api_greeting hello-v1 --server "$URL" --token "$TOKEN" >/dev/null
+cat >"$TMP_DIR/app.dcf" <<DCF
+name = multinode
+workloads {
+  app {
+    runtime = process
+    cmd = "python3 $TMP_DIR/app_server.py"
+    replicas = 2
+    port = $APP_PORT
+    env {
+      PORT = "$APP_PORT"
+    }
+    secrets {
+      API_GREETING = api_greeting
+    }
+    health = "/health"
+    ingress = "http://*/"
+  }
+  db {
+    runtime = process
+    cmd = [/bin/sh, "-c", "sleep 300"]
+    replicas = 1
+    port = 19432
+    allow_from = "app"
+  }
+}
+DCF
+cli apply "$TMP_DIR/app.dcf" >/dev/null
+app_up() {
+  local st; st="$(cli status 2>/dev/null)" || return 1
+  [[ "$(echo "$st" | grep "default/app" | grep -c "running")" -ge 2 ]] && echo "$st" | grep "healthy=yes" >/dev/null
+}
+wait_for 10 app_up || fail "app replicas not running and healthy: $(cli status)"
+
+echo "==> declarative network policies"
+NP_OUT="$(cli netpol)"
+echo "$NP_OUT" | grep "default/db" >/dev/null || fail "netpol lacks default/db: $NP_OUT"
+echo "$NP_OUT" | grep "table inet desk_netpol" >/dev/null || fail "netpol lacks the nftables table: $NP_OUT"
+
+echo "==> worker-1's UDP DNS server resolves app.default.cluster.local"
+python3 - "$DNS_PORT" <<'PY' || fail "UDP DNS lookup"
+import socket, struct, sys
+port = int(sys.argv[1])
+def encode_name(name):
+    out = b""
+    for p in name.split("."):
+        out += bytes([len(p)]) + p.encode()
+    return out + b"\x00"
+txid = 0x4242
+hdr = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+q = hdr + encode_name("app.default.cluster.local") + struct.pack("!HH", 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3.0)
+s.sendto(q, ("127.0.0.1", port))
+resp, _ = s.recvfrom(512)
+rid, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", resp[:12])
+assert rid == txid, f"bad txid {rid}"
+assert (flags & 0x0f) == 0, f"DNS error rcode={flags & 0x0f}"
+assert an >= 1, f"expected >=1 A answer, got {an}"
+PY
+
+echo "==> remote desk exec and desk logs over the pull channel"
+"$DESK" exec app --server "$URL" --token "$TOKEN" -- /bin/sh -c "echo remote-exec-works" | grep "remote-exec-works" >/dev/null || fail "remote exec"
+cli logs app | grep "app-boot greeting=hello-v1" >/dev/null || fail "remote logs"
+
+echo "==> edge ingress: HTTP headers, SSE streaming, WebSocket upgrade"
+"$DESK" ingress --server "$URL" --token "$TOKEN" --port "$ING_PORT" --poll-ms 250 >"$TMP_DIR/ingress.log" 2>&1 &
+PIDS="$PIDS $!"
+wait_for 4 curl -fsS "http://127.0.0.1:${ING_PORT}/_desk/health" || fail "ingress did not come up"
+HTTP_OUT="$(curl -fsS -H "X-Custom-Test: header-ok" "http://127.0.0.1:${ING_PORT}/hello")"
+for want in "greeting=hello-v1" "custom=header-ok" "xfp=http"; do
+  echo "$HTTP_OUT" | grep "$want" >/dev/null || fail "ingress HTTP response lacks $want: $HTTP_OUT"
+done
+SSE_OUT="$(curl -fsS "http://127.0.0.1:${ING_PORT}/sse")"
+echo "$SSE_OUT" | grep "data: sse-1-hello-v1" >/dev/null || fail "SSE event 1: $SSE_OUT"
+echo "$SSE_OUT" | grep "data: sse-2-hello-v1" >/dev/null || fail "SSE event 2: $SSE_OUT"
+python3 - "$ING_PORT" <<'PY' || fail "WebSocket through the ingress"
+import base64, os, socket, sys
+port = int(sys.argv[1])
+key = base64.b64encode(os.urandom(16)).decode()
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+req = (
+    "GET /ws HTTP/1.1\r\n"
+    f"Host: 127.0.0.1:{port}\r\n"
+    "Upgrade: websocket\r\n"
+    "Connection: Upgrade\r\n"
+    f"Sec-WebSocket-Key: {key}\r\n"
+    "Sec-WebSocket-Version: 13\r\n\r\n"
+)
+s.sendall(req.encode())
+resp = b""
+while b"\r\n\r\n" not in resp:
+    c = s.recv(4096)
+    assert c, "closed before 101"
+    resp += c
+assert b"101 Switching Protocols" in resp, f"expected 101, got {resp!r}"
+msg = b"hello-websocket"
+mask = b"\x12\x34\x56\x78"
+masked = bytes(msg[i] ^ mask[i % 4] for i in range(len(msg)))
+frame = bytes([0x81, 0x80 | len(msg)]) + mask + masked
+s.sendall(frame)
+h = s.recv(2)
+assert len(h) == 2 and h[0] == 0x81, f"bad ws frame header {h!r}"
+plen = h[1] & 0x7f
+body = s.recv(plen)
+assert body == b"ws-echo:hello-websocket", f"unexpected ws echo {body!r}"
+s.close()
+PY
+
+echo "==> secret rotation reloads the workload without a re-apply"
+"$DESK" secret set api_greeting hello-v2 --server "$URL" --token "$TOKEN" >/dev/null
+wait_for 10 out_has "greeting=hello-v2" curl -fsS "http://127.0.0.1:${ING_PORT}/hello" || fail "workload did not reload after the secret rotation"
+
+echo "==> a dead node is detected and its replicas rescheduled onto the survivor"
+kill -9 "$W2_PID" 2>/dev/null || true
+healed() {
+  nodes_has 'worker-2.*not_ready' && [[ "$(cli status 2>/dev/null | grep "default/app" | grep -c "node=worker-1")" -ge 2 ]]
+}
+wait_for 14 healed || fail "dead worker-2 was not detected and rescheduled onto worker-1: $(cli nodes; cli status)"
+curl -fsS "http://127.0.0.1:${ING_PORT}/hello" | grep "greeting=hello-v2" >/dev/null || fail "traffic lost after rescheduling"
+
+pass "MULTI-NODE SMOKE TEST PASSED!"

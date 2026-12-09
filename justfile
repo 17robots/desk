@@ -55,9 +55,11 @@ site:
     {{dyn}} build site --release --output build/desk-site
     ./build/desk-site . build/site
 
-# Run full verification suite (schemas, unit tests, build, single-node, multi-node, phase3 & v0.7 production smoke tests)
+# Run full verification suite (schemas, unit tests, build, single-node & multi-node smoke suites)
 verify: test build
     ./scripts/smoke.sh ./build/desk
     ./scripts/smoke_multinode.sh ./build/desk
-    ./scripts/smoke_phase3.sh ./build/desk
-    ./scripts/smoke_v07.sh ./build/desk
+
+# Run one smoke suite (lifecycle, containers, security, operators, gitops or multinode)
+smoke suite: build
+    ./scripts/smoke_{{suite}}.sh ./build/desk

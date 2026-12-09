@@ -1,89 +1,27 @@
 #!/usr/bin/env bash
-# End-to-end checks for the control plane's security boundaries: secret references resolved on the
-# server, RBAC before resource expansion, OIDC-only clusters, client token precedence, OCI job exit
-# codes on agents, agent registration retries, heartbeat ownership and namespace-scoped listings.
+# The control plane's security boundaries: agent registration retries, secret references resolved
+# on the server, RBAC before resource expansion, roleless tokens, node credentials and heartbeat
+# ownership, exec jobs bound to their creator and node, namespace-scoped listings, client token
+# precedence, OCI job exit codes on agents, and OIDC-only clusters.
 # Usage: scripts/smoke_security.sh [path/to/desk]   (needs curl and python3; podman is not needed)
-set -euo pipefail
-
-DESK="${1:-./build/desk}"
-DESK="$(cd "$(dirname "$DESK")" && pwd)/$(basename "$DESK")"
-TMP_DIR="$(mktemp -d /tmp/desk-security.XXXXXX)"
-PIDS=""
-AGENT_DBS=""
-FAILED=0
-
-cleanup() {
-  for p in $PIDS; do kill "$p" 2>/dev/null || true; done
-  for p in $PIDS; do wait "$p" 2>/dev/null || true; done
-  for db in $AGENT_DBS; do "$DESK" down --state "$db" >/dev/null 2>&1 || true; done
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-
-fail() {
-  echo "FAIL: $*" >&2
-  # SMOKE_KEEP_GOING=1 reports every failing check instead of stopping at the first one.
-  if [ "${SMOKE_KEEP_GOING:-}" = 1 ]; then FAILED=1; return 0; fi
-  for f in "$TMP_DIR"/*.log; do
-    [ -f "$f" ] || continue
-    echo "--- $f" >&2
-    tail -n 20 "$f" >&2
-  done
-  exit 1
-}
-
-# JSON body {"manifest_dcf": <file contents>}.
-manifest_json() {
-  python3 -c 'import json,sys; print(json.dumps({"manifest_dcf": open(sys.argv[1]).read()}))' "$1"
-}
-
-# http METHOD URL TOKEN [BODY] -> prints the status code; the response body is in $TMP_DIR/body.
-http() {
-  if [ $# -ge 4 ]; then
-    curl -s -o "$TMP_DIR/body" -w '%{http_code}' -X "$1" -H "Authorization: Bearer $3" -d "$4" "$2"
-  else
-    curl -s -o "$TMP_DIR/body" -w '%{http_code}' -X "$1" -H "Authorization: Bearer $3" "$2"
-  fi
-}
-
-wait_health() {
-  for _ in $(seq 1 100); do
-    if curl -sf "$1/api/v1/health" >/dev/null 2>&1; then return 0; fi
-    sleep 0.1
-  done
-  fail "server at $1 did not come up"
-}
-
-# wait_for SECONDS COMMAND...: retries COMMAND every 0.25s.
-wait_for() {
-  local n=$(( $1 * 4 )); shift
-  for _ in $(seq 1 "$n"); do
-    if "$@" >/dev/null 2>&1; then return 0; fi
-    sleep 0.25
-  done
-  return 1
-}
-
-status_has() { curl -s -H "Authorization: Bearer $2" "$1/api/v1/status" | grep "$3" >/dev/null; }
+. "$(dirname "$0")/smoke_lib.sh" "$@"
 
 PORT=17861
 URL="http://127.0.0.1:$PORT"
 TOKEN="sec-master-token"
 STATE="$TMP_DIR/srv"
 mkdir -p "$STATE"
+status_has() { curl -s -H "Authorization: Bearer $2" "$1/api/v1/status" | grep "$3" >/dev/null; }
 
-echo "==> 1. agent started before the server keeps retrying registration, then heartbeats"
-"$DESK" agent --server "$URL" --token "$TOKEN" --name w1 --address 127.0.0.1 --cpu 8000 --interval 250 --state "$TMP_DIR/w1.db" >"$TMP_DIR/w1.log" 2>&1 &
-PIDS="$PIDS $!"; AGENT_DBS="$AGENT_DBS $TMP_DIR/w1.db"
+echo "==> an agent started before the server keeps retrying registration, then heartbeats"
+start_agent "$TMP_DIR/w1.db" "$TMP_DIR/w1.log" --server "$URL" --token "$TOKEN" --name w1 --address 127.0.0.1 --cpu 8000 --interval 250
 sleep 2
 grep 'failed to join' "$TMP_DIR/w1.log" >/dev/null || fail "agent did not report the failed join"
-APP_FEED_KEY="feed-value" "$DESK" server --port "$PORT" --token "$TOKEN" --state "$STATE/server.db" >"$TMP_DIR/server.log" 2>&1 &
-PIDS="$PIDS $!"
-wait_health "$URL"
+APP_FEED_KEY="feed-value" start_server "$PORT" "$TMP_DIR/server.log" --token "$TOKEN" --state "$STATE/server.db"
 wait_for 20 grep 'joined' "$TMP_DIR/w1.log" || fail "agent never joined after the server started"
 wait_for 10 sh -c "curl -s -H 'Authorization: Bearer $TOKEN' $URL/api/v1/nodes | grep '\"w1\"' | grep ready" || fail "w1 not ready"
 
-echo "==> 2. secret references are resolved from desk's store and checked against RBAC"
+echo "==> secret references are resolved from desk's store and checked against RBAC"
 cat > "$TMP_DIR/base.dcf" <<'DCF'
 name = sec
 namespaces = [dev, prod]
@@ -108,6 +46,8 @@ DCF
 ALICE="$("$DESK" token mint alice --token "$TOKEN" | tail -n 1)"
 MALLORY="$("$DESK" token mint mallory --token "$TOKEN" | tail -n 1)"
 RITA="$("$DESK" token mint rita --token "$TOKEN" | tail -n 1)"
+# A subject with no role binding at all.
+ROLELESS="$("$DESK" token mint nobody --token "$TOKEN" | tail -n 1)"
 # An admin-authored env:// reference to an ordinary variable of the server works.
 wait_for 20 sh -c "curl -s -H 'Authorization: Bearer $TOKEN' $URL/api/v1/logs/dev/feed | grep 'K=feed-value'" || fail "env://APP_FEED_KEY not delivered: $(curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/logs/dev/feed")"
 
@@ -135,7 +75,7 @@ c="$(http POST "$URL/api/v1/apply" "$ALICE" "$(manifest_json "$TMP_DIR/web.dcf")
 wait_for 20 status_has "$URL" "$TOKEN" 'secret dev/desk_token not found' || fail "missing bare secret not reported: $(curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/status")"
 curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/logs/dev/web" | grep "$TOKEN" >/dev/null && fail "the master token leaked into dev/web"
 
-echo "==> 3. a denied apply writes nothing; a preview (diff) writes nothing"
+echo "==> a denied apply writes nothing; a preview (diff) writes nothing"
 cp "$TMP_DIR/base.dcf" "$TMP_DIR/evil.dcf"
 printf 'resources = [ { kind = postgres, name = evil, namespace = prod, spec { version = "16" } } ]\n' >> "$TMP_DIR/evil.dcf"
 c="$(http POST "$URL/api/v1/apply" "$MALLORY" "$(manifest_json "$TMP_DIR/evil.dcf")")"
@@ -144,7 +84,31 @@ c="$(http POST "$URL/api/v1/diff" "$RITA" "$(manifest_json "$TMP_DIR/evil.dcf")"
 [ "$c" = 200 ] || fail "rita diff: HTTP $c $(cat "$TMP_DIR/body")"
 curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/secrets" | grep 'pg-evil-password' >/dev/null && fail "a denied apply or a diff stored prod/pg-evil-password"
 
-echo "==> 4. namespace-scoped readers see only their own counts and no revision notes"
+echo "==> roleless tokens can't read, self-grant admin, register nodes or answer node endpoints"
+for path in status nodes audit events; do
+  c="$(http GET "$URL/api/v1/$path" "$ROLELESS")"
+  [ "$c" = 403 ] || fail "roleless GET /api/v1/$path: HTTP $c"
+done
+cat > "$TMP_DIR/escalate.dcf" <<DCF
+name = sec
+rbac {
+  roles = [{ name = owner, namespaces = ["*"], permissions = [admin] }]
+  bindings = [{ subject = nobody, role = owner }]
+}
+workloads = []
+DCF
+c="$(http POST "$URL/api/v1/apply" "$ROLELESS" "$(manifest_json "$TMP_DIR/escalate.dcf")")"
+[ "$c" = 403 ] || fail "roleless self-grant of admin: HTTP $c"
+grep 'RBAC denied' "$TMP_DIR/body" >/dev/null || fail "self-grant refusal message: $(cat "$TMP_DIR/body")"
+c="$(http POST "$URL/api/v1/nodes/w1/heartbeat" "$ROLELESS" '{"statuses":[]}')"
+[ "$c" = 403 ] || fail "roleless heartbeat: HTTP $c"
+c="$(http POST "$URL/api/v1/nodes/register" "$ROLELESS" '{"name":"evil-node"}')"
+[ "$c" = 403 ] || fail "roleless node registration: HTTP $c"
+c="$(http POST "$URL/api/v1/nodes/w1/exec_result" "$ROLELESS" '{"req_id":"exec-1","exit_code":0,"output":"x"}')"
+[ "$c" = 403 ] || fail "roleless exec result: HTTP $c"
+"$DESK" nodes --server "$URL" --token "$TOKEN" | grep 'evil-node' >/dev/null && fail "roleless token registered a node"
+
+echo "==> namespace-scoped readers see only their own counts and no revision notes"
 curl -s -H "Authorization: Bearer $TOKEN" -d '{"name":"w2","address":"127.0.0.1","cpu_total":4000}' "$URL/api/v1/nodes/register" >/dev/null
 curl -s -H "Authorization: Bearer $ALICE" "$URL/api/v1/history" > "$TMP_DIR/hist.json"
 grep '"note"' "$TMP_DIR/hist.json" >/dev/null && fail "alice sees revision notes: $(cat "$TMP_DIR/hist.json")"
@@ -162,60 +126,58 @@ assert a["dns_count"] <= m["dns_count"], (a, m)
 assert all(x["namespace"] == "dev" for x in a["assignments"]), a
 PY
 
-echo "==> 5. a node can only report its own instances"
-W2="$(curl -s -H "Authorization: Bearer $TOKEN" -d '{"name":"w2","address":"127.0.0.1","cpu_total":4000}' "$URL/api/v1/nodes/register" | python3 -c 'import json,sys; print(json.load(sys.stdin)["node_token"])')"
+echo "==> a node credential is scoped to its own node: heartbeats, instances and exec results"
+# Registering with the cluster token returns the node's credential, which is not an API token.
+c="$(http POST "$URL/api/v1/nodes/register" "$TOKEN" '{"name":"w2","address":"127.0.0.1","cpu_total":4000}')"
+[ "$c" = 200 ] || fail "w2 registration: HTTP $c"
+W2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node_token"])' "$TMP_DIR/body")"
+[[ "$W2" == dskn.w2.* ]] || fail "node credential format: $W2"
+c="$(http POST "$URL/api/v1/nodes/w2/heartbeat" "$W2" '{"statuses":[]}')"
+[ "$c" = 200 ] || fail "w2 heartbeat with its own credential: HTTP $c"
+c="$(http POST "$URL/api/v1/nodes/w1/heartbeat" "$W2" '{"statuses":[]}')"
+[ "$c" = 403 ] || fail "w2's credential heartbeated as w1: HTTP $c"
+for path in status manifest; do
+  c="$(http GET "$URL/api/v1/$path" "$W2")"
+  [ "$c" = 403 ] || fail "a node credential read /api/v1/$path: HTTP $c"
+done
+# A node can only report its own instances.
 IID="$(curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/status" | python3 -c 'import json,sys; print([a for a in json.load(sys.stdin)["assignments"] if a["workload"]=="db"][0]["instance_id"])')"
 printf '{"statuses":[{"instance_id":"%s","namespace":"prod","workload":"db","cpu_pct":99,"log_tail":"FORGED BY w2"},{"instance_id":"fake-1","namespace":"prod","workload":"db","log_tail":"ALSO FORGED"}]}' "$IID" > "$TMP_DIR/forged.json"
 [ "$(http POST "$URL/api/v1/nodes/w2/heartbeat" "$W2" "$(cat "$TMP_DIR/forged.json")")" = 200 ] || fail "w2 heartbeat"
 curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/logs/prod/db" | grep 'FORGED' >/dev/null && fail "forged logs accepted"
 curl -s "$URL/metrics" | grep 'desk_ignored_heartbeat_statuses_total 2' >/dev/null || fail "ignored statuses not counted"
+# Exec jobs are bound to their creator and to the node that runs them (dev/feed runs on w1).
+c="$(http POST "$URL/api/v1/exec/dev/feed" "$TOKEN" '{"cmd":["/bin/echo","exec-ok"]}')"
+[ "$c" = 200 ] || fail "exec job: HTTP $c $(cat "$TMP_DIR/body")"
+REQ_ID="$(sed -e 's/.*"req_id":"\([^"]*\)".*/\1/' "$TMP_DIR/body")"
+[[ "$REQ_ID" == exec-* ]] || fail "exec job id: $REQ_ID"
+# w2 cannot answer w1's job: a forged result on its own endpoint is ignored, w1's endpoint refuses it ...
+c="$(http POST "$URL/api/v1/nodes/w2/exec_result" "$W2" "{\"req_id\":\"$REQ_ID\",\"exit_code\":0,\"output\":\"forged\"}")"
+[ "$c" = 200 ] || fail "w2 exec result on its own endpoint: HTTP $c"
+grep '"ok":false' "$TMP_DIR/body" >/dev/null || fail "w2's forged exec result was accepted: $(cat "$TMP_DIR/body")"
+c="$(http POST "$URL/api/v1/nodes/w1/exec_result" "$W2" "{\"req_id\":\"$REQ_ID\",\"exit_code\":0,\"output\":\"forged\"}")"
+[ "$c" = 403 ] || fail "w2 answered on w1's endpoint: HTTP $c"
+# ... other subjects cannot read the result, and the creator gets the real output.
+c="$(http GET "$URL/api/v1/exec/result/$REQ_ID" "$ROLELESS")"
+[ "$c" = 404 ] || fail "another subject read the exec result: HTTP $c"
+exec_done() { [ "$(http GET "$URL/api/v1/exec/result/$REQ_ID" "$TOKEN")" = 200 ] && grep '"done":true' "$TMP_DIR/body" >/dev/null; }
+wait_for 6 exec_done || fail "exec job never finished: $(cat "$TMP_DIR/body")"
+grep 'exec-ok' "$TMP_DIR/body" >/dev/null || fail "exec output: $(cat "$TMP_DIR/body")"
+grep 'forged' "$TMP_DIR/body" >/dev/null && fail "forged exec result accepted"
 
-echo "==> 6. DESK_TOKEN does not override a saved context's token"
+echo "==> DESK_TOKEN does not override a saved context's token"
 mkdir -p "$TMP_DIR/home/.desk"
 printf 'current = "c1"\ncontexts {\n  "c1" {\n    server = "%s"\n    token = "%s"\n  }\n}\n' "$URL" "$TOKEN" > "$TMP_DIR/home/.desk/config.dcf"
 HOME="$TMP_DIR/home" DESK_TOKEN="other-cluster-secret" "$DESK" status >/dev/null 2>&1 || fail "context token not used when DESK_TOKEN is set"
 HOME="$TMP_DIR/home" DESK_TOKEN="other-cluster-secret" "$DESK" status --server "$URL" >/dev/null 2>&1 && fail "explicit --server must use DESK_TOKEN"
 HOME="$TMP_DIR/home" DESK_TOKEN="$TOKEN" "$DESK" status --server "$URL" >/dev/null 2>&1 || fail "explicit --server with DESK_TOKEN"
 
-echo "==> 7. an OCI job that outlives ready_timeout on an agent reports its real exit code"
-FAKE_BIN="$TMP_DIR/fakebin"
-FAKE_STATE="$TMP_DIR/fakestate"
-mkdir -p "$FAKE_BIN" "$FAKE_STATE"
-cat > "$FAKE_BIN/podman" <<'SH'
-#!/bin/sh
-# Fake podman: run --name N ... | inspect --format F IDS... | stop | rm. State: oci-<name> = "true"
-# while running, "false <code>" after the test marks it exited.
-cmd="$1"; shift
-case "$cmd" in
-  run)
-    name=""; prev=""
-    for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
-    echo true > "FAKE_STATE/oci-$name"; echo "$name" ;;
-  inspect)
-    fmt="$2"; shift 2; rc=0
-    for id in "$@"; do
-      if [ -f "FAKE_STATE/oci-$id" ]; then
-        set -- $(cat "FAKE_STATE/oci-$id")
-        case "$fmt" in
-          *Id*) echo "$id|/$id|$1" ;;
-          *) if [ "$1" = true ]; then echo "true|0"; else echo "false|$2"; fi ;;
-        esac
-      else rc=1; fi
-    done
-    exit $rc ;;
-  stop|rm|kill) : ;;
-esac
-exit 0
-SH
-sed -e "s#FAKE_STATE#$FAKE_STATE#g" "$FAKE_BIN/podman" > "$FAKE_BIN/podman.tmp" && mv "$FAKE_BIN/podman.tmp" "$FAKE_BIN/podman"
-chmod +x "$FAKE_BIN/podman"
+echo "==> an OCI job that outlives ready_timeout on an agent reports its real exit code"
+install_fake_runtimes
 PORT2=17862
 URL2="http://127.0.0.1:$PORT2"
-"$DESK" server --port "$PORT2" --token "$TOKEN" --state "$TMP_DIR/srv2.db" >"$TMP_DIR/server2.log" 2>&1 &
-PIDS="$PIDS $!"
-wait_health "$URL2"
-( cd "$TMP_DIR" && PATH="$FAKE_BIN:$PATH" exec "$DESK" agent --server "$URL2" --token "$TOKEN" --name j1 --address 127.0.0.1 --cpu 4000 --interval 250 --state "$TMP_DIR/j1.db" ) >"$TMP_DIR/j1.log" 2>&1 &
-PIDS="$PIDS $!"; AGENT_DBS="$AGENT_DBS $TMP_DIR/j1.db"
+start_server "$PORT2" "$TMP_DIR/server2.log" --token "$TOKEN" --state "$TMP_DIR/srv2.db"
+PATH="$FAKE_BIN:$PATH" start_agent "$TMP_DIR/j1.db" "$TMP_DIR/j1.log" --server "$URL2" --token "$TOKEN" --name j1 --address 127.0.0.1 --cpu 4000 --interval 250
 wait_for 20 grep 'joined' "$TMP_DIR/j1.log" || fail "j1 did not join"
 cat > "$TMP_DIR/job.dcf" <<'DCF'
 name = jobs
@@ -226,9 +188,9 @@ DCF
 "$DESK" apply "$TMP_DIR/job.dcf" --server "$URL2" --token "$TOKEN" >/dev/null || fail "job apply"
 wait_for 20 grep 'started desk-jobs-slowfail' "$TMP_DIR/j1.log" || fail "job not started"
 for f in "$FAKE_STATE"/oci-*; do echo "false 7" > "$f"; done
-wait_for 20 sh -c "'$DESK' status --state '$TMP_DIR/j1.db' | grep 'jobs/slowfail.*failed (exit 7)'" || fail "OCI job not reported as failed (exit 7): $("$DESK" status --state "$TMP_DIR/j1.db")"
+wait_for 20 sh -c "PATH='$FAKE_BIN:$PATH' '$DESK' status --state '$TMP_DIR/j1.db' | grep 'jobs/slowfail.*failed (exit 7)'" || fail "OCI job not reported as failed (exit 7): $(PATH="$FAKE_BIN:$PATH" "$DESK" status --state "$TMP_DIR/j1.db")"
 
-echo "==> 8. OIDC-only server: refuses to start without a bootstrap path; bootstrap subject joins and applies"
+echo "==> OIDC-only server: refuses to start without a bootstrap path; bootstrap subject joins and applies"
 if python3 -c 'import cryptography' >/dev/null 2>&1; then
   cat > "$TMP_DIR/idp.py" <<'PY'
 import base64, http.server, json, sys, time
@@ -265,27 +227,23 @@ PY
   if wait_for 5 grep 'bootstrap-subject' "$TMP_DIR/server3a.log"; then
     wait "$S3" 2>/dev/null && fail "the refusing server exited 0"
   else
-    kill "$S3" 2>/dev/null || true; wait "$S3" 2>/dev/null || true
+    stop_pid "$S3"
     fail "an OIDC-only server without --bootstrap-subject started"
   fi
   # shellcheck disable=SC2086
-  "$DESK" server --port "$PORT3" $OIDC_FLAGS --bootstrap-subject ops --state "$TMP_DIR/srv3/s.db" >"$TMP_DIR/server3.log" 2>&1 &
-  S3=$!; PIDS="$PIDS $S3"
-  wait_health "$URL3"
+  start_server "$PORT3" "$TMP_DIR/server3.log" $OIDC_FLAGS --bootstrap-subject ops --state "$TMP_DIR/srv3/s.db"
+  S3=$LAST_PID
   grep 'join token' "$TMP_DIR/server3.log" >/dev/null && fail "an OIDC-only server printed a join token"
-  "$DESK" agent --server "$URL3" --token "$JWT" --name o1 --address 127.0.0.1 --cpu 4000 --interval 250 --state "$TMP_DIR/o1.db" >"$TMP_DIR/o1.log" 2>&1 &
-  PIDS="$PIDS $!"; AGENT_DBS="$AGENT_DBS $TMP_DIR/o1.db"
+  start_agent "$TMP_DIR/o1.db" "$TMP_DIR/o1.log" --server "$URL3" --token "$JWT" --name o1 --address 127.0.0.1 --cpu 4000 --interval 250
   wait_for 20 grep 'joined' "$TMP_DIR/o1.log" || fail "the bootstrap subject could not join a node"
   printf 'name = oidc\nrbac {\n  roles = [{ name = a, namespaces = ["*"], permissions = [admin] }]\n  bindings = [{ subject = ops, role = a }]\n}\nworkloads = [ { name = web, namespace = dev, runtime = process, cmd = ["/bin/sleep", "1000"] } ]\n' > "$TMP_DIR/oidc.dcf"
   c="$(http POST "$URL3/api/v1/apply" "$JWT" "$(manifest_json "$TMP_DIR/oidc.dcf")")"
   [ "$c" = 200 ] || fail "bootstrap apply: HTTP $c $(cat "$TMP_DIR/body")"
   wait_for 20 status_has "$URL3" "$JWT" '"status":"running"' || fail "o1 never ran the workload (node credential heartbeats)"
   # After a restart (a revision exists) no bootstrap subject is needed and node credentials stay valid.
-  kill "$S3"; wait "$S3" 2>/dev/null || true
+  stop_pid "$S3"
   # shellcheck disable=SC2086
-  "$DESK" server --port "$PORT3" $OIDC_FLAGS --state "$TMP_DIR/srv3/s.db" >"$TMP_DIR/server3b.log" 2>&1 &
-  PIDS="$PIDS $!"
-  wait_health "$URL3"
+  start_server "$PORT3" "$TMP_DIR/server3b.log" $OIDC_FLAGS --state "$TMP_DIR/srv3/s.db"
   : > "$TMP_DIR/o1.log"
   sleep 2
   grep 'rejected' "$TMP_DIR/o1.log" >/dev/null && fail "node credential rejected after a restart"
@@ -294,5 +252,4 @@ else
   echo "    skipped: python3 'cryptography' module not installed"
 fi
 
-[ "$FAILED" = 0 ] || { echo "SECURITY SMOKE TEST FAILED" >&2; exit 1; }
-echo "SECURITY SMOKE TEST PASSED!"
+pass "SECURITY SMOKE TEST PASSED!"

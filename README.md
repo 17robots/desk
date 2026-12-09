@@ -105,6 +105,6 @@ Upgrade the server and agents in place: state databases from earlier releases (r
 ```bash
 just check    # Typecheck all Dyn packages
 just test     # Validate DCF schemas + run all unit tests
-just verify   # Full build + single-node, multi-node & phase 3 smoke suites
+just verify   # Full build + single-node & multi-node smoke suites (scripts/smoke*.sh)
 just install  # Build optimized release binary and install to ~/.local/bin
 ```
