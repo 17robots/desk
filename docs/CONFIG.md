@@ -70,9 +70,11 @@ mode = service             // service | daemon (1 per node) | job (run once, no 
 
 image = "localhost/api:v1" // required when runtime = oci (or derived from env.IMAGE)
 cmd = "bun run server.ts"  // string or argv list (required for process; optional override for oci)
+                           // empty arguments are kept: ["valkey-server", "--save", ""] or "valkey-server --save ''"
 init_cmd = "./migrate.sh"  // optional pre-start hook (string or argv list)
 workdir = "/app"
 network = my_net           // optional override for cluster.network.oci_network
+                           // `none`: no network at all, so no egress and no published ports (oci only)
 replicas = 2               // 0..1000 (ignored when mode = daemon)
 
 resources {
@@ -81,6 +83,14 @@ resources {
 }
 
 port = 8080                // single port shorthand, OR `ports { http = 8080, metrics = 9090 }`
+
+// OCI ports are published on 127.0.0.1 by default. The long form picks the host IPv4 address:
+//   ports {
+//     http = { port = 8080, bind = "0.0.0.0" }   // every address
+//     admin = { port = 9000, bind = "10.0.0.5" } // a private address, plus 127.0.0.1 for desk's probes & ingress
+//     metrics = 9090                              // 127.0.0.1
+//   }
+// Extra replicas and surge instances get a random host port on 127.0.0.1 (or 0.0.0.0 with that bind).
 
 env {
   APP_ENV = "prod"

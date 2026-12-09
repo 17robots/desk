@@ -2,6 +2,8 @@
 
 Every Desk workflow lives inside one static binary. Remote commands automatically use the active context in `~/.desk/config.dcf` or explicit `--server` / `--token` flags.
 
+`desk help` lists every command. `desk <command> --help` (or `-h`, or `desk help <command>`) prints that command's usage and exits 0 without doing anything else: it opens no state store, writes no files (not even `~/.desk/schemas`) and listens on no port. That holds for `desk server --help` and `desk agent --help` too.
+
 ## Core Lifecycle
 
 | Command | Description |
@@ -11,7 +13,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk validate <cluster.dcf>` | Validate against embedded DCF schemas. |
 | `desk resolve <cluster.dcf>` | Print canonical resolved DCF after `use`/`extend` and defaults. |
 | `desk diff <cluster.dcf> [--exit-code]` | Show desired-vs-actual plan (`--exit-code` exits `0` clean, `2` changes, `1` error). |
-| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. |
+| `desk apply <cluster.dcf> [--with-infra] [--build] [--locked]` | Reconcile locally or push to control plane; `--locked` verifies `desk.images.lock` digests before deploying. OCI ports publish on 127.0.0.1 unless a port sets `bind` (`ports { http = { port = 8080, bind = "0.0.0.0" } }`); `network = none` runs a container with no network (see the workload reference in [CONFIG.md](CONFIG.md)). |
 | `desk lock <cluster.dcf> [--out desk.images.lock] [--check]` | Resolve mutable OCI tags to immutable `@sha256:...` digests and write/verify `desk.images.lock`. |
 | `desk dev <cluster.dcf> [--port PORT]` | Hot-reload manifests & `draw` recipes, supervise processes, run cron jobs, serve local ingress. |
 | `desk down [--volumes\|-v]` | Stop managed workloads (and remove managed persistent OCI volumes with `--volumes`). |

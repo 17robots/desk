@@ -22,6 +22,33 @@ echo "==> 1. version / validate / resolve"
 "$DESK" validate examples/prod_cluster.dcf
 "$DESK" resolve examples/prod_cluster.dcf | grep 'replicas = 4' >/dev/null
 
+echo "==> 1b. every subcommand answers --help/-h with usage, exit 0 and no side effects"
+HELP_DIR="$TMP_DIR/help"
+mkdir -p "$HELP_DIR"
+DESK_HELP="$(cd "$(dirname "$DESK")" && pwd)/$(basename "$DESK")"
+HELP_CMDS="$("$DESK" help | sed -n 's/^  desk \([a-z-]*\).*/\1/p') top pf ctx op snap vol fed"
+HELP_SUBS="secret_set context_use operator_init snapshot_push federation_apply token_mint pkg_add volumes_expand policy_check rollout_status mesh_config"
+for c in $HELP_CMDS $HELP_SUBS; do
+  for flag in --help -h; do
+    out="$TMP_DIR/help.out"
+    # Run in an empty directory with an empty HOME: nothing may be created, nothing may listen.
+    ( cd "$HELP_DIR" && HOME="$HELP_DIR" DESK_TOKEN= exec "$DESK_HELP" $(echo "$c" | tr '_' ' ') "$flag" ) >"$out" 2>&1 &
+    pid=$!
+    n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      echo "desk $c $flag did not exit (it started something)" >&2; exit 1
+    fi
+    rc=0; wait "$pid" || rc=$?
+    [ "$rc" -eq 0 ] || { echo "desk $c $flag exited $rc" >&2; cat "$out" >&2; exit 1; }
+    grep -i 'usage' "$out" >/dev/null || { echo "desk $c $flag printed no usage" >&2; cat "$out" >&2; exit 1; }
+    if [ -n "$(ls -A "$HELP_DIR")" ]; then
+      echo "desk $c $flag created files:" >&2; ls -A "$HELP_DIR" >&2; exit 1
+    fi
+  done
+done
+
 echo "==> 2. encrypted secrets"
 "$DESK" secret set greeting_secret "hello-from-secret" --ns default --state "$STATE_DB"
 # --value-env keeps the value out of the process arguments.
@@ -206,6 +233,38 @@ DESK_ABS="$(cd "$(dirname "$DESK")" && pwd)/$(basename "$DESK")"
   sed -n '/^---crash---$/,$p' "$FAKE_STATE/calls.log" | grep "^podman rm -f $OLD_CID\$" >/dev/null
   [[ "$("$DESK" status --state "$RT_DB" | grep -c 'rt/web.*running')" -eq 1 ]]
   "$DESK" down --state "$RT_DB" >/dev/null
+)
+
+echo "==> 9b. OCI publish bind address, empty argv elements and network = none reach the runtime CLI"
+NET_DB="$TMP_DIR/net/state.db"
+cat > "$TMP_DIR/net.dcf" <<DCF
+name = net-smoke
+state = "$NET_DB"
+workloads = [
+  { name = pub, namespace = net, runtime = oci, image = "localhost/fake:1", ports { http = { port = 18950, bind = "0.0.0.0" }, admin = { port = 18951, bind = "10.0.0.5" }, debug = 18952 }, cmd = [valkey-server, "--save", "", "--port", "6379"] }
+  { name = sealed, namespace = net, runtime = oci, image = "localhost/fake:1", network = none, cmd = "valkey-server --save ''" }
+]
+DCF
+# Log each podman argument bracketed, so an empty argument shows as [].
+sed 's#^echo "podman \$\*".*#&\
+for a in "$@"; do printf "[%s]" "$a"; done >> "'"$FAKE_STATE"'/argv.log"; echo >> "'"$FAKE_STATE"'/argv.log"#' "$FAKE_BIN/podman" > "$FAKE_BIN/podman.new"
+mv "$FAKE_BIN/podman.new" "$FAKE_BIN/podman"
+chmod +x "$FAKE_BIN/podman"
+(
+  DESK="$DESK_ABS"
+  cd "$TMP_DIR"
+  export PATH="$FAKE_BIN:$PATH"
+  "$DESK" apply "$TMP_DIR/net.dcf" --state "$NET_DB" >/dev/null
+  PUB_RUN="$(grep '^\[run\].*\[desk.workload=pub\]' "$FAKE_STATE/argv.log")"
+  SEALED_RUN="$(grep '^\[run\].*\[desk.workload=sealed\]' "$FAKE_STATE/argv.log")"
+  echo "$PUB_RUN" | grep -F '[-p][0.0.0.0:18950:18950]' >/dev/null || { echo "bind 0.0.0.0 not published: $PUB_RUN" >&2; exit 1; }
+  echo "$PUB_RUN" | grep -F '[-p][127.0.0.1:18951:18951][-p][10.0.0.5:18951:18951]' >/dev/null || { echo "private bind not published with loopback: $PUB_RUN" >&2; exit 1; }
+  echo "$PUB_RUN" | grep -F '[-p][127.0.0.1:18952:18952]' >/dev/null || { echo "default bind changed: $PUB_RUN" >&2; exit 1; }
+  echo "$PUB_RUN" | grep -F '[valkey-server][--save][][--port][6379]' >/dev/null || { echo "empty argv element dropped: $PUB_RUN" >&2; exit 1; }
+  echo "$SEALED_RUN" | grep -F '[--network][none]' >/dev/null || { echo "network = none not passed: $SEALED_RUN" >&2; exit 1; }
+  if echo "$SEALED_RUN" | grep -F '[--network-alias]' >/dev/null; then echo "network = none got aliases: $SEALED_RUN" >&2; exit 1; fi
+  echo "$SEALED_RUN" | grep -F '[valkey-server][--save][]' >/dev/null || { echo "quoted empty word dropped: $SEALED_RUN" >&2; exit 1; }
+  "$DESK" down --state "$NET_DB" >/dev/null
 )
 
 echo "==> 10. control-plane security boundaries (scripts/smoke_security.sh)"

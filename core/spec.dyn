@@ -69,6 +69,8 @@ pub struct KvPair {
 pub struct PortMapping {
   name: str,
   port: u16,
+  // Host address the OCI runtime publishes this port on. Empty means the default, 127.0.0.1.
+  bind: str,
 }
 
 pub struct VolumeSpec {
@@ -427,8 +429,10 @@ fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
     for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
     if i >= raw.len { break }
     b := strings.Builder{}
+    quoted := false
     for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
       if raw[i] == '"' || raw[i] == '\'' {
+        quoted = true
         q := raw[i]
         i += 1
         for i < raw.len && raw[i] != q {
@@ -444,8 +448,9 @@ fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
         i += 1
       }
     }
+    // A quoted empty word (`''` or `""`) is a real, empty argument: keep it.
     tok := strings.bytes(&b)
-    if tok.len > 0 { array.push(&list, tok) }
+    if tok.len > 0 || quoted { array.push(&list, tok) }
   }
   return list.items
 }
@@ -498,6 +503,35 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
   return list.items
 }
 
+// `network = none` gives an OCI workload no network at all: no egress and no published ports.
+pub const NetworkNone: str = "none"
+
+// Accepts a bare IPv4 dotted quad (`0.0.0.0`, `10.0.0.5`): the host address an OCI runtime
+// publishes a port on. IPv6 is not accepted yet: desk's probes and ingress reach instances over
+// IPv4 loopback, and an IPv6-only publish would be unreachable to them.
+pub fn is_valid_bind_address(addr: str) bool {
+  if addr.len == 0 || addr.len > 15 { return false }
+  octets: usize = 0
+  digits: usize = 0
+  cur: u32 = 0
+  for ch in addr {
+    if ch == '.' {
+      if digits == 0 { return false }
+      octets += 1
+      digits = 0
+      cur = 0
+    } else if ch >= '0' && ch <= '9' {
+      if digits >= 3 { return false }
+      cur = cur * 10 + (ch - '0')
+      digits += 1
+      if cur > 255 { return false }
+    } else {
+      return false
+    }
+  }
+  return digits > 0 && octets == 3
+}
+
 fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf.Value) []PortMapping {
   list := array.make<PortMapping>(arena)
   if dcf.kind(port_v) == .Integer && !port_v.negative && port_v.magnitude <= 65535 {
@@ -510,6 +544,12 @@ fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf
     for child != nil {
       if dcf.kind(child) == .Integer && !child.negative {
         array.push(&list, PortMapping{ name: child.key, port: #cast(u16, child.magnitude) })
+      } else if dcf.kind(child) == .Table {
+        // Long form: `name = { port = 8080, bind = "0.0.0.0" }`.
+        pv := dcf.get(child, "port")
+        if dcf.kind(pv) == .Integer && !pv.negative && pv.magnitude <= 65535 {
+          array.push(&list, PortMapping{ name: child.key, port: #cast(u16, pv.magnitude), bind: val_str(dcf.get(child, "bind"), "") })
+        }
       }
       child = child.next
     }
@@ -815,6 +855,7 @@ fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str
   }
   for p in w.ports {
     strings.append(arena, &b, strings.format(arena, "\nport:{}={}", p.name, p.port))
+    if p.bind.len > 0 { strings.append(arena, &b, strings.format(arena, "@{}", p.bind)) }
   }
   for e in w.env {
     strings.append(arena, &b, strings.format(arena, "\nenv:{}={}", e.key, e.value))
@@ -1067,6 +1108,25 @@ fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name:
   }
   if w.runtime == .Process && w.cmd.len == 0 {
     return strings.format(arena, "workload '{}/{}': runtime = process requires a non-empty 'cmd' list", w.namespace, w.name)
+  }
+  if w.cmd.len > 0 && w.cmd[0].len == 0 {
+    return strings.format(arena, "workload '{}/{}': the first 'cmd' element (the program) must not be empty", w.namespace, w.name)
+  }
+  if w.init_cmd.len > 0 && w.init_cmd[0].len == 0 {
+    return strings.format(arena, "workload '{}/{}': the first 'init_cmd' element (the program) must not be empty", w.namespace, w.name)
+  }
+  for p in w.ports {
+    if p.bind.len > 0 && !is_valid_bind_address(p.bind) {
+      return strings.format(arena, "workload '{}/{}': port '{}' has an invalid bind address '{}' (use an IPv4 address such as 0.0.0.0 or 10.0.0.5)", w.namespace, w.name, p.name, p.bind)
+    }
+  }
+  if bytes.equal(w.network, NetworkNone) {
+    if w.runtime != .Oci {
+      return strings.format(arena, "workload '{}/{}': network = none is only supported with runtime = oci", w.namespace, w.name)
+    }
+    if w.ports.len > 0 {
+      return strings.format(arena, "workload '{}/{}': network = none has no network to publish ports on; remove 'port'/'ports'", w.namespace, w.name)
+    }
   }
 
   // Check duplicate (namespace, name):
