@@ -248,9 +248,10 @@ workloads = [
   { name = boxedudp, namespace = net, runtime = crun, image = "localhost/fake:1", cmd = [/bin/sleep, "60"], ports { game = { port = 2459, protocol = "udp" } } }
 ]
 DCF
-# Log each podman argument bracketed, so an empty argument shows as [].
+# Log each podman argument bracketed, so an empty argument shows as []. Each call
+# writes its line in one append, so replicas started in parallel never interleave.
 sed 's#^echo "podman \$\*".*#&\
-for a in "$@"; do printf "[%s]" "$a"; done >> "'"$FAKE_STATE"'/argv.log"; echo >> "'"$FAKE_STATE"'/argv.log"#' "$FAKE_BIN/podman" > "$FAKE_BIN/podman.new"
+l=; for a in "$@"; do l="$l[$a]"; done; echo "$l" >> "'"$FAKE_STATE"'/argv.log"#' "$FAKE_BIN/podman" > "$FAKE_BIN/podman.new"
 mv "$FAKE_BIN/podman.new" "$FAKE_BIN/podman"
 chmod +x "$FAKE_BIN/podman"
 (
