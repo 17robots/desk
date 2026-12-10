@@ -75,6 +75,8 @@ desk operator register memcached http://127.0.0.1:17920
 desk operator list
 ```
 
+Against a server (`--server URL --token TOK`, or the current context), registering, listing and removing operators (`desk operator rm <kind>`) take a cluster-wide admin and go through `/api/v1/operators`; the server fetches and checks the schema. Under `desk server --pg-url` a registration made through one replica reaches all of them (see [docs/ENTERPRISE.md](ENTERPRISE.md)). With `--state PATH` the commands edit that state file directly, for a server that is not running.
+
 Any HTTP operator works the same way, including `dam-operator-bridge` for AWS, GCP and Cloudflare resources. Declare the resource with flat properties (or an explicit `spec { ... }`):
 
 ```bash
