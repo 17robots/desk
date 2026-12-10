@@ -3,6 +3,7 @@
 // around every claim in the shared ledger and every backend call.
 
 use "core/bytes"
+use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
@@ -304,6 +305,53 @@ fn test_a_placement_waits_for_its_volume_on_its_node() {
   testing.expect(placement_volumes_ready(arena, shared[..], &a, "n2"), "a shared volume is ready on every node")
   other := [PersistentVolumeRecord{ namespace: "other", name: "data", access_mode: "ReadWriteOnce", attached_node: "n1", phase: "attaching" }]
   testing.expect(placement_volumes_ready(arena, other[..], &a, "n2"), "another namespace's volume of that name does not count")
+
+  // Each wait says why.
+  testing.expect(bytes.equal(placement_volume_wait(arena, moving[..], &a, "n2"), "volume default/data is being attached to node n2"), placement_volume_wait(arena, moving[..], &a, "n2"))
+  testing.expect(bytes.equal(placement_volume_wait(arena, old[..], &a, "n2"), "volume default/data is attached to node n1, not n2"), "still on the old node")
+  testing.expect(bytes.equal(placement_volume_wait(arena, leaving[..], &a, "n2"), "volume default/data is being detached from node n2"), "leaving")
+  making := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteOnce", phase: "provisioning" }]
+  testing.expect(bytes.contains(placement_volume_wait(arena, making[..], &a, "n2"), "being provisioned"), "provisioning")
+  testing.expect(placement_volume_wait(arena, there[..], &a, "n2").len == 0, "no reason once ready")
+}
+
+// A node's heartbeat records a placement held back for its volume as `waiting_for_volume`, once,
+// and as `scheduled` again when the volume is there and it is handed out.
+fn test_a_held_back_placement_is_waiting_for_its_volume() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "waiting-for-volume")
+  defer remove_test_dir(arena, dir)
+  store := mem.push<StateStore>(arena)
+  store.* = open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(store)
+  db_dcf := "name = db\nruntime = process\ncmd = [/bin/true]\nvolumes = [\"data:/data:1GiB\"]\n"
+  upsert_assignment(store, &AssignmentRecord{ instance_id: "db-0", node_name: "n2", namespace: "default", workload: "db", workload_dcf: db_dcf, status: "running", healthy: true }) catch {}
+  upsert_assignment(store, &AssignmentRecord{ instance_id: "web-0", node_name: "n2", namespace: "default", workload: "web", workload_dcf: "name = web\nruntime = process\ncmd = [/bin/true]\n", status: "running", healthy: true }) catch {}
+  upsert_persistent_volume(store, &PersistentVolumeRecord{ namespace: "default", name: "data", driver: "local", access_mode: "ReadWriteOnce", attached_node: "n1", phase: "attaching", intent: "n2", generation: 3 }) catch {}
+
+  changes := array.make_borrowing<StatusChange>(arena)
+  own := list_node_assignments(arena, store, "n2") catch []
+  ready := hold_back_waiting_placements(arena, store, "n2", own, &changes)
+  testing.expect(ready.len == 1 && bytes.equal(ready[0].instance_id, "web-0"), "only web is handed out")
+  testing.expect(changes.items.len == 1 && bytes.equal(changes.items[0].status, PlacementWaitingForVolume), "db is waiting, and the other replicas are told")
+  for x in list_node_assignments(arena, store, "n2") catch [] {
+    if bytes.equal(x.instance_id, "db-0") { testing.expect(bytes.equal(x.status, PlacementWaitingForVolume) && !x.healthy, x.status) }
+  }
+  // The next heartbeat changes nothing while it waits.
+  changes2 := array.make_borrowing<StatusChange>(arena)
+  _ = hold_back_waiting_placements(arena, store, "n2", list_node_assignments(arena, store, "n2") catch [], &changes2)
+  testing.expect(changes2.items.len == 0, "recorded once")
+
+  // The volume settles on n2.
+  upsert_persistent_volume(store, &PersistentVolumeRecord{ namespace: "default", name: "data", driver: "local", access_mode: "ReadWriteOnce", attached_node: "n2", phase: "bound", generation: 4 }) catch {}
+  changes3 := array.make_borrowing<StatusChange>(arena)
+  ready = hold_back_waiting_placements(arena, store, "n2", list_node_assignments(arena, store, "n2") catch [], &changes3)
+  testing.expect(ready.len == 2, "both are handed out")
+  testing.expect(changes3.items.len == 1 && bytes.equal(changes3.items[0].status, "scheduled"), "db is scheduled again")
 }
 
 struct FailoverWrites {

@@ -56,6 +56,34 @@ fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json
   return ignored_n
 }
 
+// The placements of `own` (node `node`'s) that may be handed to it now (`placement_volume_wait`).
+// Each one held back is recorded as `waiting_for_volume`, and one handed out again as `scheduled`
+// (until its agent reports it); the status changes are added to `changes` for the other replicas.
+fn hold_back_waiting_placements(arena: *mem.Arena, store: *const StateStore, node: str, own: []const AssignmentRecord, changes: *array.Array<StatusChange>) []AssignmentRecord {
+  pvs := list_persistent_volumes(arena, store) catch []
+  ready := array.make_borrowing<AssignmentRecord>(arena)
+  for i in 0..own.len {
+    a := &own[i]
+    // A status the agent just reported counts, not the one read before it.
+    st := a.status
+    for c in changes.items {
+      if bytes.equal(c.instance_id, a.instance_id) { st = c.status }
+    }
+    next := ""
+    if placement_volumes_ready(arena, pvs, a, node) {
+      array.push(&ready, a.*)
+      if bytes.equal(st, PlacementWaitingForVolume) { next = "scheduled" }
+    } else if !bytes.equal(st, PlacementWaitingForVolume) {
+      next = PlacementWaitingForVolume
+    }
+    if next.len > 0 {
+      update_node_assignment_status(store, node, a.instance_id, next, false) catch {}
+      array.push(changes, StatusChange{ instance_id: a.instance_id, status: next, healthy: false })
+    }
+  }
+  return ready.items
+}
+
 fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
   sync.lock(&cp.metrics_lock)
   defer sync.unlock(&cp.metrics_lock)
@@ -342,17 +370,11 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 
   // Placements whose persistent volume is not ready on this node yet (being attached or moved,
   // say right after a failover) are held back from it. While one is, the node is told version 0,
-  // so its next heartbeat gets the full set again rather than "unchanged".
-  pvs := list_persistent_volumes(arena, cp.store) catch []
-  ready_arr := array.make_borrowing<AssignmentRecord>(arena)
-  held_back: usize = 0
-  for i in 0..own_assigned.len {
-    if placement_volumes_ready(arena, pvs, &own_assigned[i], node_name) {
-      array.push(&ready_arr, own_assigned[i])
-    } else {
-      held_back += 1
-    }
-  }
+  // so its next heartbeat gets the full set again rather than "unchanged". A held-back placement
+  // is recorded as `waiting_for_volume` (the status API adds the reason), and as `scheduled`
+  // again once it is handed out, until the agent reports it.
+  ready := hold_back_waiting_placements(arena, cp.store, node_name, own_assigned, &status_changes)
+  held_back := own_assigned.len - ready.len
   cur_ver := cp.assignments_version
   if held_back > 0 { cur_ver = 0 }
   if client_ver > 0 && client_ver == cur_ver {
@@ -363,7 +385,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   }
 
   // Return all desired assignments currently scheduled to this node + least-privilege resolved secrets + DNS + WireGuard mesh peers.
-  assigned := ready_arr.items
+  assigned := ready
   dns_recs := list_dns_records(arena, cp.store) catch []
   all_nodes := list_nodes(arena, cp.store) catch []
   peers := build_mesh_topology(arena, all_nodes)
