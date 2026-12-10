@@ -245,7 +245,8 @@ def run_round(desk, rng, work, per_format):
     root = revs[0] / "root"
     ok = True
     for fmt, path, value in cases:
-        text = (root / path.lstrip("/")).read_text(encoding="utf-8", newline="")
+        with open(root / path.lstrip("/"), encoding="utf-8", newline="") as f:
+            text = f.read()
         try:
             got = PARSERS[fmt](text)
         except Exception as e:  # noqa: BLE001 - report any parser failure
