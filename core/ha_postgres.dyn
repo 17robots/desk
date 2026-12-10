@@ -1814,6 +1814,36 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     }
   }
 
+  // Volume records before any placement, in the order they were written (`seq`), not by their
+  // timestamps: a fence stamped before a slow CSI call is not missed when it commits after the
+  // pull passed that time. A node is sent a placement only once its volume is ready on it
+  // (`placement_volume_wait`), judged on the local records: read first, a volume is never older
+  // than the placements pulled with it, and when they cannot be read nothing else is pulled, so
+  // no new placement is judged on volume records from before it.
+  sync.lock(&ha.lock)
+  vol_from := ha.volumes_next_seq
+  sync.unlock(&ha.lock)
+  seq_param: [1][]const u8 = [strings.format(arena, "{}", vol_from)]
+  vres := ha_query(
+    arena,
+    ha,
+    "SELECT namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at, intent, seq FROM desk_volumes WHERE seq >= $1::bigint ORDER BY seq",
+    seq_param[..],
+  )
+  if !vres.ok { return changed }
+  vol_next := vol_from
+  for row in vres.rows {
+    if row.fields.len < 16 { continue }
+    sv := pg_volume(row.fields)
+    if apply_shared_volume(arena, store, &sv) { changed = true }
+    seq := pg_i64(row.fields[15].value)
+    if seq + 1 > vol_next { vol_next = seq + 1 }
+  }
+  sync.lock(&ha.lock)
+  // A forced resync since this pull began starts over.
+  if ha.volumes_next_seq == vol_from { ha.volumes_next_seq = vol_next }
+  sync.unlock(&ha.lock)
+
   // A whole new placement set first: the incremental pulls below then only add newer changes.
   if ha_load_placements(arena, ha, store) { changed = true }
 
@@ -1878,32 +1908,6 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
   as_pull := apply_assignment_rows(arena, store, ares.rows, as_from)
   if as_pull.changed { changed = true }
   seq_advance(ha, &ha.assignments_next_seq, as_from, as_pull.next)
-
-  // Volume records in the order they were written (`seq`), not by their timestamps: a fence
-  // stamped before a slow CSI call is not missed when it commits after the pull passed that time.
-  sync.lock(&ha.lock)
-  vol_from := ha.volumes_next_seq
-  sync.unlock(&ha.lock)
-  seq_param: [1][]const u8 = [strings.format(arena, "{}", vol_from)]
-  vres := ha_query(
-    arena,
-    ha,
-    "SELECT namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at, intent, seq FROM desk_volumes WHERE seq >= $1::bigint ORDER BY seq",
-    seq_param[..],
-  )
-  if !vres.ok { return changed }
-  vol_next := vol_from
-  for row in vres.rows {
-    if row.fields.len < 16 { continue }
-    sv := pg_volume(row.fields)
-    if apply_shared_volume(arena, store, &sv) { changed = true }
-    seq := pg_i64(row.fields[15].value)
-    if seq + 1 > vol_next { vol_next = seq + 1 }
-  }
-  sync.lock(&ha.lock)
-  // A forced resync since this pull began starts over.
-  if ha.volumes_next_seq == vol_from { ha.volumes_next_seq = vol_next }
-  sync.unlock(&ha.lock)
 
   rv_from := seq_cursor(ha, &ha.revoked_next_seq)
   rres := ha_query(arena, ha, "SELECT jti, revoked_by, reason, revoked_at, seq FROM desk_revoked_tokens WHERE seq >= $1::bigint ORDER BY seq", seq_params(arena, rv_from)[..])
