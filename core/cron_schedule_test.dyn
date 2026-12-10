@@ -230,6 +230,50 @@ fn test_exec_job_queue_survives_restart() {
   close_test_control_plane(cp2)
 }
 
+// A cron job id names the store its run id comes from, and a result is taken for a run only with
+// the prefix of this control plane's store: a v0.23 agent's "cron-<local id>" never closes a
+// PostgreSQL run that happens to have the same id.
+fn test_cron_req_ids_name_their_store() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cp := mem.push<ControlPlane>(arena)
+  testing.expect(bytes.equal(cron_req_id(arena, cp, 7), "cron-7"), "local runs are cron-<id>")
+  testing.expect(cron_req_run_id(cp, "cron-7") == 7, "a local id is taken locally")
+  testing.expect(cron_req_run_id(cp, "pgcron-7") == 0, "a shared id is not taken locally")
+  cp.ha.enabled = true
+  testing.expect(bytes.equal(cron_req_id(arena, cp, 7), "pgcron-7"), "shared runs are pgcron-<id>")
+  testing.expect(cron_req_run_id(cp, "pgcron-7") == 7, "a shared id is taken under --pg-url")
+  testing.expect(cron_req_run_id(cp, "cron-7") == 0, "the old format is rejected under --pg-url")
+  testing.expect(cron_req_run_id(cp, "pgcron-") == 0 && cron_req_run_id(cp, "pgcron-7x") == 0 && cron_req_run_id(cp, "pgcron--7") == 0, "malformed ids are rejected")
+  testing.expect(is_cron_req_id("cron-1") && is_cron_req_id("pgcron-1") && !is_cron_req_id("exec-ab"), "both formats route to the cron path")
+}
+
+// A run no node received in time is closed only after its queued job is taken off the queue, so
+// no heartbeat can send it afterwards.
+fn test_overdue_cron_job_is_cancelled_before_its_run_closes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "cron-overdue")
+  defer remove_test_dir(arena, dir)
+  state := strings.format(arena, "{}/state.db", dir)
+  t0 := now_unix_secs()
+  due_min := t0 - (t0 % 60) + 120
+
+  cp := open_test_control_plane(arena, state)
+  save_cron_revision(arena, cp, due_min, "dump-db")
+  testing.expect(cp_cron_tick(arena, cp, due_min + 5) == 1, "the due run is queued")
+  req := strings.clone(arena, queued_cron_req(arena, cp))
+  testing.expect(cp_cron_tick(arena, cp, due_min + ScheduleCatchUpSecs + 61) == 0, "nothing new is queued")
+  testing.expect(queued_cron_req(arena, cp).len == 0, "the overdue job is no longer queued")
+  testing.expect(bytes.equal(cp_take_pending_execs(arena, cp, "n1"), "[]"), "so its node never gets it")
+  testing.expect(count_schedule_runs(cp, "ran_at > 0 AND exit_code = -1 AND output = 'no node received the run in time'") == 1, "the run is closed as failed")
+  sync.lock(&cp.lock)
+  testing.expect(jobs_cancel_locked(arena, cp, req, "x") == JobNotQueued, "a cancelled job is not cancelled again")
+  testing.expect(jobs_cancel_locked(arena, cp, "cron-999", "x") == JobNotQueued, "nor a missing one")
+  sync.unlock(&cp.lock)
+  close_test_control_plane(cp)
+}
+
 // The agent runs a cron job like a hook: on the node, with the replica's env and secrets.
 fn test_agent_runs_cron_job_with_replica_env() {
   arena := mem.arena_alloc(0)

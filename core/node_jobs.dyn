@@ -63,8 +63,34 @@ fn new_exec_req_id(arena: *mem.Arena) str {
   return strings.format(arena, "exec-{}", hex_encode(arena, raw[..]))
 }
 
-fn cron_req_id(arena: *mem.Arena, run_id: i64) str {
-  return strings.format(arena, "cron-{}", run_id)
+// A cron run's job id names the store its run id comes from: "cron-<id>" for the local SQLite
+// store, "pgcron-<id>" for the shared PostgreSQL one (--pg-url). A result carrying the other
+// store's prefix (an agent still running a v0.23 job, whose "cron-<id>" was a local id that may
+// equal a PostgreSQL one) is not taken for a run.
+const LocalCronReqPrefix: str = "cron-"
+const SharedCronReqPrefix: str = "pgcron-"
+
+fn cron_req_id(arena: *mem.Arena, cp: *const ControlPlane, run_id: i64) str {
+  if cp.ha.enabled { return strings.format(arena, "{}{}", SharedCronReqPrefix, run_id) }
+  return strings.format(arena, "{}{}", LocalCronReqPrefix, run_id)
+}
+
+// Whether `req_id` is a cron run's job id of either store.
+fn is_cron_req_id(req_id: str) bool {
+  return bytes.starts_with(req_id, LocalCronReqPrefix) || bytes.starts_with(req_id, SharedCronReqPrefix)
+}
+
+// The run id in a cron job id of this control plane's store; 0 for any other id.
+fn cron_req_run_id(cp: *const ControlPlane, req_id: str) i64 {
+  prefix := LocalCronReqPrefix
+  if cp.ha.enabled { prefix = SharedCronReqPrefix }
+  if !bytes.starts_with(req_id, prefix) { return 0 }
+  digits := req_id[prefix.len..]
+  if digits.len == 0 { return 0 }
+  for c in digits {
+    if c < '0' || c > '9' { return 0 }
+  }
+  return parse.value<i64>(digits) catch 0
 }
 
 fn encode_cmd_json(arena: *mem.Arena, cmd: []const str) str {
@@ -263,19 +289,27 @@ fn jobs_finish_locked(arena: *mem.Arena, cp: *ControlPlane, req_id: str, node: s
   return sqlite_finish_job(cp.store, req_id, node, exit_code, output)
 }
 
-// Gives up a job no node has received yet, so it can never be sent; false when it was sent.
-fn jobs_cancel_locked(arena: *mem.Arena, cp: *ControlPlane, req_id: str, reason: str) bool {
+// What `jobs_cancel_locked` did.
+const JobCancelled: i32 = 1
+const JobNotQueued: i32 = 0 // sent, finished, or never queued
+const JobCancelFailed: i32 = -1 // the store could not be reached or updated; nothing is known
+
+// Gives up a job no node has received yet, so it can never be sent.
+fn jobs_cancel_locked(arena: *mem.Arena, cp: *ControlPlane, req_id: str, reason: str) i32 {
   if cp.ha.enabled {
     params: [2][]const u8 = [req_id, reason]
     res := ha_query(arena, &cp.ha, "UPDATE desk_node_jobs SET state = 'done', output = $2 WHERE req_id = $1 AND state = 'queued' RETURNING req_id", params[..])
-    return res.ok && res.rows.len == 1
+    if !res.ok { return JobCancelFailed }
+    if res.rows.len == 1 { return JobCancelled }
+    return JobNotQueued
   }
-  prep := sq.prepare(cp.store.db, "UPDATE node_jobs SET state = 'done', output = ? WHERE req_id = ? AND state = 'queued'") catch { return false }
+  prep := sq.prepare(cp.store.db, "UPDATE node_jobs SET state = 'done', output = ? WHERE req_id = ? AND state = 'queued'") catch { return JobCancelFailed }
   defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, reason) catch { return false }
-  sq.bind_text(&prep.statement, 2, req_id) catch { return false }
-  _ = sq.step(&prep.statement) catch { return false }
-  return sq.changes(cp.store.db) == 1
+  sq.bind_text(&prep.statement, 1, reason) catch { return JobCancelFailed }
+  sq.bind_text(&prep.statement, 2, req_id) catch { return JobCancelFailed }
+  _ = sq.step(&prep.statement) catch { return JobCancelFailed }
+  if sq.changes(cp.store.db) == 1 { return JobCancelled }
+  return JobNotQueued
 }
 
 // The job `req_id` (req_id "" when there is none).
