@@ -66,12 +66,11 @@ fn cp_events(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     return
   }
   sync.lock(&cp.lock)
-  defer sync.unlock(&cp.lock)
-
   evs := list_events(arena, cp.store, 50) catch []
+  if cp.ha.enabled { cp_copy_now_locked(arena, cp) }
+  sync.unlock(&cp.lock)
   if cp.ha.enabled {
     // Every replica's events, this one's latest included; this replica's own when Postgres fails.
-    cp_share_events_locked(arena, cp)
     shared := ha_list_events(arena, &cp.ha, 50)
     if shared.ok { evs = shared.events }
   }
@@ -116,14 +115,14 @@ fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   }
   sync.lock(&cp.lock)
   recs := list_audit_records(arena, cp.store, 100) catch []
+  if cp.ha.enabled { cp_copy_now_locked(arena, cp) }
+  sync.unlock(&cp.lock)
   if cp.ha.enabled {
     // The shared chain of every replica, this one's latest included; this replica's own when
     // Postgres fails.
-    cp_share_audit_locked(arena, cp)
-    shared := ha_list_audit(arena, &cp.ha, 100, AuditSegment)
+    shared := ha_list_audit(arena, &cp.ha, 100)
     if shared.ok { recs = shared.records }
   }
-  sync.unlock(&cp.lock)
   b := strings.Builder{ arena: arena }
   strings.push(&b, "{\"audit\":[")
   for i in 0..recs.len {
@@ -182,26 +181,17 @@ fn cp_audit_verify(res: *http.Response, req: *const http.Request, cp: *ControlPl
   }
   sync.lock(&cp.lock)
   vr := verify_audit_chain(arena, cp.store)
+  if cp.ha.enabled && vr.ok { cp_copy_now_locked(arena, cp) }
+  sync.unlock(&cp.lock)
   legacy := AuditVerifyResult{ ok: true }
   if cp.ha.enabled && vr.ok {
-    // Under --pg-url the shared chain is checked too (this replica's own chain first). Records
-    // v0.24 replicas appended (segment 0) are checked as a chain of their own and reported apart:
-    // they did not serialize their appends, so that chain may fork without any tampering.
-    cp_share_audit_locked(arena, cp)
-    shared := ha_list_audit(arena, &cp.ha, 0, AuditSegment)
-    if shared.ok {
-      vr = verify_audit_records(arena, shared.records)
-    } else {
-      vr = AuditVerifyResult{ ok: false, error: "cannot read the shared audit log from PostgreSQL" }
-    }
-    old := ha_list_audit(arena, &cp.ha, 0, AuditLegacySegment)
-    if old.ok {
-      legacy = verify_audit_records(arena, old.records)
-    } else {
-      legacy = AuditVerifyResult{ ok: false, error: "cannot read the shared audit log from PostgreSQL" }
-    }
+    // Under --pg-url the shared chain is checked too (this replica's own chain first), page by
+    // page and without cp.lock. Records v0.24 replicas appended (segment 0) are checked as a chain
+    // of their own and reported apart: they did not serialize their appends, so that chain may
+    // fork without any tampering.
+    vr = ha_verify_audit(arena, &cp.ha, AuditSegment)
+    legacy = ha_verify_audit(arena, &cp.ha, AuditLegacySegment)
   }
-  sync.unlock(&cp.lock)
   body := strings.format(
     arena,
     "{{\"ok\":{},\"checked\":{},\"head_hash\":{},\"broken_id\":{},\"error\":{}{}}}",

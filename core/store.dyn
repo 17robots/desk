@@ -842,8 +842,63 @@ pub fn list_audit_after(arena: *mem.Arena, store: *const StateStore, after_id: i
   return rows.items
 }
 
+// Checks an audit hash chain one record at a time, in ascending id order, holding only the hash
+// the next record must link to: a chain of any length is checked in bounded memory.
+pub struct AuditChainCheck {
+  prev: [64]u8,
+  prev_len: usize,
+  checked: usize,
+  // Set once a record failed; later records are then ignored.
+  broken: bool,
+  broken_id: i64,
+  error: str,
+}
+
+pub fn audit_check_start() AuditChainCheck {
+  c := AuditChainCheck{}
+  g := "genesis"
+  for k in 0..g.len { c.prev[k] = g[k] }
+  c.prev_len = g.len
+  return c
+}
+
+// Checks the next record, working in `arena` (the error, when it fails, lives there until
+// `audit_check_result` copies it). Returns false once the chain is broken.
+pub fn audit_check_record(arena: *mem.Arena, c: *AuditChainCheck, r: *const AuditRecord) bool {
+  if c.broken { return false }
+  expected := c.prev[..c.prev_len]
+  if !bytes.equal(r.prev_hash, expected) {
+    c.broken = true
+    c.broken_id = r.id
+    c.error = strings.format(arena, "audit chain broken at id={}: prev_hash mismatch (expected '{}', got '{}')", r.id, expected, r.prev_hash)
+    return false
+  }
+  recomputed := compute_audit_hash(arena, r.prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
+  if !bytes.equal(r.entry_hash, recomputed) || r.entry_hash.len > c.prev.len {
+    c.broken = true
+    c.broken_id = r.id
+    c.error = strings.format(arena, "audit entry tampered at id={}: entry_hash mismatch (expected '{}', got '{}')", r.id, recomputed, r.entry_hash)
+    return false
+  }
+  for k in 0..r.entry_hash.len { c.prev[k] = r.entry_hash[k] }
+  c.prev_len = r.entry_hash.len
+  c.checked += 1
+  return true
+}
+
+pub fn audit_check_result(arena: *mem.Arena, c: *const AuditChainCheck) AuditVerifyResult {
+  return AuditVerifyResult{
+    ok: !c.broken,
+    checked: c.checked,
+    head_hash: strings.clone(arena, c.prev[..c.prev_len]),
+    broken_id: c.broken_id,
+    error: strings.clone(arena, c.error),
+  }
+}
+
 // Verifies the cryptographic SHA-256 hash chain across every audit_log row in ascending ID order.
-// Detects modified fields, inserted rows, or deleted middle rows.
+// Detects modified fields, inserted rows, or deleted middle rows. Rows are read one at a time, so
+// the memory used does not grow with the log.
 pub fn verify_audit_chain(arena: *mem.Arena, store: *const StateStore) AuditVerifyResult {
   prep := sq.prepare(
     store.db,
@@ -852,69 +907,38 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const StateStore) AuditVeri
     return AuditVerifyResult{ ok: false, error: "failed to query audit_log" }
   }
   defer sq.finalize(&prep.statement)
-  rows := array.make_borrowing<AuditRecord>(arena)
+  row_arena := mem.arena_alloc(0)
+  defer mem.arena_release(row_arena)
+  c := audit_check_start()
   for {
     has_row := sq.next(&prep.statement) catch {
-      return AuditVerifyResult{ ok: false, checked: rows.items.len, error: "sqlite error iterating audit_log" }
+      return AuditVerifyResult{ ok: false, checked: c.checked, error: "sqlite error iterating audit_log" }
     }
     if !has_row { break }
-    array.push(&rows, AuditRecord{
+    mem.arena_reset(row_arena)
+    r := AuditRecord{
       id: sq.integer(&prep.statement, 0),
-      subject: sq.text(arena, &prep.statement, 1),
-      action: sq.text(arena, &prep.statement, 2),
-      target: sq.text(arena, &prep.statement, 3),
-      outcome: sq.text(arena, &prep.statement, 4),
-      detail: sq.text(arena, &prep.statement, 5),
+      subject: sq.text(row_arena, &prep.statement, 1),
+      action: sq.text(row_arena, &prep.statement, 2),
+      target: sq.text(row_arena, &prep.statement, 3),
+      outcome: sq.text(row_arena, &prep.statement, 4),
+      detail: sq.text(row_arena, &prep.statement, 5),
       created_at: sq.integer(&prep.statement, 6),
-      prev_hash: sq.text(arena, &prep.statement, 7),
-      entry_hash: sq.text(arena, &prep.statement, 8),
-    })
+      prev_hash: sq.text(row_arena, &prep.statement, 7),
+      entry_hash: sq.text(row_arena, &prep.statement, 8),
+    }
+    if !audit_check_record(row_arena, &c, &r) { break }
   }
-  return verify_audit_records(arena, rows.items)
+  return audit_check_result(arena, &c)
 }
 
 // Verifies the hash chain of audit records given in ascending id order (see verify_audit_chain).
 pub fn verify_audit_records(arena: *mem.Arena, recs: []const AuditRecord) AuditVerifyResult {
-  expected_prev: str = "genesis"
-  checked: usize = 0
+  c := audit_check_start()
   for r in recs {
-    id := r.id
-    subj := r.subject
-    act := r.action
-    tgt := r.target
-    out := r.outcome
-    det := r.detail
-    ts := r.created_at
-    p_hash := r.prev_hash
-    e_hash := r.entry_hash
-
-    if !bytes.equal(p_hash, expected_prev) {
-      return AuditVerifyResult{
-        ok: false,
-        checked: checked,
-        head_hash: expected_prev,
-        broken_id: id,
-        error: strings.format(arena, "audit chain broken at id={}: prev_hash mismatch (expected '{}', got '{}')", id, expected_prev, p_hash),
-      }
-    }
-    recomputed := compute_audit_hash(arena, p_hash, subj, act, tgt, out, det, ts)
-    if !bytes.equal(e_hash, recomputed) {
-      return AuditVerifyResult{
-        ok: false,
-        checked: checked,
-        head_hash: expected_prev,
-        broken_id: id,
-        error: strings.format(arena, "audit entry tampered at id={}: entry_hash mismatch (expected '{}', got '{}')", id, recomputed, e_hash),
-      }
-    }
-    expected_prev = e_hash
-    checked += 1
+    if !audit_check_record(arena, &c, &r) { break }
   }
-  return AuditVerifyResult{
-    ok: true,
-    checked: checked,
-    head_hash: expected_prev,
-  }
+  return audit_check_result(arena, &c)
 }
 
 pub fn revoke_token(store: *const StateStore, jti: str, revoked_by: str, reason: str) !io.IoErr {

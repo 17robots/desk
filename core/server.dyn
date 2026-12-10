@@ -430,30 +430,65 @@ fn cp_keep_origin_locked(arena: *mem.Arena, cp: *ControlPlane, tick: u64) {
   cp.event_origin = cp.origin_candidate
 }
 
-// Appends the audit records written here since the last copy to the shared chain in Postgres.
-fn cp_share_audit_locked(arena: *mem.Arena, cp: *ControlPlane) {
-  if !cp.ha.enabled || cp.event_origin.len == 0 { return }
-  for _ in 0..20 {
-    recs := list_audit_after(arena, cp.store, cp.audit_shared_upto, 200)
-    if recs.len == 0 { return }
-    if !ha_share_audit(arena, &cp.ha, cp.event_origin, recs) { return }
-    cp.audit_shared_upto = recs[recs.len - 1].id
-    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
-    if recs.len < 200 { return }
+// How many events, and how many audit records, one pass copies to Postgres: a backlog (after
+// Postgres was down) is worked off over several passes, none holding anything long.
+const CopyBatchSize: i64 = 500
+
+// The next of this replica's events and audit records to copy to Postgres.
+struct CopyBatch {
+  origin: str,
+  events: []EventRecord,
+  audit: []AuditRecord,
+}
+
+struct CopyResult {
+  events: bool,
+  audit: bool,
+}
+
+// Reads the next batch to copy (under cp.lock: it reads the state store).
+fn cp_copy_batch_locked(arena: *mem.Arena, cp: *ControlPlane) CopyBatch {
+  if !cp.ha.enabled || cp.event_origin.len == 0 { return CopyBatch{} }
+  return CopyBatch{
+    origin: cp.event_origin,
+    events: list_events_after(arena, cp.store, cp.events_shared_upto, CopyBatchSize),
+    audit: list_audit_after(arena, cp.store, cp.audit_shared_upto, CopyBatchSize),
   }
 }
 
-// Copies the events recorded here since the last copy to Postgres, where every replica reads them.
-fn cp_share_events_locked(arena: *mem.Arena, cp: *ControlPlane) {
-  if !cp.ha.enabled || cp.event_origin.len == 0 { return }
-  for _ in 0..20 {
-    evs := list_events_after(arena, cp.store, cp.events_shared_upto, 200)
-    if evs.len == 0 { return }
-    if !ha_share_events(arena, &cp.ha, cp.event_origin, evs) { return }
-    cp.events_shared_upto = evs[evs.len - 1].id
+// Copies a batch to Postgres. Needs no cp.lock: copying a record twice (two passes at once) keeps
+// it once.
+fn cp_copy_push(arena: *mem.Arena, cp: *ControlPlane, b: *const CopyBatch) CopyResult {
+  r := CopyResult{}
+  if b.events.len > 0 { r.events = ha_share_events(arena, &cp.ha, b.origin, b.events) }
+  if b.audit.len > 0 { r.audit = ha_share_audit(arena, &cp.ha, b.origin, b.audit) }
+  return r
+}
+
+// Notes how far a copied batch got (under cp.lock).
+fn cp_copy_done_locked(arena: *mem.Arena, cp: *ControlPlane, b: *const CopyBatch, r: CopyResult) {
+  // A batch copied under an origin given up meanwhile does not move the new origin's positions.
+  if !bytes.equal(b.origin, cp.event_origin) { return }
+  if r.events && b.events[b.events.len - 1].id > cp.events_shared_upto {
+    cp.events_shared_upto = b.events[b.events.len - 1].id
     local_meta_set(cp.store, "ha_events_shared_upto", strings.format(arena, "{}", cp.events_shared_upto))
-    if evs.len < 200 { return }
   }
+  if r.audit && b.audit[b.audit.len - 1].id > cp.audit_shared_upto {
+    cp.audit_shared_upto = b.audit[b.audit.len - 1].id
+    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
+  }
+}
+
+// Copies the next batch now, for a request about to read the shared events or audit log, so it
+// sees this replica's latest. Called with cp.lock held, and returns with it held, but releases it
+// while it talks to Postgres.
+fn cp_copy_now_locked(arena: *mem.Arena, cp: *ControlPlane) {
+  b := cp_copy_batch_locked(arena, cp)
+  if b.events.len == 0 && b.audit.len == 0 { return }
+  sync.unlock(&cp.lock)
+  r := cp_copy_push(arena, cp, &b)
+  sync.lock(&cp.lock)
+  cp_copy_done_locked(arena, cp, &b, r)
 }
 
 // Takes the live metrics and log tails other replicas received into this one's view.
@@ -762,13 +797,20 @@ fn cp_health_loop(cp: *ControlPlane) {
         cp.assignments_version += 1
       }
       cp_keep_origin_locked(tick_arena, cp, tick)
-      cp_share_events_locked(tick_arena, cp)
-      cp_share_audit_locked(tick_arena, cp)
-      cp_pull_live_metrics(tick_arena, cp)
+      // What only talks to Postgres runs without cp.lock: requests are not held up while records
+      // are copied, metrics pulled or Postgres pruned.
+      batch := cp_copy_batch_locked(tick_arena, cp)
       // Volume records whose write to the shared ledger failed are retried (and, the first time,
       // volumes recorded before the ledger existed are added to it).
-      if tick % 5 == 1 { ha_push_local_volumes(tick_arena, &cp.ha, cp.store) }
+      vols: []PersistentVolumeRecord
+      if tick % 5 == 1 { vols = list_persistent_volumes(tick_arena, cp.store) catch [] }
+      sync.unlock(&cp.lock)
+      copied := cp_copy_push(tick_arena, cp, &batch)
+      cp_pull_live_metrics(tick_arena, cp)
+      if vols.len > 0 { ha_push_volumes(tick_arena, &cp.ha, vols) }
       if is_leader && tick % 60 == 0 { ha_prune_shared(tick_arena, &cp.ha, now_unix_secs()) }
+      sync.lock(&cp.lock)
+      cp_copy_done_locked(tick_arena, cp, &batch, copied)
     }
     if tick % 60 == 0 {
       // Keep the newest EventKeepCount events, but none not yet copied to Postgres.

@@ -386,3 +386,49 @@ fn test_origin_and_copy_positions() {
   testing.expect(bytes.equal(local_meta_get(arena, cp.store, "ha_event_origin"), cp.origin_candidate), "and kept")
   testing.expect(cp.audit_shared_upto == max_audit_id(cp.store) && cp.events_shared_upto == max_event_id(cp.store), "records another process copied are not copied again")
 }
+
+// A backlog of records (Postgres was down) is copied a bounded batch per pass, and a pass that
+// failed, or ran under an origin given up meanwhile, does not move how far records were copied.
+// The chain check holds only the last hash, and gives the same answer record by record as over
+// the whole log.
+fn test_copy_batches_are_bounded_and_checks_stream() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "copy-batches")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  testing.expect(store_begin(cp.store), "one transaction for the backlog")
+  for i in 0..(CopyBatchSize + 20) {
+    record_audit(cp.store, "alice", "scale", strings.format(arena, "default/db-{}", i), "ok", "") catch {}
+    record_event(cp.store, "default", "db", "scale", strings.format(arena, "{}", i)) catch {}
+  }
+  testing.expect(store_commit(cp.store), "the backlog is written")
+
+  cp.ha.enabled = true
+  defer cp.ha.enabled = false
+  cp.event_origin = "o1"
+  b := cp_copy_batch_locked(arena, cp)
+  testing.expect(#cast(i64, b.events.len) == CopyBatchSize && #cast(i64, b.audit.len) == CopyBatchSize, "a pass takes at most one batch of each")
+  cp_copy_done_locked(arena, cp, &b, CopyResult{})
+  testing.expect(cp.events_shared_upto == 0 && cp.audit_shared_upto == 0, "a failed copy moves nothing")
+  cp.event_origin = "o2"
+  cp_copy_done_locked(arena, cp, &b, CopyResult{ events: true, audit: true })
+  testing.expect(cp.events_shared_upto == 0 && cp.audit_shared_upto == 0, "nor does one under an origin given up")
+  cp.event_origin = "o1"
+  cp_copy_done_locked(arena, cp, &b, CopyResult{ events: true, audit: false })
+  testing.expect(cp.events_shared_upto == b.events[b.events.len - 1].id && cp.audit_shared_upto == 0, "each kind moves on its own")
+  testing.expect(cp_copy_batch_locked(arena, cp).events.len == 20, "the next pass takes the rest")
+
+  all := list_audit_after(arena, cp.store, 0, 10000)
+  whole := verify_audit_records(arena, all)
+  c := audit_check_start()
+  for r in all { _ = audit_check_record(arena, &c, &r) }
+  streamed := audit_check_result(arena, &c)
+  local := verify_audit_chain(arena, cp.store)
+  testing.expect(whole.ok && streamed.ok && local.ok, "the chain verifies")
+  testing.expect(streamed.checked == all.len && local.checked == all.len, "every record is checked")
+  testing.expect(bytes.equal(streamed.head_hash, all[all.len - 1].entry_hash) && bytes.equal(local.head_hash, whole.head_hash), "to the same head")
+}
