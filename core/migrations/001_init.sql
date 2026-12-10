@@ -89,6 +89,9 @@ CREATE TABLE IF NOT EXISTS dns_records (
   PRIMARY KEY (fqdn, address, port)
 );
 
+-- One row per cron schedule run, claimed before it fires (unique on the schedule and due_at,
+-- the minute it was due) so that a restart cannot fire it twice. ran_at is 0 until it ends;
+-- on `desk server`, node is the agent the run went to and dispatched_at when that agent got it.
 CREATE TABLE IF NOT EXISTS schedule_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   namespace TEXT NOT NULL,
@@ -96,7 +99,10 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   schedule_name TEXT NOT NULL,
   exit_code INTEGER NOT NULL,
   output TEXT NOT NULL,
-  ran_at INTEGER NOT NULL
+  ran_at INTEGER NOT NULL,
+  due_at INTEGER NOT NULL DEFAULT 0,
+  node TEXT NOT NULL DEFAULT '',
+  dispatched_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS operators (

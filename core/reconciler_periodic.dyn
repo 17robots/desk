@@ -1,5 +1,6 @@
-// Periodic controllers run by `desk dev`: cron schedules, dial:// secret rotation,
-// CPU autoscaling and crash supervision with exponential restart backoff.
+// Periodic controllers run by `desk dev`: cron schedules (whose claiming `desk server` shares,
+// see cp_cron_tick), dial:// secret rotation, CPU autoscaling and crash supervision with
+// exponential restart backoff.
 
 use "core/bytes"
 use "heap/container/array"
@@ -7,38 +8,125 @@ use "heap/mem"
 use "heap/strings"
 use "std/time"
 
-// Evaluates all workloads[].schedules against the given UTC DateTime and executes matching jobs.
-pub fn run_due_schedules(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec, dt: *const time.DateTime) usize {
-  ran: usize = 0
+// How far back a schedule run that desk missed (it was down, or not the HA leader) is made up:
+// the latest missed run of each schedule in this window fires once when desk is back.
+pub const ScheduleCatchUpSecs: i64 = 3600
+
+// A schedule run that is due and claimed: `claim_due_schedules` recorded it in `schedule_runs`
+// first, so no later pass (after a restart, or on another HA replica) fires it again. `spec`
+// points into the cluster the pass was given.
+pub struct DueSchedule {
+  run_id: i64,
+  namespace: str,
+  workload: str,
+  name: str,
+  cmd: []str,
+  due_at: i64,
+  spec: *const WorkloadSpec,
+}
+
+// Claims the run of one schedule due at `due_at` (the start of a minute, unix seconds). Returns
+// the run's `schedule_runs` id, or 0 when the run was claimed before or cannot be claimed now.
+pub type ScheduleClaimFn = fn(rawptr, *const StateStore, *mem.Arena, str, str, str, i64) i64
+
+fn claim_schedule_run_in_store(_ctx: rawptr, store: *const StateStore, _arena: *mem.Arena, ns: str, wl: str, name: str, due_at: i64) i64 {
+  return claim_schedule_run(store, ns, wl, name, due_at)
+}
+
+// The start of the latest minute in [since_unix, now_unix] that `cron` matches (UTC), or -1.
+pub fn latest_cron_minute(cron: str, since_unix: i64, now_unix: i64) i64 {
+  lo := since_unix - (since_unix % 60)
+  m := now_unix - (now_unix % 60)
+  for m >= lo {
+    dt := time.date_time(time.Instant{ seconds: m }, 0)
+    if cron_matches(cron, &dt) { return m }
+    m -= 60
+  }
+  return -1
+}
+
+// For every schedule in `cluster`, claims its latest run due in [since_unix, now_unix] that was
+// not claimed before. A schedule that matched several minutes of the window fires once, for the
+// latest one.
+pub fn claim_due_schedules(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  cluster: *const ClusterSpec,
+  now_unix: i64,
+  since_unix: i64,
+  claim: ScheduleClaimFn,
+  claim_ctx: rawptr,
+) []DueSchedule {
+  out := array.make_borrowing<DueSchedule>(arena)
   for i in 0..cluster.workloads.len {
     w := &cluster.workloads[i]
     for sch in w.schedules {
-      if !cron_matches(sch.cron, dt) { continue }
-      env := resolve_workload_env(arena, store, w) catch []
-      hr := run_rollout_hook(arena, sch.cmd, env, w.workdir)
-      msg := strings.format(arena, "cron '{}' ({}) -> ok={} exit={}", sch.name, sch.cron, hr.ok, hr.exit_code)
-      if !hr.ok || hr.exit_code != 0 {
-        detail := trim_ascii(hr.output)
-        if detail.len > 240 { detail = detail[..240] }
-        full_msg := msg
-        if detail.len > 0 { full_msg = strings.format(arena, "{} output={}", msg, detail) }
-        record_event(store, w.namespace, w.name, "cron_failed", full_msg) catch {}
-        record_audit(store, "cron", "cron_failed", strings.format(arena, "{}/{}:{}", w.namespace, w.name, sch.name), "error", full_msg) catch {}
-        alert_url := store.alert_webhook_url
-        if alert_url.len == 0 { alert_url = store.audit_webhook_url }
-        dispatch_alert_webhook(
-          alert_url,
-          "error",
-          strings.format(arena, "Cron '{}' failed on {}/{}", sch.name, w.namespace, w.name),
-          full_msg,
-        )
-      } else {
-        record_event(store, w.namespace, w.name, "cron", msg) catch {}
-      }
-      ran += 1
+      due := latest_cron_minute(sch.cron, since_unix, now_unix)
+      if due < 0 { continue }
+      id := claim(claim_ctx, store, arena, w.namespace, w.name, sch.name, due)
+      if id <= 0 { continue }
+      array.push(&out, DueSchedule{ run_id: id, namespace: w.namespace, workload: w.name, name: sch.name, cmd: sch.cmd, due_at: due, spec: w })
     }
   }
-  return ran
+  return out.items
+}
+
+// Records how a run ended (`ok` false: it could not start): its `schedule_runs` row and a `cron`
+// event, or on failure a `cron_failed` event and audit entry. Returns the failure message to
+// send to the alert webhook (`alert_schedule_failure`), or "" when the run succeeded.
+pub fn record_schedule_result(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  run_id: i64,
+  ns: str,
+  wl: str,
+  name: str,
+  ok: bool,
+  exit_code: i64,
+  output: str,
+) str {
+  stored_code := exit_code
+  if !ok { stored_code = -1 }
+  finish_schedule_run(store, run_id, stored_code, output) catch {}
+  msg := strings.format(arena, "cron '{}' -> ok={} exit={}", name, ok, exit_code)
+  if ok && exit_code == 0 {
+    record_event(store, ns, wl, "cron", msg) catch {}
+    return ""
+  }
+  detail := trim_ascii(output)
+  if detail.len > 240 { detail = detail[..240] }
+  full_msg := msg
+  if detail.len > 0 { full_msg = strings.format(arena, "{} output={}", msg, detail) }
+  record_event(store, ns, wl, "cron_failed", full_msg) catch {}
+  record_audit(store, "cron", "cron_failed", strings.format(arena, "{}/{}:{}", ns, wl, name), "error", full_msg) catch {}
+  return full_msg
+}
+
+// Sends a failed run to the alert webhook (or the audit webhook when no alert webhook is set).
+// It makes an HTTP request, so callers send it without holding locks.
+pub fn alert_schedule_failure(arena: *mem.Arena, alert_url: str, ns: str, wl: str, name: str, msg: str) {
+  if msg.len == 0 { return }
+  dispatch_alert_webhook(alert_url, "error", strings.format(arena, "Cron '{}' failed on {}/{}", name, ns, wl), msg)
+}
+
+fn schedule_alert_url(store: *const StateStore) str {
+  if store.alert_webhook_url.len > 0 { return store.alert_webhook_url }
+  return store.audit_webhook_url
+}
+
+// `desk dev`: claims, runs (on this machine, with the workload's env and secrets) and records
+// every schedule run due in [since_unix, now_unix]; `desk dev` passes its start time as
+// `since_unix`. Returns how many ran. `desk server` claims the same way but has an agent run
+// the command (cp_cron_tick).
+pub fn run_due_schedules(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec, now_unix: i64, since_unix: i64) usize {
+  due := claim_due_schedules(arena, store, cluster, now_unix, since_unix, claim_schedule_run_in_store, nil)
+  for d in due {
+    env := resolve_workload_env(arena, store, d.spec) catch d.spec.env
+    hr := run_rollout_hook(arena, d.cmd, env, d.spec.workdir)
+    msg := record_schedule_result(arena, store, d.run_id, d.namespace, d.workload, d.name, hr.ok, hr.exit_code, hr.output)
+    alert_schedule_failure(arena, schedule_alert_url(store), d.namespace, d.workload, d.name, msg)
+  }
+  return due.len
 }
 
 // Watches `dial://` secret versions referenced by workloads and triggers an automatic rolling restart

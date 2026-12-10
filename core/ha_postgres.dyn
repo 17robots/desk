@@ -199,7 +199,7 @@ pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
   }
 }
 
-const PgInitSchemaSql: str = "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
+const PgInitSchemaSql: str = "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at));"
 
 fn pg_close_slot_conn(slot: *PgPoolSlot) {
   if slot.connected {
@@ -595,6 +595,37 @@ pub fn ha_delete_secret(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) 
     return
   }
   ha_pool_release(ha, idx, true)
+}
+
+// Claims a cron schedule run in `desk_schedule_runs`, shared by every replica, so a leader change
+// cannot fire a run the old leader already fired. False when it was claimed before or Postgres is
+// unreachable (the run is then tried again on the next pass). Drops claims older than a week.
+pub fn ha_claim_schedule_run(arena: *mem.Arena, ha: *HaPostgres, ns: str, wl: str, name: str, due_at: i64) bool {
+  if !ha.enabled { return true }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return false }
+  cli := &ha.pool[idx].client
+  now := now_unix_secs()
+  params: [5][]const u8 = [ns, wl, name, strings.format(arena, "{}", due_at), strings.format(arena, "{}", now)]
+  res := pgdb.query_params(
+    cli,
+    arena,
+    "INSERT INTO desk_schedule_runs (namespace, workload, schedule_name, due_at, claimed_at) VALUES ($1, $2, $3, $4::bigint, $5::bigint) ON CONFLICT DO NOTHING RETURNING due_at",
+    params[..],
+  ) catch {
+    ha_pool_release(ha, idx, false)
+    return false
+  }
+  claimed := !res.has_error && res.rows.len == 1
+  if claimed {
+    old: [1][]const u8 = [strings.format(arena, "{}", now - 7 * 86400)]
+    _ = pgdb.query_params(cli, arena, "DELETE FROM desk_schedule_runs WHERE due_at < $1::bigint", old[..]) catch {
+      ha_pool_release(ha, idx, false)
+      return claimed
+    }
+  }
+  ha_pool_release(ha, idx, true)
+  return claimed
 }
 
 // Row-level token revocation shared immediately across all stateless control-plane replicas.

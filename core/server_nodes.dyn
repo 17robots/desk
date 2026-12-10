@@ -223,6 +223,36 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
   )
 }
 
+// Hands the jobs waiting for `node_name` (remote `desk exec` and cron runs) to it as a JSON array,
+// and marks them dispatched; a cron run is also marked received in `schedule_runs`, so a server
+// restart does not send it again. Called with cp.lock held.
+fn cp_take_pending_execs_locked(arena: *mem.Arena, cp: *ControlPlane, node_name: str) str {
+  exec_b := strings.Builder{ arena: arena }
+  strings.push(&exec_b, "[")
+  exec_n: usize = 0
+  sync.lock(&cp.exec_lock)
+  for i in 0..cp.exec_jobs.items.len {
+    j := &cp.exec_jobs.items[i]
+    if !j.done && !j.dispatched && bytes.equal(j.node_name, node_name) {
+      j.dispatched = true
+      if j.cron_run > 0 { set_schedule_run_node(cp.store, j.cron_run, node_name, true) catch {} }
+      if exec_n > 0 { strings.push(&exec_b, ",") }
+      hook_s: str = ""
+      if j.cron_run > 0 { hook_s = ",\"hook\":true" }
+      strings.push(&exec_b, strings.format(arena, "{{\"req_id\":{},\"instance_id\":{}{},\"cmd\":[", json.write_string(arena, j.req_id), json.write_string(arena, j.instance_id), hook_s))
+      for ci in 0..j.cmd.len {
+        if ci > 0 { strings.push(&exec_b, ",") }
+        strings.push(&exec_b, json.write_string(arena, j.cmd[ci]))
+      }
+      strings.push(&exec_b, "]}")
+      exec_n += 1
+    }
+  }
+  sync.unlock(&cp.exec_lock)
+  strings.push(&exec_b, "]")
+  return strings.bytes(&exec_b)
+}
+
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -271,28 +301,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     }
   }
 
-  // Collect any pending remote `desk exec` jobs targeted at this worker node under dedicated exec_lock.
-  exec_b := strings.Builder{ arena: arena }
-  strings.push(&exec_b, "[")
-  exec_n: usize = 0
-  sync.lock(&cp.exec_lock)
-  for i in 0..cp.exec_jobs.items.len {
-    j := &cp.exec_jobs.items[i]
-    if !j.done && !j.dispatched && bytes.equal(j.node_name, node_name) {
-      j.dispatched = true
-      if exec_n > 0 { strings.push(&exec_b, ",") }
-      strings.push(&exec_b, strings.format(arena, "{{\"req_id\":{},\"instance_id\":{},\"cmd\":[", json.write_string(arena, j.req_id), json.write_string(arena, j.instance_id)))
-      for ci in 0..j.cmd.len {
-        if ci > 0 { strings.push(&exec_b, ",") }
-        strings.push(&exec_b, json.write_string(arena, j.cmd[ci]))
-      }
-      strings.push(&exec_b, "]}")
-      exec_n += 1
-    }
-  }
-  sync.unlock(&cp.exec_lock)
-  strings.push(&exec_b, "]")
-  pending_execs_json := strings.bytes(&exec_b)
+  pending_execs_json := cp_take_pending_execs_locked(arena, cp, node_name)
 
   cur_ver := cp.assignments_version
   if client_ver > 0 && client_ver == cur_ver {

@@ -16,6 +16,9 @@ use "std/net/http"
 use "std/net/socket"
 use "std/net/tls13"
 use "std/process"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
 use "std/time"
 
 pub struct AgentConfig {
@@ -254,11 +257,125 @@ struct AgentCache {
   reregister: bool,
 }
 
+// The environment a replica of `w` runs with on this node: the workload's env, its resolved
+// secrets and its GPUs. Hooks and cron runs get the same.
+fn assignment_env(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, d: *const DesiredAssignment) []KvPair {
+  base_env := resolve_workload_env(arena, store, w) catch w.env
+  merged_env := array.make_borrowing<KvPair>(arena)
+  for kv in base_env { array.push(&merged_env, kv) }
+  for skv in d.resolved_secrets {
+    replaced_s := false
+    for mi in 0..merged_env.items.len {
+      if bytes.equal(merged_env.items[mi].key, skv.key) {
+        merged_env.items[mi].value = skv.value
+        replaced_s = true
+        break
+      }
+    }
+    if !replaced_s { array.push(&merged_env, skv) }
+  }
+  if d.gpu_indices.len > 0 {
+    array.push(&merged_env, KvPair{ key: "CUDA_VISIBLE_DEVICES", value: d.gpu_indices })
+    array.push(&merged_env, KvPair{ key: "NVIDIA_VISIBLE_DEVICES", value: d.gpu_indices })
+  }
+  if w.gpu_mig.len > 0 {
+    array.push(&merged_env, KvPair{ key: "NVIDIA_MIG_CONFIG_DEVICES", value: w.gpu_mig })
+  }
+  return merged_env.items
+}
+
+// A cron run the control plane sent: run like a hook on this node, in its own thread (a run may
+// take up to the hook timeout, longer than heartbeats may pause), which reports the result.
+// Everything it uses lives in `arena`, which the thread releases.
+struct AgentCronJob {
+  arena: *mem.Arena,
+  server_url: str,
+  node_token: str,
+  node_name: str,
+  req_id: str,
+  cmd: []str,
+  env: []KvPair,
+  workdir: str,
+  ready_lock: sync.Mutex,
+}
+
+fn report_exec_result(arena: *mem.Arena, server_url: str, node_token: str, node_name: str, req_id: str, exit_code: i32, output: str) {
+  res_path := strings.format(arena, "/api/v1/nodes/{}/exec_result", node_name)
+  res_body := strings.format(
+    arena,
+    "{{\"req_id\":{},\"exit_code\":{},\"output\":{}}}",
+    json.write_string(arena, req_id),
+    exit_code,
+    json.write_string(arena, output),
+  )
+  _ = cp_request(arena, server_url, node_token, "POST", res_path, res_body)
+}
+
+fn agent_cron_job_entry(job: *AgentCronJob) {
+  sync.lock(&job.ready_lock)
+  sync.unlock(&job.ready_lock)
+  arena := job.arena
+  mem.arena_transfer(arena)
+  defer mem.arena_release(arena)
+  hr := run_rollout_hook(arena, job.cmd, job.env, job.workdir)
+  exit_code: i32 = -1
+  if hr.ok { exit_code = #cast(i32, hr.exit_code) }
+  report_exec_result(arena, job.server_url, job.node_token, job.node_name, job.req_id, exit_code, hr.output)
+}
+
+// Starts a cron run for the replica `iid` of this node (see AgentCronJob). A run for a replica
+// this node no longer holds is reported failed at once.
+fn start_agent_cron_job(arena: *mem.Arena, store: *const StateStore, cfg: *const AgentConfig, desired: []const DesiredAssignment, req_id: str, iid: str, cmd: []const str) {
+  d: *const DesiredAssignment = nil
+  for i in 0..desired.len {
+    if bytes.equal(desired[i].instance_id, iid) { d = &desired[i] }
+  }
+  if d == nil {
+    report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, strings.format(arena, "replica '{}' is not assigned to node '{}'", iid, cfg.node_name))
+    return
+  }
+  loaded := parse_workload_source(arena, d.workload_dcf)
+  if !loaded.ok {
+    report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, loaded.error)
+    return
+  }
+  env := assignment_env(arena, store, &loaded.workload, d)
+  ja := mem.arena_alloc(0)
+  job := mem.push<AgentCronJob>(ja)
+  cmd_copy := mem.push_array<str>(ja, cmd.len)
+  for i in 0..cmd.len { cmd_copy[i] = strings.clone(ja, cmd[i]) }
+  env_copy := mem.push_array<KvPair>(ja, env.len)
+  for i in 0..env.len { env_copy[i] = KvPair{ key: strings.clone(ja, env[i].key), value: strings.clone(ja, env[i].value) } }
+  job.* = AgentCronJob{
+    arena: ja,
+    server_url: strings.clone(ja, cfg.server_url),
+    node_token: strings.clone(ja, cfg.node_token),
+    node_name: strings.clone(ja, cfg.node_name),
+    req_id: strings.clone(ja, req_id),
+    cmd: cmd_copy,
+    env: env_copy,
+    workdir: strings.clone(ja, loaded.workload.workdir),
+    ready_lock: sync.mutex(),
+  }
+  sync.lock(&job.ready_lock)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<AgentCronJob>(ja, agent_cron_job_entry, job, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  if th != nil {
+    detach_posix_thread(th)
+    sync.unlock(&job.ready_lock)
+  } else {
+    sync.unlock(&job.ready_lock)
+    agent_cron_job_entry(job)
+  }
+}
+
 fn execute_pending_execs(
   arena: *mem.Arena,
+  store: *const StateStore,
   cfg: *const AgentConfig,
   parsed: *const json.Value,
   local_insts: []const InstanceRecord,
+  desired: []const DesiredAssignment,
 ) {
   pe := json.object_get(parsed, "pending_execs")
   if !json.is_array(pe) { return }
@@ -276,7 +393,9 @@ fn execute_pending_execs(
           ci = ci.next
         }
       }
-      if req_id.len > 0 && cmd_arr.items.len > 0 {
+      if req_id.len > 0 && cmd_arr.items.len > 0 && (json.get<bool>(item, "hook") catch false) {
+        start_agent_cron_job(arena, store, cfg, desired, req_id, iid, cmd_arr.items)
+      } else if req_id.len > 0 && cmd_arr.items.len > 0 {
         inst := find_local_inst(local_insts, iid)
         exit_code: i32 = -1
         out_str: str = ""
@@ -305,15 +424,7 @@ fn execute_pending_execs(
             }
           }
         }
-        res_path := strings.format(arena, "/api/v1/nodes/{}/exec_result", cfg.node_name)
-        res_body := strings.format(
-          arena,
-          "{{\"req_id\":{},\"exit_code\":{},\"output\":{}}}",
-          json.write_string(arena, req_id),
-          exit_code,
-          json.write_string(arena, out_str),
-        )
-        _ = cp_request(arena, cfg.server_url, cfg.node_token, "POST", res_path, res_body)
+        report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, exit_code, out_str)
       }
     }
     item = item.next
@@ -398,10 +509,9 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     return
   }
 
-  // 2. Parse response, run any pending remote `desk exec` jobs immediately,
-  // and update assignments / live DNS / WireGuard mesh when version changes.
+  // 2. Parse response, update assignments / live DNS / WireGuard mesh when the version changed,
+  // and run any pending remote `desk exec` jobs and cron runs.
   parsed := json.parse(arena, resp.body) catch { return }
-  execute_pending_execs(arena, cfg, parsed, local_insts)
 
   unchanged := json.get<bool>(parsed, "unchanged") catch false
   srv_ver := json.get<u64>(parsed, "version") catch 0
@@ -530,6 +640,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     desired_slice = cache.desired
     dns_hosts_slice = cache.dns_hosts
   }
+  execute_pending_execs(arena, store, cfg, parsed, local_insts, desired_slice)
 
   // Reconcile cluster L3/L4 nftables network policies automatically when --enforce-netpol is set
   if cfg.enforce_netpol {
@@ -655,28 +766,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       delete_instance(store, existing.id) catch {}
     }
 
-    base_env := resolve_workload_env(arena, store, w) catch w.env
-    merged_env := array.make_borrowing<KvPair>(arena)
-    for kv in base_env { array.push(&merged_env, kv) }
-    for skv in d.resolved_secrets {
-      replaced_s := false
-      for mi in 0..merged_env.items.len {
-        if bytes.equal(merged_env.items[mi].key, skv.key) {
-          merged_env.items[mi].value = skv.value
-          replaced_s = true
-          break
-        }
-      }
-      if !replaced_s { array.push(&merged_env, skv) }
-    }
-    if d.gpu_indices.len > 0 {
-      array.push(&merged_env, KvPair{ key: "CUDA_VISIBLE_DEVICES", value: d.gpu_indices })
-      array.push(&merged_env, KvPair{ key: "NVIDIA_VISIBLE_DEVICES", value: d.gpu_indices })
-    }
-    if w.gpu_mig.len > 0 {
-      array.push(&merged_env, KvPair{ key: "NVIDIA_MIG_CONFIG_DEVICES", value: w.gpu_mig })
-    }
-    env := merged_env.items
+    env := assignment_env(arena, store, w, &d)
 
     // Execute init_cmd if declared (like K8s initContainer)
     if w.init_cmd.len > 0 {

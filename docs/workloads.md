@@ -197,6 +197,8 @@ desk rollback
 
 Add CPU-targeted autoscaling with `scale { min = 2, max = 10, target_cpu = 65 }` and recurring tasks with `schedules = [{ name = audit, cron = "0 * * * *", cmd = [...] }]`.
 
+Schedules use 5-field cron in UTC. `desk dev` runs them on the dev machine. `desk server` (the HA leader under `--pg-url`) sends each due run to the agent of a ready node holding a replica of the workload, preferring a running one. The agent runs it there the way it runs a `before_switch` hook, never on the control plane host. Either way the command gets the workload's `env` and secrets and runs in its `workdir`. Each run is recorded in the state store before it is started or sent, so a restart never runs it twice. A run that no agent has received yet is sent again after a server restart. If desk was down when a run was due, the latest missed run of each schedule fires once when it is back, provided it was due within the last hour and after the revision that declared it was applied. A failed run (non-zero exit, no ready node, or no result within an hour) is recorded as a `cron_failed` event and audit entry, and is sent to the alert webhook.
+
 ## Zero-Duplication Draw & Dam Integration
 
 When a workload imports outputs from `draw` and `dam` via `env { use "../generated/dev/api.dcf", use "../generated/dev/infra.dcf" }`, Desk automatically derives:

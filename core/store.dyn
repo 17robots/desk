@@ -160,6 +160,18 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
   m13 := "ALTER TABLE instances ADD COLUMN exit_code INTEGER NOT NULL DEFAULT 0;"
   m13_buf := mem.push_bytes(arena, m13.len + 1)
   sq.execute(db, m13, m13_buf) catch {}
+  m14 := "ALTER TABLE schedule_runs ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0;"
+  m14_buf := mem.push_bytes(arena, m14.len + 1)
+  sq.execute(db, m14, m14_buf) catch {}
+  m16 := "ALTER TABLE schedule_runs ADD COLUMN node TEXT NOT NULL DEFAULT '';"
+  m16_buf := mem.push_bytes(arena, m16.len + 1)
+  sq.execute(db, m16, m16_buf) catch {}
+  m17 := "ALTER TABLE schedule_runs ADD COLUMN dispatched_at INTEGER NOT NULL DEFAULT 0;"
+  m17_buf := mem.push_bytes(arena, m17.len + 1)
+  sq.execute(db, m17, m17_buf) catch {}
+  m15 := "CREATE UNIQUE INDEX IF NOT EXISTS schedule_runs_once ON schedule_runs (namespace, workload, schedule_name, due_at);"
+  m15_buf := mem.push_bytes(arena, m15.len + 1)
+  sq.execute(db, m15, m15_buf) catch {}
   key := try ensure_master_key(arena, state_dir)
   return StateStore{
     db: db,
@@ -776,6 +788,111 @@ pub fn is_token_revoked(store: *const StateStore, jti: str) bool {
   defer sq.finalize(&prep.statement)
   sq.bind_text(&prep.statement, 1, jti) catch { return false }
   return sq.next(&prep.statement) catch false
+}
+
+// How long finished schedule runs are kept.
+const ScheduleRunRetentionSecs: i64 = 7 * 86400
+
+// Claims the run of a schedule due at `due_at` (unix seconds) before it fires: returns the new
+// run's id, or 0 when that run was claimed before (by an earlier process or pass) or on error.
+pub fn claim_schedule_run(store: *const StateStore, ns: str, workload: str, schedule_name: str, due_at: i64) i64 {
+  prep := sq.prepare(
+    store.db,
+    "INSERT OR IGNORE INTO schedule_runs (namespace, workload, schedule_name, due_at, exit_code, output, ran_at) VALUES (?, ?, ?, ?, -1, '', 0)",
+  ) catch { return 0 }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, ns) catch { return 0 }
+  sq.bind_text(&prep.statement, 2, workload) catch { return 0 }
+  sq.bind_text(&prep.statement, 3, schedule_name) catch { return 0 }
+  sq.bind_i64(&prep.statement, 4, due_at) catch { return 0 }
+  _ = sq.step(&prep.statement) catch { return 0 }
+  if sq.changes(store.db) != 1 { return 0 }
+  return sq.last_insert_rowid(store.db)
+}
+
+// Records how a claimed run ended (`exit_code` -1: it could not start) and drops runs older
+// than a week.
+pub fn finish_schedule_run(store: *const StateStore, id: i64, exit_code: i64, output: str) !io.IoErr {
+  out := output
+  if out.len > 4096 { out = out[..4096] }
+  now := now_unix_secs()
+  prep := try sq.prepare(store.db, "UPDATE schedule_runs SET exit_code = ?, output = ?, ran_at = ? WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, exit_code)
+  try sq.bind_text(&prep.statement, 2, out)
+  try sq.bind_i64(&prep.statement, 3, now)
+  try sq.bind_i64(&prep.statement, 4, id)
+  _ = try sq.step(&prep.statement)
+  prune := try sq.prepare(store.db, "DELETE FROM schedule_runs WHERE due_at < ?")
+  defer sq.finalize(&prune.statement)
+  try sq.bind_i64(&prune.statement, 1, now - ScheduleRunRetentionSecs)
+  _ = try sq.step(&prune.statement)
+}
+
+// A claimed schedule run that has not finished (`ran_at` 0).
+pub struct OpenScheduleRun {
+  id: i64,
+  namespace: str,
+  workload: str,
+  schedule_name: str,
+  due_at: i64,
+  node: str,
+  dispatched_at: i64,
+}
+
+// Unfinished schedule runs due at or after `since`, oldest first.
+pub fn list_open_schedule_runs(arena: *mem.Arena, store: *const StateStore, since: i64) []OpenScheduleRun {
+  out := array.make_borrowing<OpenScheduleRun>(arena)
+  prep := sq.prepare(
+    store.db,
+    "SELECT id, namespace, workload, schedule_name, due_at, node, dispatched_at FROM schedule_runs WHERE ran_at = 0 AND due_at >= ? ORDER BY due_at, id",
+  ) catch { return out.items }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, since) catch { return out.items }
+  for sq.next(&prep.statement) catch false {
+    array.push(&out, OpenScheduleRun{
+      id: sq.integer(&prep.statement, 0),
+      namespace: sq.text(arena, &prep.statement, 1),
+      workload: sq.text(arena, &prep.statement, 2),
+      schedule_name: sq.text(arena, &prep.statement, 3),
+      due_at: sq.integer(&prep.statement, 4),
+      node: sq.text(arena, &prep.statement, 5),
+      dispatched_at: sq.integer(&prep.statement, 6),
+    })
+  }
+  return out.items
+}
+
+// The unfinished run `id`, or one with id 0 when there is none.
+pub fn get_open_schedule_run(arena: *mem.Arena, store: *const StateStore, id: i64) OpenScheduleRun {
+  prep := sq.prepare(
+    store.db,
+    "SELECT id, namespace, workload, schedule_name, due_at, node, dispatched_at FROM schedule_runs WHERE id = ? AND ran_at = 0",
+  ) catch { return OpenScheduleRun{} }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, id) catch { return OpenScheduleRun{} }
+  if !(sq.next(&prep.statement) catch false) { return OpenScheduleRun{} }
+  return OpenScheduleRun{
+    id: sq.integer(&prep.statement, 0),
+    namespace: sq.text(arena, &prep.statement, 1),
+    workload: sq.text(arena, &prep.statement, 2),
+    schedule_name: sq.text(arena, &prep.statement, 3),
+    due_at: sq.integer(&prep.statement, 4),
+    node: sq.text(arena, &prep.statement, 5),
+    dispatched_at: sq.integer(&prep.statement, 6),
+  }
+}
+
+// Notes the node a run is sent to (`dispatched` false) or that the node has received it.
+pub fn set_schedule_run_node(store: *const StateStore, id: i64, node: str, dispatched: bool) !io.IoErr {
+  at: i64 = 0
+  if dispatched { at = now_unix_secs() }
+  prep := try sq.prepare(store.db, "UPDATE schedule_runs SET node = ?, dispatched_at = ? WHERE id = ? AND ran_at = 0")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, node)
+  try sq.bind_i64(&prep.statement, 2, at)
+  try sq.bind_i64(&prep.statement, 3, id)
+  _ = try sq.step(&prep.statement)
 }
 
 pub fn get_secret_version_fp(arena: *mem.Arena, store: *const StateStore, ns: str, workload: str) str {

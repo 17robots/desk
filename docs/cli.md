@@ -48,7 +48,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 
 | Command | Description |
 | --- | --- |
-| `desk server [--bind 127.0.0.1] [--port 7443] [--ui] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console and `dial://` secret rotation watch. It listens on `127.0.0.1` unless `--bind` names another address. Cron `schedules` run under `desk dev`. |
+| `desk server [--bind 127.0.0.1] [--port 7443] [--ui] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console, `dial://` secret rotation watch, and cron schedules with failure webhook alerts. It listens on `127.0.0.1` unless `--bind` names another address. |
 | `desk agent --server URL --token TOK --name NODE [--dns-port P] [--mesh-conf F]` | Join cluster as a worker node with X25519 WireGuard mesh & optional live UDP DNS. |
 | `desk ingress --server URL [--acme-domain D]` | Run edge load balancer (HTTP/1.1, WebSocket, SSE, failover retry, optional ACME v2 TLS). |
 | `desk nodes` / `desk dns` / `desk mesh` / `desk netpol` | Inspect nodes, DNS records, X25519 WireGuard mesh, and L3/L4 network policies (`--nft`). |
@@ -72,7 +72,7 @@ Secrets can come from the environment instead of flags, so they don't show in `p
 | `DESK_TOKEN` | `--token` | `desk server`, `desk agent`, and client commands that talk to a server (see below) |
 | `DESK_PG_URL` | `--pg-url` | `desk server` |
 | `DESK_BOOTSTRAP_SUBJECT` | `--bootstrap-subject` | `desk server` (OIDC-only clusters, see [multinode.md](multinode.md#oidc-only-clusters)) |
-| `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server`; `desk dev` sends cron failure alerts to it |
+| `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server`, and `desk dev` for cron failure alerts |
 | `DESK_AUDIT_WEBHOOK` | `--audit-webhook` | `desk server` |
 
 Client commands pick the token in this order: `--token`, then the token of the active context when the server comes from that context, then `DESK_TOKEN`. So `DESK_TOKEN` is used with an explicit `--server`, or when the active context has no token, and never replaces a saved context's token: a token exported for one cluster is not sent to another cluster's server.

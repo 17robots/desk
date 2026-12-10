@@ -50,7 +50,7 @@ grep -q "PrivateKey = " "$TMP_DIR/wg-node1.conf" || fail "wg-node1.conf has no P
 grep -q "PublicKey = " "$TMP_DIR/wg-node1.conf" || fail "wg-node1.conf has no peer PublicKey"
 grep -qi "PLACEHOLDER" "$TMP_DIR/wg-node1.conf" && fail "wg-node1.conf contains a placeholder"
 
-echo "==> remote apply: spread, label pinning and the before_switch hook"
+echo "==> remote apply: spread, label pinning, the before_switch hook and a cron schedule"
 cat > "$TMP_DIR/cluster.dcf" <<DCF
 name = multinode
 network {
@@ -84,6 +84,10 @@ workloads = [
     labels {
       tier = jobs
     }
+    env {
+      CRON_MARK = from-env
+    }
+    schedules = [{ name = tick, cron = "* * * * *", cmd = [/bin/sh, "-c", "echo \$CRON_MARK >> $TMP_DIR/cron.log"] }]
   }
 ]
 DCF
@@ -97,6 +101,11 @@ echo "==> agents reconcile and report healthy=yes to the control plane"
 healthy3() { [[ "$(cli status | grep -c 'running  healthy=yes')" -eq 3 ]]; }
 wait_for 6 healthy3 || fail "expected 3 healthy replicas: $(cli status)"
 grep -q 'migrated' "$TMP_DIR/hook.log" || fail "before_switch hook did not run"
+
+echo "==> the server sends a due cron run to the agent holding the workload"
+wait_for 15 grep -q 'from-env' "$TMP_DIR/cron.log" || fail "the cron schedule did not run on an agent"
+cron_recorded() { cli get events | grep "cron 'tick' -> ok=true exit=0" >/dev/null; }
+wait_for 5 cron_recorded || fail "the cron run's result was not recorded: $(cli get events)"
 
 echo "==> cluster DNS service discovery records"
 cli dns > "$TMP_DIR/dns.out"

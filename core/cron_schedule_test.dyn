@@ -1,0 +1,196 @@
+// Cron schedules: which run is due, and `desk server` running them across restarts without
+// firing a run twice or losing one.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "heap/container/array"
+use "std/sync"
+use "std/testing"
+use "std/time"
+use sq "vendor/sqlite"
+
+fn unix_at(year: i32, month: u8, day: u8, hour: i64, minute: i64, second: i64) i64 {
+  return time.days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+fn test_latest_cron_minute() {
+  at_0320 := unix_at(2026, 1, 5, 3, 20, 30)
+  testing.expect(latest_cron_minute("0 3 * * *", at_0320 - 3600, at_0320) == unix_at(2026, 1, 5, 3, 0, 0), "03:00 is the latest daily run")
+  testing.expect(latest_cron_minute("0 3 * * *", unix_at(2026, 1, 5, 3, 10, 0), at_0320) == -1, "nothing due since 03:10")
+  testing.expect(latest_cron_minute("0 3 * * *", unix_at(2026, 1, 5, 3, 0, 40), at_0320) == unix_at(2026, 1, 5, 3, 0, 0), "a window starting inside 03:00 includes it")
+  testing.expect(latest_cron_minute("*/5 * * * *", at_0320 - 3600, unix_at(2026, 1, 5, 3, 22, 30)) == unix_at(2026, 1, 5, 3, 20, 0), "*/5 at 03:22 -> 03:20")
+  testing.expect(latest_cron_minute("* * * * *", at_0320, at_0320) == unix_at(2026, 1, 5, 3, 20, 0), "the current minute counts")
+}
+
+// A control plane on `state_path`, as `desk server` opens it (no HA), with a ready node `n1`
+// that runs replica `db-0` of default/db.
+fn open_test_control_plane(arena: *mem.Arena, state_path: str) *ControlPlane {
+  store := mem.push<StateStore>(arena)
+  store.* = open_sqlite_store(arena, state_path) catch {
+    testing.expect(false, "open the state store")
+    return nil
+  }
+  cp := mem.push<ControlPlane>(arena)
+  cp.store = store
+  cp.lock = sync.mutex()
+  cp.exec_lock = sync.mutex()
+  cp.exec_arena = mem.arena_alloc(0)
+  cp.exec_jobs = array.make_borrowing<ExecJob>(cp.exec_arena)
+  now := now_unix_secs()
+  upsert_node(store, &NodeRecord{ name: "n1", address: "127.0.0.1", status: "ready", last_heartbeat: now, joined_at: now }) catch {}
+  upsert_assignment(store, &AssignmentRecord{ instance_id: "db-0", node_name: "n1", namespace: "default", workload: "db", status: "running", healthy: true, updated_at: now }) catch {}
+  return cp
+}
+
+fn close_test_control_plane(cp: *ControlPlane) {
+  close_store(cp.store)
+  mem.arena_release(cp.exec_arena)
+}
+
+fn count_schedule_runs(cp: *ControlPlane, where: str) usize {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  n: usize = 0
+  prep := sq.prepare(cp.store.db, strings.format(a, "SELECT COUNT(*) FROM schedule_runs WHERE {}", where)) catch { return 0 }
+  defer sq.finalize(&prep.statement)
+  if sq.next(&prep.statement) catch false { n = #cast(usize, sq.integer(&prep.statement, 0)) }
+  return n
+}
+
+fn queued_cron_req(cp: *ControlPlane) str {
+  for j in cp.exec_jobs.items {
+    if j.cron_run > 0 && !j.done { return j.req_id }
+  }
+  return ""
+}
+
+fn has_event(arena: *mem.Arena, cp: *ControlPlane, kind: str, text: str) bool {
+  evts := list_events(arena, cp.store, 50) catch []
+  for e in evts {
+    if bytes.equal(e.kind, kind) && bytes.contains(e.message, text) { return true }
+  }
+  return false
+}
+
+// A revision whose `default/db` workload has a schedule due once a day at the minute of `due`.
+fn save_cron_revision(arena: *mem.Arena, cp: *ControlPlane, due: i64, cmd: str) {
+  dt := time.date_time(time.Instant{ seconds: due }, 0)
+  src := strings.format(
+    arena,
+    "name = cron-test\nworkloads {{\n  db {{\n    runtime = process\n    cmd = [\"/bin/sh\", \"-c\", \"true\"]\n    schedules = [{{ name = dump, cron = \"{} {} * * *\", cmd = [\"/bin/sh\", \"-c\", \"{}\"] }}]\n  }}\n}}\n",
+    dt.minute,
+    dt.hour,
+    cmd,
+  )
+  loaded := parse_cluster_source(arena, src, "cron.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  _ = save_revision(cp.store, loaded.cluster.name, "h1", loaded.cluster.canonical_dcf, "") catch 0
+}
+
+// `desk server` sends each due run to an agent holding the workload exactly once: not again
+// after a restart, whether the restart came before or after the agent received it, and a run
+// due while the server was down is sent when it is back.
+fn test_server_cron_survives_restart() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "cron-server")
+  defer remove_test_dir(arena, dir)
+  state := strings.format(arena, "{}/state.db", dir)
+  t0 := now_unix_secs()
+  due_min := t0 - (t0 % 60) + 120
+
+  cp1 := open_test_control_plane(arena, state)
+  save_cron_revision(arena, cp1, due_min, "dump-db")
+  testing.expect(cp_cron_tick(arena, cp1, t0) == 0, "nothing due yet")
+  testing.expect(cp_cron_tick(arena, cp1, due_min + 5) == 1, "the due run is sent")
+  req := strings.clone(arena, queued_cron_req(cp1))
+  testing.expect(bytes.starts_with(req, "cron-"), "queued as a cron job")
+  testing.expect(cp_cron_tick(arena, cp1, due_min + 30) == 0, "a second pass in the minute sends nothing")
+  close_test_control_plane(cp1)
+
+  // Restart before any agent received it: the run is sent again, still as the same one run.
+  cp2 := open_test_control_plane(arena, state)
+  testing.expect(cp_cron_tick(arena, cp2, due_min + 40) == 1, "an undelivered run is re-sent after a restart")
+  testing.expect(bytes.equal(queued_cron_req(cp2), req), "the same run")
+  sync.lock(&cp2.lock)
+  pending := cp_take_pending_execs_locked(arena, cp2, "n1")
+  sync.unlock(&cp2.lock)
+  testing.expect(bytes.contains(pending, req) && bytes.contains(pending, "\"hook\":true") && bytes.contains(pending, "dump-db"), strings.format(arena, "the agent gets it as a hook job: {}", pending))
+  close_test_control_plane(cp2)
+
+  // Restart after the agent received it: not sent again; the agent's result still lands.
+  cp3 := open_test_control_plane(arena, state)
+  testing.expect(cp_cron_tick(arena, cp3, due_min + 50) == 0, "a delivered run is not sent again")
+  testing.expect(!cp_record_cron_result(arena, cp3, "n2", req, 0, "x"), "another node cannot report it")
+  testing.expect(cp_record_cron_result(arena, cp3, "n1", req, 0, "dumped"), "the result reported after the restart is kept")
+  testing.expect(!cp_record_cron_result(arena, cp3, "n1", req, 0, "again"), "and only once")
+  testing.expect(count_schedule_runs(cp3, "ran_at > 0 AND exit_code = 0 AND node = 'n1'") == 1, "one finished run on n1")
+  testing.expect(has_event(arena, cp3, "cron", "cron 'dump'"), "a cron event is recorded")
+
+  // The next day's run is due while the server is down; back 3 minutes later it sends it once.
+  next_due := due_min + 86400
+  testing.expect(cp_cron_tick(arena, cp3, next_due + 180) == 1, "the missed run is sent when the server is back")
+  testing.expect(cp_cron_tick(arena, cp3, next_due + 240) == 0, "and only once")
+  testing.expect(count_schedule_runs(cp3, "1 = 1") == 2, "two runs claimed in all")
+  close_test_control_plane(cp3)
+
+  // Down for more than the catch-up window: that day's run is skipped, and the run no agent ever
+  // received is recorded as failed instead of being sent late.
+  cp4 := open_test_control_plane(arena, state)
+  testing.expect(cp_cron_tick(arena, cp4, next_due + 86400 + ScheduleCatchUpSecs + 120) == 0, "nothing older than the window is sent")
+  testing.expect(has_event(arena, cp4, "cron_failed", "no node received the run in time"), "the undelivered run is recorded as failed")
+  testing.expect(count_schedule_runs(cp4, "ran_at = 0") == 0, "no run left open")
+  close_test_control_plane(cp4)
+}
+
+// A schedule added by a new revision does not fire for minutes before the revision was applied,
+// and a run with no ready node to go to is recorded as failed.
+fn test_server_cron_skips_runs_before_the_revision() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "cron-new-rev")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  t0 := now_unix_secs()
+  save_cron_revision(arena, cp, t0 - 600, "true")
+  testing.expect(cp_cron_tick(arena, cp, t0) == 0, "a run due 10 minutes before the apply is not made up")
+  save_cron_revision(arena, cp, t0, "true")
+  upsert_node(cp.store, &NodeRecord{ name: "n1", address: "127.0.0.1", status: "not_ready" }) catch {}
+  testing.expect(cp_cron_tick(arena, cp, t0) == 0, "nothing sent without a ready node")
+  testing.expect(has_event(arena, cp, "cron_failed", "no ready node holds default/db"), "recorded as failed")
+  close_test_control_plane(cp)
+}
+
+// The agent runs a cron job like a hook: on the node, with the replica's env and secrets.
+fn test_agent_runs_cron_job_with_replica_env() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "cron-agent")
+  defer remove_test_dir(arena, dir)
+  store := open_sqlite_store(arena, strings.format(arena, "{}/state.db", dir)) catch {
+    testing.expect(false, "open the state store")
+    return
+  }
+  defer close_store(&store)
+  out := strings.format(arena, "{}/out", dir)
+  secrets: [1]KvPair = [KvPair{ key: "DB_PASS", value: "s3cret" }]
+  desired: [1]DesiredAssignment = [DesiredAssignment{
+    instance_id: "db-0",
+    namespace: "default",
+    workload: "db",
+    workload_dcf: "name = db\nruntime = process\ncmd = [\"/bin/true\"]\nenv { GREETING = hi }\n",
+    resolved_secrets: secrets[..],
+  }]
+  // Nothing listens on the server URL: the result report fails quietly.
+  cfg := AgentConfig{ server_url: strings.format(arena, "http://127.0.0.1:{}", closed_loopback_port()), node_token: "t", node_name: "n1" }
+  cmd: [3]str = ["/bin/sh", "-c", strings.format(arena, "echo \"$GREETING $DB_PASS\" > {}.tmp && mv {}.tmp {}", out, out, out)]
+  start_agent_cron_job(arena, &store, &cfg, desired[..], "cron-1", "db-0", cmd[..])
+  got: str = ""
+  for _ in 0..100 {
+    got = read_text(arena, out)
+    if got.len > 0 { break }
+    time.sleep(50 * time.Millisecond)
+  }
+  testing.expect(bytes.equal(got, "hi s3cret\n"), strings.format(arena, "ran with the replica env, got '{}'", got))
+}
