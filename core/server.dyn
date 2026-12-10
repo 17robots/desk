@@ -66,9 +66,17 @@ struct ControlPlane {
   // HA: rescheduling off a dead node could not be shared (another replica changed the
   // assignments first), so the leader places again on its next pass.
   reheal_pending: bool,
-  // HA: this replica's name for its own events in `desk_events`, the id of its last event copied
-  // there, and the time up to which live metrics were pulled.
+  // HA: this replica's name for its own events in `desk_events` and audit records in
+  // `desk_audit_log` ("" until this process holds it, see `cp_keep_origin_locked`), the id of its
+  // last event copied there, and the time up to which live metrics were pulled.
   event_origin: str,
+  // HA: the origin this process claims (or holds), the random nonce that tells this process from
+  // another started from a copy of the same state store, when another process holding the origin
+  // was last seen renewing it, and the arena these live in.
+  origin_candidate: str,
+  origin_nonce: str,
+  origin_holder_seen: i64,
+  origin_arena: *mem.Arena,
   events_shared_upto: i64,
   // HA: the id of this replica's last audit record appended to the shared chain.
   audit_shared_upto: i64,
@@ -337,18 +345,89 @@ fn volume_claim_status(outcome: i32) u16 {
   return 503
 }
 
-// Loads (or makes) this replica's event origin, and how far its events were copied to Postgres.
+// Loads (or makes) this replica's origin, and how far its events and audit records were copied
+// to Postgres; the origin is then claimed for this process (see `cp_keep_origin_locked`). `arena`
+// lives as long as the server.
 fn cp_init_event_sharing(arena: *mem.Arena, cp: *ControlPlane) {
+  cp.origin_arena = arena
+  raw: [12]u8
+  random.fill(raw[..]) catch {}
+  cp.origin_nonce = hex_encode(arena, raw[..])
   origin := local_meta_get(arena, cp.store, "ha_event_origin")
   if origin.len == 0 {
-    raw: [12]u8
-    random.fill(raw[..]) catch {}
-    origin = hex_encode(arena, raw[..])
-    local_meta_set(cp.store, "ha_event_origin", origin)
+    cp_mint_origin_locked(arena, cp, false)
+  } else {
+    cp.origin_candidate = origin
   }
-  cp.event_origin = origin
   cp.events_shared_upto = parse.value<i64>(local_meta_get(arena, cp.store, "ha_events_shared_upto")) catch 0
-  cp.audit_shared_upto = parse.value<i64>(local_meta_get(arena, cp.store, "ha_audit_shared_upto")) catch 0
+  audit_upto := local_meta_get(arena, cp.store, "ha_audit_shared_upto")
+  if audit_upto.len == 0 {
+    // First start of this version: a v0.24 replica appended each record to the shared log itself
+    // when it wrote it, so the records already here are there and are not copied again.
+    cp.audit_shared_upto = max_audit_id(cp.store)
+    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
+  } else {
+    cp.audit_shared_upto = parse.value<i64>(audit_upto) catch 0
+  }
+  cp_keep_origin_locked(arena, cp, 0)
+}
+
+// Takes a new origin for this replica's events and audit records. `skip_existing`: the records
+// already in this state store were copied by another process (this one started from a copy of
+// its state store, or from a backup older than what it copied), so only newer ones are copied.
+fn cp_mint_origin_locked(arena: *mem.Arena, cp: *ControlPlane, skip_existing: bool) {
+  raw: [12]u8
+  random.fill(raw[..]) catch {}
+  origin := hex_encode(cp.origin_arena, raw[..])
+  local_meta_set(cp.store, "ha_event_origin", origin)
+  cp.origin_candidate = origin
+  cp.event_origin = ""
+  cp.origin_holder_seen = 0
+  if skip_existing {
+    cp.events_shared_upto = max_event_id(cp.store)
+    cp.audit_shared_upto = max_audit_id(cp.store)
+    local_meta_set(cp.store, "ha_events_shared_upto", strings.format(arena, "{}", cp.events_shared_upto))
+    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
+  }
+}
+
+// Keeps this process's claim on its origin in `desk_replicas`, so that two replicas never copy
+// records under one origin (their local ids would collide and one's records be dropped as copies
+// of the other's). Until the claim is held, nothing is copied. A claim held by a process that
+// stopped renewing it is taken over after OriginClaimSecs (this replica restarted); one that keeps
+// being renewed belongs to another live replica started from a copy of this state store, and a
+// new origin is made. So is one when Postgres already has records under it newer than this state
+// store's (it was restored from a backup), or when another process took it over.
+fn cp_keep_origin_locked(arena: *mem.Arena, cp: *ControlPlane, tick: u64) {
+  if !cp.ha.enabled || cp.origin_candidate.len == 0 { return }
+  now := now_unix_secs()
+  if cp.event_origin.len > 0 {
+    if tick % 5 != 0 { return }
+    if ha_renew_origin(arena, &cp.ha, cp.event_origin, cp.origin_nonce, now) == 0 {
+      console.eprintln("desk ha: another process took over this replica's origin '{}'; copying events and audit records under a new one", cp.event_origin)
+      cp_mint_origin_locked(arena, cp, false)
+    }
+    return
+  }
+  claim := ha_claim_origin(arena, &cp.ha, cp.origin_candidate, cp.origin_nonce, now)
+  if !claim.ok { return }
+  if !claim.claimed {
+    if cp.origin_holder_seen > 0 && claim.holder_seen_at > cp.origin_holder_seen {
+      console.eprintln("desk ha: another live replica copies records under origin '{}' (its state store was copied from this one's); using a new origin", cp.origin_candidate)
+      cp_mint_origin_locked(arena, cp, true)
+      return
+    }
+    if cp.origin_holder_seen == 0 { cp.origin_holder_seen = claim.holder_seen_at }
+    return
+  }
+  ids := ha_origin_ids(arena, &cp.ha, cp.origin_candidate)
+  if !ids.ok { return }
+  if ids.audit > max_audit_id(cp.store) || ids.events > max_event_id(cp.store) {
+    console.eprintln("desk ha: PostgreSQL holds records of origin '{}' this state store does not (it was restored from an older copy); using a new origin", cp.origin_candidate)
+    cp_mint_origin_locked(arena, cp, true)
+    return
+  }
+  cp.event_origin = cp.origin_candidate
 }
 
 // Appends the audit records written here since the last copy to the shared chain in Postgres.
@@ -682,6 +761,7 @@ fn cp_health_loop(cp: *ControlPlane) {
       if ha_sync_from_postgres(tick_arena, &cp.ha, cp.store) {
         cp.assignments_version += 1
       }
+      cp_keep_origin_locked(tick_arena, cp, tick)
       cp_share_events_locked(tick_arena, cp)
       cp_share_audit_locked(tick_arena, cp)
       cp_pull_live_metrics(tick_arena, cp)

@@ -81,7 +81,7 @@ desk drain worker-1
 
 ## Upgrading
 
-Upgrade the server and its agents together: state databases from earlier releases keep working. Removed after 0.21.0:
+Upgrade the server and its agents together: state databases from earlier releases keep working. An HA control plane (`--pg-url`) upgrades all its replicas together: stop every v0.24 replica before you start a newer one (see [docs/ENTERPRISE.md](docs/ENTERPRISE.md#1-high-availability-control-plane-postgresql--tls--kms)). Removed after 0.21.0:
 
 - Command aliases `top`, `pf`, `ctx`, `op`, `snap`, `vol` and `fed`, `desk get` kind aliases (`pods`, `po`, `wl`, `no`, `ev`, ...; use `instances`, `workloads`, `nodes`, `events`, ...), `-n` (use `--ns`), `-A`/`--all-namespaces` (omit `--ns`), `import --output` (use `-o`), and the `delete`/`ls` subcommand spellings (use `rm`/`list`).
 - `dsk1.` tokens: `desk token mint` without `--ttl` now mints a revocable `dsk2.` token that never expires; re-mint any `dsk1.` token.

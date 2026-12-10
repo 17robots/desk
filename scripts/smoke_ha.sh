@@ -269,6 +269,13 @@ for url in "$S1" "$S2"; do
   wait_for 10 get_has "$url" /api/v1/audit '"action":"volume_expand"' || fail "$url does not show S2's volume expansion in the audit log: $(cat "$TMP_DIR/body")"
   get_has "$url" /api/v1/audit/verify '"ok":true' || fail "$url: the shared audit chain does not verify: $(cat "$TMP_DIR/body")"
 done
+# An entry as a v0.24 replica appended it (segment 0, chained on its own view of the log) is
+# verified as a legacy segment of its own, apart from the chain this version appends to.
+sql "INSERT INTO desk_audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES ('v0.24', 'apply', 'c', 'ok', '', 1, 'forked', 'forked')" >/dev/null
+get_has "$S2" /api/v1/audit/verify '"ok":true' || fail "a legacy entry fails the shared chain: $(cat "$TMP_DIR/body")"
+grep -F '"legacy":{"ok":false' "$TMP_DIR/body" >/dev/null || fail "the forked legacy entry is not reported: $(cat "$TMP_DIR/body")"
+[[ "$(sql "SELECT count(*) FROM desk_replicas")" == 2 ]] || fail "the two replicas do not hold one origin each: $(sql 'SELECT * FROM desk_replicas')"
+[[ "$(sql "SELECT count(DISTINCT origin) FROM desk_audit_log WHERE segment = 1")" == 2 ]] || fail "the shared chain does not hold both replicas' entries: $(sql 'SELECT origin, count(*) FROM desk_audit_log GROUP BY origin')"
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3
