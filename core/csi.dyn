@@ -582,22 +582,44 @@ fn csi_last_path_segment(s: str) str {
 // `/dev/disk/by-id/google-<disk>`, the mount path its provision recorded.
 pub fn gce_attach_payload(arena: *mem.Arena, pv: *const PersistentVolumeRecord, proj: str, az: str) str {
   disk := gce_disk_name(arena, pv)
-  p := proj
-  z := az
+  loc := gce_disk_location(pv, proj, az)
+  src := strings.format(arena, "projects/{}/zones/{}/disks/{}", loc.project, loc.zone, disk)
+  return strings.format(arena, "{{\"source\":{},\"deviceName\":{}}}", json.write_string(arena, src), json.write_string(arena, disk))
+}
+
+// The project and zone of volume `pv`'s disk: the ones its provider id names
+// (`gce://<project>/<zone>/<disk>`), else `proj` and `az`.
+pub struct GceLocation {
+  project: str,
+  zone: str,
+}
+
+pub fn gce_disk_location(pv: *const PersistentVolumeRecord, proj: str, az: str) GceLocation {
   if bytes.starts_with(pv.provider_id, "gce://") {
-    // gce://<project>/<zone>/<disk>
     rest := pv.provider_id[6..]
     i: usize = 0
     for i < rest.len && rest[i] != '/' { i += 1 }
     j := i + 1
     for j < rest.len && rest[j] != '/' { j += 1 }
-    if i > 0 && j < rest.len && j > i + 1 {
-      p = rest[..i]
-      z = rest[i + 1..j]
-    }
+    if i > 0 && j < rest.len && j > i + 1 { return GceLocation{ project: rest[..i], zone: rest[i + 1..j] } }
   }
-  src := strings.format(arena, "projects/{}/zones/{}/disks/{}", p, z, disk)
-  return strings.format(arena, "{{\"source\":{},\"deviceName\":{}}}", json.write_string(arena, src), json.write_string(arena, disk))
+  return GceLocation{ project: proj, zone: az }
+}
+
+// Whether a GCE disk (its `disks.get` body) lists instance `node` among its users: `read` false
+// when the body is not a disk.
+pub fn gce_disk_attached_to(arena: *mem.Arena, disk_body: []const u8, node: str) GceAttachment {
+  none: *const json.Value = nil
+  disk := json.parse(arena, disk_body) catch none
+  if disk == nil || !json.is_object(disk) || (json.get<str>(disk, "name") catch "").len == 0 { return GceAttachment{} }
+  users := json.object_get(disk, "users")
+  if !json.is_array(users) { return GceAttachment{ read: true } }
+  u := users.first
+  for u != nil {
+    if json.is_string(u) && bytes.equal(csi_last_path_segment(u.text), node) { return GceAttachment{ read: true, attached: true } }
+    u = u.next
+  }
+  return GceAttachment{ read: true }
 }
 
 // What an instance says of disk `disk`: whether its body could be read, whether the disk is
@@ -660,23 +682,41 @@ pub fn csi_detach_volume(arena: *mem.Arena, pv: *const PersistentVolumeRecord) C
     if az.len == 0 { az = "us-central1-a" }
     hdrs := array.make_borrowing<http.Header>(arena)
     if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+    loc := gce_disk_location(pv, proj, az)
+    disk_name := gce_disk_name(arena, pv)
     // The device name is read from the instance: attachments made before v0.27 used the volume
     // name, later ones the disk name, and only the instance knows which this one has.
-    iurl := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}", ep, proj, az, pv.attached_node)
+    iurl := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}", ep, loc.project, loc.zone, pv.attached_node)
     iresp := native_http_do(arena, "GET", iurl, hdrs.items, "", true, 30) catch {
       return CsiOpResult{ ok: false, error: strings.format(arena, "GCE instance {} could not be read", pv.attached_node) }
     }
-    // An instance that is gone holds no disk.
-    if iresp.status == 404 { return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path } }
+    if iresp.status == 404 {
+      // An instance that is gone holds no disk, but one looked for in the wrong project or zone
+      // is not gone: the disk's own list of users decides, and a fence is recorded only when
+      // the disk is found and does not name the instance.
+      durl := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, loc.project, loc.zone, disk_name)
+      dresp := native_http_do(arena, "GET", durl, hdrs.items, "", true, 30) catch {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE instance {} was not found and disk {} could not be read", pv.attached_node, disk_name) }
+      }
+      held := GceAttachment{}
+      if dresp.ok { held = gce_disk_attached_to(arena, dresp.body, pv.attached_node) }
+      if !held.read {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE instance {} and disk {} were not found in project {} zone {} (HTTP 404, then HTTP {}): check GCP_PROJECT and the volume's zone", pv.attached_node, disk_name, loc.project, loc.zone, dresp.status) }
+      }
+      if held.attached {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE disk {} is attached to instance {}, which could not be read (HTTP 404)", disk_name, pv.attached_node) }
+      }
+      return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+    }
     if !iresp.ok {
       return CsiOpResult{ ok: false, error: strings.format(arena, "GCE instance {} could not be read (HTTP {})", pv.attached_node, iresp.status) }
     }
-    att := gce_attached_device(arena, iresp.body, gce_disk_name(arena, pv))
+    att := gce_attached_device(arena, iresp.body, disk_name)
     if !att.read {
       return CsiOpResult{ ok: false, error: strings.format(arena, "GCE instance {} could not be parsed", pv.attached_node) }
     }
     if !att.attached { return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path } }
-    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/detachDisk?deviceName={}", ep, proj, az, pv.attached_node, att.device)
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/detachDisk?deviceName={}", ep, loc.project, loc.zone, pv.attached_node, att.device)
     resp := native_http_do(arena, "POST", url, hdrs.items, "", true, 30) catch {
       return CsiOpResult{ ok: false, error: "GCE detachDisk HTTP call failed" }
     }
@@ -741,7 +781,8 @@ fn csi_attach_only(arena: *mem.Arena, pv: *const PersistentVolumeRecord, target_
     tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
     az := pv.zone
     if az.len == 0 { az = "us-central1-a" }
-    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/attachDisk", ep, proj, az, target_node)
+    loc := gce_disk_location(pv, proj, az)
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/attachDisk", ep, loc.project, loc.zone, target_node)
     payload := gce_attach_payload(arena, pv, proj, az)
     hdrs := array.make_borrowing<http.Header>(arena)
     array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
