@@ -200,7 +200,7 @@ wait_for 10 get_has "$S2" /api/v1/volumes '"size_bytes":1073741824' || fail "S2 
 wait_for 10 get_has "$S1" /api/v1/volumes '"size_bytes":2147483648' || fail "S1 does not see the expansion made through S2: $(cat "$TMP_DIR/body")"
 wait_for 15 out_has 'default/pg-db.*running' "$DESK" status --state "$TMP_DIR/agent.db" || fail "the agent does not run the resource's workload"
 
-echo "==> events, logs and live metrics read the same through either replica"
+echo "==> events, the audit log, logs and live metrics read the same through either replica"
 # The agent reports to S2 only; S1 serves its logs and metrics from Postgres.
 wait_for 20 get_has "$S1" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S1 does not serve the log tail the agent sent to S2: $(cat "$TMP_DIR/body")"
 wait_for 20 get_has "$S2" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S2 does not serve the agent's log tail: $(cat "$TMP_DIR/body")"
@@ -211,6 +211,10 @@ wait_for 20 metrics_has "$S2" || fail "S2 has no live metrics of its agent"
 for url in "$S1" "$S2"; do
   wait_for 10 get_has "$url" /api/v1/events '"kind":"resource"' || fail "$url does not show the resource event recorded on S1: $(cat "$TMP_DIR/body")"
   wait_for 10 get_has "$url" /api/v1/events '"message":"scale default/app -> 1"' || fail "$url does not show the scale event recorded on S2: $(cat "$TMP_DIR/body")"
+  # Audit entries of S1 (the apply) and of S2 (the volume expansion), on one verified chain.
+  wait_for 10 get_has "$url" /api/v1/audit '"action":"apply"' || fail "$url does not show S1's apply in the audit log: $(cat "$TMP_DIR/body")"
+  wait_for 10 get_has "$url" /api/v1/audit '"action":"volume_expand"' || fail "$url does not show S2's volume expansion in the audit log: $(cat "$TMP_DIR/body")"
+  get_has "$url" /api/v1/audit/verify '"ok":true' || fail "$url: the shared audit chain does not verify: $(cat "$TMP_DIR/body")"
 done
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
