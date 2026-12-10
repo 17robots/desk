@@ -16,8 +16,9 @@
 // is still active on the database: an active replica claims a lower protocol than
 // HaMinPeerProtocol, the leader lock is held by a session that is not a desk replica of this
 // protocol, a server that claims no origin (v0.24 and older) wrote an audit record lately, or a
-// session that sets no application_name runs desk statements (`LegacySessionSql`: an older
-// server, idle ones included). Every desk_* table also refuses writes from sessions that set no
+// session that sets no application_name holds or last asked for one of desk's advisory locks
+// (`LegacySessionSql`: an older server, idle standbys included; DESK_HA_ALLOW_LEGACY_SESSIONS=1
+// makes that a warning). Every desk_* table also refuses writes from sessions that set no
 // application_name (see PgInitSchemaSql), so an older server started after this release fails at
 // its first write.
 
@@ -80,15 +81,35 @@ pub struct HaProtocolState {
   // A session on this database that looks like an older desk server's ("" when none): see
   // `LegacySessionSql`.
   legacy_session: str,
+  // It holds one of desk's advisory locks, or last ran one of desk's exact lock calls: no other
+  // client does either, so it refuses a start (`ha_protocol_refusal`). Otherwise (it only wrote
+  // to a desk table) it is reported, and nothing more.
+  legacy_strong: bool,
+  // DESK_HA_ALLOW_LEGACY_SESSIONS=1: a session found is reported, never a reason to refuse.
+  allow_legacy_sessions: bool,
 }
+
+// The environment variable that turns a refusal over an older server's session into a warning.
+pub const HaAllowLegacySessionsEnv: str = "DESK_HA_ALLOW_LEGACY_SESSIONS"
 
 // A session of an older desk server: on this database, not this one, set no application_name
 // (desk v0.25 and older set none; this release sets "desk p<N>", psql and most tools set their
-// own), and whose last statement is one a desk server runs (a desk_* table, an advisory lock, the
-// session settings, or the end of a transaction). An idle standby of an older release holds such
-// sessions in its pool though it writes nothing. A session of another role whose statement this
-// one may not read is not counted.
-pub const LegacySessionSql: str = "SELECT a.pid::text, coalesce(host(a.client_addr), 'local socket'), coalesce(to_char(a.backend_start, 'YYYY-MM-DD HH24:MI:SS TZ'), ''), coalesce(a.state, ''), left(regexp_replace(a.query, '\\s+', ' ', 'g'), 80) FROM pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND a.backend_type = 'client backend' AND coalesce(a.application_name, '') = '' AND (a.query ~ '(desk_|pg_advisory|lock_timeout)' OR upper(btrim(a.query, ' ;')) IN ('BEGIN', 'COMMIT', 'ROLLBACK')) ORDER BY a.backend_start LIMIT 1"
+// own, though many client libraries do not), and either holds one of desk's advisory locks
+// (7357001-7357009), or last ran one of desk's lock calls (`SELECT pg_try_advisory_lock(7357001)`,
+// which an older standby runs on its main session every second, or `SELECT
+// pg_advisory_xact_lock(73570..)`, with which its writes and schema setup start), or last wrote a
+// desk_* table. Only the first two are strong (column 6, 'lock' or 'call'); a write is reported
+// ('write'). Plain BEGIN, COMMIT, ROLLBACK and SELECTs (a connection pool's reset, an exporter
+// reading the audit log) are never counted. A session of another role whose statement this one
+// may not read is counted only by its locks.
+pub const LegacySessionSql: str = "SELECT pid, client, since, state, stmt, kind FROM (SELECT a.pid::text AS pid, coalesce(host(a.client_addr), 'local socket') AS client, coalesce(to_char(a.backend_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '') AS since, coalesce(a.state, '') AS state, left(regexp_replace(coalesce(a.query, ''), '\\s+', ' ', 'g'), 80) AS stmt, CASE WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid BETWEEN 7357001 AND 7357009 AND l.objsubid = 1 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())) THEN 'lock' WHEN a.query ~ '^\\s*SELECT pg_(try_)?advisory_(xact_)?(un)?lock\\(735700[1-9]\\)' THEN 'call' WHEN a.query ~* '^\\s*(INSERT\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+desk_' THEN 'write' ELSE '' END AS kind, a.backend_start FROM pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND a.backend_type = 'client backend' AND coalesce(a.application_name, '') = '') s WHERE kind <> '' ORDER BY CASE kind WHEN 'lock' THEN 0 WHEN 'call' THEN 1 ELSE 2 END, backend_start LIMIT 1"
+
+// What a `LegacySessionSql` row's kind says the session did.
+fn legacy_session_kind(kind: str) str {
+  if bytes.equal(kind, "lock") { return "holds a desk advisory lock" }
+  if bytes.equal(kind, "call") { return "last ran a desk advisory lock call" }
+  return "last wrote a desk table"
+}
 
 // The application name desk sets on every session (see PgSessionSql): "desk p<protocol>".
 pub const HaApplicationName: str = "desk p1"
@@ -127,8 +148,8 @@ pub fn ha_protocol_refusal(arena: *mem.Arena, own: i64, min_peer: i64, st: *cons
   if st.leader.found && application_protocol(st.leader.application) < current {
     return strings.format(arena, "refusing to start: the PostgreSQL leader lock is held by a session that is not a desk replica of protocol {} or later (backend pid {}, client {}, application '{}', connected since {}): most likely an older desk server. Stop it first; if it stopped within the last minute, retry once PostgreSQL has closed its session.", current, st.leader.pid, st.leader.client, st.leader.application, st.leader.since)
   }
-  if st.legacy_session.len > 0 {
-    return strings.format(arena, "refusing to start: a session that looks like an older desk server's (v0.25 or older: it sets no application_name and runs desk statements) is connected to this PostgreSQL database ({}). Stop that server first, idle standbys too (see Upgrading in docs/ENTERPRISE.md); a client of your own that touches desk tables must set an application_name.", st.legacy_session)
+  if st.legacy_session.len > 0 && st.legacy_strong && !st.allow_legacy_sessions {
+    return strings.format(arena, "refusing to start: a session that looks like an older desk server's (v0.25 or older: it sets no application_name and {}) is connected to this PostgreSQL database. Stop that server first, idle standbys too (see Upgrading in docs/ENTERPRISE.md). If it is not a desk server, give it an application_name, or start this one with {}=1.", st.legacy_session, HaAllowLegacySessionsEnv)
   }
   if st.legacy_write.len > 0 {
     return strings.format(arena, "refusing to start: a desk server that does not register with the other replicas (v0.24 or older) wrote to this PostgreSQL database within the last {}s ({}). Stop it first (see Upgrading in docs/ENTERPRISE.md).", HaLegacyWriteSecs, st.legacy_write)
@@ -178,9 +199,10 @@ pub fn ha_read_protocol_state(arena: *mem.Arena, cli: *pgdb.Client, now: i64, fu
   }
   st.peers = peers
   ls := pg_rows(arena, cli, LegacySessionSql, none[..], &ok)
-  if ls.len > 0 && ls[0].fields.len >= 5 {
+  if ls.len > 0 && ls[0].fields.len >= 6 {
     f := ls[0].fields
-    st.legacy_session = strings.format(arena, "backend pid {}, client {}, connected since {}, {}, last statement '{}'", f[0].value, f[1].value, f[2].value, f[3].value, f[4].value)
+    st.legacy_strong = !bytes.equal(f[5].value, "write")
+    st.legacy_session = strings.format(arena, "{}: backend pid {}, client {}, connected since {}, {}, last statement '{}'", legacy_session_kind(f[5].value), f[0].value, f[1].value, f[2].value, f[3].value, f[4].value)
   }
   if full {
     lock_sql := strings.format(arena, "SELECT a.pid::text, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local socket'), coalesce(to_char(a.backend_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '') FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid = {} AND l.objsubid = 1 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1", DeskLeaderLockId)
@@ -229,7 +251,7 @@ pub fn ha_protocol_tick(arena: *mem.Arena, ha: *HaPostgres, is_leader: bool, now
     }
   }
   if st.legacy_session.len > 0 {
-    console.eprintln("desk ha: a session that looks like an older desk server's is connected to this PostgreSQL database ({}); stop that server: its writes are refused", st.legacy_session)
+    console.eprintln("desk ha: a session that looks like an older desk server's is connected to this PostgreSQL database (it sets no application_name and {}); stop that server: its writes are refused", st.legacy_session)
   }
   if is_leader {
     floor := ha_protocol_floor(HaProtocolVersion, st.peers)

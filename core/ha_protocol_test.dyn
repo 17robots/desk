@@ -5,6 +5,7 @@ use "core/bytes"
 use "heap/mem"
 use "heap/strings"
 use "std/testing"
+use pgdb "std/db/postgres"
 
 fn test_origin_nonces_carry_the_protocol() {
   arena := mem.arena_alloc(0)
@@ -87,11 +88,21 @@ fn test_an_older_servers_sessions_are_found_and_its_writes_refused() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   now: i64 = 10000
-  st := HaProtocolState{ reached: true, required: 1, legacy_session: "backend pid 42, client 10.0.0.9, connected since 2026-12-10 10:00:00 UTC, idle, last statement 'SELECT seq FROM desk_volumes'" }
-  r := ha_protocol_refusal(arena, 1, 1, &st, "", "", now)
-  testing.expect(bytes.contains(r, "older desk server") && bytes.contains(r, "backend pid 42") && bytes.contains(r, "idle standbys too"), r)
-  // Only sessions with no application name that run desk statements.
-  testing.expect(bytes.contains(LegacySessionSql, "coalesce(a.application_name, '') = ''") && bytes.contains(LegacySessionSql, "desk_|pg_advisory|lock_timeout"), "the session filter")
+  // A strong sign (it holds, or last asked for, one of desk's advisory locks) refuses a start.
+  strong := HaProtocolState{ reached: true, required: 1, legacy_strong: true, legacy_session: "last ran a desk advisory lock call: backend pid 42, client 10.0.0.9, connected since 2026-12-10 10:00:00 UTC, idle, last statement 'SELECT pg_try_advisory_lock(7357001)'" }
+  r := ha_protocol_refusal(arena, 1, 1, &strong, "", "", now)
+  testing.expect(bytes.contains(r, "older desk server") && bytes.contains(r, "backend pid 42") && bytes.contains(r, "DESK_HA_ALLOW_LEGACY_SESSIONS=1"), r)
+  // A weak one (it wrote a desk table), or a strong one the operator lets pass, does not.
+  weak := HaProtocolState{ reached: true, required: 1, legacy_session: "last wrote a desk table: backend pid 43" }
+  testing.expect(ha_protocol_refusal(arena, 1, 1, &weak, "", "", now).len == 0, "a write alone is reported, not refused")
+  allowed := strong
+  allowed.allow_legacy_sessions = true
+  testing.expect(ha_protocol_refusal(arena, 1, 1, &allowed, "", "", now).len == 0, "the override lets it pass")
+  // Only sessions with no application name, and never for BEGIN, COMMIT, ROLLBACK or a SELECT.
+  testing.expect(bytes.contains(LegacySessionSql, "coalesce(a.application_name, '') = ''"), "unnamed sessions only")
+  testing.expect(bytes.contains(LegacySessionSql, "l.objid BETWEEN 7357001 AND 7357009"), "desk's advisory locks")
+  testing.expect(bytes.contains(LegacySessionSql, "SELECT pg_(try_)?advisory_(xact_)?(un)?lock\\(735700[1-9]\\)"), "desk's exact lock calls")
+  testing.expect(!bytes.contains(LegacySessionSql, "COMMIT") && !bytes.contains(LegacySessionSql, "ROLLBACK") && !bytes.contains(LegacySessionSql, "desk_|"), "no transaction ends, no table reads")
   testing.expect(bytes.contains(LegacySessionSql, "a.pid <> pg_backend_pid()") && bytes.contains(LegacySessionSql, "a.datname = current_database()"), "not this session, and only this database")
 
   testing.expect(bytes.contains(PgInitSchemaSql, "CREATE OR REPLACE FUNCTION desk_refuse_legacy_writer()"), "the schema has the guard")
@@ -99,4 +110,16 @@ fn test_an_older_servers_sessions_are_found_and_its_writes_refused() {
   testing.expect(bytes.contains(PgInitSchemaSql, "IF coalesce(current_setting('application_name', true), '') = '' THEN RAISE EXCEPTION"), "refusing sessions with no application name")
   // This release's sessions set the name before anything else they run.
   testing.expect(bytes.starts_with(PgSessionSql, "SET application_name = 'desk p"), PgSessionSql)
+}
+
+// Every session names itself in its startup packet too (poolers keep startup parameters): the
+// database value carries the application_name parameter after it.
+fn test_sessions_name_themselves_at_startup() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  msg := pgdb.encode_startup(arena, "desk", pg_startup_database(arena, "desk_db"))
+  want := "user\x00desk\x00database\x00desk_db\x00application_name\x00desk p1\x00\x00"
+  testing.expect(bytes.equal(msg[8..], want), "the packet carries the name as a parameter of its own")
+  n: usize = (#cast(usize, msg[0]) << 24) | (#cast(usize, msg[1]) << 16) | (#cast(usize, msg[2]) << 8) | #cast(usize, msg[3])
+  testing.expect(n == msg.len && n == 8 + want.len, "and its length counts it")
 }

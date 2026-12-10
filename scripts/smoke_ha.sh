@@ -8,8 +8,9 @@
 # landed, refused when it did not, and answered 503 when Postgres cannot be asked afterwards; operator
 # registrations are shared through either replica. A drain whose publish is lost touches no disk a
 # running replica uses, and a placement waiting for its volume says so; one that lands moves the
-# volumes after its publish. A session as an older desk server opens it (no application_name) is
-# found by the running replicas, keeps a new one from starting, and cannot write.
+# volumes after its publish. A session with no application_name that holds or asks for desk's
+# advisory locks (an older desk server) is found by the running replicas and keeps a new one from
+# starting, one that only ran BEGIN, ROLLBACK or a SELECT does not, and neither can write.
 #
 # Postgres comes from DESK_HA_PG_URL when it is set (a server this run may create a database on,
 # such as CI's service container; needs psql), else from a throwaway podman container of
@@ -255,6 +256,7 @@ role_of() { curl -sf "$1/api/v1/health" | grep -o '"ha_role":"[a-z]*"' | cut -d'
 start_s1
 wait_for 10 out_has '^leader$' role_of "$S1" || fail "the first server did not become leader"
 start_server "$S2_PORT" "$TMP_DIR/s2.log" --token "$TOKEN" --node-ttl 60 --state "$TMP_DIR/s2.db" --pg-url "$DB_URL"
+S2_PID=$LAST_PID
 wait_for 10 out_has '^standby$' role_of "$S2" || fail "the second server is not a standby: $(role_of "$S2")"
 start_agent "$TMP_DIR/agent.db" "$TMP_DIR/agent.log" --server "$S2" --token "$TOKEN" --name ha-w1 \
   --address 127.0.0.1 --cpu 4000 --interval 250
@@ -669,39 +671,85 @@ grep -E '^detach .*"name":"vdata".*"node":"ha-w1"' <<<"$new_ops" >/dev/null || f
 for w in store cache; do wait_for 15 runs_on "$TMP_DIR/agent2.db" "$w" || fail "ha-w2 does not run $w: $("$DESK" status --state "$TMP_DIR/agent2.db")"; done
 wait_for 15 out_has 'ha-w1.*status=cordoned' cli "$S2" nodes || fail "ha-w1 is not cordoned: $(cli "$S2" nodes)"
 
-echo "==> a session as an older desk server opens it is found, and its writes are refused"
-# desk v0.25 and older set no application_name on their sessions; this release, psql and most
-# tools set one.
+echo "==> an older desk server's sessions are found by its locks, not by what clients run, and its writes are refused"
+# desk v0.25 and older set no application_name on their sessions; this release and psql set one,
+# but many client libraries do not.
 out="$(sql "SET application_name = ''; UPDATE desk_ha_kv SET updated_at = updated_at WHERE k = 'protocol_version'" 2>&1)" && fail "a write from a session with no application name went through: $out"
 grep -F 'refuses writes from sessions that set no application_name' <<<"$out" >/dev/null || fail "the refused write does not say why: $out"
 [[ "$(sql "SET application_name = 'desk-admin'; UPDATE desk_ha_kv SET updated_at = updated_at WHERE k = 'protocol_version' RETURNING k")" == protocol_version ]] || fail "a session that names itself cannot write"
-# An idle standby of an older release holds pooled sessions that ran desk statements: psql reads
-# them from a pipe that stays open, and then waits, idle, outside any transaction.
-legacy_session() {
-  printf '%s\n' "SET application_name = '';" "SELECT count(*) FROM desk_replicas;"
-  for _ in $(seq 600); do [[ -f "$TMP_DIR/legacy.done" ]] && return; sleep 0.2; done
+# psql_in: psql on this run's database, reading statements from standard input.
+psql_in() {
+  if [[ -n "$PG_CONTAINER" ]]; then
+    podman exec -i "$PG_CONTAINER" psql -U postgres -d "$DB" -Atq
+  else
+    psql "$DB_URL" -Atq
+  fi
 }
-if [[ -n "$PG_CONTAINER" ]]; then
-  legacy_session | podman exec -i "$PG_CONTAINER" psql -U postgres -d "$DB" -Atq >/dev/null 2>&1 &
-else
-  legacy_session | psql "$DB_URL" -Atq >/dev/null 2>&1 &
-fi
-LEGACY_PID=$!
-PIDS="$PIDS $LEGACY_PID"
-legacy_open() { [[ "$(sql "SELECT state FROM pg_stat_activity WHERE datname = current_database() AND application_name = '' AND query LIKE '%FROM desk_replicas;'")" == idle ]]; }
-wait_for 10 legacy_open || fail "the old-style session is not open and idle: $(sql "SELECT application_name, state, query FROM pg_stat_activity WHERE datname = current_database()")"
-warned() { grep -F 'looks like an older desk server' "$TMP_DIR/s1.log" "$TMP_DIR/s2.log" >/dev/null; }
-wait_for 15 warned || fail "neither running replica reports the old-style session"
+# idle_session NAME SQL...: a session with no application name that runs each SQL, then waits,
+# idle and outside any transaction, until NAME is ended (`end_session NAME`).
+idle_session() {
+  local name="$1"; shift
+  { printf '%s\n' "SET application_name = '';" "$@"; for _ in $(seq 600); do [[ -f "$TMP_DIR/$name.done" ]] && break; sleep 0.2; done; } | psql_in >/dev/null 2>&1 &
+  PIDS="$PIDS $!"
+  eval "SESSION_$name=$!"
+}
+end_session() { touch "$TMP_DIR/$1.done"; local pid; eval "pid=\$SESSION_$1"; stop_pid "$pid"; }
+# idle_with STATEMENT: such a session sits idle after STATEMENT.
+idle_with() { [[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = '' AND state = 'idle' AND query = '$1'")" == 1 ]]; }
+no_unnamed() { [[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = '' AND backend_type = 'client backend'")" == 0 ]]; }
+# start_s4 STATE [ENV...]: a third replica; succeeds once it is a standby.
 free_ports 1
 S4_PORT="$FREE_PORTS"
-if timeout 30 "$DESK" server --port "$S4_PORT" --token "$TOKEN" --state "$TMP_DIR/s4.db" --pg-url "$DB_URL" >"$TMP_DIR/s4.log" 2>&1; then fail "a replica started beside an old-style session"; fi
-grep -F "a session that looks like an older desk server's" "$TMP_DIR/s4.log" | grep -F "idle, last statement 'SELECT count(*) FROM desk_replicas;'" >/dev/null || fail "the refusal does not name the session: $(cat "$TMP_DIR/s4.log")"
-touch "$TMP_DIR/legacy.done"
-stop_pid "$LEGACY_PID"
-legacy_gone() { [[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = '' AND query LIKE '%FROM desk_replicas;'")" == 0 ]]; }
-wait_for 10 legacy_gone || fail "the old-style session did not close"
+S4="http://127.0.0.1:$S4_PORT"
+start_s4() {
+  local state="$1"; shift
+  env "$@" "$DESK" server --port "$S4_PORT" --token "$TOKEN" --state "$TMP_DIR/$state" --pg-url "$DB_URL" >"$TMP_DIR/$state.log" 2>&1 &
+  S4_PID=$!
+  PIDS="$PIDS $S4_PID"
+}
+s4_gone() { ! kill -0 "$S4_PID" 2>/dev/null; }
+# A connection pool's reset (BEGIN, ROLLBACK) and an exporter reading the audit log are no desk
+# server: a replica starts beside them, and the running ones say nothing.
+idle_session pool "BEGIN;" "ROLLBACK;"
+idle_session exporter "SELECT count(*) FROM desk_audit_log;"
+wait_for 10 idle_with 'ROLLBACK;' || fail "the pool-like session is not idle: $(sql "SELECT application_name, state, query FROM pg_stat_activity WHERE datname = current_database()")"
+wait_for 10 idle_with 'SELECT count(*) FROM desk_audit_log;' || fail "the exporter-like session is not idle"
+start_s4 s5.db
+wait_for 20 out_has '^standby$' role_of "$S4" || fail "a replica did not start beside unnamed client sessions: $(cat "$TMP_DIR/s5.db.log")"
+sleep 3
+s4_gone && fail "the replica stopped beside unnamed client sessions: $(cat "$TMP_DIR/s5.db.log")"
+grep -F 'older desk server' "$TMP_DIR/s5.db.log" "$TMP_DIR/s1.log" "$TMP_DIR/s2.log" && fail "a client session was taken for an older desk server"
+stop_pid "$S4_PID"
+end_session pool
+end_session exporter
+# An idle standby of an older release asks for the leader lock every second on its main session.
+idle_session standby "SELECT pg_try_advisory_lock(7357001);"
+wait_for 10 idle_with 'SELECT pg_try_advisory_lock(7357001);' || fail "the old-standby-like session is not idle"
+warned() { grep -F 'looks like an older desk server' "$TMP_DIR/s1.log" "$TMP_DIR/s2.log" >/dev/null; }
+wait_for 15 warned || fail "neither running replica reports the old standby's session"
+start_s4 s4.db
+wait_for 30 s4_gone || fail "a replica started beside an older standby's session"
+grep -F "a session that looks like an older desk server's" "$TMP_DIR/s4.db.log" | grep -F "last ran a desk advisory lock call" | grep -F "idle, last statement 'SELECT pg_try_advisory_lock(7357001);'" >/dev/null || fail "the refusal does not name the session: $(cat "$TMP_DIR/s4.db.log")"
+# DESK_HA_ALLOW_LEGACY_SESSIONS=1 lets it start, with a warning.
+start_s4 s6.db DESK_HA_ALLOW_LEGACY_SESSIONS=1
+wait_for 20 out_has '^standby$' role_of "$S4" || fail "the override did not let the replica start: $(cat "$TMP_DIR/s6.db.log")"
+grep -F 'starting anyway' "$TMP_DIR/s6.db.log" >/dev/null || fail "the override does not warn: $(cat "$TMP_DIR/s6.db.log")"
+stop_pid "$S4_PID"
+end_session standby
+wait_for 10 no_unnamed || fail "unnamed sessions are left open"
 # The running replicas, whose sessions name themselves, still write.
 [[ "$(http POST "$S2/api/v1/secrets" "$TOKEN" '{"namespace":"default","name":"after-legacy","value":"v"}')" == 200 ]] || fail "S2 cannot write after the check: $(cat "$TMP_DIR/body")"
 wait_for 10 get_has "$S1" /api/v1/secrets '"name":"after-legacy"' || fail "S1 does not see S2's write: $(cat "$TMP_DIR/body")"
+# Last, with both replicas stopped: an unnamed session that holds desk's leader lock (an older
+# leader) keeps a replica from starting.
+stop_pid "$S1_PID"
+stop_pid "$S2_PID"
+idle_session leader "SELECT pg_advisory_lock(7357001);"
+holds_leader_lock() { [[ "$(sql "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND l.objid = 7357001 AND a.application_name = ''")" == 1 ]]; }
+wait_for 15 holds_leader_lock || fail "the unnamed session did not take the leader lock: $(sql "SELECT pid, objid, granted FROM pg_locks WHERE locktype = 'advisory'")"
+start_s4 s7.db
+wait_for 30 s4_gone || fail "a replica started while an unnamed session holds the leader lock"
+grep -F 'refusing to start' "$TMP_DIR/s7.db.log" | grep -F 'backend pid' >/dev/null || fail "the refusal does not name the lock holder: $(cat "$TMP_DIR/s7.db.log")"
+end_session leader
 
 pass "HA SMOKE TEST PASSED! ($runs cron runs over $span minutes, leader failover)"

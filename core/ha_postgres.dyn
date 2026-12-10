@@ -283,6 +283,21 @@ const PgSessionSql: str = "SET application_name = 'desk p1'; SET lock_timeout = 
 // than the statement_timeout above).
 const PgReplyTimeout: i64 = 45 * time.Second
 
+// The startup packet's `database` value, carrying `application_name` (HaApplicationName) after it.
+// The packet is a list of NUL-terminated names and values, and std's `encode_startup` writes
+// "database", NUL, this value, NUL: a value of "<db>" NUL "application_name" NUL "<name>" adds the
+// parameter (a test checks the bytes). Set at startup, the name is kept by a pooler that replays
+// startup parameters rather than session SETs; PgSessionSql sets it again on the session itself.
+fn pg_startup_database(arena: *mem.Arena, database: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, database)
+  strings.push_byte(&b, 0)
+  strings.push(&b, "application_name")
+  strings.push_byte(&b, 0)
+  strings.push(&b, HaApplicationName)
+  return strings.bytes(&b)
+}
+
 // Sets up a new session (`PgSessionSql`, and the reply timeout on its socket). False when it failed.
 fn pg_session_setup(arena: *mem.Arena, conn: *net.Connection, cli: *pgdb.Client) bool {
   socket.receive_timeout(conn.descriptor, PgReplyTimeout) catch {}
@@ -321,7 +336,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
   } else {
     slot.client = pgdb.client(net.connection_reader(&slot.conn), net.connection_writer(&slot.conn))
   }
-  pgdb.startup(&slot.client, arena, parsed.user, parsed.database, parsed.password) catch {
+  pgdb.startup(&slot.client, arena, parsed.user, pg_startup_database(arena, parsed.database), parsed.password) catch {
     if slot.tls_sess != nil {
       pg_tls_close(slot.tls_sess)
       slot.tls_sess = nil
@@ -489,7 +504,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   } else {
     ha.client = pgdb.client(net.connection_reader(&ha.conn), net.connection_writer(&ha.conn))
   }
-  pgdb.startup(&ha.client, arena, parsed.user, parsed.database, parsed.password) catch {
+  pgdb.startup(&ha.client, arena, parsed.user, pg_startup_database(arena, parsed.database), parsed.password) catch {
     if ha.tls_sess != nil {
       pg_tls_close(ha.tls_sess)
       ha.tls_sess = nil
@@ -527,8 +542,13 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   if !checked {
     // Before anything else is read or written (see ha_protocol.dyn).
     st := ha_read_protocol_state(arena, &ha.client, now_unix_secs(), true)
+    st.allow_legacy_sessions = bytes.equal(csi_env(arena, HaAllowLegacySessionsEnv, ""), "1")
     refusal := ""
     if st.reached { refusal = ha_protocol_refusal(arena, HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) }
+    if refusal.len == 0 && st.legacy_session.len > 0 {
+      // A weak sign, or one the operator said to let pass: reported, not refused.
+      console.eprintln("desk ha: a session that may be an older desk server's is connected to this PostgreSQL database (it sets no application_name and {}); starting anyway", st.legacy_session)
+    }
     if !st.reached || refusal.len > 0 {
       if refusal.len > 0 {
         if ha.refusal_arena == nil { ha.refusal_arena = mem.arena_alloc(0) }
