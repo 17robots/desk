@@ -8,7 +8,8 @@
 # landed, refused when it did not, and answered 503 when Postgres cannot be asked afterwards; operator
 # registrations are shared through either replica. A drain whose publish is lost touches no disk a
 # running replica uses, and a placement waiting for its volume says so; one that lands moves the
-# volumes after its publish.
+# volumes after its publish. A session as an older desk server opens it (no application_name) is
+# found by the running replicas, keeps a new one from starting, and cannot write.
 #
 # Postgres comes from DESK_HA_PG_URL when it is set (a server this run may create a database on,
 # such as CI's service container; needs psql), else from a throwaway podman container of
@@ -667,5 +668,40 @@ new_ops="$(tail -n +"$((ops_before + 1))" "$TMP_DIR/csi_ops.log")"
 grep -E '^detach .*"name":"vdata".*"node":"ha-w1"' <<<"$new_ops" >/dev/null || fail "vdata was not fenced off ha-w1: $new_ops"
 for w in store cache; do wait_for 15 runs_on "$TMP_DIR/agent2.db" "$w" || fail "ha-w2 does not run $w: $("$DESK" status --state "$TMP_DIR/agent2.db")"; done
 wait_for 15 out_has 'ha-w1.*status=cordoned' cli "$S2" nodes || fail "ha-w1 is not cordoned: $(cli "$S2" nodes)"
+
+echo "==> a session as an older desk server opens it is found, and its writes are refused"
+# desk v0.25 and older set no application_name on their sessions; this release, psql and most
+# tools set one.
+out="$(sql "SET application_name = ''; UPDATE desk_ha_kv SET updated_at = updated_at WHERE k = 'protocol_version'" 2>&1)" && fail "a write from a session with no application name went through: $out"
+grep -F 'refuses writes from sessions that set no application_name' <<<"$out" >/dev/null || fail "the refused write does not say why: $out"
+[[ "$(sql "SET application_name = 'desk-admin'; UPDATE desk_ha_kv SET updated_at = updated_at WHERE k = 'protocol_version' RETURNING k")" == protocol_version ]] || fail "a session that names itself cannot write"
+# An idle standby of an older release holds pooled sessions that ran desk statements: psql reads
+# them from a pipe that stays open, and then waits, idle, outside any transaction.
+legacy_session() {
+  printf '%s\n' "SET application_name = '';" "SELECT count(*) FROM desk_replicas;"
+  for _ in $(seq 600); do [[ -f "$TMP_DIR/legacy.done" ]] && return; sleep 0.2; done
+}
+if [[ -n "$PG_CONTAINER" ]]; then
+  legacy_session | podman exec -i "$PG_CONTAINER" psql -U postgres -d "$DB" -Atq >/dev/null 2>&1 &
+else
+  legacy_session | psql "$DB_URL" -Atq >/dev/null 2>&1 &
+fi
+LEGACY_PID=$!
+PIDS="$PIDS $LEGACY_PID"
+legacy_open() { [[ "$(sql "SELECT state FROM pg_stat_activity WHERE datname = current_database() AND application_name = '' AND query LIKE '%FROM desk_replicas;'")" == idle ]]; }
+wait_for 10 legacy_open || fail "the old-style session is not open and idle: $(sql "SELECT application_name, state, query FROM pg_stat_activity WHERE datname = current_database()")"
+warned() { grep -F 'looks like an older desk server' "$TMP_DIR/s1.log" "$TMP_DIR/s2.log" >/dev/null; }
+wait_for 15 warned || fail "neither running replica reports the old-style session"
+free_ports 1
+S4_PORT="$FREE_PORTS"
+if timeout 30 "$DESK" server --port "$S4_PORT" --token "$TOKEN" --state "$TMP_DIR/s4.db" --pg-url "$DB_URL" >"$TMP_DIR/s4.log" 2>&1; then fail "a replica started beside an old-style session"; fi
+grep -F "a session that looks like an older desk server's" "$TMP_DIR/s4.log" | grep -F "idle, last statement 'SELECT count(*) FROM desk_replicas;'" >/dev/null || fail "the refusal does not name the session: $(cat "$TMP_DIR/s4.log")"
+touch "$TMP_DIR/legacy.done"
+stop_pid "$LEGACY_PID"
+legacy_gone() { [[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = '' AND query LIKE '%FROM desk_replicas;'")" == 0 ]]; }
+wait_for 10 legacy_gone || fail "the old-style session did not close"
+# The running replicas, whose sessions name themselves, still write.
+[[ "$(http POST "$S2/api/v1/secrets" "$TOKEN" '{"namespace":"default","name":"after-legacy","value":"v"}')" == 200 ]] || fail "S2 cannot write after the check: $(cat "$TMP_DIR/body")"
+wait_for 10 get_has "$S1" /api/v1/secrets '"name":"after-legacy"' || fail "S1 does not see S2's write: $(cat "$TMP_DIR/body")"
 
 pass "HA SMOKE TEST PASSED! ($runs cron runs over $span minutes, leader failover)"
