@@ -3,7 +3,10 @@
 # talks only to the standby. A cron schedule fires exactly once per due minute; a `desk exec` job
 # reaches the agent through either replica; when the leader is killed while a cron run and an
 # exec job are queued for the (paused) agent, the standby takes over and delivers both, once; and
-# the old leader, back as a standby, can scale the workload up and down for that agent.
+# the old leader, back as a standby, can scale the workload up and down for that agent. A publish
+# and a volume claim whose COMMIT reply the Postgres proxy drops are each kept when the COMMIT
+# landed, refused when it did not, and answered 503 when Postgres cannot be asked afterwards; operator
+# registrations are shared through either replica.
 #
 # Postgres comes from DESK_HA_PG_URL when it is set (a server this run may create a database on,
 # such as CI's service container; needs psql), else from a throwaway podman container of
@@ -68,42 +71,172 @@ echo "==> two desk servers on it (the first is the leader) and an agent on the s
 # Replicas share the master key, so each can decrypt secrets and check node credentials.
 export DESK_MASTER_KEY
 DESK_MASTER_KEY="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')"
-# S1 reaches Postgres through a TCP proxy this script can stop, to cut S1 off from it.
+# S1 reaches Postgres through a TCP proxy this script can stop, to cut S1 off from it. The proxy
+# reads enough of the PostgreSQL wire protocol to find the statements S1 sends, so it can also make
+# the reply to one of S1's COMMITs go missing: armed through the file $FAULT (see `arm`), it acts on
+# the next COMMIT of a transaction whose statements match every marker (a regular expression). "landed" forwards that
+# COMMIT and drops the connection before the reply reaches S1; "lost" drops it without forwarding
+# the COMMIT (Postgres rolls the transaction back); "cut" is "landed" and then refuses S1 every
+# connection while $FAULT.cut exists.
+FAULT="$TMP_DIR/pgfault"
 cat > "$TMP_DIR/pg_proxy.py" <<'PY'
-import socket, sys, threading
-listen_port, host, port = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-def pump(src, dst):
-    try:
-        while True:
-            data = src.recv(65536)
-            if not data:
-                break
-            dst.sendall(data)
-    except OSError:
-        pass
-    for s in (src, dst):
+import os, re, socket, struct, sys, threading, time
+listen_port, host, port, fault = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
+conns, conns_lock = set(), threading.Lock()
+
+def close_all(*socks):
+    for s in socks:
         try:
             s.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        try:
+            s.close()
+        except OSError:
+            pass
+
+def armed():
+    try:
+        with open(fault) as f:
+            parts = f.read().rstrip("\n").split("|")
+        return parts[0], [re.compile(m.encode()) for m in parts[1:] if m]
+    except OSError:
+        return None, []
+
+def take(act):
+    # Disarms the proxy; false when another connection fired first.
+    try:
+        os.replace(fault, fault + ".fired")
+        return True
+    except OSError:
+        return False
+
+def statement(tag, body):
+    # The SQL of a simple query ('Q') or of a Parse ('P': statement name, then the query).
+    if tag == b"Q":
+        return body.split(b"\0", 1)[0].strip()
+    if tag == b"P":
+        parts = body.split(b"\0", 2)
+        return parts[1].strip() if len(parts) > 1 else b""
+    return None
+
+class Conn:
+    def __init__(self, client, upstream):
+        self.client, self.upstream = client, upstream
+        self.blackhole = False  # replies to S1 are dropped from the armed COMMIT on
+
+    def close(self):
+        close_all(self.client, self.upstream)
+        with conns_lock:
+            conns.discard(self)
+
+    def up(self):
+        # S1 -> Postgres, one message at a time: untagged startup messages (an SSL or GSS request
+        # first, perhaps), then tagged ones.
+        buf, startup, tx, mode = b"", True, None, None
+        try:
+            while True:
+                data = self.client.recv(65536)
+                if not data:
+                    break
+                buf += data
+                while True:
+                    if startup:
+                        if len(buf) < 8:
+                            break
+                        n = struct.unpack("!I", buf[:4])[0]
+                        if len(buf) < n:
+                            break
+                        msg, buf = buf[:n], buf[n:]
+                        if struct.unpack("!I", msg[4:8])[0] not in (80877103, 80877104):
+                            startup = False
+                        self.upstream.sendall(msg)
+                        continue
+                    if len(buf) < 5:
+                        break
+                    n = struct.unpack("!I", buf[1:5])[0]
+                    if len(buf) < n + 1:
+                        break
+                    tag, body, msg, buf = buf[:1], buf[5:n + 1], buf[:n + 1], buf[n + 1:]
+                    if mode is not None:
+                        # The armed COMMIT's Bind, Execute and Sync follow it to Postgres.
+                        self.upstream.sendall(msg)
+                        if tag == b"S":
+                            self.fire_after(mode)
+                            return
+                        continue
+                    sql = statement(tag, body)
+                    if sql is not None and sql.upper() == b"BEGIN":
+                        tx = b""
+                    elif sql is not None and sql.upper() in (b"COMMIT", b"ROLLBACK"):
+                        act, markers = armed()
+                        if sql.upper() == b"COMMIT" and act and tx is not None and all(m.search(tx) for m in markers) and take(act):
+                            self.blackhole = True
+                            if act == "lost":
+                                self.close()
+                                return
+                            if act == "cut":
+                                open(fault + ".cut", "w").close()
+                            mode = act
+                            self.upstream.sendall(msg)
+                            if tag == b"Q":
+                                self.fire_after(mode)
+                                return
+                            continue
+                        tx = None
+                    elif tx is not None:
+                        tx += body
+                    self.upstream.sendall(msg)
+        except OSError:
+            pass
+        self.close()
+
+    def fire_after(self, mode):
+        # Long enough for Postgres to commit; its reply is dropped meanwhile.
+        time.sleep(0.5)
+        self.close()
+        if mode == "cut":
+            with conns_lock:
+                live = list(conns)
+            for c in live:
+                c.close()
+
+    def down(self):
+        try:
+            while True:
+                data = self.upstream.recv(65536)
+                if not data:
+                    break
+                if not self.blackhole:
+                    self.client.sendall(data)
+        except OSError:
+            pass
+        self.close()
+
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", listen_port))
 srv.listen(64)
 while True:
     client, _ = srv.accept()
+    if os.path.exists(fault + ".cut"):
+        close_all(client)
+        continue
     try:
         upstream = socket.create_connection((host, port))
     except OSError:
         client.close()
         continue
-    threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
-    threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+    c = Conn(client, upstream)
+    with conns_lock:
+        conns.add(c)
+    threading.Thread(target=c.up, daemon=True).start()
+    threading.Thread(target=c.down, daemon=True).start()
 PY
 read -r PG_HOST PG_HOST_PORT S1_DB_URL < <(python3 -I -c 'import sys, urllib.parse as u; p = u.urlsplit(sys.argv[1]); print(p.hostname, p.port or 5432, u.urlunsplit(p._replace(netloc=p.netloc.rsplit("@", 1)[0] + "@127.0.0.1:" + sys.argv[2] if "@" in p.netloc else "127.0.0.1:" + sys.argv[2])))' "$DB_URL" "$PROXY_PORT")
 PROXY_PID=""
 start_proxy() {
-  python3 -I "$TMP_DIR/pg_proxy.py" "$PROXY_PORT" "$PG_HOST" "$PG_HOST_PORT" &
+  python3 -I "$TMP_DIR/pg_proxy.py" "$PROXY_PORT" "$PG_HOST" "$PG_HOST_PORT" "$FAULT" &
   PROXY_PID=$!
   PIDS="$PIDS $PROXY_PID"
   wait_for 5 python3 -I -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1]))).close()' "$PROXY_PORT" || fail "the Postgres proxy did not start"
@@ -126,6 +259,9 @@ AGENT_PID=$LAST_PID
 # cli URL ARGS...: a desk command against one replica (flags go last, so never use it with `--`).
 cli() { local url="$1"; shift; "$DESK" "$@" --server "$url" --token "$TOKEN"; }
 wait_for 10 out_has 'ha-w1.*status=ready' cli "$S1" nodes || fail "the leader does not see the node that joined the standby: $(cli "$S1" nodes)"
+# Both replicas speak protocol 1, so the leader makes the database require it (docs/ENTERPRISE.md).
+protocol_required() { [[ "$(sql "SELECT ver FROM desk_ha_kv WHERE k = 'protocol_version'")" == 1 ]]; }
+wait_for 25 protocol_required || fail "the leader did not raise the required protocol: $(sql "SELECT * FROM desk_ha_kv WHERE k = 'protocol_version'")"
 
 echo "==> apply on the leader; the agent on the standby runs the workload"
 cat > "$TMP_DIR/cluster.dcf" <<DCF
@@ -253,6 +389,57 @@ gen="$(sql "SELECT generation FROM desk_volumes WHERE name = 'data'")"
 [[ "$(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")" == "$((gen + 2))|" ]] || fail "the detach is not claimed and settled in the next two generations: $(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")"
 wait_for 10 get_has "$S2" /api/v1/volumes '"phase":"available"' || fail "S2 does not see the detach made through S1: $(cat "$TMP_DIR/body")"
 
+echo "==> a change whose COMMIT got no answer is kept if it landed, refused if not, and 503 when that cannot be told"
+# arm MODE REGEX...: the proxy acts on S1's next COMMIT whose transaction matches every REGEX.
+arm() { local IFS='|'; rm -f "$FAULT.fired"; printf '%s\n' "$*" > "$FAULT.tmp" && mv "$FAULT.tmp" "$FAULT"; }
+fired() { [[ -f "$FAULT.fired" ]] || fail "the proxy never saw the armed COMMIT ($(cat "$FAULT" 2>/dev/null))"; rm -f "$FAULT.fired"; }
+reconnect() { rm -f "$FAULT.cut"; }
+scale_s1() { http POST "$S1/api/v1/scale" "$TOKEN" "{\"namespace\":\"default\",\"workload\":\"app\",\"replicas\":$1}"; }
+# A publish (the placements' lock, 7357003, and the revision it makes active).
+arm landed 'pg_advisory_xact_lock\(7357003\)' 'replicas *= *4\b'
+c="$(scale_s1 4)"; fired
+[[ "$c" == 200 ]] || fail "a publish that landed answered HTTP $c: $(cat "$TMP_DIR/body")"
+[[ "$(shared_rev_replicas)" == 4 && "$(notes "$S1" 'scale default/app -> 4')" == 1 ]] || fail "the landed publish is not kept once: $(shared_rev_replicas) shared replicas"
+revs="$(sql 'SELECT count(*) FROM desk_revisions')"
+arm lost 'pg_advisory_xact_lock\(7357003\)' 'replicas *= *5\b'
+c="$(scale_s1 5)"; fired
+if [[ "$c" != 503 ]] || ! grep -F 'was not applied' "$TMP_DIR/body" >/dev/null; then fail "a publish that did not land answered HTTP $c: $(cat "$TMP_DIR/body")"; fi
+[[ "$(shared_rev_replicas)" == 4 && "$(sql 'SELECT count(*) FROM desk_revisions')" == "$revs" && "$(notes "$S1" 'scale default/app -> 5')" == 0 ]] || fail "the publish that did not land left a trace"
+arm cut 'pg_advisory_xact_lock\(7357003\)' 'replicas *= *6\b'
+c="$(scale_s1 6)"; fired
+if [[ "$c" != 503 ]] || ! grep -F 'is not known' "$TMP_DIR/body" >/dev/null; then fail "a publish whose outcome cannot be learned answered HTTP $c: $(cat "$TMP_DIR/body")"; fi
+[[ "$(shared_rev_replicas)" == 6 ]] || fail "the publish was meant to land: $(shared_rev_replicas) shared replicas"
+reconnect
+wait_for 15 replica_app "$S1" 6 || fail "S1 does not reload the publish that landed: $(cli "$S1" status | grep -c 'default/app') replicas"
+[[ "$(sql 'SELECT count(*) FROM desk_revisions')" == $((revs + 1)) ]] || fail "the publish that landed is not one shared revision"
+cli "$S2" scale app 1 >/dev/null || fail "scale back down"
+wait_for 15 agent_replicas 1 || fail "the agent did not go back to one replica"
+# A volume claim (the volumes' lock, 7357005, and the size it claims).
+vol() { sql "SELECT size_bytes || '|' || phase || '|' || claim FROM desk_volumes WHERE name = 'data'"; }
+vol_is() { [[ "$(vol)" == "$1" ]]; }
+expand_s1() { http POST "$S1/api/v1/volumes/expand" "$TOKEN" "{\"namespace\":\"default\",\"name\":\"data\",\"size_bytes\":$1}"; }
+arm landed 'pg_advisory_xact_lock\(7357005\)' 3221225472
+c="$(expand_s1 3221225472)"; fired
+[[ "$c" == 200 && "$(vol)" == '3221225472|available|' ]] || fail "a claim that landed: HTTP $c $(cat "$TMP_DIR/body"), shared $(vol)"
+gen="$(sql "SELECT generation FROM desk_volumes WHERE name = 'data'")"
+arm lost 'pg_advisory_xact_lock\(7357005\)' 4294967296
+c="$(expand_s1 4294967296)"; fired
+[[ "$c" == 503 ]] || fail "a claim that did not land answered HTTP $c: $(cat "$TMP_DIR/body")"
+[[ "$(vol)" == '3221225472|available|' && "$(sql "SELECT generation FROM desk_volumes WHERE name = 'data'")" == "$gen" ]] || fail "the claim that did not land left a trace: $(vol)"
+if ! get_has "$S1" /api/v1/volumes '"size_bytes":3221225472' || grep -F '"phase":"expanding"' "$TMP_DIR/body" >/dev/null; then fail "S1 does not show the volume as it is shared: $(cat "$TMP_DIR/body")"; fi
+arm cut 'pg_advisory_xact_lock\(7357005\)' 5368709120
+c="$(expand_s1 5368709120)"; fired
+[[ "$c" == 503 ]] || fail "a claim whose outcome cannot be learned answered HTTP $c: $(cat "$TMP_DIR/body")"
+[[ "$(vol)" == "3221225472|expanding|"* ]] || fail "the claim was meant to land: $(vol)"
+reconnect
+# S1 releases the claim it could not confirm, and the backend was never asked to grow the volume.
+wait_for 20 vol_is '3221225472|available|' || fail "S1 did not release its unconfirmed claim: $(vol)"
+released() { get_has "$1" /api/v1/volumes '"size_bytes":3221225472' && grep -F '"phase":"available"' "$TMP_DIR/body" >/dev/null; }
+for url in "$S1" "$S2"; do
+  wait_for 10 released "$url" || fail "$url does not show the released claim: $(cat "$TMP_DIR/body")"
+done
+[[ "$(expand_s1 4294967296)" == 200 && "$(vol)" == '4294967296|available|' ]] || fail "the volume is not usable after the released claim: $(cat "$TMP_DIR/body"), shared $(vol)"
+
 echo "==> secrets an operator returned are kept when the apply they came with is refused"
 # The operator's workload asks for more CPU than any node has, so the apply cannot be scheduled.
 cat > "$TMP_DIR/vault_operator.py" <<'PY'
@@ -285,7 +472,24 @@ OP_PORT="$FREE_PORTS"
 python3 -I "$TMP_DIR/vault_operator.py" "$OP_PORT" &
 PIDS="$PIDS $!"
 wait_for 5 curl -sf "http://127.0.0.1:$OP_PORT/schema" >/dev/null || fail "the operator did not start"
-"$DESK" operator register vault "http://127.0.0.1:$OP_PORT" --state "$TMP_DIR/s1.db" >/dev/null || fail "register the operator on S1"
+# Registered through one replica, removed through the other, registered again: each change reaches
+# both, and only an admin may make one.
+[[ "$(http GET "$S1/api/v1/operators" not-a-token)" == 401 ]] || fail "operator registrations listed without a token: $(cat "$TMP_DIR/body")"
+cli "$S1" operator register vault "http://127.0.0.1:$OP_PORT" >/dev/null || fail "register the operator through S1"
+[[ "$(sql "SELECT endpoint FROM desk_operators WHERE kind = 'vault' AND NOT deleted")" == "http://127.0.0.1:$OP_PORT" ]] || fail "the registration is not shared: $(sql 'SELECT * FROM desk_operators')"
+wait_for 10 out_has "^vault .*endpoint=http://127.0.0.1:$OP_PORT" cli "$S2" operator list || fail "S2 does not list the operator registered through S1: $(cli "$S2" operator list)"
+cli "$S2" operator rm vault >/dev/null || fail "remove the operator through S2"
+wait_for 10 get_has "$S1" /api/v1/operators '"operators":[]' || fail "S1 still has the operator removed through S2: $(cat "$TMP_DIR/body")"
+cli "$S2" operator register vault "http://127.0.0.1:$OP_PORT" >/dev/null || fail "register the operator again through S2"
+wait_for 10 get_has "$S1" /api/v1/operators '"kind":"vault"' || fail "S1 does not have the operator registered again through S2: $(cat "$TMP_DIR/body")"
+# A replica started on Postgres for the first time, whose own state file registers that kind at
+# another endpoint, refuses to start and names both rather than pick one.
+"$DESK" operator register vault "http://localhost:$OP_PORT" --state "$TMP_DIR/s3.db" >/dev/null || fail "register the operator in a third state file"
+free_ports 1
+S3_PORT="$FREE_PORTS"
+if timeout 30 "$DESK" server --port "$S3_PORT" --token "$TOKEN" --state "$TMP_DIR/s3.db" --pg-url "$DB_URL" >"$TMP_DIR/s3.log" 2>&1; then fail "a replica with a conflicting registration started"; fi
+grep -F "kind 'vault' is registered at http://localhost:$OP_PORT in this state store and at http://127.0.0.1:$OP_PORT in PostgreSQL" "$TMP_DIR/s3.log" >/dev/null || fail "the refusal does not name both registrations: $(cat "$TMP_DIR/s3.log")"
+[[ "$(sql "SELECT endpoint FROM desk_operators WHERE kind = 'vault'")" == "http://127.0.0.1:$OP_PORT" ]] || fail "the refused replica changed the shared registration"
 cat "$TMP_DIR/cluster2.dcf" > "$TMP_DIR/cluster3.dcf"
 sed -i 's/^resources = \[/resources = [{ kind = vault, name = kv, spec { size = 2 } }, /' "$TMP_DIR/cluster3.dcf"
 grep -q 'kind = vault' "$TMP_DIR/cluster3.dcf" || fail "cluster3.dcf has no vault resource"
