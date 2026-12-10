@@ -422,21 +422,14 @@ fn test_failover_attaches_volumes_before_writing_the_placements() {
   testing.expect(moved, "and the replica placed there")
 }
 
-fn volume_events_of(arena: *mem.Arena, store: *const StateStore, kind: str) i64 {
-  n: i64 = 0
-  for e in list_events(arena, store, 200) catch [] {
-    if bytes.equal(e.kind, kind) { n += 1 }
-  }
-  return n
-}
-
-// A change that moved a volume (fenced it off its node and attached it to another) and was then
-// refused moves it back under new claims, so the replica still running where it was keeps its
-// disk; a volume changed by something else since is left alone. Events record both.
-fn test_volumes_a_refused_change_moved_are_moved_back() {
+// Until an apply or a drain is published, its ledger moves no volume off a node (no fence): the
+// moves are counted and left, so a change refused before it was published touched no disk a
+// running replica uses. A volume attached nowhere is attached then all the same. Once published,
+// a ledger that moves does the fence and the attach; while it has not, the placement waits.
+fn test_a_change_moves_no_volume_before_it_is_published() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := new_test_dir(arena, "volume-undo")
+  dir := new_test_dir(arena, "volume-deferred-moves")
   defer remove_test_dir(arena, dir)
   plugin := strings.format(arena, "{}/csi.sh", dir)
   write_script(arena, plugin, "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/ops.log\"\necho '{\"ok\":true,\"provider_id\":\"vol-1\"}'\n")
@@ -455,36 +448,52 @@ fn test_volumes_a_refused_change_moved_are_moved_back() {
   fake.* = FakeVolumeLedger{ have: true, rec: pv }
   cluster := volume_test_cluster(arena, plugin, "1GiB")
   on_n2 := db_on("n2")
+  db_dcf := "name = db\nruntime = process\ncmd = [/bin/true]\nvolumes = [\"data:/data:1GiB\"]\n"
+  placed := [AssignmentRecord{ instance_id: "db-0", node_name: "n2", namespace: "default", workload: "db", workload_dcf: db_dcf }]
 
-  // The change (a drain of n1, say) moves the volume to n2 with the lock let go...
+  // The change (a drain of n1, say) plans with the lock let go: nothing is fenced.
   sync.lock(lock)
   l := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
-  testing.expect(reconcile_cluster_volumes(arena, store, &l, &cluster, on_n2[..]).len == 0, "moved")
-  testing.expect(l.moves.items.len == 1 && bytes.equal(l.moves.items[0].from_node, "n1"), "the ledger notes where it was")
-  // ...and is refused: the volume goes back to n1, fenced off n2 first.
-  back := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
-  testing.expect(undo_volume_moves(arena, store, &back, l.moves.items, "the drain of node 'n1' was not applied") == 1, "moved back")
+  l.defer_moves = true
+  testing.expect(csi_detach_node_volumes(arena, store, &l, "n1") == 0, "the node's volume is not fenced")
+  testing.expect(reconcile_cluster_volumes(arena, store, &l, &cluster, on_n2[..]).len == 0, "planned")
   sync.unlock(lock)
+  testing.expect(l.moves_deferred == 2 && l.outcome == VolumeWritten, "both moves are left for later")
   empty := PersistentVolumeRecord{}
   cur := get_persistent_volume(arena, store, "default", "data") catch empty
-  testing.expect(bytes.equal(cur.attached_node, "n1") && bytes.equal(cur.phase, "bound") && cur.generation == 6, "bound to n1 again, in new generations")
-  testing.expect(bytes.equal(fake.rec.attached_node, "n1") && fake.rec.generation == 6, "and so in the shared ledger")
-  ops := read_text(arena, strings.format(arena, "{}/ops.log", dir))
-  testing.expect(bytes.equal(ops, "detach\nattach\ndetach\nattach\n"), ops)
-  testing.expect(volume_events_of(arena, store, "volume_move_undone") == 1, "an event says so")
+  testing.expect(bytes.equal(cur.attached_node, "n1") && bytes.equal(cur.phase, "bound") && cur.generation == 2, "still bound to n1, untouched")
+  testing.expect(fake.rec.generation == 2, "nothing claimed in the shared ledger")
+  testing.expect(read_text(arena, strings.format(arena, "{}/ops.log", dir)).len == 0, "no backend call")
+  pvs := list_persistent_volumes(arena, store) catch []
+  testing.expect(volume_moves_pending(arena, pvs, placed[..]), "the placement on n2 waits for a move")
+  testing.expect(bytes.contains(placement_volume_wait(arena, pvs, &placed[0], "n2"), "attached to node n1, not n2"), "and says so")
 
-  // Moved again, then changed by something else (an expansion): left as it is.
+  // Published: the move is made, fence first.
   sync.lock(lock)
-  l2 := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
-  testing.expect(reconcile_cluster_volumes(arena, store, &l2, &cluster, on_n2[..]).len == 0, "moved again")
-  grown := get_persistent_volume(arena, store, "default", "data") catch empty
-  grown.generation += 1
-  grown.size_bytes = 2147483648
-  upsert_persistent_volume(store, &grown) catch {}
-  back2 := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
-  testing.expect(undo_volume_moves(arena, store, &back2, l2.moves.items, "the apply of 't' was not applied") == 0, "not moved back")
+  m := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
+  testing.expect(reconcile_cluster_volumes(arena, store, &m, &cluster, on_n2[..]).len == 0, "moved")
   sync.unlock(lock)
-  testing.expect(volume_events_of(arena, store, "volume_move_kept") == 1, "an event says why")
+  cur = get_persistent_volume(arena, store, "default", "data") catch empty
+  testing.expect(bytes.equal(cur.attached_node, "n2") && bytes.equal(cur.phase, "bound") && cur.generation == 4, "bound to n2")
+  ops := read_text(arena, strings.format(arena, "{}/ops.log", dir))
+  testing.expect(bytes.equal(ops, "detach\nattach\n"), ops)
+  pvs = list_persistent_volumes(arena, store) catch []
+  testing.expect(!volume_moves_pending(arena, pvs, placed[..]) && placement_volumes_ready(arena, pvs, &placed[0], "n2"), "nothing waits any more")
+
+  // A volume attached nowhere is no move: attached even while moves are left.
+  loose := cur
+  loose.attached_node = ""
+  loose.phase = "available"
+  loose.generation = 5
+  upsert_persistent_volume(store, &loose) catch {}
+  fake.rec = loose
+  sync.lock(lock)
+  l3 := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
+  l3.defer_moves = true
+  testing.expect(reconcile_cluster_volumes(arena, store, &l3, &cluster, on_n2[..]).len == 0, "attached")
+  sync.unlock(lock)
+  cur = get_persistent_volume(arena, store, "default", "data") catch empty
+  testing.expect(l3.moves_deferred == 0 && bytes.equal(cur.attached_node, "n2") && bytes.equal(cur.phase, "bound"), "bound to n2 before the change is published")
 }
 
 // Under --pg-url, before Postgres was ever reached (nothing is pulled yet), the revocations in this

@@ -601,12 +601,11 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
 
   // Planned twice when volumes need the backend, as an apply is (see `cp_apply`): the disruption
-  // budget and the scheduling are checked before the volumes are touched, and a drain the second
-  // plan refuses anyway moves the volumes back to the node.
+  // budget and the scheduling are checked before the volumes are touched. The node's volumes are
+  // fenced and moved only once the drain is published (`cp_move_published_volumes`), so a drain
+  // refused before then leaves them, and the replicas using them, as they were.
   // Why the volumes could not all be attached the first time: not tried again inside the change.
   attach_err := ""
-  moved := change_volume_moves(arena)
-  defer cp_undo_change_volumes(arena, cp, moved, strings.format(arena, "the drain of node '{}' was not applied", node_name))
   for attempt in 0..2 {
     sync.lock(&cp.lock)
     cp_catch_up_locked(arena, cp)
@@ -692,11 +691,13 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     }
     record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
     record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
-    // Fence the node's volumes, then attach them where their workloads now run, before the new
-    // placements are published: no agent starts a replica before its volume left the drained node.
-    // What is done on the backend is recorded whatever becomes of the drain (see `VolumeLedger`).
+    // The volumes the new placements need that are attached nowhere are attached before the
+    // drain is published; the node's own are fenced and moved after (`VolumeLedger.defer_moves`),
+    // and no agent is sent a replica before its volume is there (`placement_volume_wait`). What is
+    // done on the backend is recorded whatever becomes of the drain (see `VolumeLedger`).
     vl := cp_volume_ledger(arena, cp, true)
     vl.plan_only = attempt == 0
+    vl.defer_moves = true
     _ = csi_detach_node_volumes(arena, cp.store, &vl, node_name)
     vol_err := ""
     if attach_err.len > 0 {
@@ -709,11 +710,11 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       // around each claim and backend call, and the drain is planned again on what they became.
       cp_drop_change_locked(arena, cp, cs)
       rl := cp_volume_ledger_releasing(arena, cp)
+      rl.defer_moves = true
       _ = csi_detach_node_volumes(arena, cp.store, &rl, node_name)
       if rl.outcome == VolumeWritten && expanded.cluster.volumes.len > 0 {
         vol_err = reconcile_cluster_volumes(arena, cp.store, &rl, &expanded.cluster, sched.placements)
       }
-      cp_note_volume_moves(moved, &rl)
       if rl.outcome != VolumeWritten {
         cp_reload_shared_locked(arena, cp)
         sync.unlock(&cp.lock)
@@ -731,7 +732,6 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       // drain is planned on a stale copy, so it is not applied.
       cp_drop_change_locked(arena, cp, cs)
       volume_ledger_flush(cp.store, &vl)
-      cp_note_volume_moves(moved, &vl)
       cp_reload_shared_locked(arena, cp)
       sync.unlock(&cp.lock)
       msg := HaConflictError
@@ -742,8 +742,6 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     if vol_err.len > 0 { console.eprintln("desk server: drain of '{}': {}", node_name, vol_err) }
     change := cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs)
     volume_ledger_flush(cp.store, &vl)
-    cp_note_volume_moves(moved, &vl)
-    moved.applied = change == ChangeKept
     if change != ChangeKept {
       sync.unlock(&cp.lock)
       try send_json(res, change_status(change), json_err(arena, change_error(change)))
@@ -751,6 +749,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     }
     sync.unlock(&cp.lock)
     ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
+    if vl.moves_deferred > 0 { cp_move_published_volumes(arena, cp, &expanded.cluster, node_name) }
     console.println("desk server: drained node '{}' ({} placement(s) rescheduled onto remaining nodes)", node_name, sched.placements.len)
     try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\",\"placements\":{}}}", json.write_string(arena, node_name), sched.placements.len))
   }

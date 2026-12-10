@@ -864,29 +864,6 @@ pub struct VolumeEvent {
 // A claim is then also written to the local record (only over the generation it claimed, without
 // a shared ledger), so a local request for the same volume finds it in progress, and every local
 // write keeps a later generation another thread wrote meanwhile.
-// A volume a ledger moved off node `from_node`; `generation` is the record it last settled.
-pub struct VolumeMove {
-  namespace: str,
-  name: str,
-  from_node: str,
-  generation: i64,
-}
-
-// Notes that `l` settled volume `ns`/`name` in `generation`, having found it on `from_node`
-// (the node it was on before this ledger first moved it is kept).
-fn vol_note_move(l: *VolumeLedger, ns: str, name: str, from_node: str, generation: i64) {
-  if l == nil { return }
-  for i in 0..l.moves.items.len {
-    m := &l.moves.items[i]
-    if bytes.equal(m.namespace, ns) && bytes.equal(m.name, name) {
-      m.generation = generation
-      return
-    }
-  }
-  if from_node.len == 0 { return }
-  array.push(&l.moves, VolumeMove{ namespace: ns, name: name, from_node: from_node, generation: generation })
-}
-
 pub struct VolumeLedger {
   write: VolumeWriteFn,
   ctx: rawptr,
@@ -898,9 +875,12 @@ pub struct VolumeLedger {
   needs_work: bool,
   pending: array.Array<PersistentVolumeRecord>,
   events: array.Array<VolumeEvent>,
-  // The volumes this ledger moved off a node (fenced, or attached elsewhere), with where each was
-  // first, so a change refused after it moved them can move them back (`undo_volume_moves`).
-  moves: array.Array<VolumeMove>,
+  // Moves are left for later: no volume attached to a node is detached from it or attached
+  // elsewhere (no fence), and `moves_deferred` counts each one left. An apply or a drain sets it
+  // until its change is published (see `cp_move_published_volumes`), so a change refused before
+  // then has touched no running replica's disk.
+  defer_moves: bool,
+  moves_deferred: usize,
   // VolumeWritten, or the first claim that failed (VolumeConflict, VolumeLedgerDown,
   // VolumeUnknown or VolumePlanned).
   outcome: i32,
@@ -914,7 +894,6 @@ pub fn volume_ledger(arena: *mem.Arena, write: VolumeWriteFn, ctx: rawptr, defer
     release: nil,
     pending: array.make_borrowing<PersistentVolumeRecord>(arena),
     events: array.make_borrowing<VolumeEvent>(arena),
-    moves: array.make_borrowing<VolumeMove>(arena),
     outcome: VolumeWritten,
   }
 }
@@ -929,7 +908,6 @@ pub fn volume_ledger_releasing(arena: *mem.Arena, write: VolumeWriteFn, ctx: raw
     release: lock,
     pending: array.make_borrowing<PersistentVolumeRecord>(arena),
     events: array.make_borrowing<VolumeEvent>(arena),
-    moves: array.make_borrowing<VolumeMove>(arena),
     outcome: VolumeWritten,
   }
 }
@@ -1344,6 +1322,11 @@ pub fn reconcile_cluster_volumes(
     }
 
     if target_node.len > 0 && !(bytes.equal(pv.attached_node, target_node) && bytes.equal(pv.phase, "bound")) {
+      if l != nil && l.defer_moves && pv.attached_node.len > 0 {
+        // A move off another node (a fence, for a ReadWriteOnce volume): left for later.
+        l.moves_deferred += 1
+        continue
+      }
       err := vol_attach_to(arena, store, l, &pv, target_node, now)
       if err.len > 0 { return err }
     }
@@ -1401,6 +1384,27 @@ pub fn placement_volume_wait(arena: *mem.Arena, pvs: []const PersistentVolumeRec
   return ""
 }
 
+// Whether one of the placements `assigns` waits for a volume (one of `pvs`) that is settled on
+// another node or on none: one a move should take where the placement is.
+pub fn volume_moves_pending(arena: *mem.Arena, pvs: []const PersistentVolumeRecord, assigns: []const AssignmentRecord) bool {
+  if pvs.len == 0 { return false }
+  for i in 0..assigns.len {
+    a := &assigns[i]
+    pw := parse_workload_source(arena, a.workload_dcf)
+    if !pw.ok { continue }
+    for vm in pw.workload.volumes {
+      if !bytes.equal(vm.kind, "persistent") { continue }
+      for j in 0..pvs.len {
+        pv := &pvs[j]
+        if !bytes.equal(pv.namespace, a.namespace) || !bytes.equal(pv.name, vm.name) { continue }
+        settled := bytes.equal(pv.phase, "available") || bytes.equal(pv.phase, "bound")
+        if settled && !volume_ready_on(pv, a.node_name) { return true }
+      }
+    }
+  }
+  return false
+}
+
 // Whether placement `a` may be handed to its node `node` (`placement_volume_wait`).
 pub fn placement_volumes_ready(arena: *mem.Arena, pvs: []const PersistentVolumeRecord, a: *const AssignmentRecord, node: str) bool {
   return placement_volume_wait(arena, pvs, a, node).len == 0
@@ -1431,7 +1435,6 @@ fn vol_attach_to(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, 
     }
     vol_settle(arena, store, l, &done, c.generation)
     if ar.fenced {
-      vol_note_move(l, pv.namespace, pv.name, prev_node, done.generation)
       vol_event(store, l, pv.namespace, pv.name, "volume_detach", strings.format(arena, "detached {} from node '{}' (fenced gen={}); the attach to '{}' then failed", done.provider_id, prev_node, done.generation, target_node))
     }
     return strings.format(arena, "volume {}/{} attach to '{}' failed: {}", pv.namespace, pv.name, target_node, ar.error)
@@ -1440,34 +1443,8 @@ fn vol_attach_to(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, 
   done.phase = "bound"
   if ar.mount_path.len > 0 { done.mount_path = ar.mount_path }
   vol_settle(arena, store, l, &done, c.generation)
-  vol_note_move(l, pv.namespace, pv.name, prev_node, done.generation)
   vol_event(store, l, pv.namespace, pv.name, "volume_attach", strings.format(arena, "attached {} -> {} (gen={}, prev='{}')", done.provider_id, target_node, done.generation, prev_node))
   return ""
-}
-
-// After a change that moved volumes (`moves`, see `VolumeLedger.moves`) was refused: attaches each
-// back to the node it was on, under new claims, where nothing changed it since this change settled
-// it. A `volume_move_undone` event records each one moved back, a `volume_move_kept` event each
-// one that could not be (`why` says what was refused). Returns how many were moved back.
-pub fn undo_volume_moves(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, moves: []const VolumeMove, why: str) usize {
-  undone: usize = 0
-  for m in moves {
-    cur := vol_get(arena, store, l, m.namespace, m.name)
-    if cur.name.len == 0 { continue }
-    if bytes.equal(cur.attached_node, m.from_node) && bytes.equal(cur.phase, "bound") { continue }
-    if cur.generation != m.generation || volume_in_progress(&cur) {
-      vol_event(store, l, m.namespace, m.name, "volume_move_kept", strings.format(arena, "{}; the volume was moved off node '{}' for it, and has changed since, so it is left as it is (attached to '{}', {})", why, m.from_node, cur.attached_node, cur.phase))
-      continue
-    }
-    err := vol_attach_to(arena, store, l, &cur, m.from_node, now_unix_secs())
-    if err.len > 0 {
-      vol_event(store, l, m.namespace, m.name, "volume_move_kept", strings.format(arena, "{}; moving the volume back to node '{}' failed: {}", why, m.from_node, err))
-      continue
-    }
-    vol_event(store, l, m.namespace, m.name, "volume_move_undone", strings.format(arena, "{}; the volume was moved back to node '{}'", why, m.from_node))
-    undone += 1
-  }
-  return undone
 }
 
 // Detaches/fences every persistent volume currently attached to `node_name` (used on node drain
@@ -1489,6 +1466,10 @@ pub fn csi_detach_node_volumes(arena: *mem.Arena, store: *const StateStore, l: *
       if v.name.len == 0 { continue }
     }
     if !bytes.equal(v.attached_node, node_name) { continue }
+    if l != nil && l.defer_moves {
+      l.moves_deferred += 1
+      continue
+    }
     c := volume_claim_of(&v, "detaching", "", now)
     if volume_claim(arena, store, l, &c, v.generation) != VolumeWritten { continue }
     // A fence stands even when the backend did not confirm the detach: the node is gone or going.
@@ -1501,7 +1482,6 @@ pub fn csi_detach_node_volumes(arena: *mem.Arena, store: *const StateStore, l: *
     upd.generation = c.generation + 1
     upd.updated_at = now
     vol_settle(arena, store, l, &upd, c.generation)
-    vol_note_move(l, v.namespace, v.name, node_name, upd.generation)
     vol_event(store, l, v.namespace, v.name, "volume_detach", strings.format(arena, "detached {} from node '{}' (fenced gen={})", v.provider_id, node_name, upd.generation))
     detached += 1
   }

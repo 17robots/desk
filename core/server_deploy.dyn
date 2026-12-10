@@ -196,39 +196,88 @@ fn cp_expand_in_change_locked(arena: *mem.Arena, cp: *ControlPlane, cluster: *co
   return expanded
 }
 
-// Rolls back a change that expanded resources: the secrets operators returned for it are kept.
-// The volumes a change moved on the backend before it was applied (see `VolumeLedger.moves`):
-// moved back when the change ends without being applied (`cp_undo_change_volumes`).
-struct ChangeVolumeMoves {
-  moves: array.Array<VolumeMove>,
-  applied: bool,
-}
-
-fn change_volume_moves(arena: *mem.Arena) *ChangeVolumeMoves {
-  m := mem.push<ChangeVolumeMoves>(arena)
-  m.* = ChangeVolumeMoves{ moves: array.make_borrowing<VolumeMove>(arena) }
-  return m
-}
-
-// Adds the moves ledger `l` made. Caller holds cp.lock.
-fn cp_note_volume_moves(m: *ChangeVolumeMoves, l: *VolumeLedger) {
-  for mv in l.moves.items { array.push(&m.moves, mv) }
-}
-
-// Run when a change that moved volumes ends (takes cp.lock): unless it was applied, the volumes it
-// moved are moved back where nothing changed them since, so no replica that still runs where they
-// were is left without them (`undo_volume_moves`); events record what was done.
-fn cp_undo_change_volumes(arena: *mem.Arena, cp: *ControlPlane, m: *ChangeVolumeMoves, why: str) {
-  if m.applied || m.moves.items.len == 0 { return }
+// Moves the volumes a published change left where they were (`VolumeLedger.defer_moves`): each
+// one attached to a node other than the one its workload is placed on now is fenced off it and
+// attached there, and the volumes of a drained node (`drained`, when it is still cordoned) are
+// detached from it, under claims, with cp.lock let go around each claim and backend call. An apply
+// or a drain does this only once its change was published, so one refused first moved nothing.
+// The placements are read again after catching up, so a change published meanwhile is followed,
+// not this one's plan. No node is sent a replica before its volume is there
+// (`placement_volume_wait`); a move that fails is logged with a `volume_move_failed` event, and the
+// leader tries it again (`cp_settle_held_back_volumes`).
+fn cp_move_published_volumes(arena: *mem.Arena, cp: *ControlPlane, cluster: *const ClusterSpec, drained: str) {
   sync.lock(&cp.lock)
   cp_catch_up_locked(arena, cp)
   rl := cp_volume_ledger_releasing(arena, cp)
-  undone := undo_volume_moves(arena, cp.store, &rl, m.moves.items, why)
-  cp_bump_version_locked(cp)
+  if drained.len > 0 {
+    for n in list_nodes(arena, cp.store) catch [] {
+      if bytes.equal(n.name, drained) && bytes.equal(n.status, "cordoned") { _ = csi_detach_node_volumes(arena, cp.store, &rl, drained) }
+    }
+  }
+  err := ""
+  if rl.outcome == VolumeWritten && cluster.volumes.len > 0 {
+    err = reconcile_cluster_volumes(arena, cp.store, &rl, cluster, placements_of_assignments(arena, list_assignments(arena, cp.store) catch []))
+  }
+  if err.len == 0 && rl.outcome != VolumeWritten { err = "a volume could not be claimed in the shared ledger (another replica is changing it, or Postgres could not be reached)" }
+  if err.len > 0 { record_event(cp.store, "system", "volumes", "volume_move_failed", err) catch {} }
   sync.unlock(&cp.lock)
-  console.eprintln("desk server: {}; moved {} of {} volume(s) back", why, undone, m.moves.items.len)
+  if err.len > 0 { console.eprintln("desk server: moving volumes after a published change: {} (the leader tries again)", err) }
 }
 
+// The placements assignments `assigns` record (for `reconcile_cluster_volumes`).
+fn placements_of_assignments(arena: *mem.Arena, assigns: []const AssignmentRecord) []Placement {
+  out := mem.push_array<Placement>(arena, assigns.len)
+  for i in 0..assigns.len {
+    a := &assigns[i]
+    out[i] = Placement{
+      instance_id: a.instance_id,
+      node_name: a.node_name,
+      node_address: "",
+      namespace: a.namespace,
+      workload: a.workload,
+      replica_index: #cast(u32, a.replica_index),
+      spec_hash: a.spec_hash,
+      workload_dcf: a.workload_dcf,
+      port: a.port,
+      gpu_indices: a.gpu_indices,
+    }
+  }
+  return out
+}
+
+// Run by the leader every 30 seconds (cp.lock held, no transaction open): when a placement waits
+// for a volume that is settled somewhere else (a move after a published change failed, or the
+// replica that published it stopped first), the active revision's settled volumes are reconciled
+// with the placements as they are, with cp.lock let go around each claim and backend call. A
+// volume being provisioned, or whose provision failed, is left to the next apply.
+fn cp_settle_held_back_volumes(arena: *mem.Arena, cp: *ControlPlane) {
+  assigns := list_assignments(arena, cp.store) catch []
+  pvs := list_persistent_volumes(arena, cp.store) catch []
+  if !volume_moves_pending(arena, pvs, assigns) { return }
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  if rev.id == 0 || rev.canonical_dcf.len == 0 { return }
+  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "settle.dcf")
+  if !loaded.ok { return }
+  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  if !expanded.ok { return }
+  settled := array.make_borrowing<PersistentVolumeClaimSpec>(arena)
+  for v in expanded.cluster.volumes {
+    for pv in pvs {
+      if bytes.equal(pv.namespace, v.namespace) && bytes.equal(pv.name, v.name) && (bytes.equal(pv.phase, "available") || bytes.equal(pv.phase, "bound")) {
+        array.push(&settled, v)
+      }
+    }
+  }
+  if settled.items.len == 0 { return }
+  c := expanded.cluster
+  c.volumes = settled.items
+  rl := cp_volume_ledger_releasing(arena, cp)
+  err := reconcile_cluster_volumes(arena, cp.store, &rl, &c, placements_of_assignments(arena, assigns))
+  if err.len > 0 { console.eprintln("desk server: moving volumes to the replicas waiting for them: {}", err) }
+}
+
+// Rolls back a change that expanded resources: the secrets operators returned for it are kept.
 fn cp_drop_change_locked(arena: *mem.Arena, cp: *ControlPlane, cs: *ChangeSecrets) {
   store_rollback(cp.store)
   cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
@@ -300,9 +349,9 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   // change is dropped while they are reconciled with cp.lock let go around each backend call (see
   // `VolumeLedger`); the second is planned on what they became. Every refusal that does not depend
   // on the volumes (RBAC, quota, policy, scheduling) is checked in the first plan, before they are
-  // touched; one the second plan meets anyway (the cluster changed meanwhile) moves them back.
-  moved := change_volume_moves(arena)
-  defer cp_undo_change_volumes(arena, cp, moved, strings.format(arena, "the apply of '{}' was not applied", loaded.cluster.name))
+  // touched. Volumes that move off a node (fenced, for ReadWriteOnce) are moved only once the
+  // change is published (`cp_move_published_volumes`): one refused before then touched no disk a
+  // running replica uses.
   for attempt in 0..2 {
     subj = effective_rbac_subject(&auth, req)
     sync.lock(&cp.lock)
@@ -468,13 +517,15 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
     record_audit(cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len)) catch {}
 
-    // Reconcile declared CSI persistent volumes (provision, online expand, RWO fence & attach)
-    // before the placements they follow are published, so no agent starts a replica on a node
-    // before its volume is fenced off the old one. What is done on the backend is recorded
-    // whatever becomes of the change (see `VolumeLedger`); a volume that could not be reconciled
-    // fails the apply.
+    // Reconcile declared CSI persistent volumes (provision, online expand, attach where a volume
+    // is attached nowhere) before the placements they follow are published. A volume attached to
+    // another node is moved (fenced and attached) after the change is published; until it is
+    // there, its node is not sent the replica (`placement_volume_wait`). What is done on the
+    // backend is recorded whatever becomes of the change (see `VolumeLedger`); a volume that
+    // could not be reconciled fails the apply.
     vl := cp_volume_ledger(arena, cp, true)
     vl.plan_only = attempt == 0
+    vl.defer_moves = true
     vol_err := ""
     if expanded.cluster.volumes.len > 0 {
       vol_err = reconcile_cluster_volumes(arena, cp.store, &vl, &expanded.cluster, sched.placements)
@@ -486,8 +537,8 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       // then, say after a node was lost meanwhile, is reconciled inside it).
       cp_drop_change_locked(arena, cp, cs)
       rl := cp_volume_ledger_releasing(arena, cp)
+      rl.defer_moves = true
       vol_err = reconcile_cluster_volumes(arena, cp.store, &rl, &expanded.cluster, sched.placements)
-      cp_note_volume_moves(moved, &rl)
       if vol_err.len > 0 {
         if rl.outcome != VolumeWritten { cp_reload_shared_locked(arena, cp) }
         sync.unlock(&cp.lock)
@@ -502,7 +553,6 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     if vol_err.len > 0 {
       store_rollback(cp.store)
       volume_ledger_flush(cp.store, &vl)
-      cp_note_volume_moves(moved, &vl)
       cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
       if vl.outcome != VolumeWritten { cp_reload_shared_locked(arena, cp) }
       sync.unlock(&cp.lock)
@@ -513,8 +563,6 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     }
     change := cp_finish_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs.written.items)
     volume_ledger_flush(cp.store, &vl)
-    cp_note_volume_moves(moved, &vl)
-    moved.applied = change == ChangeKept
     if change != ChangeKept {
       cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
       sync.unlock(&cp.lock)
@@ -540,6 +588,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       cp.last_rollout_state = "complete"
     }
     sync.unlock(&cp.lock)
+    if vl.moves_deferred > 0 { cp_move_published_volumes(arena, cp, &expanded.cluster, "") }
 
     b := strings.Builder{ arena: arena }
     strings.push(
