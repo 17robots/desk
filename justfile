@@ -60,6 +60,6 @@ verify: test build
     ./scripts/smoke.sh ./build/desk
     ./scripts/smoke_multinode.sh ./build/desk
 
-# Run one smoke suite (lifecycle, containers, security, operators, gitops or multinode)
+# Run one smoke suite (lifecycle, containers, security, operators, gitops, multinode, or ha: needs podman or DESK_HA_PG_URL)
 smoke suite: build
     ./scripts/smoke_{{suite}}.sh ./build/desk

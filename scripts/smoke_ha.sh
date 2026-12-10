@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# The HA control plane: two `desk server` replicas sharing one PostgreSQL store and one agent that
+# talks only to the standby. A cron schedule fires exactly once per due minute; a `desk exec` job
+# reaches the agent through either replica; when the leader is killed while a cron run and an
+# exec job are queued for the (paused) agent, the standby takes over and delivers both, once; and
+# the old leader, back as a standby, can scale the workload up and down for that agent.
+#
+# Postgres comes from DESK_HA_PG_URL when it is set (a server this run may create a database on,
+# such as CI's service container; needs psql), else from a throwaway podman container of
+# docker.io/library/postgres:16. Each run uses its own database, container name and ports, and
+# removes them on exit, also when a check fails.
+# Usage: scripts/smoke_ha.sh [path/to/desk]
+# shellcheck source=smoke_lib.sh
+. "$(dirname "$0")/smoke_lib.sh" "$@"
+# Run the EXIT trap (cleanup) when interrupted too.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+RUN_ID="$$_${RANDOM}${RANDOM}"
+DB="desk_ha_$RUN_ID"
+TOKEN="desk_smoke_token_ha_$RUN_ID"
+free_ports 3
+read -r PG_PORT S1_PORT S2_PORT <<<"$FREE_PORTS"
+S1="http://127.0.0.1:$S1_PORT"
+S2="http://127.0.0.1:$S2_PORT"
+PG_CONTAINER=""
+PG_ADMIN_URL=""
+AGENT_PID=""
+
+ha_cleanup() {
+  # A paused agent would never see the TERM the suite's cleanup sends it.
+  if [[ -n "$AGENT_PID" ]]; then kill -CONT "$AGENT_PID" 2>/dev/null || true; fi
+  if [[ -n "$PG_CONTAINER" ]]; then
+    podman rm -f -t 0 "$PG_CONTAINER" >/dev/null 2>&1 || true
+  elif [[ -n "$PG_ADMIN_URL" ]]; then
+    psql "$PG_ADMIN_URL" -q -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE)" >/dev/null 2>&1 || true
+  fi
+}
+SMOKE_CLEANUP=ha_cleanup
+
+# sql QUERY: runs QUERY on this run's database and prints the rows (unaligned, no headers).
+sql() {
+  if [[ -n "$PG_CONTAINER" ]]; then
+    podman exec "$PG_CONTAINER" psql -U postgres -d "$DB" -Atq -c "$1"
+  else
+    psql "$DB_URL" -Atq -c "$1"
+  fi
+}
+
+echo "==> PostgreSQL (database $DB)"
+if [[ -n "${DESK_HA_PG_URL:-}" ]]; then
+  PG_ADMIN_URL="$DESK_HA_PG_URL"
+  wait_for 30 psql "$PG_ADMIN_URL" -Atq -c 'SELECT 1' || fail "cannot reach DESK_HA_PG_URL"
+  psql "$PG_ADMIN_URL" -q -c "CREATE DATABASE \"$DB\"" >/dev/null || fail "cannot create database $DB"
+  DB_URL="$(python3 -I -c 'import sys, urllib.parse as u; p = u.urlsplit(sys.argv[1]); print(u.urlunsplit(p._replace(path="/" + sys.argv[2])))' "$PG_ADMIN_URL" "$DB")"
+else
+  command -v podman >/dev/null || fail "set DESK_HA_PG_URL or install podman"
+  PG_CONTAINER="desk-ha-smoke-$RUN_ID"
+  podman run -d --rm --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=desk -p "127.0.0.1:$PG_PORT:5432" \
+    --tmpfs /var/lib/postgresql/data docker.io/library/postgres:16 >/dev/null || fail "cannot start postgres"
+  # Over TCP: the server the image runs while it initializes only listens on its Unix socket.
+  wait_for 60 podman exec "$PG_CONTAINER" pg_isready -q -h 127.0.0.1 -U postgres || fail "postgres did not come up"
+  podman exec "$PG_CONTAINER" psql -U postgres -q -c "CREATE DATABASE \"$DB\"" >/dev/null || fail "cannot create database $DB"
+  DB_URL="postgres://postgres:desk@127.0.0.1:$PG_PORT/$DB"
+fi
+
+echo "==> two desk servers on it (the first is the leader) and an agent on the standby"
+# Replicas share the master key, so each can decrypt secrets and check node credentials.
+export DESK_MASTER_KEY
+DESK_MASTER_KEY="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')"
+start_s1() {
+  start_server "$S1_PORT" "$TMP_DIR/s1.log" --token "$TOKEN" --node-ttl 60 --state "$TMP_DIR/s1.db" --pg-url "$DB_URL"
+  S1_PID=$LAST_PID
+}
+role_of() { curl -sf "$1/api/v1/health" | grep -o '"ha_role":"[a-z]*"' | cut -d'"' -f4; }
+start_s1
+wait_for 10 out_has '^leader$' role_of "$S1" || fail "the first server did not become leader"
+start_server "$S2_PORT" "$TMP_DIR/s2.log" --token "$TOKEN" --node-ttl 60 --state "$TMP_DIR/s2.db" --pg-url "$DB_URL"
+[[ "$(role_of "$S2")" == standby ]] || fail "the second server is not a standby: $(role_of "$S2")"
+start_agent "$TMP_DIR/agent.db" "$TMP_DIR/agent.log" --server "$S2" --token "$TOKEN" --name ha-w1 \
+  --address 127.0.0.1 --cpu 4000 --interval 250
+AGENT_PID=$LAST_PID
+# cli URL ARGS...: a desk command against one replica (flags go last, so never use it with `--`).
+cli() { local url="$1"; shift; "$DESK" "$@" --server "$url" --token "$TOKEN"; }
+wait_for 10 out_has 'ha-w1.*status=ready' cli "$S1" nodes || fail "the leader does not see the node that joined the standby: $(cli "$S1" nodes)"
+
+echo "==> apply on the leader; the agent on the standby runs the workload"
+cat > "$TMP_DIR/cluster.dcf" <<DCF
+name = ha-smoke
+workloads = [
+  {
+    name = app
+    runtime = process
+    cmd = [/bin/sh, "-c", "sleep 600"]
+    schedules = [{ name = tick, cron = "* * * * *", cmd = [/bin/sh, "-c", "date -u +%H:%M >> $TMP_DIR/cron.log"] }]
+  }
+]
+DCF
+cli "$S1" apply "$TMP_DIR/cluster.dcf" | grep 'default/app \[replica 0\] -> node ha-w1' >/dev/null || fail "apply"
+wait_for 15 out_has 'running  healthy=yes' cli "$S1" status || fail "the leader never saw the replica healthy: $(cli "$S1" status)"
+
+echo "==> the schedule fires while the agent talks to the standby"
+# The minute of the apply is due at once (see docs/workloads.md).
+cron_lines() { if [[ -f "$TMP_DIR/cron.log" ]]; then wc -l < "$TMP_DIR/cron.log"; else echo 0; fi; }
+cron_more_than() { [[ "$(cron_lines)" -gt "$1" ]]; }
+wait_for 20 cron_more_than 0 || fail "the schedule did not fire: $(sql 'SELECT * FROM desk_schedule_runs')"
+
+echo "==> desk exec reaches the agent through either replica"
+remote_exec() { "$DESK" exec app --server "$1" --token "$TOKEN" -- /bin/echo "$2"; }
+[[ "$(remote_exec "$S1" via-leader)" == via-leader ]] || fail "exec through the leader"
+[[ "$(remote_exec "$S2" via-standby)" == via-standby ]] || fail "exec through the standby"
+
+echo "==> kill the leader while a cron run and an exec job wait for the paused agent"
+# Pause in the second half of a minute, so the next due run is claimed while the agent is away.
+until (( 10#$(date -u +%S) >= 40 )); do sleep 0.5; done
+before="$(cron_lines)"
+kill -STOP "$AGENT_PID"
+c="$(http POST "$S1/api/v1/exec/default/app" "$TOKEN" "{\"cmd\":[\"/bin/sh\",\"-c\",\"echo queued-exec >> $TMP_DIR/exec.log; echo ran-once\"]}")"
+[[ "$c" == 200 ]] || fail "queue an exec job on the leader: HTTP $c $(cat "$TMP_DIR/body")"
+REQ_ID="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["req_id"])' "$TMP_DIR/body")"
+queued_cron() { [[ "$(sql "SELECT count(*) FROM desk_node_jobs WHERE cron_run > 0 AND state = 'queued'")" == 1 ]]; }
+wait_for 75 queued_cron || fail "the leader did not queue the next run: $(sql 'SELECT req_id, state FROM desk_node_jobs')"
+[[ "$(sql "SELECT state FROM desk_node_jobs WHERE req_id = '$REQ_ID'")" == queued ]] || fail "the exec job is not queued"
+kill -KILL "$S1_PID"
+wait "$S1_PID" 2>/dev/null || true
+wait_for 15 out_has '^leader$' role_of "$S2" || fail "the standby did not take over"
+kill -CONT "$AGENT_PID"
+
+echo "==> the new leader delivers both, once"
+exec_done() { [[ "$(http GET "$S2/api/v1/exec/result/$REQ_ID" "$TOKEN")" == 200 ]] && grep '"done":true' "$TMP_DIR/body" >/dev/null; }
+wait_for 20 exec_done || fail "the queued exec job never finished: $(cat "$TMP_DIR/body")"
+grep 'ran-once' "$TMP_DIR/body" >/dev/null || fail "exec output: $(cat "$TMP_DIR/body")"
+wait_for 20 cron_more_than "$before" || fail "the queued cron run was lost: $(sql 'SELECT * FROM desk_node_jobs')"
+
+echo "==> the old leader comes back as a standby; scaling through it reaches the agent on the other"
+after_failover="$(cron_lines)"
+start_s1
+[[ "$(role_of "$S1")" == standby ]] || fail "the restarted server is not a standby: $(role_of "$S1")"
+agent_replicas() { [[ "$("$DESK" status --state "$TMP_DIR/agent.db" | grep -c 'default/app.*running')" == "$1" ]]; }
+cli "$S1" scale app 2 >/dev/null || fail "scale up through the standby"
+wait_for 15 agent_replicas 2 || fail "the agent did not start the second replica: $("$DESK" status --state "$TMP_DIR/agent.db")"
+cli "$S1" scale app 1 >/dev/null || fail "scale down through the standby"
+wait_for 15 agent_replicas 1 || fail "the agent did not stop the removed replica: $("$DESK" status --state "$TMP_DIR/agent.db")"
+
+echo "==> the new leader fires the next minute's run too"
+wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
+sleep 3
+
+echo "==> nothing was lost or run twice"
+[[ "$(grep -c queued-exec "$TMP_DIR/exec.log")" == 1 ]] || fail "the queued exec job ran $(grep -c queued-exec "$TMP_DIR/exec.log") times"
+runs="$(sql "SELECT count(*) FROM desk_schedule_runs")"
+ok_runs="$(sql "SELECT count(*) FROM desk_schedule_runs WHERE ran_at > 1 AND exit_code = 0")"
+span="$(sql "SELECT (max(due_at) - min(due_at)) / 60 + 1 FROM desk_schedule_runs")"
+[[ "$ok_runs" == "$runs" ]] || fail "not every run finished ok: $(sql 'SELECT * FROM desk_schedule_runs')"
+[[ "$runs" == "$span" ]] || fail "$runs runs over $span due minutes: $(sql 'SELECT due_at FROM desk_schedule_runs ORDER BY due_at')"
+[[ "$(cron_lines)" == "$runs" ]] || fail "the agent ran $(cron_lines) cron commands for $runs due minutes: $(cat "$TMP_DIR/cron.log")"
+[[ "$(sort "$TMP_DIR/cron.log" | uniq -d)" == "" ]] || fail "a minute ran twice: $(cat "$TMP_DIR/cron.log")"
+[[ "$(sql "SELECT count(*) FROM desk_node_jobs WHERE state <> 'done'")" == 0 ]] || fail "jobs left over: $(sql 'SELECT req_id, state FROM desk_node_jobs')"
+
+pass "HA SMOKE TEST PASSED! ($runs cron runs over $span minutes, leader failover)"
