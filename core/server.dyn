@@ -216,7 +216,8 @@ fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
   if !cp.ha.enabled { return true }
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
-  if ha_publish_placements(arena, &cp.ha, assigns, dns, HaRevision{}, []) { return true }
+  crs := list_custom_resources(arena, cp.store) catch []
+  if ha_publish_placements(arena, &cp.ha, assigns, dns, crs, HaRevision{}, []) { return true }
   cp_reload_shared_locked(arena, cp)
   return false
 }
@@ -242,8 +243,9 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
   }
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
+  crs := list_custom_resources(arena, cp.store) catch []
   secrets := list_secrets_changed_since(arena, cp.store, secrets_since)
-  if ha_publish_placements(arena, &cp.ha, assigns, dns, rev, secrets) {
+  if ha_publish_placements(arena, &cp.ha, assigns, dns, crs, rev, secrets) {
     store_commit(cp.store)
     cp.assignments_version += 1
     return true
@@ -251,6 +253,17 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
   store_rollback(cp.store)
   cp_reload_shared_locked(arena, cp)
   return false
+}
+
+// Under --pg-url, shares the volume records written at or after `since` (see `ha_share_volumes`).
+fn cp_share_volumes_locked(arena: *mem.Arena, cp: *ControlPlane, since: i64) {
+  if !cp.ha.enabled { return }
+  vols := list_persistent_volumes(arena, cp.store) catch []
+  changed := array.make_borrowing<PersistentVolumeRecord>(arena)
+  for v in vols {
+    if v.updated_at >= since { array.push(&changed, v) }
+  }
+  if changed.items.len > 0 { ha_share_volumes(arena, &cp.ha, changed.items) }
 }
 
 // The error a request gets when its change lost a race with another replica's (see above).
@@ -517,6 +530,7 @@ fn cp_health_loop(cp: *ControlPlane) {
     }
     if is_leader {
       cp_check_rollout_locked(tick_arena, cp)
+      heal_started := now_unix_secs()
       healed := heal_failed_nodes_once(tick_arena, cp.store, cp.cloud_cfg.node_ttl_secs)
       changed := healed > 0
       if healed == 0 && cp.reheal_pending {
@@ -526,6 +540,8 @@ fn cp_health_loop(cp: *ControlPlane) {
         if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
         changed = reschedule_active_revision(tick_arena, cp.store, ttl)
       }
+      // Volumes fenced or attached while healing are shared whether or not the placements are.
+      if changed { cp_share_volumes_locked(tick_arena, cp, heal_started) }
       cp.reheal_pending = changed && !cp_assignments_changed_locked(tick_arena, cp)
       if tick % 5 == 0 {
         scaled := cp_autoscale_once_locked(tick_arena, cp)

@@ -179,6 +179,27 @@ echo "    $applied of $((rounds * 2)) scales applied, $refused refused without a
 cli "$S2" scale app 1 >/dev/null || fail "scale back down"
 wait_for 15 agent_replicas 1 || fail "the agent did not go back to one replica"
 
+echo "==> a custom resource and a volume applied through one replica show on the other"
+cat "$TMP_DIR/cluster.dcf" > "$TMP_DIR/cluster2.dcf"
+cat >> "$TMP_DIR/cluster2.dcf" <<DCF
+resources = [{ kind = postgres, name = db, spec { runtime = process, cmd = [/bin/sh, "-c", "sleep 600"] } }]
+volumes {
+  data {
+    driver = local
+    size = 1GiB
+  }
+}
+DCF
+cli "$S1" apply "$TMP_DIR/cluster2.dcf" >"$TMP_DIR/apply2.out" 2>&1 || fail "apply with a resource and a volume: $(cat "$TMP_DIR/apply2.out")"
+# get_has URL PATH TEXT: GET PATH on a replica answers 200 with TEXT in its body.
+get_has() { [[ "$(http GET "$1$2" "$TOKEN")" == 200 ]] && grep -F -- "$3" "$TMP_DIR/body" >/dev/null; }
+wait_for 10 get_has "$S2" /api/v1/resources '"name":"db"' || fail "S2 does not list the custom resource: $(cat "$TMP_DIR/body")"
+wait_for 10 get_has "$S2" /api/v1/secrets '"name":"pg-db-password"' || fail "S2 does not have the operator's secret: $(cat "$TMP_DIR/body")"
+wait_for 10 get_has "$S2" /api/v1/volumes '"size_bytes":1073741824' || fail "S2 does not list the volume: $(cat "$TMP_DIR/body")"
+[[ "$(http POST "$S2/api/v1/volumes/expand" "$TOKEN" '{"namespace":"default","name":"data","size_bytes":2147483648}')" == 200 ]] || fail "expand through S2: $(cat "$TMP_DIR/body")"
+wait_for 10 get_has "$S1" /api/v1/volumes '"size_bytes":2147483648' || fail "S1 does not see the expansion made through S2: $(cat "$TMP_DIR/body")"
+wait_for 15 out_has 'default/pg-db.*running' "$DESK" status --state "$TMP_DIR/agent.db" || fail "the agent does not run the resource's workload"
+
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3
