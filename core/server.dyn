@@ -95,7 +95,27 @@ struct ControlPlane {
   // Serializes flushes of the HA outbox (see `cp_flush_outbox`), so queued writes reach Postgres
   // in order.
   outbox_lock: sync.Mutex,
+  // Guards only `revoked` and `auth_version`, which bearer-token checks (`auth_subject`) and RBAC
+  // checks (`rbac_refresh_locked`) read without cp.lock, so a slow change holding cp.lock never
+  // stalls them. Held only for a lookup or a pointer swap. Lock order: cp.lock (or rbac_lock)
+  // before auth_lock; nothing is locked while holding it.
+  auth_lock: sync.Mutex,
+  // The revoked token ids, as a snapshot built whole from the state store and never changed after
+  // (see `cp_refresh_revoked_locked`); nil until the server starts.
+  revoked: *RevokedSnapshot,
+  // `assignments_version`, mirrored for readers that do not hold cp.lock (`cp_bump_version_locked`).
+  auth_version: u64,
   lock: sync.Mutex,
+}
+
+// The ids of the revoked tokens, sorted, in an arena of their own. A snapshot is never changed: a
+// revocation (or one pulled from another replica) builds a new one, swapped in whole under
+// `auth_lock`, and the old one is released then.
+struct RevokedSnapshot {
+  arena: *mem.Arena,
+  jtis: []str,
+  // Rows in `revoked_tokens` when it was built, to notice ones added by another process.
+  rows: i64,
 }
 
 // Stands in for `ha_publish_placements` in tests; returns one of its Publish* outcomes.
@@ -244,7 +264,7 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
 // shared because another replica changed the set first (or Postgres failed): this replica then
 // reloads the shared set, and the leader plans again on its next pass.
 fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
-  cp.assignments_version += 1
+  cp_bump_version_locked(cp)
   if !cp.ha.enabled { return true }
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
@@ -264,14 +284,76 @@ fn cp_publish_locked(arena: *mem.Arena, cp: *ControlPlane, assigns: []const Assi
 // top of it rather than refused as a conflict.
 fn cp_catch_up_locked(arena: *mem.Arena, cp: *ControlPlane) {
   if !cp.ha.enabled { return }
-  if ha_sync_from_postgres(arena, &cp.ha, cp.store) { cp.assignments_version += 1 }
+  _ = cp_pull_shared_locked(arena, cp)
 }
 
 // Drops what this replica knows of the shared state and loads it again.
 fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
   ha_force_resync(&cp.ha)
-  _ = ha_sync_from_postgres(arena, &cp.ha, cp.store)
+  _ = cp_pull_shared_locked(arena, cp)
+  cp_bump_version_locked(cp)
+}
+
+// Pulls what other replicas changed (`ha_sync_from_postgres`), and makes the revocations among it
+// visible to token checks at once. Returns true when anything changed. Caller holds cp.lock.
+fn cp_pull_shared_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
+  changed := ha_sync_from_postgres(arena, &cp.ha, cp.store)
+  cp_refresh_revoked_locked(cp, false)
+  if changed { cp_bump_version_locked(cp) }
+  return changed
+}
+
+// Bumps `assignments_version` (cached RBAC policies and agents' views are rebuilt) and its mirror
+// read without cp.lock. Caller holds cp.lock.
+fn cp_bump_version_locked(cp: *ControlPlane) {
   cp.assignments_version += 1
+  sync.lock(&cp.auth_lock)
+  cp.auth_version = cp.assignments_version
+  sync.unlock(&cp.auth_lock)
+}
+
+// `assignments_version`, read without cp.lock.
+fn cp_auth_version(cp: *ControlPlane) u64 {
+  sync.lock(&cp.auth_lock)
+  v := cp.auth_version
+  sync.unlock(&cp.auth_lock)
+  return v
+}
+
+// Builds a new snapshot of the revoked token ids from the state store and swaps it in, when `force`
+// or the store holds a different number of them than the current snapshot was built from (a
+// revocation pulled from another replica, or made by `desk token revoke --state` while the server
+// runs; revocations are never removed). Caller holds cp.lock, so no change is half-written.
+fn cp_refresh_revoked_locked(cp: *ControlPlane, force: bool) {
+  rows := count_revoked_tokens(cp.store)
+  if rows < 0 { return }
+  if !force && cp.revoked != nil && cp.revoked.rows == rows { return }
+  a := mem.arena_alloc(0)
+  snap := mem.push<RevokedSnapshot>(a)
+  snap.* = RevokedSnapshot{ arena: a, jtis: list_revoked_jtis(a, cp.store), rows: rows }
+  sync.lock(&cp.auth_lock)
+  old := cp.revoked
+  cp.revoked = snap
+  sync.unlock(&cp.auth_lock)
+  // A reader looks a snapshot up only while holding auth_lock, so none still uses the old one.
+  if old != nil { mem.arena_release(old.arena) }
+}
+
+// True when `jti` is in the current revoked snapshot. Reads no state store and takes no cp.lock.
+fn cp_is_revoked(cp: *ControlPlane, jti: str) bool {
+  sync.lock(&cp.auth_lock)
+  defer sync.unlock(&cp.auth_lock)
+  snap := cp.revoked
+  if snap == nil { return false }
+  lo: usize = 0
+  hi := snap.jtis.len
+  for lo < hi {
+    mid := lo + (hi - lo) / 2
+    c := bytes.compare(snap.jtis[mid], jti)
+    if c == 0 { return true }
+    if c < 0 { lo = mid + 1 } else { hi = mid }
+  }
+  return false
 }
 
 // Sends the shared writes queued in the HA outbox to Postgres, in order (see `outbox_flush`); called
@@ -357,7 +439,7 @@ fn change_error(outcome: i32) str {
 fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, secrets: []const SecretCipher) i32 {
   if !cp.ha.enabled {
     if !store_commit(cp.store) { return ChangeNotStored }
-    cp.assignments_version += 1
+    cp_bump_version_locked(cp)
     return ChangeKept
   }
   assigns := list_assignments(arena, cp.store) catch []
@@ -370,7 +452,7 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
     // The shared version of each secret the change wrote, which later writes here are based on.
     for k in 0..secrets.len { note_secret_shared_seq(cp.store, secrets[k].namespace, secrets[k].name, seqs[k]) catch {} }
     if store_commit(cp.store) {
-      cp.assignments_version += 1
+      cp_bump_version_locked(cp)
       return ChangeKept
     }
     console.eprintln("desk server: a change shared through PostgreSQL could not be committed to the local state store; reloading the shared state")
@@ -888,14 +970,14 @@ fn cp_health_loop(cp: *ControlPlane) {
     if tick % 60 == 0 {
       compact_cp_arenas_locked(cp, now_unix_secs())
     }
+    // Under --pg-url each pull does this (`cp_pull_shared_locked`).
+    if !cp.ha.enabled { cp_refresh_revoked_locked(cp, false) }
     is_leader := true
     if cp.ha.enabled {
       is_leader = ha_elect_leader(tick_arena, &cp.ha)
       // The leader pulls too: nodes join and heartbeat, and manifests are applied, through any
       // replica.
-      if ha_sync_from_postgres(tick_arena, &cp.ha, cp.store) {
-        cp.assignments_version += 1
-      }
+      _ = cp_pull_shared_locked(tick_arena, cp)
       cp_keep_origin_locked(tick_arena, cp, tick)
       // What only talks to Postgres runs without cp.lock: requests are not held up while records
       // are copied, metrics pulled or Postgres pruned.
@@ -1127,11 +1209,13 @@ pub fn serve_control_plane_opts(
     metrics_lock: sync.mutex(),
     rbac_lock: sync.mutex(),
     outbox_lock: sync.mutex(),
+    auth_lock: sync.mutex(),
     lock: sync.mutex(),
   }
   defer oidc_verifier_release(&cp.oidc)
   defer {
     if cp.rbac_cache_arena != nil { mem.arena_release(cp.rbac_cache_arena) }
+    if cp.revoked != nil { mem.arena_release(cp.revoked.arena) }
   }
   if cp.oidc.enabled {
     console.println("desk server: OIDC/JWKS auth enabled (issuer='{}', jwks='{}', claim='{}')", cp.oidc.cfg.issuer, cp.oidc.cfg.jwks_url, cp.oidc.cfg.subject_claim)
@@ -1145,6 +1229,9 @@ pub fn serve_control_plane_opts(
     mem.arena_release(sync_arena)
     cp_init_event_sharing(tok_arena, &cp)
   }
+  // Token checks read the revocations from this snapshot from now on (no thread runs yet).
+  cp_refresh_revoked_locked(&cp, true)
+  cp.auth_version = cp.assignments_version
   defer ha_disconnect(&cp.ha)
   no_t: *posix.Thread = nil
   _ = posix.spawn<ControlPlane>(tok_arena, cp_health_loop, &cp, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t

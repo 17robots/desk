@@ -1,0 +1,72 @@
+// What runs without cp.lock: bearer-token and RBAC checks read a snapshot of the revoked tokens and
+// a mirror of the assignments version instead of the state store.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/sync"
+use "std/testing"
+
+fn bearer_request(arena: *mem.Arena, token: str) http.Request {
+  raw := strings.format(arena, "GET /api/v1/nodes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n", token)
+  return http.Request{ raw: raw, method: "GET", target: "/api/v1/nodes", path: "/api/v1/nodes" }
+}
+
+// Token checks take no cp.lock (this thread holds it while they run, so one that did would hang),
+// a revocation is refused as soon as the snapshot is swapped, and one written to the state store by
+// another process is picked up by the next refresh.
+fn test_token_checks_read_the_revoked_snapshot_without_cp_lock() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "auth-snapshot")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  cp.token = "master-secret-token"
+  cp.node_key = cp.token
+  cp.assignments_version = 7
+
+  revoke_token(cp.store, "jti-a", "admin", "test") catch {}
+  revoke_token(cp.store, "jti-z", "admin", "test") catch {}
+  sync.lock(&cp.lock)
+  cp_refresh_revoked_locked(cp, true)
+  cp.auth_version = cp.assignments_version
+  tok := mint_subject_token_ttl(arena, cp.token, "alice", 3600)
+  req := bearer_request(arena, tok)
+  // Checked while this thread holds cp.lock.
+  auth := auth_subject(arena, &req, cp)
+  testing.expect(auth.ok && bytes.equal(auth.subject, "alice") && auth.jti.len > 0, "a token is checked without cp.lock")
+  testing.expect(cp_is_revoked(cp, "jti-a") && cp_is_revoked(cp, "jti-z"), "revoked ids are found")
+  testing.expect(!cp_is_revoked(cp, "jti-m") && !cp_is_revoked(cp, ""), "others are not")
+  testing.expect(cp_auth_version(cp) == 7, "the version is read without cp.lock")
+  cp_bump_version_locked(cp)
+  testing.expect(cp_auth_version(cp) == 8, "a bump is mirrored")
+  first := cp.revoked
+
+  // What the revoke handler does after its commit: the next check refuses the token.
+  revoke_token(cp.store, auth.jti, "admin", "test") catch {}
+  cp_refresh_revoked_locked(cp, true)
+  testing.expect(cp.revoked != first, "a new snapshot is swapped in whole")
+  sync.unlock(&cp.lock)
+  refused := auth_subject(arena, &req, cp)
+  testing.expect(!refused.ok && bytes.equal(refused.jti, auth.jti), "a revoked token is refused at once")
+
+  // `desk token revoke --state` writes the state store directly: the refresh every tick sees the
+  // count change.
+  other := mint_subject_token_ttl(arena, cp.token, "bob", 3600)
+  oreq := bearer_request(arena, other)
+  bob := auth_subject(arena, &oreq, cp)
+  testing.expect(bob.ok, "bob's token is valid")
+  revoke_token(cp.store, bob.jti, "admin", "offline") catch {}
+  testing.expect(auth_subject(arena, &oreq, cp).ok, "not seen before the refresh")
+  sync.lock(&cp.lock)
+  same := cp.revoked
+  cp_refresh_revoked_locked(cp, false)
+  testing.expect(cp.revoked != same, "a different count rebuilds the snapshot")
+  same = cp.revoked
+  cp_refresh_revoked_locked(cp, false)
+  testing.expect(cp.revoked == same, "an unchanged count keeps it")
+  sync.unlock(&cp.lock)
+  testing.expect(!auth_subject(arena, &oreq, cp).ok, "refused after the refresh")
+}
