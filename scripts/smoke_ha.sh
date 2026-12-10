@@ -76,7 +76,7 @@ role_of() { curl -sf "$1/api/v1/health" | grep -o '"ha_role":"[a-z]*"' | cut -d'
 start_s1
 wait_for 10 out_has '^leader$' role_of "$S1" || fail "the first server did not become leader"
 start_server "$S2_PORT" "$TMP_DIR/s2.log" --token "$TOKEN" --node-ttl 60 --state "$TMP_DIR/s2.db" --pg-url "$DB_URL"
-[[ "$(role_of "$S2")" == standby ]] || fail "the second server is not a standby: $(role_of "$S2")"
+wait_for 10 out_has '^standby$' role_of "$S2" || fail "the second server is not a standby: $(role_of "$S2")"
 start_agent "$TMP_DIR/agent.db" "$TMP_DIR/agent.log" --server "$S2" --token "$TOKEN" --name ha-w1 \
   --address 127.0.0.1 --cpu 4000 --interval 250
 AGENT_PID=$LAST_PID
@@ -135,7 +135,7 @@ wait_for 20 cron_more_than "$before" || fail "the queued cron run was lost: $(sq
 echo "==> the old leader comes back as a standby; scaling through it reaches the agent on the other"
 after_failover="$(cron_lines)"
 start_s1
-[[ "$(role_of "$S1")" == standby ]] || fail "the restarted server is not a standby: $(role_of "$S1")"
+wait_for 10 out_has '^standby$' role_of "$S1" || fail "the restarted server is not a standby: $(role_of "$S1")"
 agent_replicas() { [[ "$("$DESK" status --state "$TMP_DIR/agent.db" | grep -c 'default/app.*running')" == "$1" ]]; }
 cli "$S1" scale app 2 >/dev/null || fail "scale up through the standby"
 wait_for 15 agent_replicas 2 || fail "the agent did not start the second replica: $("$DESK" status --state "$TMP_DIR/agent.db")"
