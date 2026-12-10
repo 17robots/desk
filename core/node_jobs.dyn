@@ -1,0 +1,336 @@
+// The queue of jobs for node agents on `desk server` (remote `desk exec` commands and cron
+// schedule runs) and the schedule runs the server tracks. Both live in the shared store, SQLite on
+// a single server and Postgres under --pg-url, never in one process's memory: any replica can
+// hand a job to the agent that asks for it, and a restart or a leader failover loses none.
+//
+// A job is delivered and run at most once. It is queued; a heartbeat of the node it targets
+// claims it (queued -> sent) in one atomic step that also marks a cron run as received; only that
+// node may then report its result (sent -> done), and only once. A job claimed by the cron pass
+// but never sent stays queued and goes out with the node's next heartbeat, through whichever
+// replica receives it; one that was sent is never sent again.
+//
+// Functions ending in _locked are called with cp.lock held when HA is off (the lock guards the
+// SQLite connection); under HA they only use Postgres. Callers that do not hold cp.lock wrap them
+// in cp_jobs_lock / cp_jobs_unlock, which take it only when it is needed.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use pgdb "std/db/postgres"
+use "std/sync"
+use sq "vendor/sqlite"
+
+// How long jobs are kept: a finished one for 5 minutes after it was queued (time for its creator
+// to read the result), any other for 30 minutes.
+const NodeJobDoneKeepSecs: i64 = 300
+const NodeJobKeepSecs: i64 = 1800
+
+pub struct NodeJob {
+  // "" when there is no such job.
+  req_id: str,
+  // Identity that created the job (see `exec_identity`; "cron" for a schedule run): only it, or
+  // the master token, may read the result.
+  creator: str,
+  // The only node whose agent may receive and answer the job.
+  node_name: str,
+  instance_id: str,
+  cmd: []str,
+  // A cron schedule run (its schedule_runs id) rather than a `desk exec`: the agent runs `cmd` on
+  // the node with the workload's env, as it runs hooks, instead of inside the instance.
+  cron_run: i64,
+  // queued, sent or done.
+  state: str,
+  exit_code: i64,
+  output: str,
+  created_at: i64,
+}
+
+fn cp_jobs_lock(cp: *ControlPlane) {
+  if !cp.ha.enabled { sync.lock(&cp.lock) }
+}
+
+fn cp_jobs_unlock(cp: *ControlPlane) {
+  if !cp.ha.enabled { sync.unlock(&cp.lock) }
+}
+
+// A fresh, unguessable id for a `desk exec` job ("" when the system has no randomness to give).
+fn new_exec_req_id(arena: *mem.Arena) str {
+  raw: [12]u8
+  random.fill(raw[..]) catch { return "" }
+  return strings.format(arena, "exec-{}", hex_encode(arena, raw[..]))
+}
+
+fn cron_req_id(arena: *mem.Arena, run_id: i64) str {
+  return strings.format(arena, "cron-{}", run_id)
+}
+
+fn encode_cmd_json(arena: *mem.Arena, cmd: []const str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "[")
+  for i in 0..cmd.len {
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, json.write_string(arena, cmd[i]))
+  }
+  strings.push(&b, "]")
+  return strings.bytes(&b)
+}
+
+fn decode_cmd_json(arena: *mem.Arena, text: str) []str {
+  out := array.make_in<str>(arena)
+  v := json.parse(arena, text) catch { return out.items }
+  if !json.is_array(v) { return out.items }
+  item := v.first
+  for item != nil {
+    if json.is_string(item) { array.push(&out, item.text) }
+    item = item.next
+  }
+  return out.items
+}
+
+// ---- SQLite (single server) ----
+
+const NodeJobColumns: str = "req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at"
+
+fn scan_node_job(arena: *mem.Arena, stmt: *const sq.Statement) NodeJob {
+  return NodeJob{
+    req_id: sq.text(arena, stmt, 0),
+    creator: sq.text(arena, stmt, 1),
+    node_name: sq.text(arena, stmt, 2),
+    instance_id: sq.text(arena, stmt, 3),
+    cmd: decode_cmd_json(arena, sq.text(arena, stmt, 4)),
+    cron_run: sq.integer(stmt, 5),
+    state: sq.text(arena, stmt, 6),
+    exit_code: sq.integer(stmt, 7),
+    output: sq.text(arena, stmt, 8),
+    created_at: sq.integer(stmt, 9),
+  }
+}
+
+fn sqlite_enqueue_job(arena: *mem.Arena, store: *const StateStore, j: *const NodeJob) bool {
+  prep := sq.prepare(
+    store.db,
+    "INSERT OR IGNORE INTO node_jobs (req_id, creator, node_name, instance_id, cmd_json, cron_run, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)",
+  ) catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, j.req_id) catch { return false }
+  sq.bind_text(&prep.statement, 2, j.creator) catch { return false }
+  sq.bind_text(&prep.statement, 3, j.node_name) catch { return false }
+  sq.bind_text(&prep.statement, 4, j.instance_id) catch { return false }
+  sq.bind_text(&prep.statement, 5, encode_cmd_json(arena, j.cmd)) catch { return false }
+  sq.bind_i64(&prep.statement, 6, j.cron_run) catch { return false }
+  sq.bind_i64(&prep.statement, 7, j.created_at) catch { return false }
+  _ = sq.step(&prep.statement) catch { return false }
+  return sq.changes(store.db) == 1
+}
+
+fn sqlite_list_jobs(arena: *mem.Arena, store: *const StateStore, where: str, key: str) []NodeJob {
+  out := array.make_borrowing<NodeJob>(arena)
+  prep := sq.prepare(store.db, strings.format(arena, "SELECT {} FROM node_jobs WHERE {} ORDER BY created_at, req_id", NodeJobColumns, where)) catch { return out.items }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, key) catch { return out.items }
+  for sq.next(&prep.statement) catch false {
+    array.push(&out, scan_node_job(arena, &prep.statement))
+  }
+  return out.items
+}
+
+// Claims every queued job of `node` in one transaction, marking each cron run received.
+fn sqlite_take_jobs(arena: *mem.Arena, store: *const StateStore, node: str, now: i64) []NodeJob {
+  store_begin(store)
+  defer store_commit(store)
+  jobs := sqlite_list_jobs(arena, store, "node_name = ? AND state = 'queued'", node)
+  if jobs.len == 0 { return jobs }
+  prep := sq.prepare(store.db, "UPDATE node_jobs SET state = 'sent', sent_at = ? WHERE node_name = ? AND state = 'queued'") catch { return [] }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, now) catch { return [] }
+  sq.bind_text(&prep.statement, 2, node) catch { return [] }
+  _ = sq.step(&prep.statement) catch { return [] }
+  for j in jobs {
+    if j.cron_run > 0 {
+      set_schedule_run_node(store, j.cron_run, node, true) catch {}
+    }
+  }
+  return jobs
+}
+
+fn sqlite_finish_job(store: *const StateStore, req_id: str, node: str, exit_code: i64, output: str) bool {
+  prep := sq.prepare(store.db, "UPDATE node_jobs SET state = 'done', exit_code = ?, output = ? WHERE req_id = ? AND node_name = ? AND state = 'sent'") catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, exit_code) catch { return false }
+  sq.bind_text(&prep.statement, 2, output) catch { return false }
+  sq.bind_text(&prep.statement, 3, req_id) catch { return false }
+  sq.bind_text(&prep.statement, 4, node) catch { return false }
+  _ = sq.step(&prep.statement) catch { return false }
+  return sq.changes(store.db) == 1
+}
+
+fn sqlite_prune_jobs(store: *const StateStore, now: i64) {
+  prep := sq.prepare(store.db, "DELETE FROM node_jobs WHERE created_at < ? OR (state = 'done' AND created_at < ?)") catch { return }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, now - NodeJobKeepSecs) catch { return }
+  sq.bind_i64(&prep.statement, 2, now - NodeJobDoneKeepSecs) catch { return }
+  _ = sq.step(&prep.statement) catch { return }
+}
+
+// ---- Postgres (HA replicas) ----
+
+fn pg_node_job(arena: *mem.Arena, f: []const pgdb.Field) NodeJob {
+  return NodeJob{
+    req_id: f[0].value,
+    creator: f[1].value,
+    node_name: f[2].value,
+    instance_id: f[3].value,
+    cmd: decode_cmd_json(arena, f[4].value),
+    cron_run: pg_i64(f[5].value),
+    state: f[6].value,
+    exit_code: pg_i64(f[7].value),
+    output: f[8].value,
+    created_at: pg_i64(f[9].value),
+  }
+}
+
+fn pg_enqueue_job(arena: *mem.Arena, ha: *HaPostgres, j: *const NodeJob) bool {
+  params: [7][]const u8 = [
+    j.req_id,
+    j.creator,
+    j.node_name,
+    j.instance_id,
+    encode_cmd_json(arena, j.cmd),
+    strings.format(arena, "{}", j.cron_run),
+    strings.format(arena, "{}", j.created_at),
+  ]
+  res := ha_query(
+    arena,
+    ha,
+    "INSERT INTO desk_node_jobs (req_id, creator, node_name, instance_id, cmd_json, cron_run, state, created_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, 'queued', $7::bigint) ON CONFLICT DO NOTHING RETURNING req_id",
+    params[..],
+  )
+  return res.ok && res.rows.len == 1
+}
+
+// Claims every queued job of `node` in one statement; a concurrent claim through another replica
+// waits for this one and then finds nothing queued.
+fn pg_take_jobs(arena: *mem.Arena, ha: *HaPostgres, node: str, now: i64) []NodeJob {
+  out := array.make_borrowing<NodeJob>(arena)
+  params: [2][]const u8 = [node, strings.format(arena, "{}", now)]
+  res := ha_query(
+    arena,
+    ha,
+    "WITH j AS (UPDATE desk_node_jobs SET state = 'sent', sent_at = $2::bigint WHERE node_name = $1 AND state = 'queued' RETURNING req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at), r AS (UPDATE desk_schedule_runs SET node = $1, dispatched_at = $2::bigint WHERE id IN (SELECT cron_run FROM j WHERE cron_run > 0) AND ran_at = 0) SELECT req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at FROM j ORDER BY created_at, req_id",
+    params[..],
+  )
+  for row in res.rows {
+    if row.fields.len < 10 { continue }
+    array.push(&out, pg_node_job(arena, row.fields))
+  }
+  return out.items
+}
+
+fn pg_get_job(arena: *mem.Arena, ha: *HaPostgres, req_id: str) NodeJob {
+  params: [1][]const u8 = [req_id]
+  res := ha_query(arena, ha, "SELECT req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at FROM desk_node_jobs WHERE req_id = $1", params[..])
+  if res.rows.len != 1 || res.rows[0].fields.len < 10 { return NodeJob{} }
+  return pg_node_job(arena, res.rows[0].fields)
+}
+
+fn pg_finish_job(arena: *mem.Arena, ha: *HaPostgres, req_id: str, node: str, exit_code: i64, output: str) bool {
+  params: [4][]const u8 = [req_id, node, strings.format(arena, "{}", exit_code), output]
+  res := ha_query(arena, ha, "UPDATE desk_node_jobs SET state = 'done', exit_code = $3::bigint, output = $4 WHERE req_id = $1 AND node_name = $2 AND state = 'sent' RETURNING req_id", params[..])
+  return res.ok && res.rows.len == 1
+}
+
+// ---- Shared by both stores ----
+
+// Queues `j` (its req_id must be new); false when a job with that id exists or the store failed.
+fn jobs_enqueue_locked(arena: *mem.Arena, cp: *ControlPlane, j: *const NodeJob) bool {
+  if cp.ha.enabled { return pg_enqueue_job(arena, &cp.ha, j) }
+  return sqlite_enqueue_job(arena, cp.store, j)
+}
+
+// Claims and returns the queued jobs of `node`, now marked sent.
+fn jobs_take_locked(arena: *mem.Arena, cp: *ControlPlane, node: str) []NodeJob {
+  if cp.ha.enabled { return pg_take_jobs(arena, &cp.ha, node, now_unix_secs()) }
+  return sqlite_take_jobs(arena, cp.store, node, now_unix_secs())
+}
+
+// Records the result `node` reported for a job sent to it; false when the job is not one sent
+// to that node, or already has a result.
+fn jobs_finish_locked(arena: *mem.Arena, cp: *ControlPlane, req_id: str, node: str, exit_code: i64, output: str) bool {
+  if cp.ha.enabled { return pg_finish_job(arena, &cp.ha, req_id, node, exit_code, output) }
+  return sqlite_finish_job(cp.store, req_id, node, exit_code, output)
+}
+
+// Gives up a job no node has received yet, so it can never be sent; false when it was sent.
+fn jobs_cancel_locked(arena: *mem.Arena, cp: *ControlPlane, req_id: str, reason: str) bool {
+  if cp.ha.enabled {
+    params: [2][]const u8 = [req_id, reason]
+    res := ha_query(arena, &cp.ha, "UPDATE desk_node_jobs SET state = 'done', output = $2 WHERE req_id = $1 AND state = 'queued' RETURNING req_id", params[..])
+    return res.ok && res.rows.len == 1
+  }
+  prep := sq.prepare(cp.store.db, "UPDATE node_jobs SET state = 'done', output = ? WHERE req_id = ? AND state = 'queued'") catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, reason) catch { return false }
+  sq.bind_text(&prep.statement, 2, req_id) catch { return false }
+  _ = sq.step(&prep.statement) catch { return false }
+  return sq.changes(cp.store.db) == 1
+}
+
+// The job `req_id` (req_id "" when there is none).
+fn jobs_get_locked(arena: *mem.Arena, cp: *ControlPlane, req_id: str) NodeJob {
+  if cp.ha.enabled { return pg_get_job(arena, &cp.ha, req_id) }
+  jobs := sqlite_list_jobs(arena, cp.store, "req_id = ?", req_id)
+  if jobs.len == 0 { return NodeJob{} }
+  return jobs[0]
+}
+
+// Drops jobs past their keep time (see NodeJobKeepSecs).
+fn jobs_prune_locked(arena: *mem.Arena, cp: *ControlPlane, now: i64) {
+  if cp.ha.enabled {
+    params: [2][]const u8 = [strings.format(arena, "{}", now - NodeJobKeepSecs), strings.format(arena, "{}", now - NodeJobDoneKeepSecs)]
+    _ = ha_query(arena, &cp.ha, "DELETE FROM desk_node_jobs WHERE created_at < $1::bigint OR (state = 'done' AND created_at < $2::bigint)", params[..])
+    return
+  }
+  sqlite_prune_jobs(cp.store, now)
+}
+
+// Claims a schedule run: in Postgres under --pg-url, shared by every replica (so a leader change
+// cannot fire it again), else in the local store.
+fn cp_claim_schedule_run(ctx: rawptr, store: *const StateStore, arena: *mem.Arena, ns: str, wl: str, name: str, due_at: i64) i64 {
+  cp := #cast(*ControlPlane, ctx)
+  if cp.ha.enabled { return ha_claim_schedule_run(arena, &cp.ha, ns, wl, name, due_at) }
+  return claim_schedule_run(store, ns, wl, name, due_at)
+}
+
+// Every schedule run that has not ended, oldest first.
+fn runs_list_open_locked(arena: *mem.Arena, cp: *ControlPlane) []OpenScheduleRun {
+  if cp.ha.enabled { return ha_list_open_schedule_runs(arena, &cp.ha) }
+  return list_open_schedule_runs(arena, cp.store, 0)
+}
+
+// Ends an open run (see `close_schedule_run`).
+fn runs_close_locked(arena: *mem.Arena, cp: *ControlPlane, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun {
+  if cp.ha.enabled { return ha_close_schedule_run(arena, &cp.ha, id, node, undelivered_only, exit_code, output) }
+  return close_schedule_run(arena, cp.store, id, node, undelivered_only, exit_code, output)
+}
+
+// Claims the jobs waiting for `node_name` (remote `desk exec` and cron runs) and returns them as
+// the heartbeat's `pending_execs` JSON array. Called without cp.lock.
+fn cp_take_pending_execs(arena: *mem.Arena, cp: *ControlPlane, node_name: str) str {
+  cp_jobs_lock(cp)
+  jobs := jobs_take_locked(arena, cp, node_name)
+  cp_jobs_unlock(cp)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "[")
+  for i in 0..jobs.len {
+    j := &jobs[i]
+    if i > 0 { strings.push(&b, ",") }
+    hook_s: str = ""
+    if j.cron_run > 0 { hook_s = ",\"hook\":true" }
+    strings.push(&b, strings.format(arena, "{{\"req_id\":{},\"instance_id\":{}{},\"cmd\":{}}}", json.write_string(arena, j.req_id), json.write_string(arena, j.instance_id), hook_s, encode_cmd_json(arena, j.cmd)))
+  }
+  strings.push(&b, "]")
+  return strings.bytes(&b)
+}

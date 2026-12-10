@@ -4,7 +4,7 @@ This guide covers deploying `desk` in regulated, multi-tenant, high-availability
 
 ## 1. High-Availability Control Plane (PostgreSQL + TLS + KMS)
 
-Run 2+ stateless `desk server` replicas backed by PostgreSQL 16 with TLS (`sslmode=verify-full`) and external KMS envelope encryption:
+Run 2+ `desk server` replicas (each keeps a local cache in its `--state` store) backed by PostgreSQL 16 with TLS (`sslmode=verify-full`) and external KMS envelope encryption:
 
 ```bash
 export DESK_KMS_KEY="vault://vault.corp.internal:8200/v1/transit/keys/desk-kek"
@@ -27,6 +27,15 @@ desk server \
   --otlp-endpoint "https://otel.corp.internal:4318" \
   --ui
 ```
+
+All replicas need the same `DESK_MASTER_KEY` (and the same `--token`, if any). Agents, `desk` clients and load balancers may talk to any replica:
+
+- One replica holds the PostgreSQL leader lock and runs the background controllers: node health and rescheduling, rollout checks, autoscaling, `dial://` rotation and cron schedules. When it dies its session ends, and another replica takes the lock within about a second.
+- Postgres holds what the replicas share: revisions, nodes and their heartbeats, assignments with the status agents report, DNS records, encrypted secrets, revoked tokens, the audit log, cron schedule runs, and the queue of jobs for agents (`desk exec` commands and cron runs). Every replica pulls changes about once a second. A replica that changes assignments (apply, rollback, scale, restart, drain, `down`, rescheduling, autoscaling) publishes the whole new set, so removals reach the other replicas too.
+- A job queued through one replica reaches its node's agent through whichever replica the agent heartbeats to. A heartbeat claims it atomically, so it is handed out once, and only that node may report its result, once. A job no agent has taken yet survives the leader's death; one an agent took is never sent again.
+- Events, live metrics and logs stay on the replica that received them.
+
+`scripts/smoke_ha.sh` runs two replicas on one Postgres with an agent on the standby and kills the leader while jobs are queued.
 
 ### Zero-Downtime Master Key Rotation
 ```bash

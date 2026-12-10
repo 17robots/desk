@@ -15,7 +15,14 @@ use "std/sync"
 // Applies the `statuses` array of node `node_name`'s heartbeat. Only instances in `own_assigned`
 // (the assignments of that node) are accepted; namespace and workload come from the assignment, not
 // the payload. Returns how many statuses were ignored. Caller holds `cp.lock`.
-fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64) usize {
+// A replica status that differs from the one stored, to pass on to the other HA replicas.
+struct StatusChange {
+  instance_id: str,
+  status: str,
+  healthy: bool,
+}
+
+fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64, changes: *array.Array<StatusChange>) usize {
   ignored_n: usize = 0
   if !json.is_array(statuses) { return 0 }
   item := statuses.first
@@ -36,6 +43,9 @@ fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json
       }
       if iid.len > 0 && owner != nil {
         update_node_assignment_status(cp.store, node_name, iid, st, hl) catch {}
+        if !bytes.equal(owner.status, st) || owner.healthy != hl {
+          array.push(changes, StatusChange{ instance_id: iid, status: st, healthy: hl })
+        }
         upsert_live_metric(cp, iid, node_name, owner.namespace, owner.workload, cpu_m, mem_m, log_t, now)
       } else if iid.len > 0 {
         ignored_n += 1
@@ -223,34 +233,14 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
   )
 }
 
-// Hands the jobs waiting for `node_name` (remote `desk exec` and cron runs) to it as a JSON array,
-// and marks them dispatched; a cron run is also marked received in `schedule_runs`, so a server
-// restart does not send it again. Called with cp.lock held.
-fn cp_take_pending_execs_locked(arena: *mem.Arena, cp: *ControlPlane, node_name: str) str {
-  exec_b := strings.Builder{ arena: arena }
-  strings.push(&exec_b, "[")
-  exec_n: usize = 0
-  sync.lock(&cp.exec_lock)
-  for i in 0..cp.exec_jobs.items.len {
-    j := &cp.exec_jobs.items[i]
-    if !j.done && !j.dispatched && bytes.equal(j.node_name, node_name) {
-      j.dispatched = true
-      if j.cron_run > 0 { set_schedule_run_node(cp.store, j.cron_run, node_name, true) catch {} }
-      if exec_n > 0 { strings.push(&exec_b, ",") }
-      hook_s: str = ""
-      if j.cron_run > 0 { hook_s = ",\"hook\":true" }
-      strings.push(&exec_b, strings.format(arena, "{{\"req_id\":{},\"instance_id\":{}{},\"cmd\":[", json.write_string(arena, j.req_id), json.write_string(arena, j.instance_id), hook_s))
-      for ci in 0..j.cmd.len {
-        if ci > 0 { strings.push(&exec_b, ",") }
-        strings.push(&exec_b, json.write_string(arena, j.cmd[ci]))
-      }
-      strings.push(&exec_b, "]}")
-      exec_n += 1
-    }
+// Passes a heartbeat on to the other HA replicas through Postgres (nothing to do without HA): the
+// node is alive, and the replica statuses that changed. Called without cp.lock.
+fn ha_share_heartbeat(arena: *mem.Arena, cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used: i64, gpu_used: i64, wg_pubkey: str, now: i64, changes: []const StatusChange) {
+  if !cp.ha.enabled { return }
+  ha_touch_node(arena, &cp.ha, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now)
+  for c in changes {
+    ha_set_assignment_status(arena, &cp.ha, node_name, c.instance_id, c.status, c.healthy, now)
   }
-  sync.unlock(&cp.exec_lock)
-  strings.push(&exec_b, "]")
-  return strings.bytes(&exec_b)
 }
 
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -281,6 +271,9 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   client_ver := json.get<u64>(parsed, "version") catch 0
   wg_pubkey := json.get<str>(parsed, "wg_pubkey") catch ""
 
+  // Jobs are claimed in the shared store, so a node gets them through whichever replica it asks.
+  pending_execs_json := cp_take_pending_execs(arena, cp, node_name)
+
   sync.lock(&cp.lock)
   store_begin(cp.store)
   touch_node_heartbeat_full(cp.store, node_name, cpu_used, mem_used, gpu_used, wg_pubkey) catch {}
@@ -291,7 +284,8 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   // namespace's status, logs or CPU metrics (which drive the autoscaler).
   now_hb := now_unix_secs()
   own_assigned := list_node_assignments(arena, cp.store, node_name) catch []
-  ignored_n := ingest_node_statuses(cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb)
+  status_changes := array.make_borrowing<StatusChange>(arena)
+  ignored_n := ingest_node_statuses(cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb, &status_changes)
   store_commit(cp.store)
   if ignored_n > 0 {
     cp.ignored_status_count += ignored_n
@@ -301,11 +295,10 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     }
   }
 
-  pending_execs_json := cp_take_pending_execs_locked(arena, cp, node_name)
-
   cur_ver := cp.assignments_version
   if client_ver > 0 && client_ver == cur_ver {
     sync.unlock(&cp.lock)
+    ha_share_heartbeat(arena, cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes.items)
     try send_json(res, 200, strings.format(arena, "{{\"unchanged\":true,\"version\":{},\"pending_execs\":{}}}", cur_ver, pending_execs_json))
     return
   }
@@ -384,6 +377,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     }
   }
   sync.unlock(&cp.lock)
+  ha_share_heartbeat(arena, cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes.items)
 
   b := strings.Builder{ arena: arena }
   strings.push(&b, strings.format(arena, "{{\"version\":{},\"pending_execs\":{},\"assignments\":[", cur_ver, pending_execs_json))
@@ -470,6 +464,7 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
   record_event(cp.store, "system", node_name, "node_cordon", strings.format(arena, "cordoned node '{}'", node_name)) catch {}
   record_audit(cp.store, auth.subject, "cordon", node_name, "ok", "status=cordoned") catch {}
   sync.unlock(&cp.lock)
+  ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
   console.println("desk server: cordoned node '{}'", node_name)
   try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\"}}", json.write_string(arena, node_name)))
 }
@@ -496,6 +491,7 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
   record_event(cp.store, "system", node_name, "node_uncordon", strings.format(arena, "uncordoned node '{}'", node_name)) catch {}
   record_audit(cp.store, auth.subject, "uncordon", node_name, "ok", "status=ready") catch {}
   sync.unlock(&cp.lock)
+  ha_set_node_status(arena, &cp.ha, node_name, "ready")
   console.println("desk server: uncordoned node '{}'", node_name)
   try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"ready\"}}", json.write_string(arena, node_name)))
 }
@@ -531,6 +527,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' (no active revision)", node_name)) catch {}
     record_audit(cp.store, auth.subject, "drain", node_name, "ok", "moved=0") catch {}
     sync.unlock(&cp.lock)
+    ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
     try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\",\"moved\":0}}", json.write_string(arena, node_name)))
     return
   }
@@ -600,8 +597,9 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if expanded.cluster.volumes.len > 0 {
     _ = reconcile_cluster_volumes(arena, cp.store, &expanded.cluster, sched.placements)
   }
-  cp.assignments_version += 1
+  cp_assignments_changed_locked(arena, cp)
   sync.unlock(&cp.lock)
+  ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
   console.println("desk server: drained node '{}' ({} placement(s) rescheduled onto remaining nodes)", node_name, sched.placements.len)
   try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\",\"placements\":{}}}", json.write_string(arena, node_name), sched.placements.len))
 }

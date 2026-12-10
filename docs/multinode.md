@@ -38,6 +38,7 @@ A node credential is bound to its node name:
 - It can only heartbeat, register or report exec results for that node.
 - Heartbeats only return the secrets referenced by workloads assigned to that node.
 - An exec job can only be answered by the node it was dispatched to, and only once.
+- Exec jobs and cron runs wait in the server's state store (Postgres under `--pg-url`) until the node's agent takes them with a heartbeat, so a server restart loses none, and each is handed out once.
 - The credential is refused on every user endpoint (status, apply, secrets and so on).
 
 The master token itself is refused on agent endpoints. Rotating the master token invalidates every node credential. Restart the agents with the new token so they re-register and get new credentials.

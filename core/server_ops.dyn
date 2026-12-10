@@ -1,5 +1,5 @@
-// Control-plane secret, log and exec endpoints. Exec jobs are queued here and
-// delivered to the owning node's agent, which posts the result back.
+// Control-plane secret, log and exec endpoints. Exec jobs are queued in the shared store
+// (node_jobs.dyn) and delivered to the owning node's agent, which posts the result back.
 
 use "core/bytes"
 use "core/io"
@@ -109,7 +109,11 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if cp.ha.enabled {
     cipher_for_ha = get_secret_ciphertext(arena, cp.store, ns, name) catch ""
   }
-  cp.assignments_version += 1
+  if rotated > 0 {
+    cp_assignments_changed_locked(arena, cp)
+  } else {
+    cp.assignments_version += 1
+  }
   sync.unlock(&cp.lock)
   if cp.ha.enabled && cipher_for_ha.len > 0 {
     ha_put_secret_ciphertext(arena, &cp.ha, ns, name, cipher_for_ha)
@@ -235,31 +239,28 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
 
   sync.unlock(&cp.lock)
 
-  sync.lock(&cp.exec_lock)
-  cp.exec_seq += 1
-  req_id := strings.format(cp.exec_arena, "exec-{}", cp.exec_seq)
-  cmd_list := array.make_in<str>(cp.exec_arena)
+  cmd_list := array.make_in<str>(arena)
   ci := cmd_arr.first
   for ci != nil {
-    if json.is_string(ci) {
-      array.push(&cmd_list, strings.clone(cp.exec_arena, ci.text))
-    }
+    if json.is_string(ci) { array.push(&cmd_list, ci.text) }
     ci = ci.next
   }
-  array.push(&cp.exec_jobs, ExecJob{
-    req_id: req_id,
-    creator: strings.clone(cp.exec_arena, exec_identity(arena, &auth, req)),
-    node_name: strings.clone(cp.exec_arena, target_node),
-    instance_id: strings.clone(cp.exec_arena, target_iid),
+  req_id_out := new_exec_req_id(arena)
+  job := NodeJob{
+    req_id: req_id_out,
+    creator: exec_identity(arena, &auth, req),
+    node_name: target_node,
+    instance_id: target_iid,
     cmd: cmd_list.items,
-    dispatched: false,
-    done: false,
-    exit_code: -1,
-    output: "",
     created_at: now_unix_secs(),
-  })
-  req_id_out := strings.clone(arena, req_id)
-  sync.unlock(&cp.exec_lock)
+  }
+  cp_jobs_lock(cp)
+  queued := req_id_out.len > 0 && jobs_enqueue_locked(arena, cp, &job)
+  cp_jobs_unlock(cp)
+  if !queued {
+    try send_json(res, 503, json_err(arena, "cannot queue the exec job in the state store"))
+    return
+  }
 
   // Return immediately so evented server workers never block! Clients poll GET /api/v1/exec/result/:id.
   try send_json(
@@ -294,41 +295,31 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   }
   ident := exec_identity(arena, &auth, req)
   is_master := is_master_caller(&auth, req)
-  sync.lock(&cp.exec_lock)
-  for i in 0..cp.exec_jobs.items.len {
-    if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
-      j := &cp.exec_jobs.items[i]
-      if !is_master && !bytes.equal(j.creator, ident) {
-        // Exec output belongs to whoever ran the command; other subjects see the same 404 as for unknown jobs.
-        break
-      }
-      done := j.done
-      ec := j.exit_code
-      out := strings.clone(arena, j.output)
-      node_s := strings.clone(arena, j.node_name)
-      iid_s := strings.clone(arena, j.instance_id)
-      sync.unlock(&cp.exec_lock)
-      done_s: str = "false"
-      if done { done_s = "true" }
-      try send_json(
-        res,
-        200,
-        strings.format(
-        arena,
-        "{{\"req_id\":{},\"done\":{},\"node\":{},\"instance_id\":{},\"exit_code\":{},\"output\":{}}}",
-        json.write_string(arena, req_id),
-        done_s,
-        json.write_string(arena, node_s),
-        json.write_string(arena, iid_s),
-        ec,
-        json.write_string(arena, out),
-      ),
-      )
-      return
-    }
+  cp_jobs_lock(cp)
+  j := jobs_get_locked(arena, cp, req_id)
+  cp_jobs_unlock(cp)
+  // Exec output belongs to whoever ran the command, a cron run's to the cluster: other subjects
+  // see the same 404 as for unknown jobs.
+  if j.req_id.len == 0 || (!is_master && (j.cron_run > 0 || !bytes.equal(j.creator, ident))) {
+    try send_json(res, 404, json_err(arena, "exec job not found"))
+    return
   }
-  sync.unlock(&cp.exec_lock)
-  try send_json(res, 404, json_err(arena, "exec job not found"))
+  done_s: str = "false"
+  if bytes.equal(j.state, "done") { done_s = "true" }
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"req_id\":{},\"done\":{},\"node\":{},\"instance_id\":{},\"exit_code\":{},\"output\":{}}}",
+    json.write_string(arena, req_id),
+    done_s,
+    json.write_string(arena, j.node_name),
+    json.write_string(arena, j.instance_id),
+    j.exit_code,
+    json.write_string(arena, j.output),
+  ),
+  )
 }
 
 fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -355,21 +346,15 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
     try send_json(res, 400, json_err(arena, "missing req_id"))
     return
   }
-  sync.lock(&cp.exec_lock)
+  // Only the node the job was sent to may answer it, and only once. A cron run's result is kept
+  // with the run (cp_record_cron_result), through any replica and after a restart too.
   found := false
-  for i in 0..cp.exec_jobs.items.len {
-    if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
-      // Only the node the job was dispatched to may answer it, and only once.
-      if !bytes.equal(cp.exec_jobs.items[i].node_name, node_name) || !cp.exec_jobs.items[i].dispatched || cp.exec_jobs.items[i].done { break }
-      cp.exec_jobs.items[i].exit_code = exit_code
-      cp.exec_jobs.items[i].output = strings.clone(cp.exec_arena, output)
-      cp.exec_jobs.items[i].done = true
-      found = true
-      break
-    }
+  if bytes.starts_with(req_id, "cron-") {
+    found = cp_record_cron_result(arena, cp, node_name, req_id, exit_code, output)
+  } else {
+    cp_jobs_lock(cp)
+    found = jobs_finish_locked(arena, cp, req_id, node_name, exit_code, output)
+    cp_jobs_unlock(cp)
   }
-  sync.unlock(&cp.exec_lock)
-  // A cron run's result is kept in schedule_runs, also when this process restarted after sending it.
-  if cp_record_cron_result(arena, cp, node_name, req_id, exit_code, output) { found = true }
   try send_json(res, 200, strings.format(arena, "{{\"ok\":{}}}", found))
 }

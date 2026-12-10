@@ -105,6 +105,26 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   dispatched_at INTEGER NOT NULL DEFAULT 0
 );
 
+-- Jobs for node agents on `desk server`: remote `desk exec` commands and cron schedule runs
+-- (cron_run is the schedule_runs id). A job is queued, then sent when a heartbeat of its node
+-- claims it (once: the claim and the hand-over are one step), then done when that node reports
+-- its result. Kept here, not in the server's memory, so a restart loses none; under --pg-url the
+-- replicas share desk_node_jobs in Postgres instead.
+CREATE TABLE IF NOT EXISTS node_jobs (
+  req_id TEXT PRIMARY KEY,
+  creator TEXT NOT NULL,
+  node_name TEXT NOT NULL,
+  instance_id TEXT NOT NULL,
+  cmd_json TEXT NOT NULL,
+  cron_run INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL,
+  exit_code INTEGER NOT NULL DEFAULT -1,
+  output TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS node_jobs_by_node ON node_jobs (node_name, state);
+
 CREATE TABLE IF NOT EXISTS operators (
   kind TEXT PRIMARY KEY,
   mode TEXT NOT NULL,

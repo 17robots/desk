@@ -2,7 +2,8 @@
 // & Per-Namespace Advisory Locks for `desk server --pg-url`.
 // Uses pure-Dyn `std/db/postgres` with an isolated leader-election session plus an 8-connection
 // query pool so multiple `desk server` replicas share normalized row-level cluster state
-// (revisions, nodes, assignments, encrypted secrets, revoked tokens, audit log) concurrently.
+// (revisions, nodes and their heartbeats, assignments and DNS records, encrypted secrets, revoked
+// tokens, audit log, cron schedule runs and the node job queue of node_jobs.dyn) concurrently.
 
 use "core/bytes"
 use "core/io"
@@ -50,6 +51,8 @@ pub struct HaPostgres {
   schema_ready: bool,
   last_synced_ver: i64,
   last_synced_ts: i64,
+  // Version of the shared placement set (assignments and DNS records) last loaded or published.
+  placements_ver: i64,
   lock: sync.Mutex,
   pool: [PgPoolSize]PgPoolSlot,
   pool_hits: u64,
@@ -199,7 +202,11 @@ pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
   }
 }
 
-const PgInitSchemaSql: str = "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at));"
+// The shared schema, created on first connect. The DO block upgrades tables made by older
+// releases: desk_schedule_runs gains the columns that track a run until it ends (claims made
+// before then were tracked by the leader that made them, so they start out closed: ran_at 1),
+// and nodes and assignments gain their GPU columns.
+const PgInitSchemaSql: str = "CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at)); CREATE TABLE IF NOT EXISTS desk_node_jobs (req_id TEXT PRIMARY KEY, creator TEXT NOT NULL, node_name TEXT NOT NULL, instance_id TEXT NOT NULL, cmd_json TEXT NOT NULL, cron_run BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL, exit_code BIGINT NOT NULL DEFAULT -1, output TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, sent_at BIGINT NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS desk_node_jobs_by_node ON desk_node_jobs (node_name, state); CREATE TABLE IF NOT EXISTS desk_dns_records (fqdn TEXT NOT NULL, address TEXT NOT NULL, port BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (fqdn, address, port)); DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_schedule_runs' AND column_name = 'ran_at') THEN ALTER TABLE desk_schedule_runs ADD COLUMN id BIGSERIAL, ADD COLUMN node TEXT NOT NULL DEFAULT '', ADD COLUMN dispatched_at BIGINT NOT NULL DEFAULT 0, ADD COLUMN exit_code BIGINT NOT NULL DEFAULT -1, ADD COLUMN output TEXT NOT NULL DEFAULT '', ADD COLUMN ran_at BIGINT NOT NULL DEFAULT 1; ALTER TABLE desk_schedule_runs ALTER COLUMN ran_at SET DEFAULT 0; CREATE UNIQUE INDEX desk_schedule_runs_id ON desk_schedule_runs (id); END IF; IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_nodes' AND column_name = 'gpu_total') THEN ALTER TABLE desk_nodes ADD COLUMN gpu_total BIGINT NOT NULL DEFAULT 0, ADD COLUMN gpu_used BIGINT NOT NULL DEFAULT 0, ADD COLUMN gpu_model TEXT NOT NULL DEFAULT ''; ALTER TABLE desk_assignments ADD COLUMN gpu_indices TEXT NOT NULL DEFAULT ''; END IF; END $$;"
 
 fn pg_close_slot_conn(slot: *PgPoolSlot) {
   if slot.connected {
@@ -319,6 +326,38 @@ fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
   sync.lock(&ha.pool_lock)
   ha.pool[idx].in_use = false
   sync.unlock(&ha.pool_lock)
+}
+
+// The outcome of one statement run by `ha_query`: `ok` is false when Postgres could not be reached
+// or the statement failed (the failure is logged). `rows` live in the caller's arena.
+pub struct HaQueryResult {
+  ok: bool,
+  rows: []pgdb.Row,
+}
+
+// Runs one parameterized statement on a pooled connection.
+pub fn ha_query(arena: *mem.Arena, ha: *HaPostgres, sql: str, params: []const []const u8) HaQueryResult {
+  if !ha.enabled { return HaQueryResult{} }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return HaQueryResult{} }
+  res := pgdb.query_params(&ha.pool[idx].client, arena, sql, params) catch {
+    ha_pool_release(ha, idx, false)
+    return HaQueryResult{}
+  }
+  ha_pool_release(ha, idx, true)
+  if res.has_error {
+    console.eprintln("desk ha: PostgreSQL statement failed: {}", res.error_message)
+    return HaQueryResult{}
+  }
+  return HaQueryResult{ ok: true, rows: res.rows }
+}
+
+fn pg_bool(v: str) bool {
+  return bytes.equal(v, "t") || bytes.equal(v, "true") || bytes.equal(v, "1")
+}
+
+fn pg_i64(v: str) i64 {
+  return parse.value<i64>(v) catch 0
 }
 
 fn ha_disconnect_locked(ha: *HaPostgres) {
@@ -454,59 +493,33 @@ pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
   return won
 }
 
-// Persists a cluster revision row into PostgreSQL `desk_revisions` and updates the active revision pointer.
-pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str, canonical_dcf: str, ver: i64) {
+// Persists a cluster revision row into PostgreSQL `desk_revisions` and points the active revision
+// at it. Its version is assigned by Postgres (one more than the last published by any replica), so
+// every replica, this one included, sees each publish exactly once in `ha_sync_from_postgres`.
+pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str, canonical_dcf: str) {
   if !ha.enabled { return }
-  idx := ha_pool_acquire(arena, ha)
-  if idx >= PgPoolSize { return }
-  cli := &ha.pool[idx].client
-  now := now_unix_secs()
-  rev_hash := short_hash(arena, canonical_dcf)
-  rparams: [5][]const u8 = [
-    cluster_name,
-    rev_hash,
-    canonical_dcf,
-    strings.format(arena, "{}", now),
-    strings.format(arena, "ver={}", ver),
-  ]
-  _ = pgdb.query_params(
-    cli,
+  now := strings.format(arena, "{}", now_unix_secs())
+  rparams: [5][]const u8 = [cluster_name, short_hash(arena, canonical_dcf), canonical_dcf, now, "published"]
+  ins := ha_query(arena, ha, "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5)", rparams[..])
+  if !ins.ok { return }
+  params: [2][]const u8 = [strings.format(arena, "{}\n{}", cluster_name, canonical_dcf), now]
+  res := ha_query(
     arena,
-    "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5)",
-    rparams[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return
-  }
-  params: [3][]const u8 = [
-    strings.format(arena, "{}\n{}", cluster_name, canonical_dcf),
-    strings.format(arena, "{}", ver),
-    strings.format(arena, "{}", now),
-  ]
-  res := pgdb.query_params(
-    cli,
-    arena,
-    "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('active_revision', $1, $2::bigint, $3::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = EXCLUDED.ver, updated_at = EXCLUDED.updated_at",
+    ha,
+    "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('active_revision', $1, 1, $2::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver",
     params[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return
-  }
-  ha_pool_release(ha, idx, true)
-  if !res.has_error {
-    sync.lock(&ha.lock)
-    ha.last_synced_ver = ver
-    sync.unlock(&ha.lock)
-  }
+  )
+  if !res.ok || res.rows.len == 0 || res.rows[0].fields.len == 0 { return }
+  ver := pg_i64(res.rows[0].fields[0].value)
+  sync.lock(&ha.lock)
+  if ver > ha.last_synced_ver { ha.last_synced_ver = ver }
+  sync.unlock(&ha.lock)
 }
 
 // Row-level node upsert into PostgreSQL `desk_nodes` via the connection pool.
 pub fn ha_upsert_node(arena: *mem.Arena, ha: *HaPostgres, n: *const NodeRecord) {
   if !ha.enabled { return }
-  idx := ha_pool_acquire(arena, ha)
-  if idx >= PgPoolSize { return }
-  cli := &ha.pool[idx].client
-  params: [12][]const u8 = [
+  params: [15][]const u8 = [
     n.name,
     n.address,
     n.labels_dcf,
@@ -519,50 +532,185 @@ pub fn ha_upsert_node(arena: *mem.Arena, ha: *HaPostgres, n: *const NodeRecord) 
     strings.format(arena, "{}", n.joined_at),
     n.wg_pubkey,
     n.overlay_ip,
+    strings.format(arena, "{}", n.gpu_total),
+    strings.format(arena, "{}", n.gpu_used),
+    n.gpu_model,
   ]
-  _ = pgdb.query_params(
-    cli,
+  _ = ha_query(
     arena,
-    "INSERT INTO desk_nodes (name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip) VALUES ($1, $2, $3, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8, $9::bigint, $10::bigint, $11, $12) ON CONFLICT (name) DO UPDATE SET address=EXCLUDED.address, labels_dcf=EXCLUDED.labels_dcf, cpu_total=EXCLUDED.cpu_total, mem_total=EXCLUDED.mem_total, cpu_used=EXCLUDED.cpu_used, mem_used=EXCLUDED.mem_used, status=EXCLUDED.status, last_heartbeat=EXCLUDED.last_heartbeat, wg_pubkey=CASE WHEN EXCLUDED.wg_pubkey <> '' THEN EXCLUDED.wg_pubkey ELSE desk_nodes.wg_pubkey END, overlay_ip=CASE WHEN EXCLUDED.overlay_ip <> '' THEN EXCLUDED.overlay_ip ELSE desk_nodes.overlay_ip END",
+    ha,
+    "INSERT INTO desk_nodes (name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model) VALUES ($1, $2, $3, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8, $9::bigint, $10::bigint, $11, $12, $13::bigint, $14::bigint, $15) ON CONFLICT (name) DO UPDATE SET address=EXCLUDED.address, labels_dcf=EXCLUDED.labels_dcf, cpu_total=EXCLUDED.cpu_total, mem_total=EXCLUDED.mem_total, cpu_used=EXCLUDED.cpu_used, mem_used=EXCLUDED.mem_used, status=EXCLUDED.status, last_heartbeat=EXCLUDED.last_heartbeat, wg_pubkey=CASE WHEN EXCLUDED.wg_pubkey <> '' THEN EXCLUDED.wg_pubkey ELSE desk_nodes.wg_pubkey END, overlay_ip=CASE WHEN EXCLUDED.overlay_ip <> '' THEN EXCLUDED.overlay_ip ELSE desk_nodes.overlay_ip END, gpu_total=EXCLUDED.gpu_total, gpu_used=EXCLUDED.gpu_used, gpu_model=CASE WHEN EXCLUDED.gpu_model <> '' THEN EXCLUDED.gpu_model ELSE desk_nodes.gpu_model END",
     params[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return
-  }
-  ha_pool_release(ha, idx, true)
+  )
 }
 
-// Row-level assignment upsert into PostgreSQL `desk_assignments` via the connection pool.
-pub fn ha_upsert_assignment(arena: *mem.Arena, ha: *HaPostgres, a: *const AssignmentRecord) {
+// Records a node's heartbeat in `desk_nodes`, as `touch_node_heartbeat_full` does locally, so the
+// leader sees nodes that heartbeat to another replica as alive.
+pub fn ha_touch_node(arena: *mem.Arena, ha: *HaPostgres, name: str, cpu_used: i64, mem_used: i64, gpu_used: i64, wg_pubkey: str, now: i64) {
+  if !ha.enabled { return }
+  params: [6][]const u8 = [
+    name,
+    strings.format(arena, "{}", cpu_used),
+    strings.format(arena, "{}", mem_used),
+    strings.format(arena, "{}", gpu_used),
+    wg_pubkey,
+    strings.format(arena, "{}", now),
+  ]
+  _ = ha_query(
+    arena,
+    ha,
+    "UPDATE desk_nodes SET status = CASE WHEN status = 'cordoned' THEN 'cordoned' ELSE 'ready' END, cpu_used = $2::bigint, mem_used = $3::bigint, gpu_used = $4::bigint, wg_pubkey = CASE WHEN $5::text <> '' THEN $5::text ELSE wg_pubkey END, last_heartbeat = GREATEST(last_heartbeat, $6::bigint) WHERE name = $1",
+    params[..],
+  )
+}
+
+// Sets a node's status (cordoned, ready) in `desk_nodes`, stamping it as fresh so the other
+// replicas pick it up.
+pub fn ha_set_node_status(arena: *mem.Arena, ha: *HaPostgres, name: str, status: str) {
+  if !ha.enabled { return }
+  params: [3][]const u8 = [name, status, strings.format(arena, "{}", now_unix_secs())]
+  _ = ha_query(arena, ha, "UPDATE desk_nodes SET status = $2, last_heartbeat = GREATEST(last_heartbeat, $3::bigint) WHERE name = $1", params[..])
+}
+
+// Records the status an agent reported for one of its replicas in `desk_assignments`, so the
+// leader's rollout checks see replicas whose node heartbeats to another replica.
+pub fn ha_set_assignment_status(arena: *mem.Arena, ha: *HaPostgres, node_name: str, instance_id: str, status: str, healthy: bool, now: i64) {
+  if !ha.enabled { return }
+  h_str: str = "false"
+  if healthy { h_str = "true" }
+  params: [5][]const u8 = [instance_id, node_name, status, h_str, strings.format(arena, "{}", now)]
+  _ = ha_query(arena, ha, "UPDATE desk_assignments SET status = $3, healthy = $4::boolean, updated_at = $5::bigint WHERE instance_id = $1 AND node_name = $2", params[..])
+}
+
+// Runs one statement of a transaction; `healthy` turns false when the connection broke.
+fn pg_tx_step(arena: *mem.Arena, cli: *pgdb.Client, sql: str, params: []const []const u8, healthy: *bool) bool {
+  res := pgdb.query_params(cli, arena, sql, params) catch {
+    healthy.* = false
+    return false
+  }
+  if res.has_error {
+    console.eprintln("desk ha: PostgreSQL statement failed: {}", res.error_message)
+    return false
+  }
+  return true
+}
+
+fn pg_replace_placements(arena: *mem.Arena, cli: *pgdb.Client, assigns: []const AssignmentRecord, dns: []const DnsRecord, healthy: *bool) i64 {
+  none: [0][]const u8
+  if !pg_tx_step(arena, cli, "DELETE FROM desk_assignments", none[..], healthy) { return 0 }
+  for a in assigns {
+    h_str: str = "false"
+    if a.healthy { h_str = "true" }
+    params: [12][]const u8 = [
+      a.instance_id,
+      a.node_name,
+      a.namespace,
+      a.workload,
+      strings.format(arena, "{}", a.replica_index),
+      a.spec_hash,
+      a.workload_dcf,
+      a.status,
+      h_str,
+      strings.format(arena, "{}", a.port),
+      strings.format(arena, "{}", a.updated_at),
+      a.gpu_indices,
+    ]
+    if !pg_tx_step(arena, cli, "INSERT INTO desk_assignments (instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices) VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, $8, $9::boolean, $10::bigint, $11::bigint, $12)", params[..], healthy) { return 0 }
+  }
+  if !pg_tx_step(arena, cli, "DELETE FROM desk_dns_records", none[..], healthy) { return 0 }
+  for d in dns {
+    params: [6][]const u8 = [d.fqdn, d.address, strings.format(arena, "{}", d.port), d.namespace, d.workload, strings.format(arena, "{}", d.updated_at)]
+    if !pg_tx_step(arena, cli, "INSERT INTO desk_dns_records (fqdn, address, port, namespace, workload, updated_at) VALUES ($1, $2, $3::bigint, $4, $5, $6::bigint) ON CONFLICT DO NOTHING", params[..], healthy) { return 0 }
+  }
+  now: [1][]const u8 = [strings.format(arena, "{}", now_unix_secs())]
+  res := pgdb.query_params(cli, arena, "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('placements', '', 1, $1::bigint) ON CONFLICT (k) DO UPDATE SET ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver", now[..]) catch {
+    healthy.* = false
+    return 0
+  }
+  if res.has_error || res.rows.len != 1 || res.rows[0].fields.len == 0 { return 0 }
+  return pg_i64(res.rows[0].fields[0].value)
+}
+
+// Replaces the shared placement set (every assignment and DNS record) with this replica's, after
+// it changed them, in one transaction, and bumps its version so the other replicas reload the
+// whole set (see `ha_sync_from_postgres`): removals reach them too.
+pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord) {
   if !ha.enabled { return }
   idx := ha_pool_acquire(arena, ha)
   if idx >= PgPoolSize { return }
   cli := &ha.pool[idx].client
-  h_str: str = "false"
-  if a.healthy { h_str = "true" }
-  params: [11][]const u8 = [
-    a.instance_id,
-    a.node_name,
-    a.namespace,
-    a.workload,
-    strings.format(arena, "{}", a.replica_index),
-    a.spec_hash,
-    a.workload_dcf,
-    a.status,
-    h_str,
-    strings.format(arena, "{}", a.port),
-    strings.format(arena, "{}", a.updated_at),
-  ]
-  _ = pgdb.query_params(
-    cli,
-    arena,
-    "INSERT INTO desk_assignments (instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at) VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, $8, $9::boolean, $10::bigint, $11::bigint) ON CONFLICT (instance_id) DO UPDATE SET node_name=EXCLUDED.node_name, spec_hash=EXCLUDED.spec_hash, workload_dcf=EXCLUDED.workload_dcf, status=EXCLUDED.status, healthy=EXCLUDED.healthy, port=EXCLUDED.port, updated_at=EXCLUDED.updated_at",
-    params[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return
+  healthy := true
+  none: [0][]const u8
+  ver: i64 = 0
+  if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
+    ver = pg_replace_placements(arena, cli, assigns, dns, &healthy)
+    if healthy {
+      fin := "COMMIT"
+      if ver == 0 { fin = "ROLLBACK" }
+      if !pg_tx_step(arena, cli, fin, none[..], &healthy) { ver = 0 }
+    }
   }
-  ha_pool_release(ha, idx, true)
+  ha_pool_release(ha, idx, healthy)
+  if ver > 0 {
+    sync.lock(&ha.lock)
+    if ver > ha.placements_ver { ha.placements_ver = ver }
+    sync.unlock(&ha.lock)
+  } else {
+    console.eprintln("desk ha: could not publish the assignments to PostgreSQL; other replicas keep the previous set")
+  }
+}
+
+// Loads the whole shared placement set when another replica published a newer one. Returns true
+// when it did.
+fn ha_load_placements(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
+  sync.lock(&ha.lock)
+  have := ha.placements_ver
+  sync.unlock(&ha.lock)
+  none: [0][]const u8
+  vres := ha_query(arena, ha, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..])
+  if !vres.ok || vres.rows.len == 0 || vres.rows[0].fields.len == 0 { return false }
+  ver := pg_i64(vres.rows[0].fields[0].value)
+  if ver <= have { return false }
+  ares := ha_query(arena, ha, "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments", none[..])
+  if !ares.ok { return false }
+  dres := ha_query(arena, ha, "SELECT fqdn, address, port, namespace, workload, updated_at FROM desk_dns_records", none[..])
+  if !dres.ok { return false }
+  store_begin(store)
+  delete_all_assignments(store) catch {}
+  for row in ares.rows {
+    if row.fields.len < 12 { continue }
+    ar := pg_assignment(row.fields)
+    upsert_assignment(store, &ar) catch {}
+  }
+  clear_dns_records(store) catch {}
+  for row in dres.rows {
+    if row.fields.len < 6 { continue }
+    f := row.fields
+    d := DnsRecord{ fqdn: f[0].value, address: f[1].value, port: pg_i64(f[2].value), namespace: f[3].value, workload: f[4].value, updated_at: pg_i64(f[5].value) }
+    upsert_dns_record(store, &d) catch {}
+  }
+  store_commit(store)
+  sync.lock(&ha.lock)
+  if ver > ha.placements_ver { ha.placements_ver = ver }
+  sync.unlock(&ha.lock)
+  return true
+}
+
+fn pg_assignment(f: []const pgdb.Field) AssignmentRecord {
+  return AssignmentRecord{
+    instance_id: f[0].value,
+    node_name: f[1].value,
+    namespace: f[2].value,
+    workload: f[3].value,
+    replica_index: pg_i64(f[4].value),
+    spec_hash: f[5].value,
+    workload_dcf: f[6].value,
+    status: f[7].value,
+    healthy: pg_bool(f[8].value),
+    port: pg_i64(f[9].value),
+    updated_at: pg_i64(f[10].value),
+    gpu_indices: f[11].value,
+  }
 }
 
 // Row-level encrypted secret upsert/delete in PostgreSQL `desk_secrets` via the connection pool.
@@ -598,34 +746,69 @@ pub fn ha_delete_secret(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) 
 }
 
 // Claims a cron schedule run in `desk_schedule_runs`, shared by every replica, so a leader change
-// cannot fire a run the old leader already fired. False when it was claimed before or Postgres is
-// unreachable (the run is then tried again on the next pass). Drops claims older than a week.
-pub fn ha_claim_schedule_run(arena: *mem.Arena, ha: *HaPostgres, ns: str, wl: str, name: str, due_at: i64) bool {
-  if !ha.enabled { return true }
-  idx := ha_pool_acquire(arena, ha)
-  if idx >= PgPoolSize { return false }
-  cli := &ha.pool[idx].client
+// cannot fire a run the old leader already fired. Returns the run's id, or 0 when it was claimed
+// before or Postgres is unreachable (the run is then tried again on the next pass). Drops runs
+// due more than a week ago.
+pub fn ha_claim_schedule_run(arena: *mem.Arena, ha: *HaPostgres, ns: str, wl: str, name: str, due_at: i64) i64 {
+  if !ha.enabled { return 0 }
   now := now_unix_secs()
   params: [5][]const u8 = [ns, wl, name, strings.format(arena, "{}", due_at), strings.format(arena, "{}", now)]
-  res := pgdb.query_params(
-    cli,
+  res := ha_query(
     arena,
-    "INSERT INTO desk_schedule_runs (namespace, workload, schedule_name, due_at, claimed_at) VALUES ($1, $2, $3, $4::bigint, $5::bigint) ON CONFLICT DO NOTHING RETURNING due_at",
+    ha,
+    "INSERT INTO desk_schedule_runs (namespace, workload, schedule_name, due_at, claimed_at, ran_at) VALUES ($1, $2, $3, $4::bigint, $5::bigint, 0) ON CONFLICT DO NOTHING RETURNING id",
     params[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return false
+  )
+  if !res.ok || res.rows.len != 1 || res.rows[0].fields.len == 0 { return 0 }
+  old: [1][]const u8 = [strings.format(arena, "{}", now - 7 * 86400)]
+  _ = ha_query(arena, ha, "DELETE FROM desk_schedule_runs WHERE due_at < $1::bigint", old[..])
+  return pg_i64(res.rows[0].fields[0].value)
+}
+
+// Every schedule run in `desk_schedule_runs` that has not ended, oldest first.
+pub fn ha_list_open_schedule_runs(arena: *mem.Arena, ha: *HaPostgres) []OpenScheduleRun {
+  out := array.make_borrowing<OpenScheduleRun>(arena)
+  none: [0][]const u8
+  res := ha_query(arena, ha, "SELECT id, namespace, workload, schedule_name, due_at, node, dispatched_at FROM desk_schedule_runs WHERE ran_at = 0 ORDER BY due_at, id", none[..])
+  for row in res.rows {
+    if row.fields.len < 7 { continue }
+    array.push(&out, OpenScheduleRun{
+      id: pg_i64(row.fields[0].value),
+      namespace: row.fields[1].value,
+      workload: row.fields[2].value,
+      schedule_name: row.fields[3].value,
+      due_at: pg_i64(row.fields[4].value),
+      node: row.fields[5].value,
+      dispatched_at: pg_i64(row.fields[6].value),
+    })
   }
-  claimed := !res.has_error && res.rows.len == 1
-  if claimed {
-    old: [1][]const u8 = [strings.format(arena, "{}", now - 7 * 86400)]
-    _ = pgdb.query_params(cli, arena, "DELETE FROM desk_schedule_runs WHERE due_at < $1::bigint", old[..]) catch {
-      ha_pool_release(ha, idx, false)
-      return claimed
-    }
-  }
-  ha_pool_release(ha, idx, true)
-  return claimed
+  return out.items
+}
+
+// Ends an open run in `desk_schedule_runs`, as `close_schedule_run` does in SQLite, in one
+// statement so that two replicas cannot both end it.
+pub fn ha_close_schedule_run(arena: *mem.Arena, ha: *HaPostgres, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun {
+  out := output
+  if out.len > ScheduleRunOutputMax { out = out[..ScheduleRunOutputMax] }
+  u_str: str = "false"
+  if undelivered_only { u_str = "true" }
+  params: [6][]const u8 = [
+    strings.format(arena, "{}", id),
+    strings.format(arena, "{}", exit_code),
+    out,
+    strings.format(arena, "{}", now_unix_secs()),
+    node,
+    u_str,
+  ]
+  res := ha_query(
+    arena,
+    ha,
+    "UPDATE desk_schedule_runs SET exit_code = $2::bigint, output = $3, ran_at = $4::bigint WHERE id = $1::bigint AND ran_at = 0 AND ($5::text = '' OR (node = $5::text AND dispatched_at > 0)) AND (NOT $6::boolean OR dispatched_at = 0) RETURNING namespace, workload, schedule_name",
+    params[..],
+  )
+  if !res.ok || res.rows.len != 1 || res.rows[0].fields.len < 3 { return ClosedScheduleRun{} }
+  f := res.rows[0].fields
+  return ClosedScheduleRun{ ok: true, namespace: f[0].value, workload: f[1].value, schedule_name: f[2].value }
 }
 
 // Row-level token revocation shared immediately across all stateless control-plane replicas.
@@ -691,26 +874,24 @@ pub fn ha_record_audit(arena: *mem.Arena, ha: *HaPostgres, subject: str, action:
 }
 
 // Pulls incremental row-level updates (revisions, nodes, assignments, secrets, revoked tokens)
-// from PostgreSQL into the local StateStore cache via the query connection pool.
+// from PostgreSQL into the local StateStore cache, on the leader as on standbys: nodes may join
+// and heartbeat through any replica. Returns true when what agents are sent changed (a new
+// revision, a node joined or moved, an assignment placed or changed), so the caller bumps the
+// assignments version.
 pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
   if !ha.enabled { return false }
-  idx := ha_pool_acquire(arena, ha)
-  if idx >= PgPoolSize { return false }
-  cli := &ha.pool[idx].client
-
   sync.lock(&ha.lock)
   cur_synced_ver := ha.last_synced_ver
   cur_synced_ts := ha.last_synced_ts
   sync.unlock(&ha.lock)
 
   changed := false
-  res := pgdb.query(cli, arena, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'") catch {
-    ha_pool_release(ha, idx, false)
-    return false
-  }
+  none: [0][]const u8
+  res := ha_query(arena, ha, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'", none[..])
+  if !res.ok { return false }
   next_ver := cur_synced_ver
-  if !res.has_error && res.rows.len > 0 && res.rows[0].fields.len >= 2 {
-    ver := parse.value<i64>(res.rows[0].fields[1].value) catch 0
+  if res.rows.len > 0 && res.rows[0].fields.len >= 2 {
+    ver := pg_i64(res.rows[0].fields[1].value)
     if ver > cur_synced_ver {
       payload := res.rows[0].fields[0].value
       nl := payload.len
@@ -733,104 +914,92 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     }
   }
 
+  // A whole new placement set first: the incremental pulls below then only add newer changes.
+  if ha_load_placements(arena, ha, store) { changed = true }
+
   ts_param: [1][]const u8 = [strings.format(arena, "{}", cur_synced_ts)]
-  nres := pgdb.query_params(
-    cli,
+  nres := ha_query(
     arena,
-    "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
+    ha,
+    "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
     ts_param[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return changed
-  }
-  if !nres.has_error {
-    for row in nres.rows {
-      if row.fields.len < 12 { continue }
-      nr := NodeRecord{
-        name: row.fields[0].value,
-        address: row.fields[1].value,
-        labels_dcf: row.fields[2].value,
-        cpu_total: parse.value<i64>(row.fields[3].value) catch 0,
-        mem_total: parse.value<i64>(row.fields[4].value) catch 0,
-        cpu_used: parse.value<i64>(row.fields[5].value) catch 0,
-        mem_used: parse.value<i64>(row.fields[6].value) catch 0,
-        status: row.fields[7].value,
-        last_heartbeat: parse.value<i64>(row.fields[8].value) catch 0,
-        joined_at: parse.value<i64>(row.fields[9].value) catch 0,
-        wg_pubkey: row.fields[10].value,
-        overlay_ip: row.fields[11].value,
+  )
+  if !nres.ok { return changed }
+  local_nodes := list_nodes(arena, store) catch []
+  for row in nres.rows {
+    if row.fields.len < 15 { continue }
+    f := row.fields
+    nr := NodeRecord{
+      name: f[0].value,
+      address: f[1].value,
+      labels_dcf: f[2].value,
+      cpu_total: pg_i64(f[3].value),
+      mem_total: pg_i64(f[4].value),
+      cpu_used: pg_i64(f[5].value),
+      mem_used: pg_i64(f[6].value),
+      status: f[7].value,
+      last_heartbeat: pg_i64(f[8].value),
+      joined_at: pg_i64(f[9].value),
+      wg_pubkey: f[10].value,
+      overlay_ip: f[11].value,
+      gpu_total: pg_i64(f[12].value),
+      gpu_used: pg_i64(f[13].value),
+      gpu_model: f[14].value,
+    }
+    known := false
+    for ln in local_nodes {
+      if !bytes.equal(ln.name, nr.name) { continue }
+      known = true
+      // A heartbeat this replica received itself may be newer than the shared one.
+      if ln.last_heartbeat > nr.last_heartbeat { nr.last_heartbeat = ln.last_heartbeat }
+      if !bytes.equal(ln.address, nr.address) || (nr.wg_pubkey.len > 0 && !bytes.equal(ln.wg_pubkey, nr.wg_pubkey)) || (nr.overlay_ip.len > 0 && !bytes.equal(ln.overlay_ip, nr.overlay_ip)) {
+        changed = true
       }
-      upsert_node(store, &nr) catch {}
+      break
     }
+    if !known { changed = true }
+    upsert_node(store, &nr) catch {}
   }
 
-  ares := pgdb.query_params(
-    cli,
+  ares := ha_query(
     arena,
-    "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at FROM desk_assignments WHERE updated_at >= $1::bigint",
+    ha,
+    "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments WHERE updated_at >= $1::bigint",
     ts_param[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return changed
-  }
-  if !ares.has_error {
-    for row in ares.rows {
-      if row.fields.len < 11 { continue }
-      hv := row.fields[8].value
-      ar := AssignmentRecord{
-        instance_id: row.fields[0].value,
-        node_name: row.fields[1].value,
-        namespace: row.fields[2].value,
-        workload: row.fields[3].value,
-        replica_index: parse.value<i64>(row.fields[4].value) catch 0,
-        spec_hash: row.fields[5].value,
-        workload_dcf: row.fields[6].value,
-        status: row.fields[7].value,
-        healthy: bytes.equal(hv, "t") || bytes.equal(hv, "true") || bytes.equal(hv, "1"),
-        port: parse.value<i64>(row.fields[9].value) catch 0,
-        updated_at: parse.value<i64>(row.fields[10].value) catch 0,
-      }
-      upsert_assignment(store, &ar) catch {}
+  )
+  if !ares.ok { return changed }
+  local_assigns := list_assignments(arena, store) catch []
+  for row in ares.rows {
+    if row.fields.len < 12 { continue }
+    ar := pg_assignment(row.fields)
+    same := false
+    for la in local_assigns {
+      if !bytes.equal(la.instance_id, ar.instance_id) { continue }
+      same = bytes.equal(la.node_name, ar.node_name) && bytes.equal(la.spec_hash, ar.spec_hash) && bytes.equal(la.workload_dcf, ar.workload_dcf) && la.port == ar.port
+      break
     }
+    if !same { changed = true }
+    upsert_assignment(store, &ar) catch {}
   }
 
-  rres := pgdb.query_params(
-    cli,
-    arena,
-    "SELECT jti, revoked_by, reason FROM desk_revoked_tokens WHERE revoked_at >= $1::bigint",
-    ts_param[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return changed
-  }
-  if !rres.has_error {
-    for row in rres.rows {
-      if row.fields.len < 3 { continue }
-      revoke_token(store, row.fields[0].value, row.fields[1].value, row.fields[2].value) catch {}
-    }
+  rres := ha_query(arena, ha, "SELECT jti, revoked_by, reason FROM desk_revoked_tokens WHERE revoked_at >= $1::bigint", ts_param[..])
+  if !rres.ok { return changed }
+  for row in rres.rows {
+    if row.fields.len < 3 { continue }
+    revoke_token(store, row.fields[0].value, row.fields[1].value, row.fields[2].value) catch {}
   }
 
-  sres := pgdb.query_params(
-    cli,
-    arena,
-    "SELECT namespace, name, ciphertext FROM desk_secrets WHERE updated_at >= $1::bigint",
-    ts_param[..],
-  ) catch {
-    ha_pool_release(ha, idx, false)
-    return changed
-  }
-  if !sres.has_error {
-    for row in sres.rows {
-      if row.fields.len < 3 { continue }
-      put_secret_ciphertext(store, row.fields[0].value, row.fields[1].value, row.fields[2].value) catch {}
-    }
+  sres := ha_query(arena, ha, "SELECT namespace, name, ciphertext FROM desk_secrets WHERE updated_at >= $1::bigint", ts_param[..])
+  if !sres.ok { return changed }
+  for row in sres.rows {
+    if row.fields.len < 3 { continue }
+    put_secret_ciphertext(store, row.fields[0].value, row.fields[1].value, row.fields[2].value) catch {}
   }
 
-  ha_pool_release(ha, idx, true)
   next_ts := now_unix_secs() - 2
   if next_ts < 0 { next_ts = 0 }
   sync.lock(&ha.lock)
-  ha.last_synced_ver = next_ver
+  if next_ver > ha.last_synced_ver { ha.last_synced_ver = next_ver }
   ha.last_synced_ts = next_ts
   sync.unlock(&ha.lock)
   return changed

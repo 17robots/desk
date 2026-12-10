@@ -29,24 +29,6 @@ struct LiveMetric {
   updated_at: i64,
 }
 
-struct ExecJob {
-  req_id: str,
-  // Identity that created the job (see `exec_identity`); only it (or the master token) may poll it.
-  creator: str,
-  // The only node whose agent may receive and answer the job.
-  node_name: str,
-  instance_id: str,
-  cmd: []str,
-  dispatched: bool,
-  done: bool,
-  exit_code: i32,
-  output: str,
-  created_at: i64,
-  // A cron schedule run (its `schedule_runs` id) rather than a `desk exec`: the agent runs `cmd`
-  // on the node with the workload's env, as it runs hooks, instead of inside the instance.
-  cron_run: i64,
-}
-
 struct ControlPlane {
   store: *StateStore,
   // Master cluster token ("" on an OIDC-only server).
@@ -67,10 +49,6 @@ struct ControlPlane {
   metrics_arena: *mem.Arena,
   metrics: array.Array<LiveMetric>,
   metrics_lock: sync.Mutex,
-  exec_arena: *mem.Arena,
-  exec_jobs: array.Array<ExecJob>,
-  exec_seq: u64,
-  exec_lock: sync.Mutex,
   rbac_cache_ver: u64,
   rbac_cache_arena: *mem.Arena,
   rbac_cache_policy: RbacPolicy,
@@ -223,40 +201,17 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
     if old_ma != nil { mem.arena_release(old_ma) }
   }
   sync.unlock(&cp.metrics_lock)
+}
 
-  // Compact exec jobs arena under dedicated exec_lock.
-  sync.lock(&cp.exec_lock)
-  if cp.exec_jobs.items.len > 0 {
-    next_ea := mem.arena_alloc(0)
-    next_e := array.make_borrowing<ExecJob>(next_ea)
-    for i in 0..cp.exec_jobs.items.len {
-      j := &cp.exec_jobs.items[i]
-      if j.done && now - j.created_at > 300 { continue }
-      if now - j.created_at > 1800 { continue }
-      cmd_copy := mem.push_array<str>(next_ea, j.cmd.len)
-      for c in 0..j.cmd.len { cmd_copy[c] = strings.clone(next_ea, j.cmd[c]) }
-      out_copy: str = ""
-      if j.output.len > 0 { out_copy = strings.clone(next_ea, j.output) }
-      array.push(&next_e, ExecJob{
-        req_id: strings.clone(next_ea, j.req_id),
-        creator: strings.clone(next_ea, j.creator),
-        node_name: strings.clone(next_ea, j.node_name),
-        instance_id: strings.clone(next_ea, j.instance_id),
-        cmd: cmd_copy,
-        dispatched: j.dispatched,
-        done: j.done,
-        exit_code: j.exit_code,
-        output: out_copy,
-        created_at: j.created_at,
-        cron_run: j.cron_run,
-      })
-    }
-    old_ea := cp.exec_arena
-    cp.exec_arena = next_ea
-    cp.exec_jobs = #take(&next_e)
-    if old_ea != nil { mem.arena_release(old_ea) }
-  }
-  sync.unlock(&cp.exec_lock)
+// Notes that this replica changed the assignments or DNS records: its agents fetch them again,
+// and under --pg-url the shared set in Postgres is replaced with this replica's, so every other
+// replica (and the agents that heartbeat to it) gets the change too, removals included.
+fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) {
+  cp.assignments_version += 1
+  if !cp.ha.enabled { return }
+  assigns := list_assignments(arena, cp.store) catch { return }
+  dns := list_dns_records(arena, cp.store) catch { return }
+  ha_publish_placements(arena, &cp.ha, assigns, dns)
 }
 
 fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
@@ -297,18 +252,8 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     record_audit(cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
     rolled += 1
   }
-  if rolled > 0 {
-    cp.assignments_version += 1
-  }
+  if rolled > 0 { cp_assignments_changed_locked(arena, cp) }
   return rolled
-}
-
-// Claims a schedule run for the control plane: in Postgres first under --pg-url, so that HA
-// replicas share one record of what ran, then in the local store, which tracks the run.
-fn cp_claim_schedule_run(ctx: rawptr, store: *const StateStore, arena: *mem.Arena, ns: str, wl: str, name: str, due_at: i64) i64 {
-  cp := #cast(*ControlPlane, ctx)
-  if cp.ha.enabled && !ha_claim_schedule_run(arena, &cp.ha, ns, wl, name, due_at) { return 0 }
-  return claim_schedule_run(store, ns, wl, name, due_at)
 }
 
 // How long a run handed to an agent may go without a result before it is recorded as failed.
@@ -319,15 +264,6 @@ struct CronAlert {
   workload: str,
   name: str,
   msg: str,
-}
-
-fn cron_job_queued(cp: *ControlPlane, run_id: i64) bool {
-  sync.lock(&cp.exec_lock)
-  defer sync.unlock(&cp.exec_lock)
-  for j in cp.exec_jobs.items {
-    if j.cron_run == run_id && !j.done { return true }
-  }
-  return false
 }
 
 // Where to run a schedule of `ns/wl`: a replica's instance on a ready node, preferring a running
@@ -393,11 +329,12 @@ fn find_schedule_cmd(cluster: *const ClusterSpec, ns: str, wl: str, name: str) [
 
 // One pass of the control plane's cron, on the leader. It claims the schedule runs of the active
 // revision that are due (back to ScheduleCatchUpSecs, but not before the revision was applied),
-// as `desk dev` does, and queues each claimed run that no agent has received yet for an agent
-// that holds the workload, which runs it like a hook (never on the control plane host: a
-// manifest may not run commands there). After a restart this re-sends what the old process
-// claimed but never delivered, so a run is neither repeated nor lost. Returns how many runs it
-// queued.
+// as `desk dev` does, and queues each claimed run for an agent that holds the workload, which runs
+// it like a hook (never on the control plane host: a manifest may not run commands there). Runs
+// and jobs live in the shared store (node_jobs.dyn), so a run queued before a restart or a leader
+// failover is still queued after it and goes out with the node's next heartbeat to any replica;
+// one an agent received is not sent again. Runs that never reach a node in time, or whose node
+// never reports, are recorded as failed. Returns how many runs it queued.
 fn cp_cron_tick(arena: *mem.Arena, cp: *ControlPlane, now_unix: i64) usize {
   alerts := array.make_borrowing<CronAlert>(arena)
   queued: usize = 0
@@ -425,15 +362,19 @@ fn cp_cron_tick(arena: *mem.Arena, cp: *ControlPlane, now_unix: i64) usize {
     if rev.created_at > since { since = rev.created_at }
     _ = claim_due_schedules(arena, cp.store, cluster, now_unix, since, cp_claim_schedule_run, cp)
     // Every unfinished run, so old ones are closed out too (failed) rather than left open.
-    open := list_open_schedule_runs(arena, cp.store, 0)
+    open := runs_list_open_locked(arena, cp)
     for r in open {
       fail_msg: str = ""
+      req_id := cron_req_id(arena, r.id)
       if r.dispatched_at > 0 {
         if now_unix - r.dispatched_at <= ScheduleResultTimeoutSecs { continue }
         fail_msg = strings.format(arena, "no result from node '{}'", r.node)
       } else if r.due_at < now_unix - ScheduleCatchUpSecs {
+        // Taken off the queue first: a heartbeat can then no longer send it.
+        _ = jobs_cancel_locked(arena, cp, req_id, "no node received the run in time")
         fail_msg = "no node received the run in time"
-      } else if cron_job_queued(cp, r.id) {
+      } else if jobs_get_locked(arena, cp, req_id).req_id.len > 0 {
+        // Queued (by this process or another replica) and waiting for its node's heartbeat.
         continue
       } else {
         cmd := find_schedule_cmd(cluster, r.namespace, r.workload, r.schedule_name)
@@ -444,29 +385,19 @@ fn cp_cron_tick(arena: *mem.Arena, cp: *ControlPlane, now_unix: i64) usize {
         } else if node.len == 0 {
           fail_msg = strings.format(arena, "no ready node holds {}/{}", r.namespace, r.workload)
         } else {
-          set_schedule_run_node(cp.store, r.id, node, false) catch {}
-          sync.lock(&cp.exec_lock)
-          cmd_copy := mem.push_array<str>(cp.exec_arena, cmd.len)
-          for c in 0..cmd.len { cmd_copy[c] = strings.clone(cp.exec_arena, cmd[c]) }
-          array.push(&cp.exec_jobs, ExecJob{
-            req_id: strings.format(cp.exec_arena, "cron-{}", r.id),
-            creator: "cron",
-            node_name: strings.clone(cp.exec_arena, node),
-            instance_id: strings.clone(cp.exec_arena, iid),
-            cmd: cmd_copy,
-            exit_code: -1,
-            created_at: now_unix,
-            cron_run: r.id,
-          })
-          sync.unlock(&cp.exec_lock)
-          queued += 1
+          job := NodeJob{ req_id: req_id, creator: "cron", node_name: node, instance_id: iid, cmd: cmd, cron_run: r.id, created_at: now_unix }
+          if jobs_enqueue_locked(arena, cp, &job) { queued += 1 }
           continue
         }
       }
-      msg := record_schedule_result(arena, cp.store, r.id, r.namespace, r.workload, r.schedule_name, false, -1, fail_msg)
+      // A run that was never delivered is only closed while it still is undelivered.
+      closed := runs_close_locked(arena, cp, r.id, "", r.dispatched_at == 0, -1, fail_msg)
+      if !closed.ok { continue }
+      msg := record_schedule_outcome(arena, cp.store, r.namespace, r.workload, r.schedule_name, false, -1, fail_msg)
       array.push(&alerts, CronAlert{ namespace: r.namespace, workload: r.workload, name: r.schedule_name, msg: msg })
     }
   }
+  if leader { jobs_prune_locked(arena, cp, now_unix) }
   sync.unlock(&cp.lock)
   for al in alerts.items {
     alert_schedule_failure(arena, alert_url, al.namespace, al.workload, al.name, al.msg)
@@ -475,23 +406,27 @@ fn cp_cron_tick(arena: *mem.Arena, cp: *ControlPlane, now_unix: i64) usize {
 }
 
 // Records the result an agent reported for a cron run (req_id "cron-<run id>"), if `node_name`
-// is the node the run went to and it has no result yet; this works after a server restart too.
-// Returns false when the report is not for an open run of that node.
+// is the node the run went to and it has no result yet, through any replica and after a restart
+// or failover too. Returns false when the report is not for an open run of that node.
 fn cp_record_cron_result(arena: *mem.Arena, cp: *ControlPlane, node_name: str, req_id: str, exit_code: i32, output: str) bool {
   if !bytes.starts_with(req_id, "cron-") { return false }
   run_id := parse.value<i64>(req_id[5..]) catch 0
   if run_id <= 0 { return false }
+  ok := exit_code >= 0
+  stored: i64 = exit_code
+  if !ok { stored = -1 }
   sync.lock(&cp.lock)
-  r := get_open_schedule_run(arena, cp.store, run_id)
-  if r.id == 0 || !bytes.equal(r.node, node_name) {
+  closed := runs_close_locked(arena, cp, run_id, node_name, false, stored, output)
+  if !closed.ok {
     sync.unlock(&cp.lock)
     return false
   }
-  msg := record_schedule_result(arena, cp.store, r.id, r.namespace, r.workload, r.schedule_name, exit_code >= 0, exit_code, output)
+  _ = jobs_finish_locked(arena, cp, req_id, node_name, stored, "")
+  msg := record_schedule_outcome(arena, cp.store, closed.namespace, closed.workload, closed.schedule_name, ok, exit_code, output)
   alert_url := cp.store.alert_webhook_url
   if alert_url.len == 0 { alert_url = cp.store.audit_webhook_url }
   sync.unlock(&cp.lock)
-  alert_schedule_failure(arena, alert_url, r.namespace, r.workload, r.schedule_name, msg)
+  alert_schedule_failure(arena, alert_url, closed.namespace, closed.workload, closed.schedule_name, msg)
   return true
 }
 
@@ -519,20 +454,17 @@ fn cp_health_loop(cp: *ControlPlane) {
     }
     is_leader := true
     if cp.ha.enabled {
-      was_leader := cp.ha.is_leader
       is_leader = ha_elect_leader(tick_arena, &cp.ha)
-      if !is_leader || !was_leader {
-        if ha_sync_from_postgres(tick_arena, &cp.ha, cp.store) {
-          cp.assignments_version += 1
-        }
+      // The leader pulls too: nodes join and heartbeat, and manifests are applied, through any
+      // replica.
+      if ha_sync_from_postgres(tick_arena, &cp.ha, cp.store) {
+        cp.assignments_version += 1
       }
     }
     if is_leader {
       cp_check_rollout_locked(tick_arena, cp)
       healed := heal_failed_nodes_once(tick_arena, cp.store, cp.cloud_cfg.node_ttl_secs)
-      if healed > 0 {
-        cp.assignments_version += 1
-      }
+      if healed > 0 { cp_assignments_changed_locked(tick_arena, cp) }
       if tick % 5 == 0 {
         scaled := cp_autoscale_once_locked(tick_arena, cp)
         if scaled > 0 {
@@ -701,8 +633,6 @@ pub fn serve_control_plane_opts(
 
   metrics_arena := mem.arena_alloc(0)
   defer mem.arena_release(metrics_arena)
-  exec_arena := mem.arena_alloc(0)
-  defer mem.arena_release(exec_arena)
   cp := ControlPlane{
     store: store,
     token: token,
@@ -726,9 +656,6 @@ pub fn serve_control_plane_opts(
     metrics_arena: metrics_arena,
     metrics: array.make_borrowing<LiveMetric>(metrics_arena),
     metrics_lock: sync.mutex(),
-    exec_arena: exec_arena,
-    exec_jobs: array.make_borrowing<ExecJob>(exec_arena),
-    exec_lock: sync.mutex(),
     rbac_lock: sync.mutex(),
     lock: sync.mutex(),
   }

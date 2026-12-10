@@ -34,9 +34,6 @@ fn open_test_control_plane(arena: *mem.Arena, state_path: str) *ControlPlane {
   cp := mem.push<ControlPlane>(arena)
   cp.store = store
   cp.lock = sync.mutex()
-  cp.exec_lock = sync.mutex()
-  cp.exec_arena = mem.arena_alloc(0)
-  cp.exec_jobs = array.make_borrowing<ExecJob>(cp.exec_arena)
   now := now_unix_secs()
   upsert_node(store, &NodeRecord{ name: "n1", address: "127.0.0.1", status: "ready", last_heartbeat: now, joined_at: now }) catch {}
   upsert_assignment(store, &AssignmentRecord{ instance_id: "db-0", node_name: "n1", namespace: "default", workload: "db", status: "running", healthy: true, updated_at: now }) catch {}
@@ -45,7 +42,6 @@ fn open_test_control_plane(arena: *mem.Arena, state_path: str) *ControlPlane {
 
 fn close_test_control_plane(cp: *ControlPlane) {
   close_store(cp.store)
-  mem.arena_release(cp.exec_arena)
 }
 
 fn count_schedule_runs(cp: *ControlPlane, where: str) usize {
@@ -58,11 +54,12 @@ fn count_schedule_runs(cp: *ControlPlane, where: str) usize {
   return n
 }
 
-fn queued_cron_req(cp: *ControlPlane) str {
-  for j in cp.exec_jobs.items {
-    if j.cron_run > 0 && !j.done { return j.req_id }
-  }
-  return ""
+// The req_id of the cron job waiting for an agent ("" when none is).
+fn queued_cron_req(arena: *mem.Arena, cp: *ControlPlane) str {
+  prep := sq.prepare(cp.store.db, "SELECT req_id FROM node_jobs WHERE cron_run > 0 AND state = 'queued'") catch { return "" }
+  defer sq.finalize(&prep.statement)
+  if !(sq.next(&prep.statement) catch false) { return "" }
+  return sq.text(arena, &prep.statement, 0)
 }
 
 fn has_event(arena: *mem.Arena, cp: *ControlPlane, kind: str, text: str) bool {
@@ -89,8 +86,8 @@ fn save_cron_revision(arena: *mem.Arena, cp: *ControlPlane, due: i64, cmd: str) 
 }
 
 // `desk server` sends each due run to an agent holding the workload exactly once: not again
-// after a restart, whether the restart came before or after the agent received it, and a run
-// due while the server was down is sent when it is back.
+// after a restart, whether the restart came before or after the agent received it (a queued run
+// survives the restart), and a run due while the server was down is sent when it is back.
 fn test_server_cron_survives_restart() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -104,18 +101,18 @@ fn test_server_cron_survives_restart() {
   save_cron_revision(arena, cp1, due_min, "dump-db")
   testing.expect(cp_cron_tick(arena, cp1, t0) == 0, "nothing due yet")
   testing.expect(cp_cron_tick(arena, cp1, due_min + 5) == 1, "the due run is sent")
-  req := strings.clone(arena, queued_cron_req(cp1))
+  req := strings.clone(arena, queued_cron_req(arena, cp1))
   testing.expect(bytes.starts_with(req, "cron-"), "queued as a cron job")
   testing.expect(cp_cron_tick(arena, cp1, due_min + 30) == 0, "a second pass in the minute sends nothing")
   close_test_control_plane(cp1)
 
-  // Restart before any agent received it: the run is sent again, still as the same one run.
+  // Restart before any agent received it: the run is still queued (in the store, not in memory),
+  // once, and goes to the agent with its next heartbeat.
   cp2 := open_test_control_plane(arena, state)
-  testing.expect(cp_cron_tick(arena, cp2, due_min + 40) == 1, "an undelivered run is re-sent after a restart")
-  testing.expect(bytes.equal(queued_cron_req(cp2), req), "the same run")
-  sync.lock(&cp2.lock)
-  pending := cp_take_pending_execs_locked(arena, cp2, "n1")
-  sync.unlock(&cp2.lock)
+  testing.expect(cp_cron_tick(arena, cp2, due_min + 40) == 0, "an undelivered run is not queued again after a restart")
+  testing.expect(bytes.equal(queued_cron_req(arena, cp2), req), "the same run is still queued")
+  testing.expect(bytes.equal(cp_take_pending_execs(arena, cp2, "n2"), "[]"), "another node does not get it")
+  pending := cp_take_pending_execs(arena, cp2, "n1")
   testing.expect(bytes.contains(pending, req) && bytes.contains(pending, "\"hook\":true") && bytes.contains(pending, "dump-db"), strings.format(arena, "the agent gets it as a hook job: {}", pending))
   close_test_control_plane(cp2)
 
@@ -190,12 +187,47 @@ fn test_server_cron_runs_operator_workload_schedules() {
     _ = save_revision(cp.store, loaded.cluster.name, "h1", loaded.cluster.canonical_dcf, "") catch 0
     upsert_assignment(cp.store, &AssignmentRecord{ instance_id: "files-sync-0", node_name: "n1", namespace: "default", workload: "files-sync", workload_dcf: emitted, status: "running", healthy: true, updated_at: t0 }) catch {}
     testing.expect(cp_cron_tick(arena, cp, due + 5) == 1, strings.format(arena, "the emitted workload's run is sent (operator registered: {})", registered))
-    sync.lock(&cp.lock)
-    pending := cp_take_pending_execs_locked(arena, cp, "n1")
-    sync.unlock(&cp.lock)
+    pending := cp_take_pending_execs(arena, cp, "n1")
     testing.expect(bytes.contains(pending, "files-sync-0") && bytes.contains(pending, "sync-files"), strings.format(arena, "the agent holding it gets the run: {}", pending))
     close_test_control_plane(cp)
   }
+}
+
+// A `desk exec` job is kept in the state store: it survives a server restart, goes only to the
+// node it targets and only once, only that node may report its result, once, and the finished job
+// is dropped after its keep time.
+fn test_exec_job_queue_survives_restart() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "exec-queue")
+  defer remove_test_dir(arena, dir)
+  state := strings.format(arena, "{}/state.db", dir)
+  now := now_unix_secs()
+  cmd: [2]str = ["/bin/echo", "hi"]
+  job := NodeJob{ req_id: "exec-test1", creator: "alice", node_name: "n1", instance_id: "db-0", cmd: cmd[..], created_at: now }
+
+  cp1 := open_test_control_plane(arena, state)
+  sync.lock(&cp1.lock)
+  testing.expect(jobs_enqueue_locked(arena, cp1, &job), "queued")
+  testing.expect(!jobs_enqueue_locked(arena, cp1, &job), "an id is queued once")
+  sync.unlock(&cp1.lock)
+  close_test_control_plane(cp1)
+
+  cp2 := open_test_control_plane(arena, state)
+  testing.expect(bytes.equal(cp_take_pending_execs(arena, cp2, "n2"), "[]"), "another node does not get it")
+  pending := cp_take_pending_execs(arena, cp2, "n1")
+  testing.expect(bytes.contains(pending, "exec-test1") && bytes.contains(pending, "\"cmd\":[\"/bin/echo\",\"hi\"]") && !bytes.contains(pending, "hook"), strings.format(arena, "its node gets it after the restart: {}", pending))
+  testing.expect(bytes.equal(cp_take_pending_execs(arena, cp2, "n1"), "[]"), "and only once")
+  sync.lock(&cp2.lock)
+  testing.expect(!jobs_finish_locked(arena, cp2, "exec-test1", "n2", 0, "forged"), "another node cannot answer it")
+  testing.expect(jobs_finish_locked(arena, cp2, "exec-test1", "n1", 0, "hi\n"), "its node answers it")
+  testing.expect(!jobs_finish_locked(arena, cp2, "exec-test1", "n1", 1, "again"), "once")
+  got := jobs_get_locked(arena, cp2, "exec-test1")
+  testing.expect(bytes.equal(got.state, "done") && got.exit_code == 0 && bytes.equal(got.output, "hi\n") && bytes.equal(got.creator, "alice"), "the result is kept for its creator")
+  jobs_prune_locked(arena, cp2, now + 301)
+  testing.expect(jobs_get_locked(arena, cp2, "exec-test1").req_id.len == 0, "a finished job is dropped after 5 minutes")
+  sync.unlock(&cp2.lock)
+  close_test_control_plane(cp2)
 }
 
 // The agent runs a cron job like a hook: on the node, with the replica's env and secrets.
