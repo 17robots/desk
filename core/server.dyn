@@ -496,7 +496,8 @@ fn cp_init_event_sharing(arena: *mem.Arena, cp: *ControlPlane) {
   cp.origin_arena = arena
   raw: [12]u8
   random.fill(raw[..]) catch {}
-  cp.origin_nonce = hex_encode(arena, raw[..])
+  // Tagged with the protocol this release speaks (see ha_protocol.dyn).
+  cp.origin_nonce = ha_protocol_nonce(arena, hex_encode(arena, raw[..]))
   // Held while this process runs, released by the OS when it exits however it exits: holding it
   // proves no other process on this host runs on this state store, so a claim on the origin
   // recorded with the same holder is a previous process's that is gone.
@@ -983,6 +984,8 @@ fn cp_health_loop(cp: *ControlPlane) {
     is_leader := true
     if cp.ha.enabled {
       is_leader = ha_elect_leader(tick_arena, &cp.ha)
+      // Postgres was not reachable at start: the protocol check runs on the first connection.
+      cp_stop_if_refused(cp, ha_refusal(tick_arena, &cp.ha))
       // The leader pulls too: nodes join and heartbeat, and manifests are applied, through any
       // replica.
       _ = cp_pull_shared_locked(tick_arena, cp)
@@ -1001,6 +1004,7 @@ fn cp_health_loop(cp: *ControlPlane) {
       _ = ha_release_volume_claims(tick_arena, &cp.ha)
       if vols.len > 0 { ha_push_volumes(tick_arena, &cp.ha, vols) }
       _ = cp_flush_outbox(tick_arena, cp, nil)
+      if tick % 10 == 3 { cp_stop_if_refused(cp, ha_protocol_tick(tick_arena, &cp.ha, is_leader, now_unix_secs())) }
       if is_leader && tick % 60 == 0 { ha_prune_shared(tick_arena, &cp.ha, now_unix_secs()) }
       sync.lock(&cp.lock)
       cp_copy_done_locked(tick_arena, cp, &batch, copied)
@@ -1061,6 +1065,15 @@ fn cp_health_loop(cp: *ControlPlane) {
     sync.unlock(&cp.lock)
     mem.arena_release(tick_arena)
   }
+}
+
+// Ends the server when this replica may not run on its PostgreSQL database (`why` says why; ""
+// when it may): an older release still runs on it, or a newer one requires a newer protocol.
+fn cp_stop_if_refused(cp: *ControlPlane, why: str) {
+  if why.len == 0 { return }
+  console.eprintln("desk server: {}", why)
+  ha_disconnect(&cp.ha)
+  process.exit(3)
 }
 
 fn cp_dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<ControlPlane>) !io.IoErr {
@@ -1231,7 +1244,16 @@ pub fn serve_control_plane_opts(
     console.println("desk server: OIDC/JWKS auth enabled (issuer='{}', jwks='{}', claim='{}')", cp.oidc.cfg.issuer, cp.oidc.cfg.jwks_url, cp.oidc.cfg.subject_claim)
   }
   if cp.ha.enabled {
+    // This replica's previous process, which an older release may have run (see ha_protocol.dyn).
+    no_dir: []u8
+    cp.ha.self_origin = local_meta_get(tok_arena, cp.store, "ha_event_origin")
+    cp.ha.self_holder = origin_holder_name(tok_arena, host_name(tok_arena), cp.store.db_path, process.current_directory(tok_arena) catch no_dir)
     _ = ha_elect_leader(tok_arena, &cp.ha)
+    refusal := ha_refusal(tok_arena, &cp.ha)
+    if refusal.len > 0 {
+      console.eprintln("desk server: {}", refusal)
+      fail .InvalidInput
+    }
     // Load the shared state before serving: a change made from a cache that has not seen the
     // shared placement set would only be refused as a conflict.
     sync_arena := mem.arena_alloc(0)

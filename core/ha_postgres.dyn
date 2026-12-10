@@ -94,6 +94,18 @@ pub struct HaPostgres {
   pool_hits: u64,
   pool_dials: u64,
   pool_lock: sync.Mutex,
+  // The protocol check (see ha_protocol.dyn) passed on this process's first connection: until it
+  // has, the pool hands out no connection, so nothing is read or written before it. Under
+  // pool_lock.
+  protocol_ok: bool,
+  // Why this replica may not run on this database ("" while it may), in `refusal_arena`; under
+  // `lock`.
+  refusal: str,
+  refusal_arena: *mem.Arena,
+  // This replica's origin and holder as its previous process claimed them (see
+  // `ha_protocol_refusal`), set before the first connection.
+  self_origin: str,
+  self_holder: str,
 }
 
 fn pg_query_param(query: str, key: str) str {
@@ -256,7 +268,9 @@ const PgInitSchemaSql: str = "SELECT pg_advisory_xact_lock(7357002); SELECT pg_a
 // a lock or statement waits a few seconds at most, a transaction left idle (its client gone
 // mid-way) is ended with its locks after 30 seconds, and the server probes an idle connection
 // after 10 seconds, so a session whose client went away is ended in under half a minute.
-const PgSessionSql: str = "SET lock_timeout = '5s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '30s'; SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3"
+// application_name tells a desk replica of this protocol from an older server holding the leader
+// lock (it is HaApplicationName, see ha_protocol.dyn).
+const PgSessionSql: str = "SET application_name = 'desk p1'; SET lock_timeout = '5s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '30s'; SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3"
 // How long desk waits on its side for Postgres to answer before it drops the connection (longer
 // than the statement_timeout above).
 const PgReplyTimeout: i64 = 45 * time.Second
@@ -343,6 +357,10 @@ fn ha_pool_acquire(arena: *mem.Arena, ha: *HaPostgres) usize {
   if !ha.enabled { return PgPoolSize }
   for _attempt in 0..40 {
     sync.lock(&ha.pool_lock)
+    if !ha.protocol_ok {
+      sync.unlock(&ha.pool_lock)
+      return PgPoolSize
+    }
     // Prefer an already-connected idle slot.
     for i in 0..PgPoolSize {
       if ha.pool[i].connected && !ha.pool[i].in_use {
@@ -495,14 +513,49 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
     net.connection_close(&ha.conn)
     return false
   }
+  sync.lock(&ha.pool_lock)
+  checked := ha.protocol_ok
+  sync.unlock(&ha.pool_lock)
+  if !checked {
+    // Before anything else is read or written (see ha_protocol.dyn).
+    st := ha_read_protocol_state(arena, &ha.client, now_unix_secs(), true)
+    refusal := ""
+    if st.reached { refusal = ha_protocol_refusal(arena, HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) }
+    if !st.reached || refusal.len > 0 {
+      if refusal.len > 0 {
+        if ha.refusal_arena == nil { ha.refusal_arena = mem.arena_alloc(0) }
+        ha.refusal = strings.clone(ha.refusal_arena, refusal)
+      }
+      pgdb.terminate(&ha.client) catch {}
+      if ha.tls_sess != nil {
+        pg_tls_close(ha.tls_sess)
+        ha.tls_sess = nil
+      }
+      net.connection_close(&ha.conn)
+      return false
+    }
+    sync.lock(&ha.pool_lock)
+    ha.protocol_ok = true
+    sync.unlock(&ha.pool_lock)
+  }
   ha.connected = true
   ha.schema_ready = true
   return true
 }
 
+// Why this replica may not run on this database ("" while it may; see ha_protocol.dyn).
+pub fn ha_refusal(arena: *mem.Arena, ha: *HaPostgres) str {
+  sync.lock(&ha.lock)
+  defer sync.unlock(&ha.lock)
+  return strings.clone(arena, ha.refusal)
+}
+
 pub fn ha_disconnect(ha: *HaPostgres) {
   sync.lock(&ha.lock)
   ha_disconnect_locked(ha)
+  if ha.refusal_arena != nil { mem.arena_release(ha.refusal_arena) }
+  ha.refusal_arena = nil
+  ha.refusal = ""
   sync.unlock(&ha.lock)
   sync.lock(&ha.pool_lock)
   for i in 0..PgPoolSize {

@@ -1,0 +1,205 @@
+// Which desk releases may share one PostgreSQL database (`desk server --pg-url`).
+//
+// Every release speaks a protocol: the tables, columns, locks and claims replicas share state
+// through. v0.25 records none (protocol 0); from v0.26 each replica tags the nonce it claims its
+// origin with in `desk_replicas` with its protocol ("p<N>.<random>"), which every claim rewrites,
+// so a replica of an older release (or one rolled back) shows as protocol 0 as soon as it claims.
+//
+// The database records the protocol every replica must speak at least (`desk_ha_kv`
+// 'protocol_version'). The leader raises it to the lowest protocol among the active replicas once
+// they all speak it, and never lowers it: a release that raises the protocol is then started
+// replica by replica while the older one still runs, and only once every replica speaks the new
+// protocol does the database require it.
+//
+// A replica refuses to start (and one running stops) when the database requires a newer protocol
+// than it speaks. Before its first leader election it also refuses to start while an older server
+// is still active on the database: an active replica claims a lower protocol than
+// HaMinPeerProtocol, the leader lock is held by a session that is not a desk replica of this
+// protocol, or a server that claims no origin (v0.24 and older) wrote an audit record lately.
+
+use "core/bytes"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use pgdb "std/db/postgres"
+
+// The protocol this release speaks.
+pub const HaProtocolVersion: i64 = 1
+// The oldest protocol of another replica this release runs beside. v0.25 (protocol 0) does not
+// share operator registrations or claim volumes with idempotency keys, so it may not run beside
+// this release: the upgrade from v0.25 stops every replica first.
+pub const HaMinPeerProtocol: i64 = 1
+// How far back a write by a server that claims no origin counts as that server still running.
+pub const HaLegacyWriteSecs: i64 = 120
+
+// The nonce a replica claims its origin with: its protocol, then `random_hex`.
+pub fn ha_protocol_nonce(arena: *mem.Arena, random_hex: str) str {
+  return strings.format(arena, "p{}.{}", HaProtocolVersion, random_hex)
+}
+
+// The protocol of the replica that claimed an origin with `nonce` (0: one that records none).
+pub fn nonce_protocol(nonce: str) i64 {
+  if nonce.len < 3 || nonce[0] != 'p' { return 0 }
+  end: usize = 1
+  for end < nonce.len && nonce[end] >= '0' && nonce[end] <= '9' { end += 1 }
+  if end == 1 || end >= nonce.len || nonce[end] != '.' { return 0 }
+  return parse.value<i64>(nonce[1..end]) catch 0
+}
+
+// A replica that renewed its origin claim lately.
+pub struct HaPeer {
+  origin: str,
+  holder: str,
+  protocol: i64,
+  seen_at: i64,
+}
+
+// The session holding the leader lock (`found` false when none does).
+pub struct HaLockHolder {
+  found: bool,
+  pid: str,
+  application: str,
+  client: str,
+  since: str,
+}
+
+// What the database says about the servers on it, for `ha_protocol_refusal`.
+pub struct HaProtocolState {
+  // Postgres answered every query.
+  reached: bool,
+  required: i64,
+  peers: []HaPeer,
+  leader: HaLockHolder,
+  // The latest audit record written lately by a server that claims no origin ("" when none).
+  legacy_write: str,
+}
+
+// The application name desk sets on every session (see PgSessionSql).
+pub const HaApplicationName: str = "desk p1"
+
+// Why this replica (speaking `own`) may not start on the database in `st`, or "" when it may.
+// `self_origin` and `self_holder` name this replica's previous process, whose claim may still look
+// active (it ran on the same host and state store, so it is gone).
+pub fn ha_protocol_refusal(arena: *mem.Arena, own: i64, min_peer: i64, st: *const HaProtocolState, self_origin: str, self_holder: str, now: i64) str {
+  if st.required > own {
+    return strings.format(arena, "refusing to start: this PostgreSQL database requires HA protocol {} and this desk ({}) speaks protocol {}: a newer release ran on it. Start a release that speaks protocol {} or later (see Upgrading in docs/ENTERPRISE.md).", st.required, desk_version(), own, st.required)
+  }
+  for p in st.peers {
+    if p.protocol >= min_peer { continue }
+    if self_origin.len > 0 && bytes.equal(p.origin, self_origin) && bytes.equal(p.holder, self_holder) { continue }
+    holder := p.holder
+    if holder.len == 0 { holder = "an unknown host" }
+    rel := "v0.25 or older"
+    if p.protocol > 0 { rel = strings.format(arena, "protocol {}", p.protocol) }
+    return strings.format(arena, "refusing to start: an older desk server is still active on this PostgreSQL database: origin {} on {} ({}), last seen {}s ago. Stop every replica of the older release, then start this one (see Upgrading in docs/ENTERPRISE.md); a stopped server counts as active until {}s after it was last seen.", p.origin, holder, rel, now - p.seen_at, OriginClaimSecs)
+  }
+  if st.leader.found && !bytes.equal(st.leader.application, HaApplicationName) {
+    return strings.format(arena, "refusing to start: the PostgreSQL leader lock is held by a session that is not a desk replica of this release (backend pid {}, client {}, application '{}', connected since {}): most likely an older desk server. Stop it first; if it stopped within the last minute, retry once PostgreSQL has closed its session.", st.leader.pid, st.leader.client, st.leader.application, st.leader.since)
+  }
+  if st.legacy_write.len > 0 {
+    return strings.format(arena, "refusing to start: a desk server that does not register with the other replicas (v0.24 or older) wrote to this PostgreSQL database within the last {}s ({}). Stop it first (see Upgrading in docs/ENTERPRISE.md).", HaLegacyWriteSecs, st.legacy_write)
+  }
+  return ""
+}
+
+// The lowest protocol among the active replicas, capped at `own` (0 when there are none): what the
+// database may require once it is above what it requires now.
+pub fn ha_protocol_floor(own: i64, peers: []const HaPeer) i64 {
+  if peers.len == 0 { return 0 }
+  low := own
+  for p in peers {
+    if p.protocol < low { low = p.protocol }
+  }
+  return low
+}
+
+fn pg_rows(arena: *mem.Arena, cli: *pgdb.Client, sql: str, params: []const []const u8, ok: *bool) []pgdb.Row {
+  res := pgdb.query_params(cli, arena, sql, params) catch {
+    ok.* = false
+    return []
+  }
+  if res.has_error {
+    console.eprintln("desk ha: PostgreSQL statement failed: {}", res.error_message)
+    ok.* = false
+    return []
+  }
+  return res.rows
+}
+
+// Reads the protocol the database requires and the replicas active on it (renewed in the last
+// OriginClaimSecs) on session `cli`; with `full`, also who holds the leader lock and the latest
+// recent write by a server that claims no origin.
+pub fn ha_read_protocol_state(arena: *mem.Arena, cli: *pgdb.Client, now: i64, full: bool) HaProtocolState {
+  ok := true
+  none: [0][]const u8
+  st := HaProtocolState{}
+  req := pg_rows(arena, cli, "SELECT ver FROM desk_ha_kv WHERE k = 'protocol_version'", none[..], &ok)
+  if req.len > 0 && req[0].fields.len > 0 { st.required = pg_i64(req[0].fields[0].value) }
+  since: [1][]const u8 = [strings.format(arena, "{}", now - OriginClaimSecs)]
+  rows := pg_rows(arena, cli, "SELECT origin, holder, nonce, seen_at FROM desk_replicas WHERE seen_at >= $1::bigint ORDER BY origin", since[..], &ok)
+  peers := mem.push_array<HaPeer>(arena, rows.len)
+  for i in 0..rows.len {
+    f := rows[i].fields
+    peers[i] = HaPeer{ origin: f[0].value, holder: f[1].value, protocol: nonce_protocol(f[2].value), seen_at: pg_i64(f[3].value) }
+  }
+  st.peers = peers
+  if full {
+    lock_sql := strings.format(arena, "SELECT a.pid::text, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local socket'), coalesce(to_char(a.backend_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '') FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid = {} AND l.objsubid = 1 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1", DeskLeaderLockId)
+    lk := pg_rows(arena, cli, lock_sql, none[..], &ok)
+    if lk.len > 0 && lk[0].fields.len >= 4 {
+      f := lk[0].fields
+      st.leader = HaLockHolder{ found: true, pid: f[0].value, application: f[1].value, client: f[2].value, since: f[3].value }
+    }
+    recent: [1][]const u8 = [strings.format(arena, "{}", now - HaLegacyWriteSecs)]
+    // The newest records only (by id, which the primary key indexes), not the whole log.
+    lw := pg_rows(arena, cli, "SELECT subject, action, target, created_at FROM (SELECT subject, action, target, created_at, origin FROM desk_audit_log ORDER BY id DESC LIMIT 500) r WHERE origin = '' AND created_at >= $1::bigint LIMIT 1", recent[..], &ok)
+    if lw.len > 0 && lw[0].fields.len >= 4 {
+      f := lw[0].fields
+      st.legacy_write = strings.format(arena, "audit record '{}' by '{}' on '{}', {}s ago", f[1].value, f[0].value, f[2].value, now - pg_i64(f[3].value))
+    }
+  }
+  st.reached = ok
+  return st
+}
+
+// Raises the protocol the database requires to `to` (never lowers it). False when Postgres did
+// not answer.
+fn ha_raise_protocol(arena: *mem.Arena, ha: *HaPostgres, to: i64, now: i64) bool {
+  v := strings.format(arena, "{}", to)
+  params: [3][]const u8 = [v, v, strings.format(arena, "{}", now)]
+  res := ha_query(arena, ha, "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('protocol_version', $1, $2::bigint, $3::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = EXCLUDED.ver, updated_at = EXCLUDED.updated_at WHERE desk_ha_kv.ver < EXCLUDED.ver", params[..])
+  return res.ok
+}
+
+// Run every few seconds by every replica (without cp.lock): returns why this replica must stop
+// ("" while it may run). The leader raises the protocol the database requires once every active
+// replica speaks a higher one, and an active replica of an older protocol is reported.
+pub fn ha_protocol_tick(arena: *mem.Arena, ha: *HaPostgres, is_leader: bool, now: i64) str {
+  if !ha.enabled { return "" }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return "" }
+  st := ha_read_protocol_state(arena, &ha.pool[idx].client, now, false)
+  ha_pool_release(ha, idx, st.reached)
+  if !st.reached { return "" }
+  if st.required > HaProtocolVersion {
+    return strings.format(arena, "stopping: this PostgreSQL database now requires HA protocol {} and this desk ({}) speaks protocol {}. Start a newer release on this host.", st.required, desk_version(), HaProtocolVersion)
+  }
+  for p in st.peers {
+    if p.protocol < HaMinPeerProtocol {
+      console.eprintln("desk ha: an older desk server (origin {} on {}, {}) is active on this PostgreSQL database; stop it: it does not take part in what this release shares", p.origin, p.holder, protocol_name(arena, p.protocol))
+    }
+  }
+  if is_leader {
+    floor := ha_protocol_floor(HaProtocolVersion, st.peers)
+    if floor > st.required && ha_raise_protocol(arena, ha, floor, now) {
+      console.println("desk ha: every active replica speaks HA protocol {}: the database now requires it", floor)
+    }
+  }
+  return ""
+}
+
+fn protocol_name(arena: *mem.Arena, p: i64) str {
+  if p == 0 { return "v0.25 or older" }
+  return strings.format(arena, "protocol {}", p)
+}

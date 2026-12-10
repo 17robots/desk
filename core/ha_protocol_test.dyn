@@ -1,0 +1,67 @@
+// Which desk releases may share one PostgreSQL database: the decisions of ha_protocol.dyn, checked
+// without a PostgreSQL server.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn test_origin_nonces_carry_the_protocol() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  n := ha_protocol_nonce(arena, "0a1b2c")
+  testing.expect(bytes.equal(n, strings.format(arena, "p{}.0a1b2c", HaProtocolVersion)), "the nonce starts with the protocol")
+  testing.expect(nonce_protocol(n) == HaProtocolVersion, "and is read back")
+  testing.expect(nonce_protocol("0a1b2c3d4e5f60718293a4b5") == 0, "a v0.25 nonce (plain hex) is protocol 0")
+  testing.expect(nonce_protocol("p.abc") == 0 && nonce_protocol("p12") == 0 && nonce_protocol("") == 0, "malformed ones too")
+  testing.expect(nonce_protocol("p12.x") == 12, "any number")
+  // A replica's sessions say which protocol they speak, so the leader lock's holder can be told.
+  testing.expect(bytes.equal(HaApplicationName, strings.format(arena, "desk p{}", HaProtocolVersion)), "the application name names this protocol")
+  testing.expect(bytes.contains(PgSessionSql, strings.format(arena, "SET application_name = '{}';", HaApplicationName)), "and every session sets it")
+}
+
+fn peer(origin: str, holder: str, protocol: i64, seen_at: i64) HaPeer {
+  return HaPeer{ origin: origin, holder: holder, protocol: protocol, seen_at: seen_at }
+}
+
+fn test_a_replica_refuses_to_run_beside_an_older_server() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  now: i64 = 10000
+  same: [2]HaPeer = [peer("o1", "h1:/s1.db", 1, now - 3), peer("o2", "h2:/s2.db", 1, now - 1)]
+  ok := HaProtocolState{ reached: true, required: 1, peers: same[..] }
+  testing.expect(ha_protocol_refusal(arena, 1, 1, &ok, "o3", "h3:/s3.db", now).len == 0, "replicas of this protocol may run together")
+
+  newer := HaProtocolState{ reached: true, required: 2, peers: same[..] }
+  r := ha_protocol_refusal(arena, 1, 1, &newer, "", "", now)
+  testing.expect(bytes.contains(r, "requires HA protocol 2") && bytes.contains(r, "speaks protocol 1"), r)
+
+  old: [2]HaPeer = [peer("o1", "h1:/s1.db", 1, now - 3), peer("o2", "h2:/s2.db", 0, now - 7)]
+  with_old := HaProtocolState{ reached: true, required: 0, peers: old[..] }
+  r = ha_protocol_refusal(arena, 1, 1, &with_old, "o3", "h3:/s3.db", now)
+  testing.expect(bytes.contains(r, "origin o2 on h2:/s2.db") && bytes.contains(r, "v0.25 or older") && bytes.contains(r, "7s ago"), r)
+  // The same replica's previous process (an in-place upgrade from v0.25) is gone: not counted.
+  testing.expect(ha_protocol_refusal(arena, 1, 1, &with_old, "o2", "h2:/s2.db", now).len == 0, "this replica's own previous process does not count")
+  // The same origin from another host (a copy of the state store) does.
+  testing.expect(ha_protocol_refusal(arena, 1, 1, &with_old, "o2", "h9:/s2.db", now).len > 0, "a copy elsewhere does")
+
+  lock_old := HaProtocolState{ reached: true, required: 1, peers: same[..], leader: HaLockHolder{ found: true, pid: "4242", application: "", client: "10.0.0.7", since: "2026-12-01 10:00:00 UTC" } }
+  r = ha_protocol_refusal(arena, 1, 1, &lock_old, "", "", now)
+  testing.expect(bytes.contains(r, "leader lock") && bytes.contains(r, "pid 4242") && bytes.contains(r, "10.0.0.7"), r)
+  lock_ok := HaProtocolState{ reached: true, required: 1, peers: same[..], leader: HaLockHolder{ found: true, pid: "1", application: HaApplicationName } }
+  testing.expect(ha_protocol_refusal(arena, 1, 1, &lock_ok, "", "", now).len == 0, "a leader of this protocol is fine")
+
+  legacy := HaProtocolState{ reached: true, required: 1, legacy_write: "audit record 'apply' by 'ci' on 'c', 12s ago" }
+  r = ha_protocol_refusal(arena, 1, 1, &legacy, "", "", now)
+  testing.expect(bytes.contains(r, "v0.24 or older") && bytes.contains(r, "by 'ci'"), r)
+}
+
+// The database requires the lowest protocol the active replicas speak, never more than this
+// release's: a release that raises it runs beside the older one until every replica speaks it.
+fn test_the_required_protocol_rises_once_every_replica_speaks_it() {
+  mixed: [2]HaPeer = [peer("a", "", 1, 0), peer("b", "", 2, 0)]
+  testing.expect(ha_protocol_floor(2, mixed[..]) == 1, "one replica still speaks 1")
+  newer: [2]HaPeer = [peer("a", "", 2, 0), peer("b", "", 3, 0)]
+  testing.expect(ha_protocol_floor(2, newer[..]) == 2, "never above this release's")
+  testing.expect(ha_protocol_floor(2, []) == 0, "nothing without active replicas")
+}
