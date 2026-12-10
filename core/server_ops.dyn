@@ -1,0 +1,373 @@
+// Control-plane secret, log and exec endpoints. Exec jobs are queued here and
+// delivered to the owning node's agent, which posts the result back.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/sync"
+
+fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
+  if !ns_filter_any(&nsf) {
+    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
+    return
+  }
+  sync.lock(&cp.lock)
+  items := list_secrets(arena, cp.store) catch []
+  sync.unlock(&cp.lock)
+
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"secrets\":[")
+  n_out: usize = 0
+  for i in 0..items.len {
+    s := &items[i]
+    if !ns_filter_has(&nsf, s.namespace) { continue }
+    if n_out > 0 { strings.push(&b, ",") }
+    n_out += 1
+    strings.push(&b, strings.format(arena, "{{\"namespace\":{},\"name\":{},\"updated_at\":{}}}", json.write_string(arena, s.namespace), json.write_string(arena, s.name), s.updated_at))
+  }
+  strings.push(&b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  ns := json.get<str>(parsed, "namespace") catch "default"
+  name := json.get<str>(parsed, "name") catch ""
+  val := json.get<str>(parsed, "value") catch ""
+  if name.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing secret name"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
+    return
+  }
+  sync.lock(&cp.lock)
+  put_secret(arena, cp.store, ns, name, val) catch {
+    sync.unlock(&cp.lock)
+    try send_json(res, 500, json_err(arena, "failed to store encrypted secret"))
+    return
+  }
+  // Automatically roll any active assignments referencing the rotated secret!
+  rotated: usize = 0
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  if rev.id > 0 && rev.canonical_dcf.len > 0 {
+    loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "secret_rotate.dcf")
+    if loaded.ok {
+      expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+      if expanded.ok {
+        fold_secret_hashes(arena, cp.store, &expanded.cluster)
+        cur_asgn := list_assignments(arena, cp.store) catch []
+        now := now_unix_secs()
+        store_begin(cp.store)
+        for a in cur_asgn {
+          for w in expanded.cluster.workloads {
+            if bytes.equal(w.namespace, a.namespace) && bytes.equal(w.name, a.workload) && !bytes.equal(w.spec_hash, a.spec_hash) {
+              updated := a
+              updated.spec_hash = w.spec_hash
+              updated.status = "scheduled"
+              updated.healthy = false
+              updated.updated_at = now
+              upsert_assignment(cp.store, &updated) catch {}
+              rotated += 1
+              break
+            }
+          }
+        }
+        if rotated > 0 {
+          record_event(cp.store, ns, name, "secret_rotated", strings.format(arena, "rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
+        }
+        store_commit(cp.store)
+      }
+    }
+  }
+  record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
+  cipher_for_ha: str = ""
+  if cp.ha.enabled {
+    cipher_for_ha = get_secret_ciphertext(arena, cp.store, ns, name) catch ""
+  }
+  cp.assignments_version += 1
+  sync.unlock(&cp.lock)
+  if cp.ha.enabled && cipher_for_ha.len > 0 {
+    ha_put_secret_ciphertext(arena, &cp.ha, ns, name, cipher_for_ha)
+    ha_record_audit(arena, &cp.ha, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated))
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"stored\":true,\"namespace\":{},\"name\":{},\"reloaded\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated))
+}
+
+fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  ns := http.param(req, "ns") catch "default"
+  name := http.param(req, "name") catch ""
+  if name.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing secret name"))
+    return
+  }
+  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
+    return
+  }
+  sync.lock(&cp.lock)
+  delete_secret(cp.store, ns, name) catch {}
+  record_audit(cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
+  cp.assignments_version += 1
+  sync.unlock(&cp.lock)
+  if cp.ha.enabled {
+    ha_delete_secret(arena, &cp.ha, ns, name)
+    ha_record_audit(arena, &cp.ha, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "")
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"deleted\":true,\"namespace\":{},\"name\":{}}}", json.write_string(arena, ns), json.write_string(arena, name)))
+}
+
+fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  ns := http.param(req, "ns") catch "default"
+  wl := http.param(req, "workload") catch ""
+  if !rbac_permits(arena, cp, &auth, req, ns, "read") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: read permission required in namespace '{}'", ns)))
+    return
+  }
+
+  sync.lock(&cp.metrics_lock)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"logs\":[")
+  cnt: usize = 0
+  for m in cp.metrics.items {
+    if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
+    if cnt > 0 { strings.push(&b, ",") }
+    strings.push(
+      &b,
+      strings.format(
+      arena,
+      "{{\"instance_id\":{},\"node\":{},\"text\":{}}}",
+      json.write_string(arena, m.instance_id),
+      json.write_string(arena, m.node_name),
+      json.write_string(arena, m.log_tail),
+    ),
+    )
+    cnt += 1
+  }
+  sync.unlock(&cp.metrics_lock)
+  strings.push(&b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+// Remote `desk exec`: enqueues command for the target workload's worker node and awaits agent result.
+fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  ns := http.param(req, "ns") catch "default"
+  wl := http.param(req, "workload") catch ""
+  if !rbac_permits(arena, cp, &auth, req, ns, "exec") {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: exec permission required in namespace '{}'", ns)))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  req_iid := json.get<str>(parsed, "instance_id") catch ""
+  cmd_arr := json.object_get(parsed, "cmd")
+  if !json.is_array(cmd_arr) || cmd_arr.first == nil {
+    try send_json(res, 400, json_err(arena, "missing non-empty 'cmd' array"))
+    return
+  }
+
+  // Pick a running assignment for (ns, wl)
+  sync.lock(&cp.lock)
+  asgns := list_assignments(arena, cp.store) catch []
+  target_node: str = ""
+  target_iid: str = ""
+  for a in asgns {
+    if !bytes.equal(a.namespace, ns) || !bytes.equal(a.workload, wl) { continue }
+    if req_iid.len > 0 && !bytes.equal(a.instance_id, req_iid) { continue }
+    if bytes.equal(a.status, "running") || target_iid.len == 0 {
+      target_node = a.node_name
+      target_iid = a.instance_id
+      if bytes.equal(a.status, "running") { break }
+    }
+  }
+  if target_iid.len == 0 || target_node.len == 0 {
+    sync.unlock(&cp.lock)
+    try send_json(res, 404, json_err(arena, strings.format(arena, "no scheduled instance found for {}/{}", ns, wl)))
+    return
+  }
+
+  sync.unlock(&cp.lock)
+
+  sync.lock(&cp.exec_lock)
+  cp.exec_seq += 1
+  req_id := strings.format(cp.exec_arena, "exec-{}", cp.exec_seq)
+  cmd_list := array.make_in<str>(cp.exec_arena)
+  ci := cmd_arr.first
+  for ci != nil {
+    if json.is_string(ci) {
+      array.push(&cmd_list, strings.clone(cp.exec_arena, ci.text))
+    }
+    ci = ci.next
+  }
+  array.push(&cp.exec_jobs, ExecJob{
+    req_id: req_id,
+    creator: strings.clone(cp.exec_arena, exec_identity(arena, &auth, req)),
+    node_name: strings.clone(cp.exec_arena, target_node),
+    instance_id: strings.clone(cp.exec_arena, target_iid),
+    cmd: cmd_list.items,
+    dispatched: false,
+    done: false,
+    exit_code: -1,
+    output: "",
+    created_at: now_unix_secs(),
+  })
+  req_id_out := strings.clone(arena, req_id)
+  sync.unlock(&cp.exec_lock)
+
+  // Return immediately so evented server workers never block! Clients poll GET /api/v1/exec/result/:id.
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"req_id\":{},\"node\":{},\"instance_id\":{},\"done\":false}}",
+    json.write_string(arena, req_id_out),
+    json.write_string(arena, target_node),
+    json.write_string(arena, target_iid),
+  ),
+  )
+}
+
+fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  req_id := http.param(req, "id") catch ""
+  if req_id.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing exec req_id"))
+    return
+  }
+  if auth.node.len > 0 {
+    try send_json(res, 403, json_err(arena, "node credentials cannot read exec results"))
+    return
+  }
+  ident := exec_identity(arena, &auth, req)
+  is_master := is_master_caller(&auth, req)
+  sync.lock(&cp.exec_lock)
+  for i in 0..cp.exec_jobs.items.len {
+    if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
+      j := &cp.exec_jobs.items[i]
+      if !is_master && !bytes.equal(j.creator, ident) {
+        // Exec output belongs to whoever ran the command; other subjects see the same 404 as for unknown jobs.
+        break
+      }
+      done := j.done
+      ec := j.exit_code
+      out := strings.clone(arena, j.output)
+      node_s := strings.clone(arena, j.node_name)
+      iid_s := strings.clone(arena, j.instance_id)
+      sync.unlock(&cp.exec_lock)
+      done_s: str = "false"
+      if done { done_s = "true" }
+      try send_json(
+        res,
+        200,
+        strings.format(
+        arena,
+        "{{\"req_id\":{},\"done\":{},\"node\":{},\"instance_id\":{},\"exit_code\":{},\"output\":{}}}",
+        json.write_string(arena, req_id),
+        done_s,
+        json.write_string(arena, node_s),
+        json.write_string(arena, iid_s),
+        ec,
+        json.write_string(arena, out),
+      ),
+      )
+      return
+    }
+  }
+  sync.unlock(&cp.exec_lock)
+  try send_json(res, 404, json_err(arena, "exec job not found"))
+}
+
+fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  node_name := http.param(req, "name") catch ""
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !node_auth_ok(&auth, cp, node_name) {
+    try send_json(res, 403, json_err(arena, strings.format(arena, "only node '{}' may report exec results for its jobs", node_name)))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  req_id := json.get<str>(parsed, "req_id") catch ""
+  exit_code := json.get<i32>(parsed, "exit_code") catch -1
+  output := json.get<str>(parsed, "output") catch ""
+  if req_id.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing req_id"))
+    return
+  }
+  sync.lock(&cp.exec_lock)
+  found := false
+  for i in 0..cp.exec_jobs.items.len {
+    if bytes.equal(cp.exec_jobs.items[i].req_id, req_id) {
+      // Only the node the job was dispatched to may answer it, and only once.
+      if !bytes.equal(cp.exec_jobs.items[i].node_name, node_name) || !cp.exec_jobs.items[i].dispatched || cp.exec_jobs.items[i].done { break }
+      cp.exec_jobs.items[i].exit_code = exit_code
+      cp.exec_jobs.items[i].output = strings.clone(cp.exec_arena, output)
+      cp.exec_jobs.items[i].done = true
+      found = true
+      break
+    }
+  }
+  sync.unlock(&cp.exec_lock)
+  try send_json(res, 200, strings.format(arena, "{{\"ok\":{}}}", found))
+}

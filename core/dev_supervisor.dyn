@@ -1,0 +1,378 @@
+// `desk dev` supervisor: builds `draw` recipes before bootstrap, then watches
+// the manifest and recipe directories and re-applies on change.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/sync"
+use "std/time"
+
+struct DevSupervisorCtx {
+  cluster: *const ClusterSpec,
+  manifest_path: str,
+  state_path: str,
+  interval_ms: i64,
+  proxy: *IngressProxy,
+}
+
+fn skip_draw_watch_entry(name: []const u8, manifest_base: []const u8) bool {
+  if bytes.equal(name, ".git") || bytes.equal(name, ".desk") || bytes.equal(name, ".draw") || bytes.equal(name, ".dam") || bytes.equal(name, "generated") || bytes.equal(name, "build") || bytes.equal(name, "node_modules") {
+    return true
+  }
+  if manifest_base.len > 0 && bytes.equal(name, manifest_base) { return true }
+  if name.len > 0 && (name[name.len - 1] == '~' || bytes.ends_with(name, ".swp") || bytes.ends_with(name, ".swo") || bytes.ends_with(name, ".tmp")) {
+    return true
+  }
+  return false
+}
+
+fn basename_of(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' { return path[i + 1..] }
+  }
+  return path
+}
+
+fn hash_draw_dir(arena: *mem.Arena, dir_path: str, prefix: str, manifest_base: []const u8, b: *strings.Builder, depth: usize) {
+  if depth > 8 { return }
+  entries := fs.list(arena, dir_path) catch { return }
+  // Sort lexicographically for deterministic hashing.
+  names := array.make_in<[]const u8>(arena)
+  for e in entries {
+    if skip_draw_watch_entry(e.name, manifest_base) { continue }
+    array.push(&names, e.name)
+  }
+  for i in 1..names.items.len {
+    key := names.items[i]
+    j := i
+    for j > 0 {
+      prev := names.items[j - 1]
+      n := key.len
+      if prev.len < n { n = prev.len }
+      less := key.len < prev.len
+      for k in 0..n {
+        if key[k] != prev[k] {
+          less = key[k] < prev[k]
+          break
+        }
+      }
+      if !less { break }
+      names.items[j] = prev
+      j -= 1
+    }
+    names.items[j] = key
+  }
+  for name in names.items {
+    full := strings.format(arena, "{}/{}", dir_path, name)
+    rel := name
+    if prefix.len > 0 { rel = strings.format(arena, "{}/{}", prefix, name) }
+    meta := fs.link_metadata(full) catch { continue }
+    if fs.is_directory(meta) {
+      hash_draw_dir(arena, full, rel, "", b, depth + 1)
+    } else if fs.is_file(meta) {
+      data := fs.read_all(arena, full, 4 * mem.MiB) catch { continue }
+      strings.push(b, rel)
+      strings.push(b, ":")
+      strings.push(b, short_hash(arena, data))
+      strings.push(b, "\n")
+    }
+  }
+}
+
+fn collect_unique_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) []str {
+  list := array.make_in<str>(arena)
+  base_dir := dir_of(manifest_path)
+  for w in cluster.workloads {
+    if w.draw_recipe.len == 0 { continue }
+    resolved := join_path(arena, base_dir, w.draw_recipe)
+    dup := false
+    for ex in list.items {
+      if bytes.equal(ex, resolved) {
+        dup = true
+        break
+      }
+    }
+    if !dup { array.push(&list, resolved) }
+  }
+  return list.items
+}
+
+fn fingerprint_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) str {
+  recipes := collect_unique_draw_recipes(arena, cluster, manifest_path)
+  if recipes.len == 0 { return "" }
+  manifest_base := basename_of(manifest_path)
+  b := strings.Builder{ arena: arena }
+  for rpath in recipes {
+    strings.push(&b, "R:")
+    strings.push(&b, rpath)
+    strings.push(&b, "\n")
+    rdir := dir_of(rpath)
+    hash_draw_dir(arena, rdir, "", manifest_base, &b, 0)
+  }
+  return short_hash(arena, strings.bytes(&b))
+}
+
+fn extract_quoted_field_value(line: []const u8, key: []const u8) []const u8 {
+  t := trim_ascii(line)
+  if !bytes.starts_with(t, key) { return "" }
+  rest := trim_ascii(t[key.len..])
+  if rest.len == 0 || rest[0] != '=' { return "" }
+  val := trim_ascii(rest[1..])
+  if val.len >= 2 && val[0] == '"' {
+    end: usize = 1
+    for end < val.len && val[end] != '"' { end += 1 }
+    if end > 1 && end < val.len { return val[1..end] }
+  }
+  return ""
+}
+
+// Pre-bootstraps `infra = "..."` (via `dam apply`) and `draw = "..."` (via `draw build`)
+// BEFORE parsing `cluster.dcf`, eliminating chicken-and-egg failures when `cluster.dcf`
+// imports `./generated/image.dcf` or `./generated/infra_env.dcf` via `use`.
+pub fn pre_bootstrap_cluster_file(arena: *mem.Arena, manifest_path: str, run_infra: bool, run_draw: bool) bool {
+  if !run_infra && !run_draw { return true }
+  raw := fs.read_all(arena, manifest_path, 4 * mem.MiB) catch { return true }
+  base_dir := dir_of(manifest_path)
+
+  infra_path: str = ""
+  draw_paths := array.make_in<str>(arena)
+  pos: usize = 0
+  for pos < raw.len {
+    nl := pos
+    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+    line := raw[pos..nl]
+    pos = nl + 1
+    iv := extract_quoted_field_value(line, "infra")
+    if iv.len > 0 && infra_path.len == 0 {
+      infra_path = join_path(arena, base_dir, iv)
+    }
+    dv := extract_quoted_field_value(line, "draw")
+    if dv.len > 0 {
+      resolved := join_path(arena, base_dir, dv)
+      dup := false
+      for ex in draw_paths.items {
+        if bytes.equal(ex, resolved) {
+          dup = true
+          break
+        }
+      }
+      if !dup { array.push(&draw_paths, resolved) }
+    }
+  }
+
+  if run_infra && infra_path.len > 0 {
+    empty_e: []u8
+    dam_bin := process.find_executable(arena, "dam") catch empty_e
+    if dam_bin.len == 0 {
+      console.eprintln("desk: bootstrap needs `dam` in PATH for infra '{}'", infra_path)
+      return false
+    }
+    console.println("desk: bootstrapping infra via `dam apply {}`...", infra_path)
+    dargs: [3][]const u8 = [dam_bin, "apply", infra_path]
+    cap := process.capture(
+      arena,
+      dam_bin,
+      dargs[..],
+      process.Options{ environment: inherit_base_env(arena), group: true },
+      process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1 * mem.MiB, error_limit: 256 * 1024 },
+    ) catch {
+      console.eprintln("desk: failed to invoke `dam apply {}`", infra_path)
+      return false
+    }
+    if cap.output.len > 0 { console.print("{}", cap.output) }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      console.eprintln("desk: `dam apply {}` failed: {}", infra_path, trim_ascii(cap.errors))
+      return false
+    }
+  }
+
+  if run_draw && draw_paths.items.len > 0 {
+    empty_e: []u8
+    draw_bin := process.find_executable(arena, "draw") catch empty_e
+    if draw_bin.len == 0 {
+      console.eprintln("desk: bootstrap needs `draw` in PATH for recipe(s)")
+      return false
+    }
+    for rpath in draw_paths.items {
+      rdir := dir_of(rpath)
+      rfile := basename_of(rpath)
+      console.println("desk: bootstrapping image via `draw build {}`...", rpath)
+      bargs: [3][]const u8 = [draw_bin, "build", rfile]
+      cap := process.capture(
+        arena,
+        draw_bin,
+        bargs[..],
+        process.Options{ environment: inherit_base_env(arena), directory: rdir, group: true },
+        process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1 * mem.MiB, error_limit: 512 * 1024 },
+      ) catch {
+        console.eprintln("desk: failed to invoke `draw build {}`", rpath)
+        return false
+      }
+      if cap.output.len > 0 { console.print("{}", cap.output) }
+      if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+        console.eprintln("desk: `draw build {}` failed: {}", rpath, trim_ascii(cap.errors))
+        return false
+      }
+    }
+  }
+  return true
+}
+
+// Runs `draw build` for every unique `workloads[].draw` recipe declared in the cluster.
+pub fn build_cluster_draw_recipes(arena: *mem.Arena, cluster: *const ClusterSpec, manifest_path: str) bool {
+  recipes := collect_unique_draw_recipes(arena, cluster, manifest_path)
+  if recipes.len == 0 { return true }
+  empty_e: []u8
+  draw_bin := process.find_executable(arena, "draw") catch empty_e
+  if draw_bin.len == 0 {
+    console.eprintln("desk: workload declares `draw = ...` but `draw` binary was not found in PATH")
+    return false
+  }
+  for rpath in recipes {
+    rdir := dir_of(rpath)
+    rfile := basename_of(rpath)
+    dargs: [3][]const u8 = [draw_bin, "build", rfile]
+    cap := process.capture(
+      arena,
+      draw_bin,
+      dargs[..],
+      process.Options{ environment: inherit_base_env(arena), directory: rdir, group: true },
+      process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1 * mem.MiB, error_limit: 512 * 1024 },
+    ) catch {
+      console.eprintln("desk: failed to invoke `draw build {}`", rpath)
+      return false
+    }
+    if cap.output.len > 0 { console.print("{}", cap.output) }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      err := trim_ascii(cap.errors)
+      if err.len > 0 {
+        console.eprintln("desk: `draw build {}` failed: {}", rpath, err)
+      }
+      return false
+    }
+  }
+  return true
+}
+
+fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
+  store_arena := mem.arena_alloc(0)
+  defer mem.arena_release(store_arena)
+  store := open_sqlite_store(store_arena, ctx.state_path) catch { return }
+  defer close_store(&store)
+
+  active_arena := mem.arena_alloc(0)
+  defer mem.arena_release(active_arena)
+  active_cluster := ctx.cluster.*
+  active_hash: str = strings.format(active_arena, "{}", active_cluster.cluster_hash)
+  draw_fp_arena := mem.arena_alloc(0)
+  defer mem.arena_release(draw_fp_arena)
+  draw_fp: str = fingerprint_draw_recipes(draw_fp_arena, &active_cluster, ctx.manifest_path)
+
+  sleep_ms := ctx.interval_ms
+  if sleep_ms < 100 { sleep_ms = 100 }
+  tick_count: u64 = 0
+  last_cron_min: i64 = -1
+
+  for {
+    time.sleep(sleep_ms * time.Millisecond)
+    tick_count += 1
+    tick_arena := mem.arena_alloc(0)
+
+    // 0. Auto-rebuild `draw` image recipes when saved or when context files change on disk.
+    if ctx.manifest_path.len > 0 && draw_fp.len > 0 {
+      cur_draw_fp := fingerprint_draw_recipes(tick_arena, &active_cluster, ctx.manifest_path)
+      if !bytes.equal(cur_draw_fp, draw_fp) {
+        console.println("desk dev: image recipe/context changed — rebuilding via draw...")
+        _ = build_cluster_draw_recipes(tick_arena, &active_cluster, ctx.manifest_path)
+        next_fp_arena := mem.arena_alloc(0)
+        draw_fp = strings.clone(next_fp_arena, cur_draw_fp)
+        mem.arena_release(draw_fp_arena)
+        draw_fp_arena = next_fp_arena
+      }
+    }
+
+    // 1. Hot-reload manifest (and `use`-imported files) when changed on disk.
+    reloaded := false
+    if ctx.manifest_path.len > 0 {
+      loaded := load_cluster_file(tick_arena, ctx.manifest_path)
+      if loaded.ok && !bytes.equal(loaded.cluster.cluster_hash, active_hash) {
+        res := reconcile_cluster_opts(tick_arena, &store, &loaded.cluster, strings.format(tick_arena, "dev hot-reload {}", ctx.manifest_path), true)
+        if res.ok {
+          console.println("desk dev: hot-reloaded '{}' -> rev {} (started {}, stopped {})", ctx.manifest_path, res.revision_id, res.started, res.stopped)
+          // Swap active cluster & routes cleanly into persistent arenas.
+          next_arena := mem.arena_alloc(0)
+          reparsed := load_cluster_file(next_arena, ctx.manifest_path)
+          if reparsed.ok {
+            old_active := active_arena
+            active_arena = next_arena
+            active_cluster = reparsed.cluster
+            active_hash = active_cluster.cluster_hash
+            mem.arena_release(old_active)
+
+            next_fp_arena := mem.arena_alloc(0)
+            draw_fp = fingerprint_draw_recipes(next_fp_arena, &active_cluster, ctx.manifest_path)
+            mem.arena_release(draw_fp_arena)
+            draw_fp_arena = next_fp_arena
+
+            next_routes_arena := mem.arena_alloc(0)
+            next_routes := extract_ingress_routes(next_routes_arena, &active_cluster)
+            sync.lock(&ctx.proxy.lock)
+            old_routes := ctx.proxy.routes_arena
+            ctx.proxy.routes_arena = next_routes_arena
+            ctx.proxy.routes = next_routes
+            sync.unlock(&ctx.proxy.lock)
+            if old_routes != nil { mem.arena_release(old_routes) }
+          } else {
+            mem.arena_release(next_arena)
+          }
+          reloaded = true
+        } else {
+          console.eprintln("desk dev: hot-reload failed: {}", res.error)
+        }
+      }
+    }
+
+    // 2. Supervise running workloads for unexpected crashes.
+    if !reloaded {
+      restarted := supervise_cluster_once(tick_arena, &store, &active_cluster)
+      if restarted > 0 {
+        console.println("desk supervisor: auto-restarted {} crashed instance(s)", restarted)
+      }
+    }
+
+    // 3. Fire any due 5-field cron schedules once per UTC minute.
+    now_dt := time.date_time(time.realtime_now(), 0)
+    cur_min := #cast(i64, now_dt.year) * 100000000 + #cast(i64, now_dt.month) * 1000000 + #cast(i64, now_dt.day) * 10000 + #cast(i64, now_dt.hour) * 100 + #cast(i64, now_dt.minute)
+    if cur_min != last_cron_min {
+      last_cron_min = cur_min
+      ran := run_due_schedules(tick_arena, &store, &active_cluster, &now_dt)
+      if ran > 0 {
+        console.println("desk cron: executed {} scheduled job(s)", ran)
+      }
+    }
+
+    // 4. Evaluate CPU autoscaling policies periodically (every 3 ticks).
+    if tick_count % 3 == 0 {
+      scaled := autoscale_cluster_once(tick_arena, &store, &active_cluster)
+      if scaled > 0 {
+        console.println("desk autoscaler: adjusted {} workload(s)", scaled)
+      }
+    }
+
+    // 5. Watch `dial://` secret versions periodically (every 5 ticks) and auto-roll on rotation.
+    if tick_count % 5 == 0 {
+      rolled := check_dial_secret_rotations_once(tick_arena, &store, &active_cluster)
+      if rolled > 0 {
+        console.println("desk secret-watch: rotated dial:// secret triggered rolling restart on {} workload(s)", rolled)
+      }
+    }
+
+    mem.arena_release(tick_arena)
+  }
+}

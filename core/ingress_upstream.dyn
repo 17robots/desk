@@ -1,0 +1,198 @@
+// Ingress upstream keep-alive connection pool and upstream response framing.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/mem"
+use "std/net"
+use "std/sync"
+
+const UpstreamPoolCap: usize = 256
+
+const UpstreamIdleTtlMs: i64 = 30000
+
+struct UpstreamPoolSlot {
+  occupied: bool,
+  host_buf: [64]u8,
+  host_len: usize,
+  port: u16,
+  conn: net.Connection,
+  idle_since_ms: i64,
+}
+
+pub struct UpstreamConnPool {
+  slots: [UpstreamPoolCap]UpstreamPoolSlot,
+  hits: u64,
+  misses: u64,
+  lock: sync.Mutex,
+}
+
+pub fn upstream_pool_init(pool: *UpstreamConnPool) {
+  pool.hits = 0
+  pool.misses = 0
+  pool.lock = sync.mutex()
+}
+
+pub fn upstream_pool_acquire(
+  pool: *UpstreamConnPool,
+  arena: *mem.Arena,
+  host: str,
+  port: u16,
+  from_pool_out: *bool,
+) net.Connection!io.IoErr {
+  now := now_unix_ms()
+  if pool != nil && host.len <= 64 {
+    sync.lock(&pool.lock)
+    for i in 0..UpstreamPoolCap {
+      s := &pool.slots[i]
+      if !s.occupied { continue }
+      if now - s.idle_since_ms > UpstreamIdleTtlMs {
+        net.connection_close(&s.conn)
+        s.occupied = false
+        continue
+      }
+      if s.port == port && s.host_len == host.len && bytes.equal(s.host_buf[..s.host_len], host) {
+        c := s.conn
+        s.occupied = false
+        pool.hits += 1
+        sync.unlock(&pool.lock)
+        from_pool_out.* = true
+        return c
+      }
+    }
+    pool.misses += 1
+    sync.unlock(&pool.lock)
+  }
+  from_pool_out.* = false
+  return try connect_tcp_host_ipv4(arena, host, port)
+}
+
+pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn_in: net.Connection) {
+  conn := conn_in
+  if pool == nil || host.len == 0 || host.len > 64 {
+    net.connection_close(&conn)
+    return
+  }
+  now := now_unix_ms()
+  sync.lock(&pool.lock)
+  free_idx: usize = UpstreamPoolCap
+  for i in 0..UpstreamPoolCap {
+    s := &pool.slots[i]
+    if !s.occupied {
+      if free_idx == UpstreamPoolCap { free_idx = i }
+    } else if now - s.idle_since_ms > UpstreamIdleTtlMs {
+      net.connection_close(&s.conn)
+      s.occupied = false
+      if free_idx == UpstreamPoolCap { free_idx = i }
+    }
+  }
+  if free_idx < UpstreamPoolCap {
+    s := &pool.slots[free_idx]
+    s.occupied = true
+    for k in 0..host.len { s.host_buf[k] = host[k] }
+    s.host_len = host.len
+    s.port = port
+    s.conn = conn
+    s.idle_since_ms = now
+    sync.unlock(&pool.lock)
+    return
+  }
+  sync.unlock(&pool.lock)
+  net.connection_close(&conn)
+}
+
+pub fn upstream_pool_close_all(pool: *UpstreamConnPool) {
+  if pool == nil { return }
+  sync.lock(&pool.lock)
+  for i in 0..UpstreamPoolCap {
+    if pool.slots[i].occupied {
+      net.connection_close(&pool.slots[i].conn)
+      pool.slots[i].occupied = false
+    }
+  }
+  sync.unlock(&pool.lock)
+}
+
+struct UpstreamRespMeta {
+  ok: bool,
+  status: u16,
+  has_content_length: bool,
+  content_length: usize,
+  is_chunked: bool,
+  is_sse: bool,
+  keep_alive: bool,
+}
+
+fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamRespMeta {
+  if hdr_bytes.len < 12 { return UpstreamRespMeta{ ok: false } }
+  line_end: usize = 0
+  for line_end + 1 < hdr_bytes.len {
+    if hdr_bytes[line_end] == '\r' && hdr_bytes[line_end + 1] == '\n' { break }
+    line_end += 1
+  }
+  status_line := hdr_bytes[..line_end]
+  is_http10 := bytes.starts_with(status_line, "HTTP/1.0")
+  sp1: usize = status_line.len
+  for i in 0..status_line.len {
+    if status_line[i] == ' ' {
+      sp1 = i
+      break
+    }
+  }
+  status: u16 = 200
+  if sp1 + 4 <= status_line.len {
+    status = parse.value<u16>(status_line[sp1 + 1..sp1 + 4]) catch 200
+  }
+
+  has_cl := false
+  cl: usize = 0
+  chunked := false
+  sse := false
+  conn_close := is_http10
+  conn_ka := false
+
+  pos := line_end + 2
+  for pos < hdr_bytes.len {
+    le := pos
+    for le + 1 < hdr_bytes.len {
+      if hdr_bytes[le] == '\r' && hdr_bytes[le + 1] == '\n' { break }
+      le += 1
+    }
+    line := hdr_bytes[pos..le]
+    pos = le + 2
+    if line.len == 0 { break }
+    colon: usize = line.len
+    for i in 0..line.len {
+      if line[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < line.len {
+      name := trim_ascii(line[..colon])
+      val := trim_ascii(line[colon + 1..])
+      if ascii_eq_icase(name, "Content-Length") {
+        cl = parse.value<usize>(val) catch 0
+        has_cl = true
+      } else if ascii_eq_icase(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
+        chunked = true
+      } else if ascii_eq_icase(name, "Content-Type") && ascii_contains_icase(val, "text/event-stream") {
+        sse = true
+      } else if ascii_eq_icase(name, "Connection") {
+        if ascii_contains_icase(val, "close") { conn_close = true }
+        if ascii_contains_icase(val, "keep-alive") { conn_ka = true }
+      }
+    }
+  }
+  no_body := status == 204 || status == 304 || (status >= 100 && status < 200) || bytes.equal(req_method, "HEAD")
+  can_ka := !sse && (!conn_close || (is_http10 && conn_ka)) && (has_cl || chunked || no_body)
+  return UpstreamRespMeta{
+    ok: true,
+    status: status,
+    has_content_length: has_cl,
+    content_length: cl,
+    is_chunked: chunked,
+    is_sse: sse,
+    keep_alive: can_ka,
+  }
+}

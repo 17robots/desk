@@ -1,0 +1,564 @@
+// Deploy commands: validate, resolve, diff, policy, apply, status, history,
+// scale, restart, rollback and down.
+
+use "core/bytes"
+use "core/parse"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use core "../core"
+
+fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk validate <cluster.dcf>")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("invalid manifest '{}':\n{}", path, loaded.error)
+    return 1
+  }
+  console.println(
+    "valid: cluster '{}' ({} workload(s), {} custom resource(s), hash {})",
+    loaded.cluster.name,
+    loaded.cluster.workloads.len,
+    loaded.cluster.resources.len,
+    loaded.cluster.cluster_hash,
+  )
+  return 0
+}
+
+fn cmd_resolve(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk resolve <cluster.dcf>")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  console.print("{}", loaded.cluster.canonical_dcf)
+  return 0
+}
+
+fn cmd_diff(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk diff <cluster.dcf> [--state PATH]")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  expanded := core.expand_cluster_resources_dry(arena, &store, &loaded.cluster)
+  if !expanded.ok {
+    console.eprintln("error: {}", expanded.error)
+    return 1
+  }
+  current := core.refresh_instances(arena, &store) catch []
+  plan := core.build_plan(arena, &expanded.cluster, current)
+  console.print("{}", core.format_plan(arena, loaded.cluster.name, &plan))
+  if has_flag(args, "--exit-code") && plan.has_changes { return 2 }
+  return 0
+}
+
+fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 || !bytes.equal(args[0], "check") {
+    console.eprintln("usage: desk policy check <cluster.dcf> [--policy file.dcf] [--json]")
+    return 2
+  }
+  rest := args[1..]
+  path := first_positional(rest)
+  if path.len == 0 {
+    console.eprintln("usage: desk policy check <cluster.dcf> [--policy file.dcf] [--json]")
+    return 2
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  pol_file := find_flag(rest, "--policy", "")
+  extra_pol := core.PolicySpec{}
+  if pol_file.len > 0 {
+    pl := core.load_policy_file(arena, pol_file)
+    if !pl.ok {
+      console.eprintln("policy error: {}", pl.error)
+      return 1
+    }
+    extra_pol = pl.policy
+  }
+  eff := core.merge_policies(arena, &loaded.cluster.policies, &extra_pol)
+  rep := core.evaluate_cluster_policy(arena, &loaded.cluster, &eff)
+  if has_flag(rest, "--json") {
+    console.print("{}", core.format_policy_report_json(arena, &rep))
+  } else if rep.ok {
+    console.println("policy check PASSED ({} workload(s), 0 violations)", rep.checked_workloads)
+  } else {
+    for v in rep.violations {
+      console.eprintln("[DENY] {} ({}/{}): {}", v.rule, v.namespace, v.workload, v.message)
+    }
+    console.eprintln("policy check FAILED: {} violation(s) across {} workload(s)", rep.violations.len, rep.checked_workloads)
+  }
+  if !rep.ok { return 3 }
+  return 0
+}
+
+fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk apply <cluster.dcf> [--with-infra] [--build] [--server URL --token TOK] [--state PATH]")
+    return 2
+  }
+  want_infra := has_flag(args, "--with-infra")
+  want_build := has_flag(args, "--build")
+  if want_infra || want_build {
+    if !core.pre_bootstrap_cluster_file(arena, path, want_infra, want_build) { return 1 }
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+
+  if has_flag(args, "--locked") {
+    lock_path := find_flag(args, "--lock-file", "desk.images.lock")
+    lchk := core.check_cluster_image_lock(arena, &loaded.cluster, lock_path)
+    if !lchk.ok {
+      console.eprintln("apply aborted (--locked): {}", lchk.error)
+      return 3
+    }
+  }
+
+  pol_file := find_flag(args, "--policy", "")
+  extra_pol := core.PolicySpec{}
+  if pol_file.len > 0 {
+    pl := core.load_policy_file(arena, pol_file)
+    if !pl.ok {
+      console.eprintln("policy error: {}", pl.error)
+      return 1
+    }
+    extra_pol = pl.policy
+  }
+  eff_pol := core.merge_policies(arena, &loaded.cluster.policies, &extra_pol)
+  if eff_pol.enabled {
+    pol_rep := core.evaluate_cluster_policy(arena, &loaded.cluster, &eff_pol)
+    if !pol_rep.ok {
+      for v in pol_rep.violations {
+        console.eprintln("[DENY] {} ({}/{}): {}", v.rule, v.namespace, v.workload, v.message)
+      }
+      console.eprintln("apply denied by policy: {} violation(s)", pol_rep.violations.len)
+      return 3
+    }
+  }
+
+  tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(
+      arena,
+      "{{\"manifest_dcf\":{},\"note\":{}}}",
+      json.write_string(arena, loaded.cluster.canonical_dcf),
+      json.write_string(arena, strings.format(arena, "apply {}", path)),
+    )
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/apply", body)
+    if !resp.ok {
+      console.eprintln("remote apply failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    rev := json.get<i64>(parsed, "revision") catch 0
+    cname := json.get<str>(parsed, "cluster") catch loaded.cluster.name
+    chash := json.get<str>(parsed, "hash") catch loaded.cluster.cluster_hash
+    console.println("scheduled '{}' rev {} (hash {}) across cluster:", cname, rev, chash)
+    pls := json.object_get(parsed, "placements")
+    if json.is_array(pls) {
+      item := pls.first
+      for item != nil {
+        ns := json.get<str>(item, "namespace") catch "default"
+        wl := json.get<str>(item, "workload") catch ""
+        node := json.get<str>(item, "node") catch ""
+        ridx := json.get<i64>(item, "replica_index") catch 0
+        console.println("  + {}/{} [replica {}] -> node {}", ns, wl, ridx, node)
+        item = item.next
+      }
+    }
+    return 0
+  }
+
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  note := strings.format(arena, "apply {}", path)
+  res := core.reconcile_cluster(arena, &store, &loaded.cluster, note)
+  if !res.ok {
+    console.eprintln("apply failed: {}", res.error)
+    return 1
+  }
+  console.print("{}", core.format_plan(arena, loaded.cluster.name, &res.plan))
+  console.println(
+    "applied rev {} (started {}, stopped {}, hash {})",
+    res.revision_id,
+    res.started,
+    res.stopped,
+    loaded.cluster.cluster_hash,
+  )
+  return 0
+}
+
+fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/status", "")
+    if !resp.ok {
+      console.eprintln("remote status failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    cname := json.get<str>(parsed, "cluster") catch "(none)"
+    rev := json.get<i64>(parsed, "revision") catch 0
+    nodes_n := json.get<i64>(parsed, "nodes") catch 0
+    dns_n := json.get<i64>(parsed, "dns_count") catch 0
+    console.println("Cluster: {}  Revision: {}  Nodes: {}  DNS Records: {}", cname, rev, nodes_n, dns_n)
+    arr := json.object_get(parsed, "assignments")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("No scheduled assignments.")
+      return 0
+    }
+    console.println("")
+    item := arr.first
+    for item != nil {
+      ns := json.get<str>(item, "namespace") catch "default"
+      wl := json.get<str>(item, "workload") catch ""
+      node := json.get<str>(item, "node") catch ""
+      st := json.get<str>(item, "status") catch "scheduled"
+      hl := json.get<bool>(item, "healthy") catch false
+      port := json.get<i64>(item, "port") catch 0
+      hl_s: str = "no"
+      if hl { hl_s = "yes" }
+      console.println("{}/{}  node={}  {}  healthy={}  port={}", ns, wl, node, st, hl_s, port)
+      item = item.next
+    }
+    return 0
+  }
+
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  empty_rev := core.RevisionRecord{ id: 0 }
+  latest := core.latest_revision(arena, &store) catch empty_rev
+  if latest.id > 0 {
+    console.println("Cluster: {}  Revision: {}  Hash: {}  Note: {}", latest.cluster_name, latest.id, latest.cluster_hash, latest.note)
+  } else {
+    console.println("Cluster: (none applied yet)")
+  }
+
+  instances := core.refresh_instances(arena, &store) catch []
+  if instances.len == 0 {
+    console.println("No managed instances.")
+    return 0
+  }
+  console.println("")
+  console.println("NAMESPACE/WORKLOAD          RUNTIME   STATUS    HEALTHY   PORT    PID/ID")
+  for inst in instances {
+    key := core.workload_key(arena, inst.namespace, inst.workload)
+    health_s: str = "no"
+    if inst.healthy { health_s = "yes" }
+    target_id: str = inst.container_id
+    if inst.pid > 0 { target_id = strings.format(arena, "pid:{}", inst.pid) }
+    status_s := inst.status
+    if !bytes.equal(inst.status, "running") && inst.exit_code < 0 {
+      status_s = strings.format(arena, "{} (exit status unknown)", inst.status)
+    } else if !bytes.equal(inst.status, "running") && inst.exit_code != 0 {
+      status_s = strings.format(arena, "{} (exit {})", inst.status, inst.exit_code)
+    }
+    console.println(
+      "{}  [{}]  {}  healthy={}  port={}  {}",
+      key,
+      inst.runtime,
+      status_s,
+      health_s,
+      inst.port,
+      target_id,
+    )
+  }
+  backoffs := core.list_crash_backoffs(arena, &store)
+  if backoffs.len > 0 {
+    now := core.now_unix_secs()
+    console.println("")
+    for b in backoffs {
+      wait := b.next_restart_at - now
+      if wait < 0 { wait = 0 }
+      console.println("{}  crash-loop backoff: {} restart(s), next restart in {}s ({})", b.key, b.restarts, wait, b.reason)
+    }
+  }
+  return 0
+}
+
+fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/history", "")
+    if !resp.ok {
+      console.eprintln("remote history failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    arr := json.object_get(parsed, "revisions")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("No revisions recorded.")
+      return 0
+    }
+    item := arr.first
+    for item != nil {
+      id := json.get<i64>(item, "id") catch 0
+      cname := json.get<str>(item, "cluster") catch ""
+      chash := json.get<str>(item, "hash") catch ""
+      at := json.get<i64>(item, "created_at") catch 0
+      note := json.get<str>(item, "note") catch ""
+      console.println("rev {}  cluster={}  hash={}  at={}  note={}", id, cname, chash, at, note)
+      item = item.next
+    }
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  revs := core.list_revisions(arena, &store, 20) catch []
+  if revs.len == 0 {
+    console.println("No revisions recorded.")
+    return 0
+  }
+  for r in revs {
+    console.println("rev {}  cluster={}  hash={}  at={}  note={}", r.id, r.cluster_name, r.cluster_hash, r.created_at, r.note)
+  }
+  return 0
+}
+
+fn cmd_scale(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], "--") { break }
+    if is_bool_flag(args[i]) {
+      i += 1
+      continue
+    }
+    if bytes.starts_with(args[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = args[i]
+    } else if pos1.len == 0 {
+      pos1 = args[i]
+    }
+    i += 1
+  }
+  if pos0.len == 0 || pos1.len == 0 {
+    console.eprintln("usage: desk scale <workload|ns/workload> <replicas> [--ns NS] [--state PATH]")
+    return 2
+  }
+  desired := parse.value<u32>(pos1) catch {
+    console.eprintln("error: invalid replica count '{}'", pos1)
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  wl_name := pos0
+  slash := find_slash(pos0)
+  if slash < pos0.len {
+    ns = pos0[..slash]
+    wl_name = pos0[slash + 1..]
+  }
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(arena, "{{\"namespace\":{},\"workload\":{},\"replicas\":{}}}", json.write_string(arena, ns), json.write_string(arena, wl_name), desired)
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/scale", body)
+    if !resp.ok {
+      console.eprintln("remote scale failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    rev := json.get<i64>(parsed, "revision") catch 0
+    pls := json.get<i64>(parsed, "placements") catch 0
+    console.println("scaled {}/{} -> {} replica(s) (rev {}, {} total placement(s))", ns, wl_name, desired, rev, pls)
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.scale_workload(arena, &store, ns, wl_name, desired)
+  if !res.ok {
+    console.eprintln("scale failed: {}", res.error)
+    return 1
+  }
+  console.println("scaled {}/{} -> {} replica(s) (rev {}, started {}, stopped {})", ns, wl_name, desired, res.revision_id, res.started, res.stopped)
+  return 0
+}
+
+fn cmd_restart(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk restart <workload|ns/workload> [--ns NS] [--state PATH]")
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  wl_name := target
+  slash := find_slash(target)
+  if slash < target.len {
+    ns = target[..slash]
+    wl_name = target[slash + 1..]
+  }
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(arena, "{{\"namespace\":{},\"workload\":{}}}", json.write_string(arena, ns), json.write_string(arena, wl_name))
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/restart", body)
+    if !resp.ok {
+      console.eprintln("remote restart failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    cnt := json.get<i64>(parsed, "restarted") catch 0
+    console.println("scheduled rolling restart of {}/{} ({} replica(s))", ns, wl_name, cnt)
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.restart_workload(arena, &store, ns, wl_name)
+  if !res.ok {
+    console.eprintln("restart failed: {}", res.error)
+    return 1
+  }
+  console.println("restarted {}/{} (started {}, stopped {})", ns, wl_name, res.started, res.stopped)
+  return 0
+}
+
+fn cmd_rollback(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  rev_str := first_positional(args)
+  target_rev: i64 = 0
+  if rev_str.len > 0 {
+    target_rev = parse.value<i64>(rev_str) catch {
+      console.eprintln("error: invalid revision number '{}'", rev_str)
+      return 2
+    }
+  }
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format(arena, "{{\"revision\":{}}}", target_rev)
+    resp := core.cp_request_as(arena, tgt.server, tgt.token, as_subj, "POST", "/api/v1/rollback", body)
+    if !resp.ok {
+      console.eprintln("remote rollback failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    rev := json.get<i64>(parsed, "revision") catch 0
+    to_rev := json.get<i64>(parsed, "rolled_back_to") catch 0
+    pls := json.get<i64>(parsed, "placements") catch 0
+    console.println("rolled back to rev {} -> new rev {} ({} placement(s))", to_rev, rev, pls)
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.rollback_cluster(arena, &store, target_rev)
+  if !res.ok {
+    console.eprintln("rollback failed: {}", res.error)
+    return 1
+  }
+  console.println("rolled back -> rev {} (started {}, stopped {})", res.revision_id, res.started, res.stopped)
+  return 0
+}
+
+fn cmd_down(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "POST", "/api/v1/down", "{}")
+    if !resp.ok {
+      console.eprintln("remote down failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    cleared := json.get<i64>(parsed, "cleared") catch 0
+    console.println("cleared {} scheduled assignment(s) (workers draining)", cleared)
+    return 0
+  }
+
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  stopped := core.teardown_cluster(arena, &store) catch {
+    console.eprintln("error: teardown failed")
+    return 1
+  }
+  // Networks desk created for the cluster go once their workloads have stopped.
+  nets := core.remove_managed_networks(arena, &store)
+  net_note: str = ""
+  if nets > 0 { net_note = strings.format(arena, ", removed {} network(s)", nets) }
+  if has_flag(args, "--volumes") || has_flag(args, "-v") {
+    vols := core.remove_managed_volumes(arena, &store)
+    console.println("stopped {} managed instance(s) and removed {} volume(s){}", stopped, vols, net_note)
+    return 0
+  }
+  console.println("stopped {} managed instance(s){}", stopped, net_note)
+  return 0
+}

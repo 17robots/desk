@@ -1,0 +1,301 @@
+// Ingress edge controls: per-client rate limiting, PROXY protocol v1/v2
+// headers, X-Forwarded-For client keys, and ACME certificate sync for routes.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/sync"
+
+const RateBucketCount: usize = 2048
+
+struct RateBucket {
+  ip_key: u32,
+  tokens_milli: i64,
+  last_ms: i64,
+}
+
+pub struct EdgeRateLimiter {
+  rps: u32,
+  burst_milli: i64,
+  buckets: [RateBucketCount]RateBucket,
+  lock: sync.Mutex,
+}
+
+pub fn edge_rate_limiter_init(rl: *EdgeRateLimiter, rps: u32) {
+  rl.rps = rps
+  burst := #cast(i64, rps) * 2
+  if burst < 4 { burst = 4 }
+  rl.burst_milli = burst * 1000
+  rl.lock = sync.mutex()
+}
+
+fn peer_ipv4_key(fd: isize) u32 {
+  addr := socket.Address{}
+  socket.peer_address(fd, &addr) catch { return 0 }
+  if addr.length < 8 { return 0 }
+  return (#cast(u32, addr.bytes[4]) << 24) | (#cast(u32, addr.bytes[5]) << 16) | (#cast(u32, addr.bytes[6]) << 8) | #cast(u32, addr.bytes[7])
+}
+
+/// Parses a dotted-quad IPv4 text string (stripping optional `:port`) into a big-endian u32 key.
+pub fn parse_ipv4_key(raw: str) u32 {
+  s := trim_ascii(raw)
+  if s.len == 0 { return 0 }
+  // Strip optional :port
+  for i in 0..s.len {
+    if s[i] == ':' {
+      s = s[..i]
+      break
+    }
+  }
+  octets: [4]u32
+  part: usize = 0
+  val: u32 = 0
+  digits: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    if c == '.' {
+      if digits == 0 || part >= 3 || val > 255 { return 0 }
+      octets[part] = val
+      part += 1
+      val = 0
+      digits = 0
+    } else if c >= '0' && c <= '9' {
+      val = val * 10 + (c - '0')
+      digits += 1
+      if val > 255 { return 0 }
+    } else {
+      return 0
+    }
+  }
+  if part != 3 || digits == 0 || val > 255 { return 0 }
+  octets[3] = val
+  return (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+}
+
+/// Extracts the leftmost client IPv4 key from `X-Forwarded-For` (falling back to `X-Real-IP`).
+pub fn extract_xff_client_ip_key(raw_hdrs: []const u8) u32 {
+  xff := http.header(raw_hdrs, "X-Forwarded-For") catch ""
+  if xff.len > 0 {
+    comma := xff.len
+    for i in 0..xff.len {
+      if xff[i] == ',' {
+        comma = i
+        break
+      }
+    }
+    k := parse_ipv4_key(xff[..comma])
+    if k != 0 { return k }
+  }
+  xri := http.header(raw_hdrs, "X-Real-IP") catch ""
+  if xri.len > 0 { return parse_ipv4_key(xri) }
+  return 0
+}
+
+// HAProxy / AWS NLB PROXY Protocol v2 binary signature (12 bytes).
+const ProxyProtoV2Sig: [12]u8 = [0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A]
+
+/// Parses a PROXY Protocol v2 binary header from `buf`, extracting real client IPv4 & total header bytes consumed.
+pub fn parse_proxy_protocol_v2_header(buf: []const u8, out_ip: *u32, out_consumed: *usize) bool {
+  if buf.len < 16 { return false }
+  for i in 0..12 {
+    if buf[i] != ProxyProtoV2Sig[i] { return false }
+  }
+  ver_cmd := buf[12]
+  if (ver_cmd & 0xF0) != 0x20 { return false }
+  fam_proto := buf[13]
+  addr_len := (#cast(usize, buf[14]) << 8) | #cast(usize, buf[15])
+  total := 16 + addr_len
+  if buf.len < total { return false }
+  out_consumed.* = total
+  // cmd == 1 (PROXY) and family == AF_INET (0x10) with at least 12 bytes (src4 + dst4 + sp2 + dp2)
+  if (ver_cmd & 0x0F) == 1 && (fam_proto & 0xF0) == 0x10 && addr_len >= 12 {
+    out_ip.* = (#cast(u32, buf[16]) << 24) | (#cast(u32, buf[17]) << 16) | (#cast(u32, buf[18]) << 8) | #cast(u32, buf[19])
+  } else {
+    out_ip.* = 0
+  }
+  return true
+}
+
+/// Parses a PROXY Protocol v1 text header (`PROXY TCP4 <src> <dst> <sp> <dp>\r\n`).
+pub fn parse_proxy_protocol_v1_header(buf: []const u8, out_ip: *u32, out_consumed: *usize) bool {
+  if !bytes.starts_with(buf, "PROXY ") { return false }
+  eol := buf.len
+  for i in 0..buf.len {
+    if i + 1 < buf.len && buf[i] == '\r' && buf[i + 1] == '\n' {
+      eol = i
+      break
+    }
+  }
+  if eol >= buf.len { return false }
+  out_consumed.* = eol + 2
+  out_ip.* = 0
+  line := buf[6..eol]
+  if bytes.starts_with(line, "TCP4 ") {
+    rest := line[5..]
+    sp := rest.len
+    for i in 0..rest.len {
+      if rest[i] == ' ' {
+        sp = i
+        break
+      }
+    }
+    out_ip.* = parse_ipv4_key(rest[..sp])
+  }
+  return true
+}
+
+// Consumes a PROXY Protocol v2 (binary) or v1 (text) header directly from a newly accepted TCP socket
+// before TLS handshake or HTTP parsing. Returns true if a valid PROXY header was consumed.
+fn consume_proxy_protocol_on_socket(client: *net.Connection, out_ip: *u32) bool {
+  out_ip.* = 0
+  hdr: [16]u8
+  got: usize = 0
+  for got < 16 {
+    n := net.connection_read(client, hdr[got..16]) catch 0
+    if n == 0 { return false }
+    got += n
+    // Early check for v1 text line if first 6 bytes are "PROXY "
+    if got >= 6 && bytes.starts_with(hdr[..6], "PROXY ") {
+      line_buf: [128]u8
+      for k in 0..got { line_buf[k] = hdr[k] }
+      pos := got
+      for pos < line_buf.len {
+        consumed: usize = 0
+        if parse_proxy_protocol_v1_header(line_buf[..pos], out_ip, &consumed) { return true }
+        m := net.connection_read(client, line_buf[pos..pos + 1]) catch 0
+        if m == 0 { return false }
+        pos += m
+      }
+      return false
+    }
+  }
+  // Check v2 magic signature
+  for i in 0..12 {
+    if hdr[i] != ProxyProtoV2Sig[i] { return false }
+  }
+  addr_len := (#cast(usize, hdr[14]) << 8) | #cast(usize, hdr[15])
+  if addr_len > 512 { return false }
+  full_buf: [528]u8
+  for i in 0..16 { full_buf[i] = hdr[i] }
+  pos: usize = 16
+  target := 16 + addr_len
+  for pos < target {
+    m := net.connection_read(client, full_buf[pos..target]) catch 0
+    if m == 0 { return false }
+    pos += m
+  }
+  consumed: usize = 0
+  return parse_proxy_protocol_v2_header(full_buf[..target], out_ip, &consumed)
+}
+
+fn resolve_rate_limit_client_ip(fd: isize, pp_ip: u32, raw_hdrs: []const u8, trust_proxy: bool) u32 {
+  if pp_ip != 0 { return pp_ip }
+  if trust_proxy {
+    xff := extract_xff_client_ip_key(raw_hdrs)
+    if xff != 0 { return xff }
+  }
+  return peer_ipv4_key(fd)
+}
+
+/// Returns true if `host` is a valid public FQDN eligible for automatic ACME certificate provisioning.
+pub fn is_acme_eligible_host(host: str) bool {
+  if host.len < 4 || host.len > 253 { return false }
+  if bytes.equal(host, "localhost") || bytes.contains(host, "*") || bytes.contains(host, ":") { return false }
+  if parse_ipv4_key(host) != 0 { return false }
+  has_dot := false
+  for i in 0..host.len {
+    c := host[i]
+    if c == '.' {
+      has_dot = true
+    } else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+      return false
+    }
+  }
+  return has_dot && host[0] != '.' && host[host.len - 1] != '.'
+}
+
+/// Automatically provisions/renews ACME certificates for every eligible tenant host in `routes`
+/// directly into `tls_dir` (`<host>.crt` + `0600` `<host>.key`) so `--tls-dir` hot-reload picks them up live.
+pub fn acme_sync_routes_to_tls_dir(
+  arena: *mem.Arena,
+  routes: []const RemoteIngressRoute,
+  tls_dir: str,
+  base_cfg: *const AcmeConfig,
+) usize {
+  if tls_dir.len == 0 || base_cfg == nil { return 0 }
+  fs.make_directory_all(tls_dir) catch {}
+  provisioned: usize = 0
+  seen := array.make_in<str>(arena)
+  for r in routes {
+    h := r.base.host
+    if !is_acme_eligible_host(h) { continue }
+    dup := false
+    for s in seen.items {
+      if ascii_eq_icase(s, h) {
+        dup = true
+        break
+      }
+    }
+    if dup { continue }
+    array.push(&seen, h)
+
+    dst_crt := strings.format(arena, "{}/{}.crt", tls_dir, h)
+    dst_key := strings.format(arena, "{}/{}.key", tls_dir, h)
+    if fs.exists(dst_crt) && fs.exists(dst_key) { continue }
+
+    cfg := base_cfg.*
+    cfg.domain = h
+    res := acme_obtain_certificate(arena, &cfg)
+    if !res.ok || res.cert_path.len == 0 || res.key_path.len == 0 {
+      console.eprintln("desk acme-auto: failed to provision cert for '{}': {}", h, res.error)
+      continue
+    }
+    empty_b: []u8
+    cbytes := fs.read_all(arena, res.cert_path, 512 * mem.KiB) catch empty_b
+    kbytes := fs.read_all(arena, res.key_path, 512 * mem.KiB) catch empty_b
+    if cbytes.len == 0 || kbytes.len == 0 { continue }
+    fs.write_all(dst_crt, cbytes) catch { continue }
+    kf := fs.create_private(dst_key) catch { continue }
+    io.write(fs.writer(&kf), kbytes) catch {}
+    fs.close(&kf)
+    console.println("desk acme-auto: provisioned SNI cert for '{}' -> {}", h, dst_crt)
+    provisioned += 1
+  }
+  return provisioned
+}
+
+// Per-client-IP token-bucket rate limiter. Returns true if allowed, false if rate-limited (HTTP 429).
+pub fn edge_rate_limit_allow(rl: *EdgeRateLimiter, ip_key: u32, now_ms: i64) bool {
+  if rl.rps == 0 { return true }
+  idx := #cast(usize, (#cast(u64, ip_key) * 2654435761) & #cast(u64, RateBucketCount - 1))
+  sync.lock(&rl.lock)
+  b := &rl.buckets[idx]
+  if b.ip_key != ip_key || b.last_ms == 0 {
+    b.ip_key = ip_key
+    b.tokens_milli = rl.burst_milli - 1000
+    b.last_ms = now_ms
+    sync.unlock(&rl.lock)
+    return true
+  }
+  elapsed := now_ms - b.last_ms
+  if elapsed > 0 {
+    add := elapsed * rl.rps
+    b.tokens_milli += add
+    if b.tokens_milli > rl.burst_milli { b.tokens_milli = rl.burst_milli }
+    b.last_ms = now_ms
+  }
+  if b.tokens_milli >= 1000 {
+    b.tokens_milli -= 1000
+    sync.unlock(&rl.lock)
+    return true
+  }
+  sync.unlock(&rl.lock)
+  return false
+}

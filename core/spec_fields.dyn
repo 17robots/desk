@@ -1,0 +1,593 @@
+// Manifest field decoders: scalars, sizes, commands, key/value maps, networks,
+// ports, volumes, probes, rollouts, schedules and ingress, including their
+// string shorthands.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+fn val_str(v: *const dcf.Value, fallback: str) str {
+  if dcf.kind(v) == .String { return v.text }
+  return fallback
+}
+
+fn val_u32(v: *const dcf.Value, fallback: u32) u32 {
+  if dcf.kind(v) == .Integer && !v.negative { return #cast(u32, v.magnitude) }
+  return fallback
+}
+
+fn val_u16(v: *const dcf.Value, fallback: u16) u16 {
+  if dcf.kind(v) == .Integer && !v.negative { return #cast(u16, v.magnitude) }
+  return fallback
+}
+
+fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
+  k := dcf.kind(v)
+  if (k == .Integer || k == .Duration || k == .Size) && !v.negative { return v.magnitude }
+  return fallback
+}
+
+fn val_bool(v: *const dcf.Value, fallback: bool) bool {
+  if dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
+}
+
+fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String {
+    list := array.make_in<str>(arena)
+    array.push(&list, v.text)
+    return list.items
+  }
+  if dcf.kind(v) != .List { return [] }
+  list := array.make_in<str>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .String {
+      array.push(&list, item.text)
+    }
+    item = item.next
+  }
+  return list.items
+}
+
+fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
+  list := array.make_in<str>(arena)
+  for ch in raw {
+    if ch == '|' || ch == '&' || ch == ';' || ch == '>' || ch == '<' || ch == '$' || ch == '`' || ch == '\n' {
+      array.push(&list, "sh")
+      array.push(&list, "-c")
+      array.push(&list, raw)
+      return list.items
+    }
+  }
+  i: usize = 0
+  for i < raw.len {
+    for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    if i >= raw.len { break }
+    b := strings.Builder{ arena: arena }
+    quoted := false
+    for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
+      if raw[i] == '"' || raw[i] == '\'' {
+        quoted = true
+        q := raw[i]
+        i += 1
+        for i < raw.len && raw[i] != q {
+          if raw[i] == '\\' && q == '"' && i + 1 < raw.len { i += 1 }
+          ch_arr: [1]u8 = [raw[i]]
+          strings.push(&b, ch_arr[..])
+          i += 1
+        }
+        if i < raw.len && raw[i] == q { i += 1 }
+      } else {
+        ch_arr: [1]u8 = [raw[i]]
+        strings.push(&b, ch_arr[..])
+        i += 1
+      }
+    }
+    // A quoted empty word (`''` or `""`) is a real, empty argument: keep it.
+    tok := strings.bytes(&b)
+    if tok.len > 0 || quoted { array.push(&list, tok) }
+  }
+  return list.items
+}
+
+fn decode_cmd_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String { return split_cmd_string(arena, v.text) }
+  return decode_string_list(arena, v)
+}
+
+fn parse_u16_str(s: str) u16 {
+  if s.len == 0 { return 0 }
+  acc: u64 = 0
+  for ch in s {
+    if ch < '0' || ch > '9' { return 0 }
+    acc = acc * 10 + (ch - '0')
+    if acc > 65535 { return 0 }
+  }
+  return #cast(u16, acc)
+}
+
+// The largest byte size a manifest may give (memory, volume sizes). desk keeps sizes as i64 in the
+// state store and the scheduler, so a larger size is rejected when the manifest is loaded.
+pub const MaxSizeBytes: u64 = 9223372036854775807
+
+fn size_unit_factor(unit: str) u64 {
+  if bytes.equal(unit, "GiB") || bytes.equal(unit, "G") { return 1024 * 1024 * 1024 }
+  if bytes.equal(unit, "GB") { return 1000 * 1000 * 1000 }
+  if bytes.equal(unit, "MiB") || bytes.equal(unit, "M") { return 1024 * 1024 }
+  if bytes.equal(unit, "MB") { return 1000 * 1000 }
+  if bytes.equal(unit, "KiB") || bytes.equal(unit, "K") { return 1024 }
+  if bytes.equal(unit, "KB") { return 1000 }
+  return 1
+}
+
+// Parses the size of a volume shorthand (`10GiB`, `512M`, `1048576`). Fails with TooLarge when
+// the digits or the digits times the unit pass MaxSizeBytes, checked before each multiply.
+fn parse_size_str(s: str) u64!parse.ParseErr {
+  if s.len == 0 { return 1024 * 1024 * 1024 }
+  i: usize = 0
+  acc: u64 = 0
+  for i < s.len && s[i] >= '0' && s[i] <= '9' {
+    digit: u64 = s[i] - '0'
+    if acc > (MaxSizeBytes - digit) / 10 { fail .TooLarge(i) }
+    acc = acc * 10 + digit
+    i += 1
+  }
+  if i == 0 { return 1024 * 1024 * 1024 }
+  factor := size_unit_factor(s[i..])
+  if acc > MaxSizeBytes / factor { fail .TooLarge(0) }
+  return acc * factor
+}
+
+// Parses a whole number that the caller multiplies by `unit` (a CLI `--interval` in ms times
+// time.Millisecond, say). Fails with Invalid for malformed text and TooLarge when the number, or
+// the number times `unit`, does not fit i64, so the caller's multiply cannot overflow.
+pub fn parse_scaled_int(text: str, unit: i64) i64!parse.ParseErr {
+  n := try parse.value<i64>(text)
+  if n > #max(i64) / unit || n < #min(i64) / unit { fail .TooLarge(0) }
+  return n
+}
+
+fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
+  if dcf.kind(v) != .Table { return [] }
+  list := array.make_borrowing<KvPair>(arena)
+  child := v.first
+  for child != nil {
+    if dcf.kind(child) == .String {
+      array.push(&list, KvPair{ key: child.key, value: child.text })
+    }
+    child = child.next
+  }
+  return list.items
+}
+
+// `network = none` gives an OCI workload no network at all: no egress and no published ports.
+pub const NetworkNone: str = "none"
+
+// `network = host` shares the host's network namespace.
+pub const NetworkHost: str = "host"
+
+// In a workload's `networks` list, `default` is the network it joins without one: its `network`,
+// else `network.oci_network`, else the runtime's default bridge.
+pub const NetworkDefault: str = "default"
+
+// The declared cluster network called `name`, or nil.
+pub fn find_cluster_network(cluster: *const ClusterSpec, name: str) *const ClusterNetworkSpec {
+  for i in 0..cluster.networks.len {
+    if bytes.equal(cluster.networks[i].name, name) { return &cluster.networks[i] }
+  }
+  return nil
+}
+
+// Whether every network an OCI workload joins is a declared internal network, so nothing outside
+// them (the host, the internet, a published port) can reach it. `default` counts as internal only
+// when the workload's own network is a declared internal one.
+pub fn workload_only_on_internal_networks(cluster: *const ClusterSpec, w: *const WorkloadSpec) bool {
+  if w.networks.len == 0 {
+    cnet := find_cluster_network(cluster, w.network)
+    return cnet != nil && cnet.internal
+  }
+  for n in w.networks {
+    name := n
+    if bytes.equal(n, NetworkDefault) { name = w.network }
+    cnet := find_cluster_network(cluster, name)
+    if cnet == nil || !cnet.internal { return false }
+  }
+  return true
+}
+
+// Whether an OCI workload joins the declared cluster network `name` (via `networks` or `network`).
+pub fn workload_uses_cluster_network(w: *const WorkloadSpec, name: str) bool {
+  if w.networks.len == 0 { return bytes.equal(w.network, name) }
+  for n in w.networks {
+    if bytes.equal(n, name) { return true }
+    if bytes.equal(n, NetworkDefault) && bytes.equal(w.network, name) { return true }
+  }
+  return false
+}
+
+fn decode_cluster_networks(arena: *mem.Arena, v: *const dcf.Value, out: *array.Array<ClusterNetworkSpec>) str {
+  if dcf.kind(v) != .Table { return "" }
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .Table && item.key.len > 0 {
+      if bytes.equal(item.key, NetworkDefault) || bytes.equal(item.key, NetworkNone) || bytes.equal(item.key, NetworkHost) {
+        return strings.format(arena, "network '{}': '{}' is reserved; pick another name for a cluster network", item.key, item.key)
+      }
+      array.push(out, ClusterNetworkSpec{ name: item.key, internal: val_bool(dcf.get(item, "internal"), false) })
+    }
+    item = item.next
+  }
+  return ""
+}
+
+// Checks a workload's `network`/`networks` against the cluster's declared networks. Skipped for a
+// standalone workload (a node assignment), which carries no cluster network declarations.
+fn check_workload_networks(arena: *mem.Arena, cluster: *const ClusterSpec, w: *const WorkloadSpec, explicit_network: str) str {
+  for n in w.networks {
+    if bytes.equal(n, NetworkDefault) { continue }
+    if find_cluster_network(cluster, n) == nil {
+      return strings.format(arena, "workload '{}/{}': unknown network '{}' in 'networks'; declare it under network {{ networks {{ \"{}\" {{ internal = true }} }} }} or use \"default\"", w.namespace, w.name, n, n)
+    }
+  }
+  if w.runtime != .Oci {
+    // Only the OCI runtime joins container networks; anything else would silently keep host networking.
+    cnet := find_cluster_network(cluster, explicit_network)
+    if cnet != nil && cnet.internal {
+      return strings.format(arena, "workload '{}/{}': internal network '{}' is only supported with runtime = oci ({} cannot join it)", w.namespace, w.name, explicit_network, runtime_name(w.runtime))
+    }
+    return ""
+  }
+  if w.ports.len > 0 && workload_only_on_internal_networks(cluster, w) {
+    return strings.format(arena, "workload '{}/{}': publishes ports but joins only internal networks, so the ports would be unreachable; add \"default\" to 'networks' or remove 'port'/'ports'", w.namespace, w.name)
+  }
+  return ""
+}
+
+// Accepts a bare IPv4 dotted quad (`0.0.0.0`, `10.0.0.5`): the host address an OCI runtime
+// publishes a port on. IPv6 is not accepted yet: desk's probes and ingress reach instances over
+// IPv4 loopback, and an IPv6-only publish would be unreachable to them.
+pub fn is_valid_bind_address(addr: str) bool {
+  if addr.len == 0 || addr.len > 15 { return false }
+  octets: usize = 0
+  digits: usize = 0
+  cur: u32 = 0
+  for ch in addr {
+    if ch == '.' {
+      if digits == 0 { return false }
+      octets += 1
+      digits = 0
+      cur = 0
+    } else if ch >= '0' && ch <= '9' {
+      if digits >= 3 { return false }
+      cur = cur * 10 + (ch - '0')
+      digits += 1
+      if cur > 255 { return false }
+    } else {
+      return false
+    }
+  }
+  return digits > 0 && octets == 3
+}
+
+pub const PortProtocolTcp: str = "tcp"
+
+pub const PortProtocolUdp: str = "udp"
+
+pub fn port_is_udp(p: *const PortMapping) bool {
+  return bytes.equal(p.protocol, PortProtocolUdp)
+}
+
+// The first TCP port, or 0 when there is none. This is the workload's primary port: desk's default
+// health probe, ingress, DNS records, port-forward and the service mesh all dial it over TCP, so a
+// UDP port is never chosen even when it is listed first.
+pub fn primary_tcp_port(ports: []const PortMapping) u16 {
+  for p in ports {
+    if !port_is_udp(&p) { return p.port }
+  }
+  return 0
+}
+
+// True when `port` is declared only as UDP: a UDP entry has that number and no TCP entry does.
+// (TCP and UDP on the same number are different sockets, so a TCP entry makes the number dialable.)
+pub fn port_is_udp_only(ports: []const PortMapping, port: u16) bool {
+  udp := false
+  for p in ports {
+    if p.port != port { continue }
+    if port_is_udp(&p) {
+      udp = true
+    } else {
+      return false
+    }
+  }
+  return udp
+}
+
+fn decode_port_protocol(arena: *mem.Arena, v: *const dcf.Value) str {
+  if dcf.kind(v) == .Missing { return "" }
+  if dcf.kind(v) == .String { return v.text }
+  // A non-string value is kept as text so validation can name it instead of defaulting to TCP.
+  return dcf.format_value(arena, v)
+}
+
+fn decode_ports(arena: *mem.Arena, port_v: *const dcf.Value, ports_v: *const dcf.Value) []PortMapping {
+  list := array.make_borrowing<PortMapping>(arena)
+  if dcf.kind(port_v) == .Integer && !port_v.negative && port_v.magnitude <= 65535 {
+    array.push(&list, PortMapping{ name: "http", port: #cast(u16, port_v.magnitude) })
+  }
+  if dcf.kind(ports_v) == .Table {
+    child := ports_v.first
+    for child != nil {
+      if dcf.kind(child) == .Integer && !child.negative {
+        array.push(&list, PortMapping{ name: child.key, port: #cast(u16, child.magnitude) })
+      } else if dcf.kind(child) == .Table {
+        // Long form: `name = { port = 8080, bind = "0.0.0.0", protocol = "udp" }`.
+        pv := dcf.get(child, "port")
+        if dcf.kind(pv) == .Integer && !pv.negative && pv.magnitude <= 65535 {
+          array.push(&list, PortMapping{
+            name: child.key,
+            port: #cast(u16, pv.magnitude),
+            bind: val_str(dcf.get(child, "bind"), ""),
+            protocol: decode_port_protocol(arena, dcf.get(child, "protocol")),
+          })
+        }
+      }
+      child = child.next
+    }
+  }
+  return list.items
+}
+
+fn parse_volume_shorthand(raw: str) VolumeSpec!parse.ParseErr {
+  // Formats:
+  //   "/tmp/cache"                    -> ephemeral
+  //   "./data:/var/lib/data[:ro|rw]"  -> host
+  //   "pgdata:/var/lib/pg[:10GiB]"    -> persistent
+  c1 := raw.len
+  c2 := raw.len
+  for i in 0..raw.len {
+    if raw[i] == ':' {
+      if c1 == raw.len {
+        c1 = i
+      } else {
+        c2 = i
+        break
+      }
+    }
+  }
+  if c1 == raw.len { return VolumeSpec{ kind: "ephemeral", mount: raw } }
+  p0 := raw[..c1]
+  p1 := raw[c1 + 1..c2]
+  p2: str = ""
+  if c2 < raw.len { p2 = raw[c2 + 1..] }
+  is_host := (p0.len > 0 && (p0[0] == '.' || p0[0] == '/')) || bytes.equal(p2, "ro") || bytes.equal(p2, "rw")
+  if is_host {
+    return VolumeSpec{ kind: "host", source: p0, mount: p1, readonly: bytes.equal(p2, "ro") }
+  }
+  size := try parse_size_str(p2)
+  return VolumeSpec{ kind: "persistent", name: p0, mount: p1, size_bytes: size }
+}
+
+// Decodes `volumes`. A size past MaxSizeBytes sets `problem` to a message naming the volume and
+// stops decoding.
+fn decode_volumes(arena: *mem.Arena, v: *const dcf.Value, problem: *str) []VolumeSpec {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make_borrowing<VolumeSpec>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .String && item.text.len > 0 {
+      vol := parse_volume_shorthand(item.text) catch {
+        problem.* = strings.format(arena, "volume '{}': size is too large (at most {} bytes)", item.text, MaxSizeBytes)
+        return list.items
+      }
+      array.push(&list, vol)
+    } else if dcf.kind(item) == .Table {
+      vol := VolumeSpec{
+        kind: val_str(dcf.get(item, "kind"), "ephemeral"),
+        name: val_str(dcf.get(item, "name"), ""),
+        source: val_str(dcf.get(item, "source"), ""),
+        mount: val_str(dcf.get(item, "mount"), ""),
+        size_bytes: val_u64(dcf.get(item, "size"), 0),
+        readonly: val_bool(dcf.get(item, "readonly"), false),
+      }
+      if vol.size_bytes > MaxSizeBytes {
+        label := vol.name
+        if label.len == 0 { label = vol.mount }
+        problem.* = strings.format(arena, "volume '{}': size is too large (at most {} bytes)", label, MaxSizeBytes)
+        return list.items
+      }
+      array.push(&list, vol)
+    }
+    item = item.next
+  }
+  return list.items
+}
+
+fn parse_probe_shorthand(arena: *mem.Arena, raw: str, default_port: u16) ProbeSpec {
+  spec := ProbeSpec{
+    kind: .None,
+    path: "/",
+    port: default_port,
+    interval_ns: 5000000000,
+    timeout_ns: 2000000000,
+    unhealthy_after: 3,
+  }
+  if bytes.starts_with(raw, "http://") || bytes.starts_with(raw, "https://") {
+    rest := raw[7..]
+    if bytes.starts_with(raw, "https://") { rest = raw[8..] }
+    slash := rest.len
+    for i in 0..rest.len {
+      if rest[i] == '/' {
+        slash = i
+        break
+      }
+    }
+    addr := rest[..slash]
+    if slash < rest.len { spec.path = rest[slash..] }
+    colon := addr.len
+    for i in 0..addr.len {
+      if addr[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < addr.len {
+      p := parse_u16_str(addr[colon + 1..])
+      if p > 0 { spec.port = p }
+    }
+    spec.kind = .Http
+    return spec
+  }
+  if raw.len > 0 && raw[0] == '/' {
+    spec.kind = .Http
+    spec.path = raw
+    return spec
+  }
+  if bytes.starts_with(raw, "tcp://") {
+    rest := raw[6..]
+    colon := rest.len
+    for i in 0..rest.len {
+      if rest[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    pstr := rest
+    if colon < rest.len { pstr = rest[colon + 1..] }
+    p := parse_u16_str(pstr)
+    if p > 0 { spec.port = p }
+    spec.kind = .Tcp
+    return spec
+  }
+  if bytes.starts_with(raw, "tcp:") {
+    p := parse_u16_str(raw[4..])
+    if p > 0 { spec.port = p }
+    spec.kind = .Tcp
+    return spec
+  }
+  if bytes.starts_with(raw, "exec:") {
+    spec.kind = .Exec
+    spec.cmd = split_cmd_string(arena, raw[5..])
+    return spec
+  }
+  spec.kind = .Exec
+  spec.cmd = split_cmd_string(arena, raw)
+  return spec
+}
+
+fn decode_probe(arena: *mem.Arena, v: *const dcf.Value, default_port: u16) ProbeSpec {
+  if dcf.kind(v) == .String && v.text.len > 0 {
+    return parse_probe_shorthand(arena, v.text, default_port)
+  }
+  if dcf.kind(v) != .Table { return ProbeSpec{ kind: .None } }
+  kind_str := val_str(dcf.get(v, "kind"), "")
+  kind := ProbeKind.None
+  if bytes.equal(kind_str, "http") {
+    kind = .Http
+  } else if bytes.equal(kind_str, "tcp") {
+    kind = .Tcp
+  } else if bytes.equal(kind_str, "exec") {
+    kind = .Exec
+  }
+  p := val_u16(dcf.get(v, "port"), default_port)
+  if p == 0 { p = default_port }
+  return ProbeSpec{
+    kind: kind,
+    path: val_str(dcf.get(v, "path"), "/"),
+    port: p,
+    cmd: decode_cmd_list(arena, dcf.get(v, "cmd")),
+    interval_ns: val_u64(dcf.get(v, "interval"), 5000000000),
+    timeout_ns: val_u64(dcf.get(v, "timeout"), 2000000000),
+    unhealthy_after: val_u32(dcf.get(v, "unhealthy_after"), 3),
+  }
+}
+
+fn decode_rollout(arena: *mem.Arena, v: *const dcf.Value) RolloutSpec {
+  spec := RolloutSpec{
+    strategy: .Rolling,
+    max_surge: 1,
+    drain_timeout_ns: 10000000000,
+    ready_timeout_ns: 30000000000,
+  }
+  if dcf.kind(v) != .Table { return spec }
+  strat := val_str(dcf.get(v, "strategy"), "rolling")
+  if bytes.equal(strat, "recreate") {
+    spec.strategy = .Recreate
+  }
+  spec.max_surge = val_u32(dcf.get(v, "max_surge"), 1)
+  spec.drain_timeout_ns = val_u64(dcf.get(v, "drain_timeout"), 10000000000)
+  spec.ready_timeout_ns = val_u64(dcf.get(v, "ready_timeout"), 30000000000)
+  spec.before_switch = decode_string_list(arena, dcf.get(v, "before_switch"))
+  return spec
+}
+
+fn decode_schedules(arena: *mem.Arena, v: *const dcf.Value) []ScheduleSpec {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make_borrowing<ScheduleSpec>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .Table {
+      array.push(&list, ScheduleSpec{
+        name: val_str(dcf.get(item, "name"), ""),
+        cron: val_str(dcf.get(item, "cron"), ""),
+        cmd: decode_cmd_list(arena, dcf.get(item, "cmd")),
+      })
+    }
+    item = item.next
+  }
+  return list.items
+}
+
+fn parse_ingress_shorthand(raw: str, default_port: u16) IngressSpec {
+  use_tls := false
+  s := raw
+  if bytes.starts_with(s, "https://") {
+    use_tls = true
+    s = s[8..]
+  } else if bytes.starts_with(s, "http://") {
+    s = s[7..]
+  }
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  hp := s[..slash]
+  path: str = "/"
+  if slash < s.len { path = s[slash..] }
+  colon := hp.len
+  for i in 0..hp.len {
+    if hp[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  host := hp[..colon]
+  port := default_port
+  if colon < hp.len {
+    p := parse_u16_str(hp[colon + 1..])
+    if p > 0 { port = p }
+  }
+  return IngressSpec{ enabled: true, host: host, path: path, port: port, tls: use_tls }
+}
+
+fn decode_ingress(v: *const dcf.Value, default_port: u16) IngressSpec {
+  if dcf.kind(v) == .String && v.text.len > 0 {
+    return parse_ingress_shorthand(v.text, default_port)
+  }
+  if dcf.kind(v) != .Table { return IngressSpec{ enabled: false } }
+  p := val_u16(dcf.get(v, "port"), default_port)
+  if p == 0 { p = default_port }
+  return IngressSpec{
+    enabled: true,
+    host: val_str(dcf.get(v, "host"), "localhost"),
+    path: val_str(dcf.get(v, "path"), "/"),
+    port: p,
+    tls: val_bool(dcf.get(v, "tls"), false),
+  }
+}

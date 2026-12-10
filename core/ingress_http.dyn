@@ -1,0 +1,239 @@
+// Raw HTTP/1.1 helpers for the ingress proxies: header parsing, chunked-body
+// end detection, forwarded headers and simple responses.
+
+use "core/io"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+
+fn ascii_lower_byte(b: u8) u8 {
+  if b >= 'A' && b <= 'Z' { return b + 32 }
+  return b
+}
+
+fn ascii_eq_icase(a: []const u8, b: []const u8) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+  }
+  return true
+}
+
+fn ascii_contains_icase(hay: []const u8, needle: []const u8) bool {
+  if needle.len == 0 { return true }
+  if hay.len < needle.len { return false }
+  for i in 0..(hay.len - needle.len + 1) {
+    if ascii_eq_icase(hay[i..i + needle.len], needle) { return true }
+  }
+  return false
+}
+
+fn write_all_conn(conn: *net.Connection, data: []const u8) !io.IoErr {
+  if data.len == 0 { return }
+  try net.connection_write(conn, data)
+}
+
+fn write_http_response(arena: *mem.Arena, conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) {
+  resp := strings.format(
+    arena,
+    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    status,
+    reason,
+    ctype,
+    body.len,
+    body,
+  )
+  write_all_conn(conn, resp) catch {}
+}
+
+struct ParsedRawHttpReq {
+  ok: bool,
+  method: str,
+  target: str,
+  path: str,
+  host: str,
+  is_upgrade: bool,
+  is_chunked: bool,
+  content_length: usize,
+  hdr_end: usize,
+}
+
+// Tracks sliding 5-byte window for HTTP/1.1 chunked body terminator (`0\r\n\r\n` or `\r\n0\r\n\r\n`).
+struct ChunkTailMatcher {
+  tail: [7]u8,
+  len: usize,
+  total: usize,
+}
+
+fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
+  for i in 0..data.len {
+    b := data[i]
+    m.total += 1
+    if m.len < 7 {
+      m.tail[m.len] = b
+      m.len += 1
+    } else {
+      for k in 0..6 { m.tail[k] = m.tail[k + 1] }
+      m.tail[6] = b
+    }
+    if m.total == 5 && m.len >= 5 {
+      if m.tail[0] == '0' && m.tail[1] == '\r' && m.tail[2] == '\n' && m.tail[3] == '\r' && m.tail[4] == '\n' {
+        return true
+      }
+    }
+    if m.len == 7 {
+      if m.tail[0] == '\r' && m.tail[1] == '\n' && m.tail[2] == '0' && m.tail[3] == '\r' && m.tail[4] == '\n' && m.tail[5] == '\r' && m.tail[6] == '\n' {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+fn find_header_end(buf: []const u8) usize {
+  if buf.len < 4 { return 0 }
+  for i in 0..(buf.len - 3) {
+    if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+      return i + 4
+    }
+  }
+  return 0
+}
+
+fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
+  if hdr_end < 4 || hdr_end > buf.len { return ParsedRawHttpReq{ ok: false } }
+  hdrs := buf[..hdr_end - 2] // keep final \r\n for uniform line iteration
+  line_end: usize = 0
+  for line_end + 1 < hdrs.len {
+    if hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n' { break }
+    line_end += 1
+  }
+  req_line := hdrs[..line_end]
+  sp1: usize = req_line.len
+  for i in 0..req_line.len {
+    if req_line[i] == ' ' {
+      sp1 = i
+      break
+    }
+  }
+  if sp1 >= req_line.len { return ParsedRawHttpReq{ ok: false } }
+  sp2: usize = req_line.len
+  for i in (sp1 + 1)..req_line.len {
+    if req_line[i] == ' ' {
+      sp2 = i
+      break
+    }
+  }
+  if sp2 <= sp1 + 1 { return ParsedRawHttpReq{ ok: false } }
+  method := req_line[..sp1]
+  target := req_line[sp1 + 1..sp2]
+  path := target
+  for i in 0..target.len {
+    if target[i] == '?' {
+      path = target[..i]
+      break
+    }
+  }
+
+  host: str = "localhost"
+  is_upgrade := false
+  is_chunked := false
+  content_len: usize = 0
+
+  pos := line_end + 2
+  for pos < hdrs.len {
+    le := pos
+    for le + 1 < hdrs.len {
+      if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
+      le += 1
+    }
+    line := hdrs[pos..le]
+    pos = le + 2
+    colon: usize = line.len
+    for i in 0..line.len {
+      if line[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < line.len {
+      name := trim_ascii(line[..colon])
+      val := trim_ascii(line[colon + 1..])
+      if ascii_eq_icase(name, "Host") {
+        host = val
+      } else if ascii_eq_icase(name, "Upgrade") && val.len > 0 {
+        is_upgrade = true
+      } else if ascii_eq_icase(name, "Connection") && ascii_contains_icase(val, "upgrade") {
+        is_upgrade = true
+      } else if ascii_eq_icase(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
+        is_chunked = true
+      } else if ascii_eq_icase(name, "Content-Length") {
+        content_len = parse.value<usize>(val) catch 0
+      }
+    }
+  }
+
+  return ParsedRawHttpReq{
+    ok: true,
+    method: method,
+    target: target,
+    path: path,
+    host: host,
+    is_upgrade: is_upgrade,
+    is_chunked: is_chunked,
+    content_length: content_len,
+    hdr_end: hdr_end,
+  }
+}
+
+fn build_forwarded_headers_proto_ka(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 {
+  hdrs := raw[..parsed.hdr_end - 2]
+  b := strings.Builder{ arena: arena }
+  line_end: usize = 0
+  for line_end + 1 < hdrs.len {
+    if hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n' { break }
+    line_end += 1
+  }
+  strings.push(&b, hdrs[..line_end])
+  strings.push(&b, "\r\n")
+
+  pos := line_end + 2
+  for pos < hdrs.len {
+    le := pos
+    for le + 1 < hdrs.len {
+      if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
+      le += 1
+    }
+    line := hdrs[pos..le]
+    pos = le + 2
+    if line.len == 0 { continue }
+    colon: usize = line.len
+    for i in 0..line.len {
+      if line[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < line.len {
+      name := trim_ascii(line[..colon])
+      if !parsed.is_upgrade && ascii_eq_icase(name, "Connection") { continue }
+    }
+    strings.push(&b, line)
+    strings.push(&b, "\r\n")
+  }
+  if !parsed.is_upgrade {
+    if keep_alive {
+      strings.push(&b, "Connection: keep-alive\r\n")
+    } else {
+      strings.push(&b, "Connection: close\r\n")
+    }
+  }
+  strings.push(&b, strings.format(arena, "X-Forwarded-Proto: {}\r\n", proto))
+  strings.push(&b, strings.format(arena, "X-Forwarded-Host: {}\r\n\r\n", parsed.host))
+  return strings.bytes(&b)
+}
+
+fn build_forwarded_headers_proto(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str) []const u8 {
+  return build_forwarded_headers_proto_ka(arena, raw, parsed, proto, false)
+}

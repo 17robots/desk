@@ -1,0 +1,560 @@
+// Inspection commands: ui, get, describe, exec, port-forward, rollout and logs.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/time"
+use core "../core"
+
+fn cmd_ui(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  once := has_flag(args, "--once")
+  if tgt.server.len > 0 {
+    dummy := core.StateStore{}
+    core.run_tui(&dummy, tgt.server, tgt.token, once) catch { return 1 }
+    return 0
+  }
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+  core.run_tui(&store, "", "", once) catch { return 1 }
+  return 0
+}
+
+fn cmd_get(arena: *mem.Arena, args: [][]const u8) i32 {
+  kind := first_positional(args)
+  if kind.len == 0 { kind = "all" }
+  known_kinds: [9]str = ["workloads", "instances", "nodes", "resources", "dns", "events", "secrets", "operators", "all"]
+  known := false
+  for k in known_kinds {
+    if bytes.equal(kind, k) { known = true }
+  }
+  if !known {
+    console.eprintln("error: unknown kind '{}' (workloads, instances, nodes, resources, dns, events, secrets, operators or all)", kind)
+    return 2
+  }
+  ns_filter := find_flag(args, "--ns", "")
+  tgt := resolve_target(arena, args, "")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+
+  show_all := bytes.equal(kind, "all")
+  if show_all || bytes.equal(kind, "workloads") {
+    if show_all { console.println("=== WORKLOADS ===") }
+    printed: usize = 0
+    for w in snap.workloads {
+      if ns_filter.len > 0 && !bytes.equal(w.namespace, ns_filter) { continue }
+      console.println("{}/{}  runtime={}  ready={}/{}  port={}", w.namespace, w.name, w.runtime, w.ready, w.desired, w.port)
+      printed += 1
+    }
+    if printed == 0 { console.println("(no workloads)") }
+  }
+
+  if show_all || bytes.equal(kind, "instances") {
+    if show_all { console.println("\n=== INSTANCES ===") }
+    printed: usize = 0
+    for iv in snap.instances {
+      if ns_filter.len > 0 && !bytes.equal(iv.namespace, ns_filter) { continue }
+      hl: str = "no"
+      if iv.healthy { hl = "yes" }
+      console.println("{}  {}/{}  node={}  status={}  healthy={}  port={}", iv.id, iv.namespace, iv.workload, iv.node, iv.status, hl, iv.port)
+      printed += 1
+    }
+    if printed == 0 { console.println("(no instances)") }
+  }
+
+  if show_all || bytes.equal(kind, "resources") {
+    if show_all { console.println("\n=== CUSTOM RESOURCES ===") }
+    printed: usize = 0
+    for cr in snap.resources {
+      if ns_filter.len > 0 && !bytes.equal(cr.namespace, ns_filter) { continue }
+      console.println("{}/{}  ns={}  phase={}  children={}  ({})", cr.kind, cr.name, cr.namespace, cr.phase, cr.children_dcf, cr.message)
+      printed += 1
+    }
+    if printed == 0 { console.println("(no custom resources)") }
+  }
+
+  if show_all || bytes.equal(kind, "nodes") {
+    if show_all { console.println("\n=== NODES ===") }
+    if snap.nodes.len == 0 {
+      console.println("(no registered worker nodes)")
+    }
+    for n in snap.nodes {
+      console.println("{}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
+    }
+  }
+
+  if show_all || bytes.equal(kind, "dns") {
+    if show_all { console.println("\n=== DNS ===") }
+    if snap.dns.len == 0 { console.println("(no DNS records)") }
+    for d in snap.dns {
+      console.println("{} -> {}:{}", d.fqdn, d.address, d.port)
+    }
+  }
+
+  if bytes.equal(kind, "events") {
+    if snap.events.len == 0 { console.println("(no events)") }
+    for ev in snap.events {
+      if ns_filter.len > 0 && !bytes.equal(ev.namespace, ns_filter) { continue }
+      console.println("[{}] {}/{}: {} (at {})", ev.kind, ev.namespace, ev.workload, ev.message, ev.created_at)
+    }
+  }
+
+  if bytes.equal(kind, "secrets") {
+    if snap.secrets.len == 0 { console.println("(no secrets)") }
+    for s in snap.secrets {
+      if ns_filter.len > 0 && !bytes.equal(s.namespace, ns_filter) { continue }
+      console.println("{}/{}  updated_at={}", s.namespace, s.name, s.updated_at)
+    }
+  }
+
+  if bytes.equal(kind, "operators") {
+    list_args: [1][]const u8 = ["list"]
+    return cmd_operator(arena, list_args[..])
+  }
+
+  return 0
+}
+
+fn cmd_describe(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk describe <workload|node/NAME|KIND/NAME>")
+    return 2
+  }
+  tgt := resolve_target(arena, args, "")
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+  console.print("{}", core.format_describe(arena, &snap, target))
+  return 0
+}
+
+fn cmd_exec(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk exec <workload> [--ns NS] [--state PATH] -- <cmd...>")
+    return 2
+  }
+  // Find `--` delimiter
+  sep: usize = args.len
+  for i in 0..args.len {
+    if bytes.equal(args[i], "--") {
+      sep = i
+      break
+    }
+  }
+  if sep + 1 >= args.len {
+    console.eprintln("usage: desk exec <workload> [--ns NS] [--state PATH] -- <cmd...>")
+    return 2
+  }
+  cmd_parts := args[sep + 1..]
+  ns := find_flag(args, "--ns", "default")
+  slash := find_slash(target)
+  wl_name := target
+  if slash < target.len {
+    ns = target[..slash]
+    wl_name = target[slash + 1..]
+  }
+
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    inst_id := find_flag(args, "--instance", "")
+    jb := strings.Builder{ arena: arena }
+    strings.push(&jb, "{")
+    if inst_id.len > 0 {
+      strings.push(&jb, strings.format(arena, "\"instance_id\":{},", json.write_string(arena, inst_id)))
+    }
+    strings.push(&jb, "\"cmd\":[")
+    for ci in 0..cmd_parts.len {
+      if ci > 0 { strings.push(&jb, ",") }
+      strings.push(&jb, json.write_string(arena, cmd_parts[ci]))
+    }
+    strings.push(&jb, "]}")
+    ep := strings.format(arena, "/api/v1/exec/{}/{}", ns, wl_name)
+    resp := core.cp_request(arena, tgt.server, tgt.token, "POST", ep, strings.bytes(&jb))
+    if !resp.ok {
+      console.eprintln("remote exec failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    done := json.get<bool>(parsed, "done") catch true
+    req_id := json.get<str>(parsed, "req_id") catch ""
+    if !done && req_id.len > 0 {
+      poll_ep := strings.format(arena, "/api/v1/exec/result/{}", req_id)
+      deadline := time.deadline_after(30 * time.Second)
+      for !time.deadline_expired(&deadline) {
+        p_arena := mem.arena_alloc(0)
+        pr := core.cp_request(p_arena, tgt.server, tgt.token, "GET", poll_ep, "")
+        if pr.ok {
+          pp := json.parse(p_arena, pr.body) catch nil
+          if pp != nil && (json.get<bool>(pp, "done") catch false) {
+            out_s := json.get<str>(pp, "output") catch ""
+            ec := json.get<i32>(pp, "exit_code") catch 0
+            if out_s.len > 0 { console.print("{}", out_s) }
+            mem.arena_release(p_arena)
+            return ec
+          }
+        }
+        mem.arena_release(p_arena)
+        time.sleep(100 * time.Millisecond)
+      }
+      console.eprintln("remote exec failed: timed out waiting for worker result ({})", req_id)
+      return 1
+    }
+    out_s := json.get<str>(parsed, "output") catch ""
+    ec := json.get<i32>(parsed, "exit_code") catch 0
+    if out_s.len > 0 { console.print("{}", out_s) }
+    return ec
+  }
+
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  insts := core.list_workload_instances(arena, &store, ns, wl_name) catch []
+  if insts.len == 0 {
+    console.eprintln("error: no running instance found for '{}/{}'", ns, wl_name)
+    return 1
+  }
+  cmd_strs := mem.push_array<str>(arena, cmd_parts.len)
+  for i in 0..cmd_parts.len { cmd_strs[i] = cmd_parts[i] }
+
+  interactive := has_flag(args, "-i") || has_flag(args, "-it") || has_flag(args, "-ti") || has_flag(args, "--interactive")
+  tty := has_flag(args, "-t") || has_flag(args, "-it") || has_flag(args, "-ti") || has_flag(args, "--tty")
+  if interactive || tty {
+    code := core.runtime_exec_interactive(arena, &insts[0], cmd_strs, tty) catch {
+      console.eprintln("error: interactive exec failed for '{}/{}'", ns, wl_name)
+      return 1
+    }
+    return code
+  }
+
+  cap := core.runtime_exec(arena, &insts[0], cmd_strs) catch {
+    console.eprintln("error: exec failed for '{}/{}'", ns, wl_name)
+    return 1
+  }
+  if cap.output.len > 0 { console.print("{}", cap.output) }
+  if cap.errors.len > 0 { console.eprint("{}", cap.errors) }
+  return #cast(i32, cap.exit.code)
+}
+
+fn cmd_port_forward(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < args.len {
+    if is_bool_flag(args[i]) {
+      i += 1
+      continue
+    }
+    if bytes.starts_with(args[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = args[i]
+    } else if pos1.len == 0 {
+      pos1 = args[i]
+    }
+    i += 1
+  }
+  if pos0.len == 0 || pos1.len == 0 {
+    console.eprintln("usage: desk port-forward <workload|ns/workload> <local_port>[:<remote_port>] [--ns NS]")
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  wl_name := pos0
+  slash := find_slash(pos0)
+  if slash < pos0.len {
+    ns = pos0[..slash]
+    wl_name = pos0[slash + 1..]
+  }
+
+  // Parse local[:remote]
+  colon: usize = pos1.len
+  for ci in 0..pos1.len {
+    if pos1[ci] == ':' {
+      colon = ci
+      break
+    }
+  }
+  local_port := parse.value<u16>(pos1[..colon]) catch 0
+  remote_override: u16 = 0
+  if colon + 1 < pos1.len {
+    remote_override = parse.value<u16>(pos1[colon + 1..]) catch 0
+  }
+  if local_port == 0 {
+    console.eprintln("error: invalid port spec '{}'", pos1)
+    return 2
+  }
+
+  tgt := resolve_target(arena, args, "")
+  target_host: str = "127.0.0.1"
+  target_port: u16 = remote_override
+
+  if tgt.server.len > 0 {
+    snap := collect_snapshot(arena, &tgt)
+    if !snap.ok {
+      console.eprintln("error: {}", snap.error)
+      return 1
+    }
+    found_node: str = ""
+    for iv in snap.instances {
+      if bytes.equal(iv.namespace, ns) && bytes.equal(iv.workload, wl_name) {
+        found_node = iv.node
+        if target_port == 0 && iv.port > 0 && iv.port <= 65535 {
+          target_port = #cast(u16, iv.port)
+        }
+        break
+      }
+    }
+    if found_node.len == 0 {
+      console.eprintln("error: no instance found for '{}/{}' on cluster", ns, wl_name)
+      return 1
+    }
+    for n in snap.nodes {
+      if bytes.equal(n.name, found_node) && n.address.len > 0 {
+        target_host = n.address
+        break
+      }
+    }
+  } else {
+    store := core.open_sqlite_store(arena, tgt.state_path) catch {
+      console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+      return 1
+    }
+    defer core.close_store(&store)
+    insts := core.list_workload_instances(arena, &store, ns, wl_name) catch []
+    if insts.len == 0 {
+      console.eprintln("error: no instance found for '{}/{}'", ns, wl_name)
+      return 1
+    }
+    if target_port == 0 && insts[0].port > 0 && insts[0].port <= 65535 {
+      target_port = #cast(u16, insts[0].port)
+    }
+  }
+  if target_port == 0 {
+    console.eprintln("error: workload '{}/{}' has no exposed TCP port (specify <local>:<remote>)", ns, wl_name)
+    return 1
+  }
+  core.run_port_forward(local_port, target_host, target_port) catch {
+    console.eprintln("error: port-forward failed on 127.0.0.1:{}", local_port)
+    return 1
+  }
+  return 0
+}
+
+fn cmd_rollout(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(arena, tgt.server, tgt.token, "GET", "/api/v1/rollout", "")
+    if !resp.ok {
+      console.eprintln("rollout status failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    st := json.get<str>(parsed, "state") catch "unknown"
+    cur := json.get<i64>(parsed, "current_revision") catch 0
+    pend := json.get<i64>(parsed, "pending_revision") catch 0
+    prev_ok := json.get<i64>(parsed, "prev_healthy_revision") catch 0
+    rdy := json.get<i64>(parsed, "ready") catch 0
+    tot := json.get<i64>(parsed, "total") catch 0
+    el := json.get<i64>(parsed, "elapsed_secs") catch 0
+    to_s := json.get<i64>(parsed, "timeout_secs") catch 0
+    console.println(
+      "Rollout: state={}  current_rev={}  pending_rev={}  prev_healthy_rev={}  ready={}/{}  elapsed={}s/{}s",
+      st,
+      cur,
+      pend,
+      prev_ok,
+      rdy,
+      tot,
+      el,
+      to_s,
+    )
+    return 0
+  }
+  snap := collect_snapshot(arena, &tgt)
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+  rdy: usize = 0
+  for iv in snap.instances {
+    if iv.healthy { rdy += 1 }
+  }
+  console.println("Rollout (local): cluster={}  rev={}  ready={}/{}", snap.cluster_name, snap.revision, rdy, snap.instances.len)
+  return 0
+}
+
+fn cmd_logs(arena: *mem.Arena, args: [][]const u8) i32 {
+  target := first_positional(args)
+  if target.len == 0 {
+    console.eprintln("usage: desk logs <workload> [--ns NS] [--tail N] [--state PATH]")
+    return 2
+  }
+  ns := find_flag(args, "--ns", "default")
+  tail_str := find_flag(args, "--tail", "100")
+  tail_n := parse.value<usize>(tail_str) catch 100
+  tgt := resolve_target(arena, args, "")
+
+  slash := find_slash(target)
+  wl_name := target
+  if slash < target.len {
+    ns = target[..slash]
+    wl_name = target[slash + 1..]
+  }
+
+  follow := has_flag(args, "-f") || has_flag(args, "--follow")
+  if tgt.server.len > 0 {
+    ep := strings.format(arena, "/api/v1/logs/{}/{}", ns, wl_name)
+    if !follow {
+      resp := core.cp_request(arena, tgt.server, tgt.token, "GET", ep, "")
+      if !resp.ok {
+        console.eprintln("remote logs failed: {}", resp.error)
+        return 1
+      }
+      parsed := json.parse(arena, resp.body) catch {
+        console.println("{}", resp.body)
+        return 0
+      }
+      arr := json.object_get(parsed, "logs")
+      if !json.is_array(arr) || arr.first == nil {
+        console.println("(no logs reported yet for {}/{})", ns, wl_name)
+        return 0
+      }
+      item := arr.first
+      for item != nil {
+        iid := json.get<str>(item, "instance_id") catch ""
+        node := json.get<str>(item, "node") catch ""
+        text := json.get<str>(item, "text") catch ""
+        console.println("=== {} (node={}) ===", iid, node)
+        console.print("{}", text)
+        if text.len > 0 && text[text.len - 1] != '\n' { console.println("") }
+        item = item.next
+      }
+      return 0
+    }
+
+    // Live remote streaming follow (`desk logs -f <workload> --server ...`):
+    // tracks last-printed snapshot per instance and emits only newly appended bytes!
+    seen_arena := mem.arena_alloc(0)
+    defer mem.arena_release(seen_arena)
+    seen := array.make_borrowing<core.KvPair>(seen_arena)
+    for {
+      tick_arena := mem.arena_alloc(0)
+      resp := core.cp_request(tick_arena, tgt.server, tgt.token, "GET", ep, "")
+      if resp.ok {
+        parsed := json.parse(tick_arena, resp.body) catch nil
+        if parsed != nil {
+          arr := json.object_get(parsed, "logs")
+          if json.is_array(arr) {
+            item := arr.first
+            for item != nil {
+              iid := json.get<str>(item, "instance_id") catch ""
+              node := json.get<str>(item, "node") catch ""
+              text := json.get<str>(item, "text") catch ""
+              if iid.len > 0 && text.len > 0 {
+                found_idx := seen.items.len
+                for si in 0..seen.items.len {
+                  if bytes.equal(seen.items[si].key, iid) {
+                    found_idx = si
+                    break
+                  }
+                }
+                if found_idx == seen.items.len {
+                  console.println("=== {} (node={}) ===", iid, node)
+                  console.print("{}", text)
+                  if text[text.len - 1] != '\n' { console.println("") }
+                  array.push(&seen, core.KvPair{
+                    key: strings.clone(seen_arena, iid),
+                    value: strings.clone(seen_arena, text),
+                  })
+                } else {
+                  prev := seen.items[found_idx].value
+                  if !bytes.equal(prev, text) {
+                    if text.len > prev.len && bytes.starts_with(text, prev) {
+                      delta := text[prev.len..]
+                      console.print("{}", delta)
+                      if delta.len > 0 && delta[delta.len - 1] != '\n' { console.println("") }
+                    } else {
+                      // Ring buffer wrapped or restarted — find longest suffix-prefix overlap.
+                      overlap: usize = 0
+                      max_ov := prev.len
+                      if text.len < max_ov { max_ov = text.len }
+                      k := max_ov
+                      for k > 0 {
+                        if bytes.equal(prev[prev.len - k..], text[..k]) {
+                          overlap = k
+                          break
+                        }
+                        k -= 1
+                      }
+                      delta := text[overlap..]
+                      if delta.len > 0 {
+                        console.print("{}", delta)
+                        if delta[delta.len - 1] != '\n' { console.println("") }
+                      }
+                    }
+                    seen.items[found_idx].value = strings.clone(seen_arena, text)
+                  }
+                }
+              }
+              item = item.next
+            }
+          }
+        }
+      }
+      mem.arena_release(tick_arena)
+      time.sleep(500 * time.Millisecond)
+    }
+    return 0
+  }
+
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  instances := core.list_workload_instances(arena, &store, ns, wl_name) catch []
+  if instances.len == 0 {
+    console.eprintln("no instances found for '{}/{}'", ns, wl_name)
+    return 1
+  }
+  if follow {
+    core.runtime_logs_follow(arena, &instances[0], tail_n) catch {
+      console.eprintln("error: failed to follow logs for '{}/{}'", ns, wl_name)
+      return 1
+    }
+    return 0
+  }
+  for inst in instances {
+    if instances.len > 1 {
+      console.println("=== {} ===", inst.id)
+    }
+    text := core.runtime_logs(arena, &inst, tail_n) catch ""
+    console.print("{}", text)
+  }
+  return 0
+}

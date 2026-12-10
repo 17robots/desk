@@ -1,0 +1,370 @@
+// Control-plane request authentication: bearer/OIDC/node identity, RBAC checks,
+// and which manifest changes and secret references a caller may make.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/sync"
+
+fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) AuthSubject {
+  if cp.token.len == 0 && !cp.oidc.enabled { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
+  hdr := http.header(req.raw, "Authorization") catch ""
+  if !bytes.starts_with(hdr, "Bearer ") { return AuthSubject{ ok: false } }
+  presented := hdr[7..]
+  if bytes.starts_with(presented, "dskn.") {
+    node := verify_node_credential(arena, cp.node_key, presented)
+    if node.len == 0 { return AuthSubject{ ok: false } }
+    return AuthSubject{ ok: true, is_admin: false, subject: strings.format(arena, "node:{}", node), node: node }
+  }
+  // With no cluster token configured only OIDC can authenticate (an empty master secret must never
+  // turn an arbitrary bearer value into the admin).
+  res := AuthSubject{ ok: false }
+  if cp.token.len > 0 { res = verify_bearer_token(arena, cp.token, presented) }
+  if !res.ok && res.expires_at == 0 && cp.oidc.enabled {
+    res = oidc_verify_jwt(arena, &cp.oidc, presented)
+  }
+  if !res.ok {
+    if res.expires_at > 0 && res.subject.len > 0 {
+      sync.lock(&cp.lock)
+      record_audit(cp.store, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti)) catch {}
+      sync.unlock(&cp.lock)
+      if cp.ha.enabled {
+        ha_record_audit(arena, &cp.ha, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti))
+      }
+    }
+    return res
+  }
+  if res.jti.len > 0 {
+    sync.lock(&cp.lock)
+    revoked := is_token_revoked(cp.store, res.jti)
+    sync.unlock(&cp.lock)
+    if !revoked && cp.ha.enabled {
+      revoked = ha_is_token_revoked(arena, &cp.ha, res.jti)
+    }
+    if revoked {
+      sync.lock(&cp.lock)
+      record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
+      sync.unlock(&cp.lock)
+      if cp.ha.enabled {
+        ha_record_audit(arena, &cp.ha, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti))
+      }
+      return AuthSubject{ ok: false, subject: res.subject, jti: res.jti }
+    }
+  }
+  return res
+}
+
+// Authenticates a worker agent endpoint for `node_name`: the caller must present the node credential
+// minted for that node at registration. The master token, signed per-subject tokens, OIDC tokens
+// and other nodes' credentials are rejected.
+fn node_auth_ok(auth: *const AuthSubject, cp: *const ControlPlane, node_name: str) bool {
+  if !auth.ok { return false }
+  if cp.token.len == 0 && !cp.oidc.enabled { return true }
+  return auth.node.len > 0 && bytes.equal(auth.node, node_name)
+}
+
+// True for the master cluster token used without `X-Desk-Subject` impersonation.
+fn is_master_caller(auth: *const AuthSubject, req: *const http.Request) bool {
+  if !auth.ok || !auth.is_admin { return false }
+  imp := http.header(req.raw, "X-Desk-Subject") catch ""
+  return imp.len == 0
+}
+
+// Identity an exec job is bound to: the master token, or the (effective) RBAC subject.
+fn exec_identity(arena: *mem.Arena, auth: *const AuthSubject, req: *const http.Request) str {
+  if is_master_caller(auth, req) { return "master" }
+  return strings.format(arena, "subject:{}", effective_rbac_subject(auth, req))
+}
+
+fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := evented.arena(res)
+  auth := auth_subject(arena, req, cp)
+  if !auth.ok {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
+    try send_json(res, 403, json_err(arena, "RBAC denied: admin permission required to revoke tokens"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  jti := json.get<str>(parsed, "jti") catch ""
+  reason := json.get<str>(parsed, "reason") catch "revoked"
+  if jti.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing 'jti'"))
+    return
+  }
+  actor := auth.subject
+  if actor.len == 0 { actor = "admin" }
+  sync.lock(&cp.lock)
+  revoke_token(cp.store, jti, actor, reason) catch {
+    sync.unlock(&cp.lock)
+    try send_json(res, 500, json_err(arena, "failed to revoke token"))
+    return
+  }
+  record_audit(cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
+  sync.unlock(&cp.lock)
+  if cp.ha.enabled {
+    ha_revoke_token(arena, &cp.ha, jti, actor, reason)
+    ha_record_audit(arena, &cp.ha, actor, "token_revoke", jti, "ok", reason)
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"revoked\",\"jti\":{}}}", json.write_string(arena, jti)))
+}
+
+// Resolves the effective subject for RBAC checks:
+// - Signed per-subject tokens (`dsk2.<sub>...`) always bind strictly to their verified subject.
+// - Master admin token is allowed everywhere unless admin explicitly impersonates via `X-Desk-Subject`.
+fn effective_rbac_subject(auth: *const AuthSubject, req: *const http.Request) str {
+  if !auth.is_admin { return auth.subject }
+  imp := http.header(req.raw, "X-Desk-Subject") catch ""
+  return imp
+}
+
+// Refreshes the cached RBAC policy of the active revision (keyed by assignments_version) so
+// high-QPS API traffic never re-reads SQLite or re-parses DCF manifests on every request.
+// Caller holds `cp.rbac_lock`.
+fn rbac_refresh_locked(arena: *mem.Arena, cp: *ControlPlane) {
+  sync.lock(&cp.lock)
+  cur_ver := cp.assignments_version
+  sync.unlock(&cp.lock)
+  if cp.rbac_cache_ver == cur_ver && cp.rbac_cache_arena != nil { return }
+  sync.lock(&cp.lock)
+  empty_rev := RevisionRecord{ id: 0 }
+  rev := latest_revision(arena, cp.store) catch empty_rev
+  sync.unlock(&cp.lock)
+  next_a := mem.arena_alloc(0)
+  has_pol := false
+  pol := RbacPolicy{}
+  ns_list := array.make_in<str>(next_a)
+  if rev.id > 0 && rev.canonical_dcf.len > 0 {
+    loaded := parse_stored_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
+    if loaded.ok && loaded.cluster.rbac.roles.len > 0 {
+      has_pol = true
+      pol = loaded.cluster.rbac
+      for ns in loaded.cluster.namespaces { array.push(&ns_list, ns) }
+      for w in loaded.cluster.workloads { array.push(&ns_list, w.namespace) }
+      for role in pol.roles {
+        for ns in role.namespaces {
+          if !bytes.equal(ns, "*") { array.push(&ns_list, ns) }
+        }
+      }
+    }
+  }
+  old_a := cp.rbac_cache_arena
+  cp.rbac_cache_arena = next_a
+  cp.rbac_cache_policy = pol
+  cp.rbac_cache_namespaces = ns_list.items
+  cp.rbac_cache_has_policy = has_pol
+  cp.rbac_cache_ver = cur_ver
+  if old_a != nil { mem.arena_release(old_a) }
+}
+
+// Enforces RBAC against the active revision's policy: true when the caller may perform `verb` in
+// namespace `ns`. Pass ns = "*" for cluster-wide operations, which need a role granted on "*".
+// The master token (not impersonating) is always allowed; node credentials never are.
+fn rbac_permits(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, ns: str, verb: str) bool {
+  if auth.node.len > 0 { return false }
+  subj := effective_rbac_subject(auth, req)
+  if subj.len == 0 { return auth.is_admin }
+  sync.lock(&cp.rbac_lock)
+  rbac_refresh_locked(arena, cp)
+  has_pol := cp.rbac_cache_has_policy
+  allowed := has_pol && rbac_allows(&cp.rbac_cache_policy, subj, ns, verb)
+  sync.unlock(&cp.rbac_lock)
+  if allowed { return true }
+  detail: str = strings.format(arena, "missing permission '{}' in namespace '{}'", verb, ns)
+  if !has_pol { detail = "no cluster RBAC policy" }
+  sync.lock(&cp.lock)
+  record_audit(cp.store, subj, verb, req.target, "denied_rbac", detail) catch {}
+  sync.unlock(&cp.lock)
+  return false
+}
+
+// Cluster-wide RBAC check (a role granted on namespace "*").
+fn rbac_allows_cluster_verb(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) bool {
+  return rbac_permits(arena, cp, auth, req, "*", verb)
+}
+
+// The namespaces in which a caller holds a permission, for filtering list endpoints.
+struct NsFilter {
+  all: bool,
+  namespaces: []str,
+}
+
+fn ns_filter_any(f: *const NsFilter) bool {
+  return f.all || f.namespaces.len > 0
+}
+
+fn ns_filter_has(f: *const NsFilter, ns: str) bool {
+  if f.all { return true }
+  for n in f.namespaces {
+    if bytes.equal(n, ns) { return true }
+  }
+  return false
+}
+
+fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) NsFilter {
+  if auth.node.len > 0 { return NsFilter{} }
+  subj := effective_rbac_subject(auth, req)
+  if subj.len == 0 { return NsFilter{ all: auth.is_admin } }
+  out := array.make_in<str>(arena)
+  all := false
+  sync.lock(&cp.rbac_lock)
+  rbac_refresh_locked(arena, cp)
+  if cp.rbac_cache_has_policy {
+    if rbac_allows(&cp.rbac_cache_policy, subj, "*", verb) {
+      all = true
+    } else {
+      for ns in cp.rbac_cache_namespaces {
+        if !rbac_allows(&cp.rbac_cache_policy, subj, ns, verb) { continue }
+        dup := false
+        for e in out.items {
+          if bytes.equal(e, ns) {
+            dup = true
+            break
+          }
+        }
+        if !dup { array.push(&out, strings.clone(arena, ns)) }
+      }
+    }
+  }
+  sync.unlock(&cp.rbac_lock)
+  f := NsFilter{ all: all, namespaces: out.items }
+  if !ns_filter_any(&f) {
+    sync.lock(&cp.lock)
+    record_audit(cp.store, subj, verb, req.target, "denied_rbac", strings.format(arena, "missing permission '{}' in every namespace", verb)) catch {}
+    sync.unlock(&cp.lock)
+  }
+  return f
+}
+
+// Authorizes a manifest change (apply or rollback) for RBAC subject `subj` against the policy of the
+// ACTIVE revision `active` (never the submitted manifest's own rbac block). Called on the submitted
+// (unexpanded) manifest BEFORE any resource is expanded, so a denied change writes nothing; called
+// again with `next_refs` = the expanded manifest to cover operator-emitted and bound workloads.
+// - changing cluster-scoped settings (rbac, policies, quotas, namespaces, gitops, verify_key, network,
+//   ...) needs cluster-wide admin;
+// - every namespace whose workloads, resources, volumes or network policies are created, changed or
+//   deleted needs `apply` there;
+// - a cross-namespace secret reference (`other_ns/name`), a `bind` to another namespace's resource and
+//   a `dial://<ns>/<path>` reference need `apply` in that namespace;
+// - adding or changing an `env://` or `file://` reference, or a `dial://` reference without a
+//   namespace, needs cluster-wide admin (these read the server's environment and files); refs already
+//   present in the active revision for the same workload do not block an unrelated change.
+// Returns "" when allowed, else the denial message.
+fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionRecord, next: *const ClusterSpec, next_refs: *const ClusterSpec) str {
+  if active.id == 0 || active.canonical_dcf.len == 0 {
+    return strings.format(arena, "RBAC denied: subject '{}' has no role (no active revision defines an RBAC policy; bootstrap the cluster with the master token or --bootstrap-subject)", subj)
+  }
+  prev := parse_stored_cluster_source(arena, active.canonical_dcf, "active.dcf")
+  if !prev.ok {
+    return strings.format(arena, "RBAC denied: the active revision cannot be parsed ({}); only the master token may apply", prev.error)
+  }
+  pol := &prev.cluster.rbac
+  if pol.roles.len == 0 {
+    return strings.format(arena, "RBAC denied: subject '{}' has no role (the active revision defines no RBAC policy)", subj)
+  }
+  is_cluster_admin := rbac_allows(pol, subj, "*", "admin")
+  if !bytes.equal(prev.cluster.scope_dcf, next.scope_dcf) && !is_cluster_admin {
+    return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to change cluster-scoped settings (rbac, policies, quotas, namespaces, ...)", subj)
+  }
+  changed := changed_namespaces(arena, &prev.cluster, next)
+  for ns in changed {
+    if !rbac_allows(pol, subj, ns, "apply") {
+      return strings.format(arena, "RBAC denied: subject '{}' cannot create, change or delete objects in namespace '{}'", subj, ns)
+    }
+  }
+  for w in next_refs.workloads {
+    in_changed := false
+    for ns in changed {
+      if bytes.equal(ns, w.namespace) {
+        in_changed = true
+        break
+      }
+    }
+    if !in_changed { continue }
+    for sec in workload_secret_refs(arena, &w) {
+      if bytes.starts_with(sec.value, "env://") || bytes.starts_with(sec.value, "file://") || bytes.equal(sec.value, "dial://") || (bytes.starts_with(sec.value, "dial://") && dial_ref_namespace(sec.value).len == 0) {
+        if !is_cluster_admin && !workload_had_secret_ref(&prev.cluster, w.namespace, w.name, sec.value) {
+          return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to add the secret reference '{}' to {}/{} (env://, file:// and dial:// without a namespace read the server's own environment and files)", subj, sec.value, w.namespace, w.name)
+        }
+        continue
+      }
+      if bytes.starts_with(sec.value, "dial://") {
+        dns := dial_ref_namespace(sec.value)
+        if !rbac_allows(pol, subj, dns, "apply") {
+          return strings.format(arena, "RBAC denied: subject '{}' cannot reference dial secret '{}' of namespace '{}' from {}/{}", subj, sec.value, dns, w.namespace, w.name)
+        }
+        continue
+      }
+      ref := parse_secret_ref(w.namespace, sec.value)
+      if ref.cross_namespace && !rbac_allows(pol, subj, ref.namespace, "apply") {
+        return strings.format(arena, "RBAC denied: subject '{}' cannot reference secret '{}' of namespace '{}' from {}/{}", subj, ref.name, ref.namespace, w.namespace, w.name)
+      }
+    }
+    for b in w.bind {
+      bns := bind_ref_namespace(b)
+      if bns.len > 0 && !bytes.equal(bns, w.namespace) && !rbac_allows(pol, subj, bns, "apply") {
+        return strings.format(arena, "RBAC denied: subject '{}' cannot bind {}/{} to '{}' in namespace '{}'", subj, w.namespace, w.name, b, bns)
+      }
+    }
+  }
+  return ""
+}
+
+// Namespace segment of `dial://<ns>/<path>` ("" for `dial://<path>`).
+fn dial_ref_namespace(v: str) str {
+  if !bytes.starts_with(v, "dial://") { return "" }
+  rest := v[7..]
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      if i > 0 && i + 1 < rest.len { return rest[..i] }
+      return ""
+    }
+  }
+  return ""
+}
+
+// Namespace prefix of a `bind` entry (`<ns>/<kind>.<name>`), or "" for a same-namespace bind.
+fn bind_ref_namespace(b: str) str {
+  for i in 0..b.len {
+    if b[i] == '/' {
+      if i > 0 { return b[..i] }
+      return ""
+    }
+  }
+  return ""
+}
+
+fn workload_had_secret_ref(prev: *const ClusterSpec, ns: str, name: str, value: str) bool {
+  for w in prev.workloads {
+    if !bytes.equal(w.namespace, ns) || !bytes.equal(w.name, name) { continue }
+    for sec in w.secrets {
+      if bytes.equal(sec.value, value) { return true }
+    }
+    for f in w.files {
+      if bytes.equal(f.source, FileSourceSecret) && bytes.equal(f.secret, value) { return true }
+    }
+  }
+  return false
+}
+
+// Secret references no caller may use on the server, the master token and cluster admins included:
+// `env://` naming the server's own credentials and `file://` into its state directory or /proc.
+fn server_secret_ref_refusal(arena: *mem.Arena, cluster: *const ClusterSpec, state_dir: str, protected_file: str) str {
+  for w in cluster.workloads {
+    for sec in workload_secret_refs(arena, &w) {
+      d := server_secret_ref_denial(arena, sec.value, state_dir, protected_file)
+      if d.len > 0 { return strings.format(arena, "{}/{}: {}", w.namespace, w.name, d) }
+    }
+  }
+  return ""
+}

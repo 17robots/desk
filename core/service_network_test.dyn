@@ -1,0 +1,331 @@
+// Tests for service networking: WireGuard mesh config, the cluster DNS server,
+// network policies, the east-west service proxy, canary routing, and PROXY
+// protocol/X-Forwarded-For handling at the edge.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/testing"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+fn test_wireguard_real_x25519_keypair_and_mesh_config() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  kp1 := generate_wg_keypair(arena) catch {
+    testing.expect(false, "generate_wg_keypair 1 failed")
+    return
+  }
+  kp2 := generate_wg_keypair(arena) catch {
+    testing.expect(false, "generate_wg_keypair 2 failed")
+    return
+  }
+  testing.expect(kp1.private_key.len == 44 && kp1.public_key.len == 44, "RFC 7748 X25519 base64 key lengths")
+  testing.expect(!bytes.equal(kp1.private_key, kp1.public_key), "private and public keys differ")
+  testing.expect(!bytes.equal(kp1.public_key, kp2.public_key), "distinct random keypairs")
+
+  // Persistence round-trip
+  key_path := "/tmp/desk-unit-wg-test.key"
+  fs.remove(key_path) catch {}
+  defer {
+    fs.remove(key_path) catch {}
+  }
+  saved := ensure_node_wg_keypair(arena, key_path) catch {
+    testing.expect(false, "ensure_node_wg_keypair create failed")
+    return
+  }
+  reloaded := ensure_node_wg_keypair(arena, key_path) catch {
+    testing.expect(false, "ensure_node_wg_keypair reload failed")
+    return
+  }
+  testing.expect(bytes.equal(saved.private_key, reloaded.private_key), "persisted private key matches")
+  testing.expect(bytes.equal(saved.public_key, reloaded.public_key), "persisted public key matches")
+
+  // Collision-free overlay IPAM + zero-placeholder wg0.conf
+  nodes: [2]NodeRecord = [
+    NodeRecord{ name: "node-a", address: "10.0.0.1", status: "ready", wg_pubkey: kp1.public_key, overlay_ip: "10.200.0.2" },
+    NodeRecord{ name: "node-b", address: "10.0.0.2", status: "ready", wg_pubkey: kp2.public_key, overlay_ip: "10.200.0.3" },
+  ]
+  next_ip := assign_overlay_ip(arena, nodes[..], "node-c")
+  testing.expect(bytes.starts_with(next_ip, "10.200."), "overlay IP in 10.200.0.0/16")
+  testing.expect(!bytes.equal(next_ip, "10.200.0.2") && !bytes.equal(next_ip, "10.200.0.3"), "overlay IP collision-free")
+
+  peers := build_mesh_topology(arena, nodes[..])
+  conf := format_wireguard_config_with_key(arena, "node-a", kp1.private_key, peers)
+  testing.expect(bytes.contains(conf, kp1.private_key), "real private key embedded")
+  testing.expect(bytes.contains(conf, kp2.public_key), "real peer public key embedded")
+  testing.expect(!bytes.contains(conf, "PLACEHOLDER") && !bytes.contains(conf, "<"), "zero placeholders in wg0.conf")
+}
+
+fn build_test_dns_query(arena: *mem.Arena, id: u16, name: str, qtype: u16) []const u8 {
+  b := strings.Builder{ arena: arena }
+  hdr: [12]u8 = [
+    #cast(u8, (id >> 8) & 0xff),
+    #cast(u8, id & 0xff),
+    0x01, 0x00, // standard query RD=1
+    0x00, 0x01, // QDCOUNT=1
+    0x00, 0x00,
+    0x00, 0x00,
+    0x00, 0x00,
+  ]
+  strings.push(&b, hdr[..])
+  push_dns_name(arena, &b, name)
+  tail: [4]u8 = [
+    #cast(u8, (qtype >> 8) & 0xff),
+    #cast(u8, qtype & 0xff),
+    0x00, 0x01, // IN
+  ]
+  strings.push(&b, tail[..])
+  return strings.bytes(&b)
+}
+
+fn test_live_udp_dns_server_a_and_srv_round_robin() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Port 0: the kernel picks a free port, so concurrent test runs never collide.
+  srv := start_dns_server(0) catch {
+    testing.expect(false, "start_dns_server failed")
+    return
+  }
+  defer dns_server_stop(srv)
+
+  recs: [2]DnsRecord = [
+    DnsRecord{ fqdn: "api.prod.cluster.local", address: "10.200.0.10", port: 8080, namespace: "prod", workload: "api" },
+    DnsRecord{ fqdn: "api.prod.cluster.local", address: "10.200.0.11", port: 8081, namespace: "prod", workload: "api" },
+  ]
+  dns_server_update(srv, recs[..])
+
+  cli_fd := socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0) catch {
+    testing.expect(false, "udp client socket failed")
+    return
+  }
+  defer socket.close(cli_fd)
+  socket.receive_timeout(cli_fd, 2 * time.Second) catch {}
+
+  dns_port := test_bound_port(srv.sock_fd)
+  testing.expect(dns_port != 0, "DNS server bound a port")
+  dst := socket.ipv4(127, 0, 0, 1, dns_port)
+  socket.connect_ipv4(cli_fd, &dst) catch {
+    testing.expect(false, "udp connect_ipv4 failed")
+    return
+  }
+
+  // Query 1: Type A
+  q1 := build_test_dns_query(arena, 0x1234, "api.prod.cluster.local", 1)
+  _ = socket.send(cli_fd, q1, 0) catch {
+    testing.expect(false, "udp send 1 failed")
+    return
+  }
+  resp1: [512]u8
+  n1 := socket.receive(cli_fd, resp1[..], 0) catch 0
+  testing.expect(n1 > 12, "received DNS A response 1")
+  testing.expect(resp1[0] == 0x12 && resp1[1] == 0x34, "DNS transaction ID matches")
+  testing.expect((resp1[3] & 0x0f) == 0, "DNS RCODE=NOERROR")
+  ancount1 := (#cast(u16, resp1[6]) << 8) | #cast(u16, resp1[7])
+  testing.expect(ancount1 == 2, "DNS A response has 2 answers")
+
+  // Query 2: Type A (round-robin rotation changes answer order!)
+  q2 := build_test_dns_query(arena, 0x1235, "api.prod.cluster.local", 1)
+  _ = socket.send(cli_fd, q2, 0) catch 0
+  resp2: [512]u8
+  n2 := socket.receive(cli_fd, resp2[..], 0) catch 0
+  testing.expect(n2 == n1, "received DNS A response 2")
+  // Last byte of the second A record in resp1 vs resp2 must swap (10 vs 11)
+  testing.expect(resp1[n1 - 1] != resp2[n2 - 1], "DNS round-robin rotated answer order")
+
+  // Query 3: Type SRV (qtype=33)
+  q3 := build_test_dns_query(arena, 0x1236, "api.prod.cluster.local", 33)
+  _ = socket.send(cli_fd, q3, 0) catch 0
+  resp3: [512]u8
+  n3 := socket.receive(cli_fd, resp3[..], 0) catch 0
+  testing.expect(n3 > 12, "received DNS SRV response")
+  ancount3 := (#cast(u16, resp3[6]) << 8) | #cast(u16, resp3[7])
+  testing.expect(ancount3 == 2, "DNS SRV response has 2 answers")
+}
+
+fn test_network_policy_evaluator_and_nftables() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = netpol-unit\nworkloads {\n  api {\n    runtime = process\n    cmd = \"sleep 1\"\n    port = 8080\n  }\n  db {\n    runtime = process\n    cmd = \"sleep 1\"\n    port = 5432\n    allow_from = [\"api\", \"admin/migrator\"]\n  }\n  rogue {\n    runtime = process\n    cmd = \"sleep 1\"\n  }\n}\n"
+  loaded := parse_cluster_source(arena, src, "netpol.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  pols := collect_cluster_netpols(arena, &loaded.cluster)
+  testing.expect(pols.len == 1, "1 workload-level allow_from policy collected")
+
+  // Untargeted workload (`api`) is default-allow
+  testing.expect(netpol_allows(pols, "default", "rogue", "default", "api", 8080), "untargeted workload allows all")
+  // Targeted workload (`db`) allows api & admin/migrator, denies rogue!
+  testing.expect(netpol_allows(pols, "default", "api", "default", "db", 5432), "db allows api")
+  testing.expect(netpol_allows(pols, "admin", "migrator", "default", "db", 5432), "db allows cross-ns admin/migrator")
+  testing.expect(!netpol_allows(pols, "default", "rogue", "default", "db", 5432), "db denies rogue")
+
+  nft := render_netpol_nftables(arena, &loaded.cluster, [])
+  testing.expect(bytes.contains(nft, "table inet desk_netpol"), "nftables table header")
+  testing.expect(bytes.contains(nft, "default/db"), "nftables mentions targeted workload")
+}
+
+// The local port of a bound socket: after binding port 0, the one the kernel picked (0 on error).
+fn test_bound_port(descriptor: isize) u16 {
+  addr := socket.Address{}
+  socket.local_address(descriptor, &addr) catch { return 0 }
+  return (#cast(u16, addr.bytes[2]) << 8) | #cast(u16, addr.bytes[3])
+}
+
+// A loopback TCP port nothing listens on: bound to port 0, read back, then closed.
+fn test_closed_port() u16 {
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  ln := net.listen_tcp_ipv4(&addr, 1) catch { return 0 }
+  port := test_bound_port(ln.descriptor)
+  net.listener_close(&ln)
+  return port
+}
+
+struct TestEchoServerCtx {
+  ln: net.Listener,
+  max_conns: usize,
+}
+
+fn echo_server_entry(ctx: *TestEchoServerCtx) {
+  for _ in 0..ctx.max_conns {
+    c := net.listener_accept(&ctx.ln) catch { break }
+    buf: [256]u8
+    n := net.connection_read(&c, buf[..]) catch 0
+    if n > 0 {
+      net.connection_write(&c, buf[..n]) catch {}
+    }
+    net.connection_close(&c)
+  }
+  net.listener_close(&ctx.ln)
+}
+
+fn test_east_west_service_proxy_failover() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Start a live TCP echo backend on a free loopback port (port 0, read back).
+  be_addr := socket.ipv4(127, 0, 0, 1, 0)
+  ln := net.listen_tcp_ipv4(&be_addr, 8) catch {
+    testing.expect(false, "backend listen failed")
+    return
+  }
+  be_port := test_bound_port(ln.descriptor)
+  ctx := TestEchoServerCtx{ ln: ln, max_conns: 2 }
+  no_t: *posix.Thread = nil
+  be_th := posix.spawn<TestEchoServerCtx>(arena, echo_server_entry, &ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  testing.expect(be_th != nil, "spawn echo backend")
+
+  // Start East-West ServiceProxy on a free port with 1 dead endpoint + 1 live endpoint
+  eps: [2]ServiceEndpoint = [
+    ServiceEndpoint{ address: "127.0.0.1", port: test_closed_port() }, // dead port!
+    ServiceEndpoint{ address: "127.0.0.1", port: be_port }, // live echo backend!
+  ]
+  proxy := start_service_proxy(0, eps[..]) catch {
+    testing.expect(false, "start_service_proxy failed")
+    return
+  }
+  proxy_port := test_bound_port(proxy.listener.descriptor)
+  // service_proxy_stop wakes the accept loop by connecting to local_port.
+  proxy.local_port = proxy_port
+  testing.expect(be_port != 0 && proxy_port != 0 && eps[0].port != 0, "backend, proxy and dead port bound")
+  defer service_proxy_stop(proxy)
+  service_proxy_update(proxy, eps[..])
+
+  // Make 2 connections so both RR positions (dead-first and live-first) are exercised!
+  for _ in 0..2 {
+    paddr := socket.ipv4(127, 0, 0, 1, proxy_port)
+    c := net.connect_tcp_ipv4(&paddr) catch {
+      testing.expect(false, "connect to ServiceProxy failed")
+      return
+    }
+    net.connection_write(&c, "ping-mesh") catch {}
+    rbuf: [64]u8
+    n := net.connection_read(&c, rbuf[..]) catch 0
+    net.connection_close(&c)
+    testing.expect(n == 9 && bytes.equal(rbuf[..n], "ping-mesh"), "ServiceProxy failover echoed ping-mesh")
+  }
+  if be_th != nil {
+    posix.join(be_th) catch {}
+  }
+}
+
+fn test_canary_traffic_split_and_auto_rollback() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = canary-unit\nworkloads {\n  api {\n    runtime = process\n    cmd = \"sleep 1\"\n    port = 8080\n    ingress = \"api.local\"\n    canary { target = \"api_canary\", weight = 20, max_error_rate = 10, min_requests = 5 }\n  }\n  api_canary {\n    runtime = process\n    cmd = \"sleep 1\"\n    port = 8081\n  }\n}\n"
+  loaded := parse_cluster_source(arena, src, "canary.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  w := &loaded.cluster.workloads[0]
+  testing.expect(w.canary.enabled && bytes.equal(w.canary.target, "api_canary") && w.canary.weight == 20 && w.canary.max_error_rate == 10 && w.canary.min_requests == 5, "canary config decoded")
+
+  st := CanaryRouterState{}
+  can_hits: usize = 0
+  for _ in 0..100 {
+    if canary_select_target(&st, w.canary.weight) { can_hits += 1 }
+  }
+  testing.expect(can_hits == 20, "exact 20% weighted canary traffic split")
+
+  // Simulate 4 good requests + 1 5xx (20% error rate > 10% threshold at min_requests=5 -> triggers rollback!)
+  testing.expect(!canary_record_outcome(&st, false, 10, 5), "req 1 ok")
+  testing.expect(!canary_record_outcome(&st, false, 10, 5), "req 2 ok")
+  testing.expect(!canary_record_outcome(&st, false, 10, 5), "req 3 ok")
+  testing.expect(!canary_record_outcome(&st, false, 10, 5), "req 4 ok")
+  testing.expect(canary_record_outcome(&st, true, 10, 5), "req 5 5xx trips 20% > 10% auto-rollback")
+  testing.expect(st.rolled_back, "canary rolled back to 0%")
+  testing.expect(!canary_select_target(&st, w.canary.weight), "no traffic goes to canary after rollback")
+}
+
+fn test_v013_proxy_protocol_xff_and_acme_auto_filtering() {
+  // 1. PROXY Protocol v2 binary header (203.0.113.42 -> 10.0.0.1)
+  ppv2: [28]u8 = [
+    0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, // magic
+    0x21, // ver 2, cmd PROXY (1)
+    0x11, // AF_INET, STREAM
+    0x00, 0x0C, // addr len = 12
+    203, 0, 113, 42, // src IPv4
+    10, 0, 0, 1, // dst IPv4
+    0xC0, 0x01, 0x01, 0xBB, // ports
+  ]
+  ip2: u32 = 0
+  c2: usize = 0
+  testing.expect(parse_proxy_protocol_v2_header(ppv2[..], &ip2, &c2), "valid PROXY v2 header parsed")
+  testing.expect(c2 == 28 && ip2 == parse_ipv4_key("203.0.113.42"), "PROXY v2 extracted exact real client IPv4")
+
+  // 2. PROXY Protocol v1 text header
+  ppv1 := "PROXY TCP4 198.51.100.7 10.0.0.1 54321 443\r\nGET / HTTP/1.1\r\n"
+  ip1: u32 = 0
+  c1: usize = 0
+  testing.expect(parse_proxy_protocol_v1_header(ppv1, &ip1, &c1), "valid PROXY v1 header parsed")
+  testing.expect(c1 == 44 && ip1 == parse_ipv4_key("198.51.100.7"), "PROXY v1 extracted exact real client IPv4")
+
+  // 3. Trusted X-Forwarded-For / X-Real-IP extraction
+  req_xff := "GET / HTTP/1.1\r\nHost: a.io\r\nX-Forwarded-For: 203.0.113.9, 10.0.0.2\r\n\r\n"
+  testing.expect(extract_xff_client_ip_key(req_xff) == parse_ipv4_key("203.0.113.9"), "leftmost XFF IP extracted")
+  req_xri := "GET / HTTP/1.1\r\nHost: a.io\r\nX-Real-IP: 198.51.100.55\r\n\r\n"
+  testing.expect(extract_xff_client_ip_key(req_xri) == parse_ipv4_key("198.51.100.55"), "X-Real-IP fallback extracted")
+
+  // 4. Multi-domain ACME auto-provisioning host eligibility filter
+  testing.expect(is_acme_eligible_host("app.tenant-a.example.com"), "public FQDN eligible for ACME")
+  testing.expect(!is_acme_eligible_host("*"), "wildcard * excluded")
+  testing.expect(!is_acme_eligible_host("*.example.com"), "wildcard subdomain excluded from HTTP-01")
+  testing.expect(!is_acme_eligible_host("localhost"), "localhost excluded")
+  testing.expect(!is_acme_eligible_host("127.0.0.1"), "IPv4 literal excluded")
+
+  // 5. PostgreSQL sslmode & SNI parsing + DESK_MASTER_KEY hex/passphrase derivation
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pg_tls := parse_pg_url("postgres://admin:pw@ep-cool-123.us-east-1.aws.neon.tech:5432/neondb?sslmode=require&connect_timeout=5")
+  testing.expect(pg_tls.ok && bytes.equal(pg_tls.sslmode, "require") && bytes.equal(pg_tls.sni_host, "ep-cool-123.us-east-1.aws.neon.tech"), "PG sslmode=require and SNI host parsed")
+  k_hex := parse_master_key_env(arena, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+  testing.expect(k_hex[0] == 0x00 && k_hex[1] == 0x01 && k_hex[31] == 0x1f, "64-hex DESK_MASTER_KEY decoded directly")
+  k_p1 := parse_master_key_env(arena, "shared-cluster-passphrase")
+  k_p2 := parse_master_key_env(arena, "shared-cluster-passphrase")
+  testing.expect(bytes.equal(k_p1[..], k_p2[..]), "passphrase DESK_MASTER_KEY derives deterministically across HA replicas")
+}

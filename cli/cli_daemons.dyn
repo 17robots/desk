@@ -1,0 +1,235 @@
+// Long-running commands: dev, server, agent and ingress.
+
+use "core/bytes"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/time"
+use core "../core"
+
+fn cmd_dev(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: desk dev <cluster.dcf> [--with-infra] [--port PORT] [--state PATH]")
+    return 2
+  }
+  if has_flag(args, "--with-infra") {
+    if !core.pre_bootstrap_cluster_file(arena, path, true, true) { return 1 }
+  }
+  loaded := core.load_cluster_file(arena, path)
+  if !loaded.ok && bytes.contains(loaded.error, "cannot read imported file") {
+    if !core.pre_bootstrap_cluster_file(arena, path, true, true) { return 1 }
+    loaded = core.load_cluster_file(arena, path)
+  }
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  if !core.build_cluster_draw_recipes(arena, &loaded.cluster, path) { return 1 }
+  loaded = core.load_cluster_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  tgt := resolve_target(arena, args, loaded.cluster.state_path)
+  store := core.open_sqlite_store(arena, tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.reconcile_cluster(arena, &store, &loaded.cluster, strings.format(arena, "dev {}", path))
+  if !res.ok {
+    console.eprintln("dev apply failed: {}", res.error)
+    return 1
+  }
+  console.println("desk dev: cluster '{}' reconciled (rev {})", loaded.cluster.name, res.revision_id)
+
+  port := loaded.cluster.ingress_port
+  port_flag := find_flag(args, "--port", "")
+  if port_flag.len > 0 {
+    port = parse.value<u16>(port_flag) catch port
+  }
+  interval_ms: i64 = 1000
+  if !scaled_flag(args, "--interval", time.Millisecond, 1000, &interval_ms) { return 2 }
+  core.serve_ingress(&loaded.cluster, port, tgt.state_path, path, interval_ms) catch {
+    console.eprintln("error: ingress server failed on port {}", port)
+    return 1
+  }
+  return 0
+}
+
+fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
+  port_str := find_flag(args, "--port", "7443")
+  port := parse.value<u16>(port_str) catch 7443
+  token := find_flag(args, "--token", env_or(arena, "DESK_TOKEN", ""))
+  tls_cert := find_flag(args, "--tls-cert", "")
+  tls_key := find_flag(args, "--tls-key", "")
+  db_path := resolve_state_path(args, ".desk/server.db")
+
+  ttl_str := find_flag(args, "--node-ttl", "30")
+  node_ttl := parse.value<i64>(ttl_str) catch core.DefaultHeartbeatTtlSecs
+  pub_url := find_flag(args, "--public-url", "")
+  if pub_url.len == 0 {
+    scheme := "http"
+    if tls_cert.len > 0 && tls_key.len > 0 { scheme = "https" }
+    pub_url = strings.format(arena, "{}://127.0.0.1:{}", scheme, port)
+  }
+  cloud_cfg := core.CloudNodeConfig{
+    provider_url: find_flag(args, "--node-provider", ""),
+    resource_kind: find_flag(args, "--node-kind", "aws.ec2_instance"),
+    public_server_url: pub_url,
+    default_ami: find_flag(args, "--ami", "ami-desk-linux"),
+    default_instance_type: find_flag(args, "--instance-type", "t3.small"),
+    default_project: find_flag(args, "--project", "desk-proj"),
+    default_zone: find_flag(args, "--zone", "us-central1-a"),
+    cloud_endpoint: find_flag(args, "--cloud-endpoint", ""),
+    node_ttl_secs: node_ttl,
+    max_nodes: 100,
+    idle_secs: 300,
+    pg_url: find_flag(args, "--pg-url", env_or(arena, "DESK_PG_URL", "")),
+    bind_addr: find_flag(args, "--bind", "127.0.0.1"),
+    tls_client_ca: find_flag(args, "--tls-client-ca", ""),
+    oidc_issuer: find_flag(args, "--oidc-issuer", ""),
+    oidc_jwks_url: find_flag(args, "--oidc-jwks-url", ""),
+    oidc_audience: find_flag(args, "--oidc-audience", ""),
+    oidc_claim: find_flag(args, "--oidc-claim", "sub"),
+    bootstrap_subject: find_flag(args, "--bootstrap-subject", env_or(arena, "DESK_BOOTSTRAP_SUBJECT", "")),
+    policy_file: find_flag(args, "--policy", ""),
+    audit_webhook: find_flag(args, "--audit-webhook", env_or(arena, "DESK_AUDIT_WEBHOOK", "")),
+    alert_webhook: find_flag(args, "--alert-webhook", env_or(arena, "DESK_ALERT_WEBHOOK", "")),
+    otlp_endpoint: find_flag(args, "--otlp-endpoint", ""),
+    enable_ui: has_flag(args, "--ui"),
+  }
+
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+  store.protected_file = tls_key
+
+  core.serve_control_plane_opts(&store, port, token, tls_cert, tls_key, &cloud_cfg) catch {
+    console.eprintln("error: control plane server failed on port {}", port)
+    return 1
+  }
+  return 0
+}
+
+fn cmd_agent(arena: *mem.Arena, args: [][]const u8) i32 {
+  server_url := find_flag(args, "--server", "")
+  token := find_flag(args, "--token", env_or(arena, "DESK_TOKEN", ""))
+  name := find_flag(args, "--name", "")
+  address := find_flag(args, "--address", "127.0.0.1")
+  labels := find_flag(args, "--labels", "")
+  cpu_str := find_flag(args, "--cpu", "4000")
+  mem_str := find_flag(args, "--memory", "4294967296")
+  gpu_str := find_flag(args, "--gpus", "0")
+  gpu_model := find_flag(args, "--gpu-model", "")
+  agent_interval_ms: i64 = 500
+  if !scaled_flag(args, "--interval", time.Millisecond, 500, &agent_interval_ms) { return 2 }
+  dns_port_str := find_flag(args, "--dns-port", "0")
+  wg_key_path := find_flag(args, "--wg-key", "")
+  mesh_conf_path := find_flag(args, "--mesh-conf", "")
+
+  if server_url.len == 0 || name.len == 0 {
+    console.eprintln("usage: desk agent --server URL --token TOK --name NODE [--address IP] [--labels DCF] [--cpu 4000] [--memory BYTES] [--gpus N] [--gpu-model MODEL] [--interval MS] [--dns-port PORT] [--wg-key PATH] [--mesh-conf PATH] [--state PATH]")
+    return 2
+  }
+  default_db := strings.format(arena, ".desk/agent-{}.db", name)
+  db_path := resolve_state_path(args, default_db)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open agent state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  cfg := core.AgentConfig{
+    server_url: server_url,
+    token: token,
+    node_name: name,
+    address: address,
+    labels_dcf: labels,
+    cpu_total: parse.value<i64>(cpu_str) catch 4000,
+    mem_total: parse.value<i64>(mem_str) catch 4294967296,
+    gpu_total: parse.value<i64>(gpu_str) catch 0,
+    gpu_model: gpu_model,
+    interval_ms: agent_interval_ms,
+    dns_port: parse.value<u16>(dns_port_str) catch 0,
+    wg_key_path: wg_key_path,
+    mesh_conf_path: mesh_conf_path,
+    enforce_netpol: has_flag(args, "--enforce-netpol"),
+  }
+  core.run_agent(&store, &cfg) catch {
+    return 1
+  }
+  return 0
+}
+
+fn cmd_ingress(arena: *mem.Arena, args: [][]const u8) i32 {
+  tgt := resolve_target(arena, args, "")
+  if tgt.server.len == 0 {
+    console.eprintln("usage: desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--http2] [--http3] [--trust-proxy] [--proxy-protocol] [--acme-auto] [--max-conns 4096] [--rate-limit RPS] [--interval MS]")
+    return 2
+  }
+  port_s := find_flag(args, "--port", "8080")
+  port := parse.value<u16>(port_s) catch 8080
+  tls_cert := find_flag(args, "--tls-cert", "")
+  tls_key := find_flag(args, "--tls-key", "")
+  acme_domain := find_flag(args, "--acme-domain", "")
+  acme_auto := has_flag(args, "--acme-auto")
+  acme_cfg := core.AcmeConfig{}
+  has_acme := false
+  if acme_domain.len > 0 || acme_auto {
+    acme_dir_url := find_flag(args, "--acme-directory", core.AcmeLetsEncryptProd)
+    if has_flag(args, "--acme-staging") {
+      acme_dir_url = core.AcmeLetsEncryptStaging
+    }
+    http01_p := parse.value<u16>(find_flag(args, "--acme-http-port", "80")) catch 80
+    acme_cfg = core.AcmeConfig{
+      domain: acme_domain,
+      email: find_flag(args, "--acme-email", ""),
+      directory_url: acme_dir_url,
+      storage_dir: find_flag(args, "--acme-dir", ".desk/acme"),
+      http01_port: http01_p,
+      force_renew: has_flag(args, "--acme-renew"),
+    }
+    has_acme = true
+  }
+  if acme_domain.len > 0 && (tls_cert.len == 0 || tls_key.len == 0) {
+    acme_res := core.acme_obtain_certificate(arena, &acme_cfg)
+    if !acme_res.ok {
+      console.eprintln("error: ACME certificate provisioning failed: {}", acme_res.error)
+      return 1
+    }
+    tls_cert = acme_res.cert_path
+    tls_key = acme_res.key_path
+    if acme_res.reused {
+      console.println("desk acme: reusing cached certificate for '{}' -> {}", acme_domain, tls_cert)
+    }
+  }
+  poll_ms: i64 = 1000
+  if !scaled_flag(args, "--interval", time.Millisecond, 1000, &poll_ms) { return 2 }
+  tls_dir := find_flag(args, "--tls-dir", "")
+  max_conns := parse.value<u32>(find_flag(args, "--max-conns", "4096")) catch 4096
+  rate_limit := parse.value<u32>(find_flag(args, "--rate-limit", "0")) catch 0
+  edge_opts := core.IngressEdgeOptions{
+    tls_dir: tls_dir,
+    max_conns: max_conns,
+    rate_limit_rps: rate_limit,
+    http2: has_flag(args, "--http2"),
+    http3: has_flag(args, "--http3"),
+    trust_proxy: has_flag(args, "--trust-proxy"),
+    proxy_protocol: has_flag(args, "--proxy-protocol"),
+    acme_auto: acme_auto,
+    bind_addr: find_flag(args, "--bind", "0.0.0.0"),
+  }
+  acme_ptr: *const core.AcmeConfig = nil
+  if has_acme { acme_ptr = &acme_cfg }
+  core.serve_remote_ingress_full(tgt.server, tgt.token, port, tls_cert, tls_key, poll_ms, acme_ptr, &edge_opts) catch {
+    console.eprintln("error: multi-node ingress failed on port {}", port)
+    return 1
+  }
+  return 0
+}

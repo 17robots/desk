@@ -1,0 +1,759 @@
+// Typed decoding of workloads, resources and whole clusters, the workload
+// template hash, custom-resource specs and namespace quota checks.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+// Computes the hash of a workload's runtime template (everything except replica count)
+// so pure scale up/down does NOT force rolling restarts of existing healthy replicas.
+fn compute_workload_template_hash(arena: *mem.Arena, w: *const WorkloadSpec) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "ns=")
+  strings.push(&b, w.namespace)
+  strings.push(&b, "\nname=")
+  strings.push(&b, w.name)
+  strings.push(&b, "\nrt=")
+  strings.push(&b, runtime_name(w.runtime))
+  if w.mode.len > 0 && !bytes.equal(w.mode, "service") {
+    strings.push(&b, "\nmode=")
+    strings.push(&b, w.mode)
+  }
+  strings.push(&b, "\nimg=")
+  strings.push(&b, w.image)
+  strings.push(&b, "\nwd=")
+  strings.push(&b, w.workdir)
+  if w.network.len > 0 {
+    strings.push(&b, "\nnet=")
+    strings.push(&b, w.network)
+  }
+  for n in w.networks {
+    strings.push(&b, "\nnets=")
+    strings.push(&b, n)
+  }
+  strings.push(&b, "\ncpu=")
+  strings.push(&b, strings.format(arena, "{}", w.cpu_millicores))
+  strings.push(&b, "\nmem=")
+  strings.push(&b, strings.format(arena, "{}", w.memory_bytes))
+  for arg in w.cmd {
+    strings.push(&b, "\ncmd=")
+    strings.push(&b, arg)
+  }
+  for arg in w.init_cmd {
+    strings.push(&b, "\ninit=")
+    strings.push(&b, arg)
+  }
+  if w.security.run_as_non_root {
+    strings.push(&b, "\nsec:nonroot=1")
+  }
+  if w.security.read_only_rootfs {
+    strings.push(&b, "\nsec:ro=1")
+  }
+  if w.security.no_new_privileges {
+    strings.push(&b, "\nsec:nnp=1")
+  }
+  if w.security.sandbox.len > 0 && !bytes.equal(w.security.sandbox, "none") {
+    strings.push(&b, strings.format(arena, "\nsec:sandbox={}", w.security.sandbox))
+  }
+  if w.security.pids_limit > 0 {
+    strings.push(&b, strings.format(arena, "\nsec:pids={}", w.security.pids_limit))
+  }
+  if w.security.kernel.len > 0 {
+    strings.push(&b, strings.format(arena, "\nsec:kernel={}", w.security.kernel))
+  }
+  if w.security.rootfs.len > 0 {
+    strings.push(&b, strings.format(arena, "\nsec:rootfs={}", w.security.rootfs))
+  }
+  for cap in w.security.drop_caps {
+    strings.push(&b, "\nsec:drop=")
+    strings.push(&b, cap)
+  }
+  for p in w.ports {
+    strings.push(&b, strings.format(arena, "\nport:{}={}", p.name, p.port))
+    if p.bind.len > 0 { strings.push(&b, strings.format(arena, "@{}", p.bind)) }
+    // Only UDP adds a suffix: "tcp" and the default hash the same, so existing TCP ports keep their hash.
+    if port_is_udp(&p) { strings.push(&b, "/udp") }
+  }
+  for e in w.env {
+    strings.push(&b, strings.format(arena, "\nenv:{}={}", e.key, e.value))
+  }
+  for s in w.secrets {
+    strings.push(&b, strings.format(arena, "\nsecret:{}={}", s.key, s.value))
+  }
+  for vol in w.volumes {
+    strings.push(&b, strings.format(arena, "\nvol:{}:{}:{}:{}:{}", vol.kind, vol.name, vol.source, vol.mount, vol.size_bytes))
+  }
+  // Only a workload with files adds to the hash, so the hash of every other workload is unchanged.
+  config_files_fingerprint(arena, &b, w.files)
+  strings.push(&b, strings.format(arena, "\nprobe:{}:{}:{}", #cast(u32, w.health.kind), w.health.port, w.health.path))
+  for arg in w.health.cmd {
+    strings.push(&b, "\npcmd=")
+    strings.push(&b, arg)
+  }
+  if w.ingress.enabled {
+    strings.push(&b, strings.format(arena, "\ningress:{}:{}:{}", w.ingress.host, w.ingress.path, w.ingress.port))
+  }
+  return short_hash(arena, strings.bytes(&b))
+}
+
+fn is_reserved_cr_key(k: []const u8) bool {
+  return bytes.equal(k, "kind") || bytes.equal(k, "name") || bytes.equal(k, "namespace") || bytes.equal(k, "spec")
+}
+
+fn clone_shallow_val(arena: *mem.Arena, src: *const dcf.Value) *dcf.Value {
+  copy := mem.push<dcf.Value>(arena)
+  copy.* = src.*
+  copy.next = nil
+  return copy
+}
+
+fn build_cr_spec_dcf(arena: *mem.Arena, item: *const dcf.Value) str {
+  explicit := dcf.get(item, "spec")
+  has_flat := false
+  c := item.first
+  for c != nil {
+    if c.key.len > 0 && !is_reserved_cr_key(c.key) {
+      has_flat = true
+      break
+    }
+    c = c.next
+  }
+  if !has_flat {
+    if dcf.is_missing(explicit) { return "{}" }
+    return dcf.format_value(arena, explicit)
+  }
+  tbl := mem.push<dcf.Value>(arena)
+  tbl.kind = .Table
+  tbl.line = item.line
+  tbl.column = item.column
+  if dcf.kind(explicit) == .Table {
+    m := explicit.first
+    for m != nil {
+      copy := clone_shallow_val(arena, m)
+      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+      tbl.last = copy
+      tbl.count += 1
+      m = m.next
+    }
+  }
+  c = item.first
+  for c != nil {
+    if c.key.len > 0 && !is_reserved_cr_key(c.key) {
+      copy := clone_shallow_val(arena, c)
+      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+      tbl.last = copy
+      tbl.count += 1
+    }
+    c = c.next
+  }
+  return dcf.format_value(arena, tbl)
+}
+
+fn push_unique_ns(list: *array.Array<str>, ns: str) {
+  if ns.len == 0 { return }
+  for existing in list.items {
+    if bytes.equal(existing, ns) { return }
+  }
+  array.push(list, ns)
+}
+
+fn decode_workload_item(arena: *mem.Arena, item: *const dcf.Value, default_name: str, default_ns: str, cluster: *ClusterSpec, workloads_list: *array.Array<WorkloadSpec>, standalone: bool) str {
+  rt_str := val_str(dcf.get(item, "runtime"), "oci")
+  rt := RuntimeKind.Oci
+  if bytes.equal(rt_str, "process") {
+    rt = .Process
+  } else if bytes.equal(rt_str, "containerd") {
+    rt = .Containerd
+  } else if bytes.equal(rt_str, "crun") {
+    rt = .Crun
+  }
+
+  res_val := dcf.get(item, "resources")
+  cpu_mc: u32 = 500
+  mem_bytes: u64 = 256 * 1024 * 1024
+  gpu_req: u32 = 0
+  gpu_mod: str = ""
+  gpu_mig: str = ""
+  dev_list: []str
+  if dcf.kind(res_val) == .Table {
+    cpu_mc = val_u32(dcf.get(res_val, "cpu_millicores"), 500)
+    mem_bytes = val_u64(dcf.get(res_val, "memory"), 256 * 1024 * 1024)
+    gpu_req = val_u32(dcf.get(res_val, "gpus"), 0)
+    gpu_mod = val_str(dcf.get(res_val, "gpu_model"), "")
+    gpu_mig = val_str(dcf.get(res_val, "gpu_mig"), "")
+    dev_list = decode_string_list(arena, dcf.get(res_val, "devices"))
+  }
+
+  scale_val := dcf.get(item, "scale")
+  sc := ScaleSpec{ enabled: false, min: 1, max: 10, target_cpu: 70, target_memory_mib: 0, cooldown_secs: 30 }
+  if dcf.kind(scale_val) == .Table {
+    sc.enabled = true
+    sc.min = val_u32(dcf.get(scale_val, "min"), 1)
+    sc.max = val_u32(dcf.get(scale_val, "max"), 10)
+    sc.target_cpu = #cast(u8, val_u32(dcf.get(scale_val, "target_cpu"), 70))
+    sc.target_memory_mib = val_u32(dcf.get(scale_val, "target_memory_mib"), 0)
+    cd_ns := val_u64(dcf.get(scale_val, "cooldown"), 30000000000)
+    cd_s := #cast(i64, cd_ns / 1000000000)
+    if cd_s < 1 { cd_s = 30 }
+    sc.cooldown_secs = cd_s
+  }
+
+  explicit_net := val_str(dcf.get(item, "network"), "")
+  wl_net := explicit_net
+  if wl_net.len == 0 { wl_net = cluster.oci_network }
+
+  sec_val := dcf.get(item, "security")
+  sec_spec := SecuritySpec{ no_new_privileges: true, sandbox: "none" }
+  if dcf.kind(sec_val) == .Table {
+    sec_spec = SecuritySpec{
+      run_as_non_root: val_bool(dcf.get(sec_val, "run_as_non_root"), false),
+      read_only_rootfs: val_bool(dcf.get(sec_val, "read_only_rootfs"), false),
+      no_new_privileges: val_bool(dcf.get(sec_val, "no_new_privileges"), true),
+      sandbox: val_str(dcf.get(sec_val, "sandbox"), "none"),
+      pids_limit: val_u32(dcf.get(sec_val, "pids_limit"), 0),
+      kernel: val_str(dcf.get(sec_val, "kernel"), ""),
+      rootfs: val_str(dcf.get(sec_val, "rootfs"), ""),
+      drop_caps: decode_string_list(arena, dcf.get(sec_val, "drop_caps")),
+    }
+  }
+
+  wname := val_str(dcf.get(item, "name"), default_name)
+  if wname.len == 0 { return "workload entry is missing required 'name' field" }
+  wns := val_str(dcf.get(item, "namespace"), default_ns)
+  if wns.len == 0 { wns = "default" }
+
+  wports := decode_ports(arena, dcf.get(item, "port"), dcf.get(item, "ports"))
+  // The default probe and ingress port is the first TCP port; UDP ports are never dialed.
+  primary_port := primary_tcp_port(wports)
+
+  can_val := dcf.get(item, "canary")
+  can_spec := CanarySpec{ enabled: false, weight: 10, max_error_rate: 5, min_requests: 10 }
+  if dcf.kind(can_val) == .Table {
+    can_spec.enabled = true
+    can_spec.target = val_str(dcf.get(can_val, "target"), "")
+    can_spec.weight = #cast(u8, val_u32(dcf.get(can_val, "weight"), 10))
+    can_spec.max_error_rate = #cast(u8, val_u32(dcf.get(can_val, "max_error_rate"), 5))
+    can_spec.min_requests = val_u32(dcf.get(can_val, "min_requests"), 10)
+  }
+  vkey := val_str(dcf.get(item, "verify_key"), "")
+  if vkey.len == 0 { vkey = cluster.verify_key }
+  vol_problem: str = ""
+  wvols := decode_volumes(arena, dcf.get(item, "volumes"), &vol_problem)
+  files_problem: str = ""
+  wfiles := decode_config_files(arena, dcf.get(item, "files"), &files_problem)
+
+  w := WorkloadSpec{
+    name: wname,
+    namespace: wns,
+    runtime: rt,
+    mode: val_str(dcf.get(item, "mode"), "service"),
+    image: val_str(dcf.get(item, "image"), ""),
+    draw_recipe: val_str(dcf.get(item, "draw"), ""),
+    cmd: decode_cmd_list(arena, dcf.get(item, "cmd")),
+    init_cmd: decode_cmd_list(arena, dcf.get(item, "init_cmd")),
+    workdir: val_str(dcf.get(item, "workdir"), ""),
+    network: wl_net,
+    networks: decode_string_list(arena, dcf.get(item, "networks")),
+    replicas: val_u32(dcf.get(item, "replicas"), 1),
+    cpu_millicores: cpu_mc,
+    memory_bytes: mem_bytes,
+    gpus: gpu_req,
+    gpu_model: gpu_mod,
+    gpu_mig: gpu_mig,
+    devices: dev_list,
+    ports: wports,
+    env: decode_kv_map(arena, dcf.get(item, "env")),
+    secrets: decode_kv_map(arena, dcf.get(item, "secrets")),
+    bind: decode_string_list(arena, dcf.get(item, "bind")),
+    depends_on: decode_string_list(arena, dcf.get(item, "depends_on")),
+    security: sec_spec,
+    volumes: wvols,
+    files: wfiles,
+    health: decode_probe(arena, dcf.get(item, "health"), primary_port),
+    scale: sc,
+    min_available: val_u32(dcf.get(item, "min_available"), 0),
+    rollout: decode_rollout(arena, dcf.get(item, "rollout")),
+    schedules: decode_schedules(arena, dcf.get(item, "schedules")),
+    ingress: decode_ingress(dcf.get(item, "ingress"), primary_port),
+    canary: can_spec,
+    verify_key: vkey,
+    allow_from: decode_string_list(arena, dcf.get(item, "allow_from")),
+    labels: decode_kv_map(arena, dcf.get(item, "labels")),
+    canonical_dcf: dcf.format_value(arena, item),
+  }
+
+  // Ensure canonical_dcf is always self-contained (including inferred `name` & `namespace` from keyed `workloads { ... }`!)
+  has_name_field := dcf.kind(dcf.get(item, "name")) == .String
+  has_ns_field := dcf.kind(dcf.get(item, "namespace")) == .String
+  if !has_name_field || (!has_ns_field && !bytes.equal(w.namespace, "default")) {
+    cb := strings.Builder{ arena: arena }
+    if !has_name_field {
+      strings.push(&cb, strings.format(arena, "name = \"{}\"\n", w.name))
+    }
+    if !has_ns_field && !bytes.equal(w.namespace, "default") {
+      strings.push(&cb, strings.format(arena, "namespace = \"{}\"\n", w.namespace))
+    }
+    strings.push(&cb, w.canonical_dcf)
+    w.canonical_dcf = strings.bytes(&cb)
+  }
+
+  // Zero-duplication handoff: derive OCI `image` from draw-emitted `env` (`IMAGE_DIGEST` when pushed, else `IMAGE`)
+  // and `network` from dam-emitted `env` (`OCI_NETWORK`) when omitted on the workload.
+  if is_container_runtime(w.runtime) && w.image.len == 0 {
+    env_img: str = ""
+    env_dig: str = ""
+    env_pushed := false
+    for kv in w.env {
+      if bytes.equal(kv.key, "IMAGE") { env_img = kv.value }
+      if bytes.equal(kv.key, "IMAGE_DIGEST") { env_dig = kv.value }
+      if bytes.equal(kv.key, "PUSHED") && bytes.equal(kv.value, "true") { env_pushed = true }
+    }
+    if env_pushed && env_dig.len > 0 {
+      w.image = env_dig
+    } else if env_img.len > 0 {
+      w.image = env_img
+    }
+  }
+  if w.network.len == 0 {
+    for kv in w.env {
+      if bytes.equal(kv.key, "OCI_NETWORK") && kv.value.len > 0 {
+        w.network = kv.value
+        if cluster.oci_network.len == 0 { cluster.oci_network = kv.value }
+        break
+      }
+    }
+  }
+
+  // Semantic checks beyond structural DCF schema:
+  if w.memory_bytes > MaxSizeBytes {
+    return strings.format(arena, "workload '{}/{}': resources.memory is too large (at most {} bytes)", w.namespace, w.name, MaxSizeBytes)
+  }
+  if vol_problem.len > 0 {
+    return strings.format(arena, "workload '{}/{}': {}", w.namespace, w.name, vol_problem)
+  }
+  if files_problem.len > 0 {
+    return strings.format(arena, "workload '{}/{}': {}", w.namespace, w.name, files_problem)
+  }
+  files_err := config_files_workload_problem(arena, w.files, w.runtime, w.security.sandbox, w.volumes)
+  if files_err.len > 0 {
+    return strings.format(arena, "workload '{}/{}': {}", w.namespace, w.name, files_err)
+  }
+  for sec in w.secrets {
+    // Secret references of files are keyed by their path (`/...`); an env var name never starts so.
+    if secret_ref_is_file(sec.key) {
+      return strings.format(arena, "workload '{}/{}': '{}' in 'secrets' is not an environment variable name", w.namespace, w.name, sec.key)
+    }
+  }
+  if (w.runtime == .Oci || w.runtime == .Containerd) && w.image.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = {} requires an 'image' field", w.namespace, w.name, runtime_name(w.runtime))
+  }
+  if w.runtime == .Crun && w.image.len == 0 && w.security.rootfs.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = crun requires 'image' or 'security.rootfs'", w.namespace, w.name)
+  }
+  if w.runtime == .Process && w.cmd.len == 0 {
+    return strings.format(arena, "workload '{}/{}': runtime = process requires a non-empty 'cmd' list", w.namespace, w.name)
+  }
+  if w.cmd.len > 0 && w.cmd[0].len == 0 {
+    return strings.format(arena, "workload '{}/{}': the first 'cmd' element (the program) must not be empty", w.namespace, w.name)
+  }
+  if w.init_cmd.len > 0 && w.init_cmd[0].len == 0 {
+    return strings.format(arena, "workload '{}/{}': the first 'init_cmd' element (the program) must not be empty", w.namespace, w.name)
+  }
+  for p in w.ports {
+    if p.bind.len > 0 && !is_valid_bind_address(p.bind) {
+      return strings.format(arena, "workload '{}/{}': port '{}' has an invalid bind address '{}' (use an IPv4 address such as 0.0.0.0 or 10.0.0.5)", w.namespace, w.name, p.name, p.bind)
+    }
+    if p.protocol.len > 0 && !bytes.equal(p.protocol, PortProtocolTcp) && !bytes.equal(p.protocol, PortProtocolUdp) {
+      return strings.format(arena, "workload '{}/{}': port '{}' has an unknown protocol '{}' (use \"tcp\" or \"udp\")", w.namespace, w.name, p.name, p.protocol)
+    }
+  }
+  if w.health.kind == .Http || w.health.kind == .Tcp {
+    probe_kind: str = "tcp"
+    if w.health.kind == .Http { probe_kind = "http" }
+    if w.health.port == 0 && w.ports.len > 0 && primary_tcp_port(w.ports) == 0 {
+      return strings.format(arena, "workload '{}/{}': the {} health probe needs a TCP port, but every port in 'ports' is UDP; add a TCP port or use an exec probe", w.namespace, w.name, probe_kind)
+    }
+    if w.health.port > 0 && port_is_udp_only(w.ports, w.health.port) {
+      return strings.format(arena, "workload '{}/{}': the {} health probe targets port {}, which is a UDP port; tcp and http probes need a TCP port (use an exec probe to check a UDP service)", w.namespace, w.name, probe_kind, w.health.port)
+    }
+  }
+  if w.ingress.enabled {
+    if w.ingress.port == 0 && w.ports.len > 0 && primary_tcp_port(w.ports) == 0 {
+      return strings.format(arena, "workload '{}/{}': HTTP ingress needs a TCP port, but every port in 'ports' is UDP; add a TCP port or remove 'ingress'", w.namespace, w.name)
+    }
+    if w.ingress.port > 0 && port_is_udp_only(w.ports, w.ingress.port) {
+      return strings.format(arena, "workload '{}/{}': HTTP ingress targets port {}, which is a UDP port; ingress needs a TCP port", w.namespace, w.name, w.ingress.port)
+    }
+  }
+  if bytes.equal(w.network, NetworkNone) {
+    if w.runtime != .Oci {
+      return strings.format(arena, "workload '{}/{}': network = none is only supported with runtime = oci", w.namespace, w.name)
+    }
+    if w.ports.len > 0 {
+      return strings.format(arena, "workload '{}/{}': network = none has no network to publish ports on; remove 'port'/'ports'", w.namespace, w.name)
+    }
+  }
+  if w.networks.len > 0 {
+    if w.runtime != .Oci {
+      return strings.format(arena, "workload '{}/{}': 'networks' is only supported with runtime = oci ({} cannot join container networks)", w.namespace, w.name, runtime_name(w.runtime))
+    }
+    if bytes.equal(w.network, NetworkNone) || bytes.equal(w.network, NetworkHost) {
+      return strings.format(arena, "workload '{}/{}': network = {} cannot be combined with 'networks'", w.namespace, w.name, w.network)
+    }
+    for i in 0..w.networks.len {
+      n := w.networks[i]
+      if bytes.equal(n, NetworkNone) || bytes.equal(n, NetworkHost) {
+        return strings.format(arena, "workload '{}/{}': '{}' is a network mode, not a network; use network = {} instead of 'networks'", w.namespace, w.name, n, n)
+      }
+      for j in 0..i {
+        if bytes.equal(w.networks[j], n) {
+          return strings.format(arena, "workload '{}/{}': network '{}' is listed twice in 'networks'", w.namespace, w.name, n)
+        }
+      }
+    }
+  }
+  if !standalone {
+    net_err := check_workload_networks(arena, cluster, &w, explicit_net)
+    if net_err.len > 0 { return net_err }
+  }
+
+  // Check duplicate (namespace, name):
+  for existing in workloads_list.items {
+    if bytes.equal(existing.namespace, w.namespace) && bytes.equal(existing.name, w.name) {
+      return strings.format(arena, "duplicate workload '{}/{}'", w.namespace, w.name)
+    }
+  }
+
+  w.spec_hash = compute_workload_template_hash(arena, &w)
+  array.push(workloads_list, w)
+  return ""
+}
+
+fn decode_resource_item(arena: *mem.Arena, item: *const dcf.Value, map_key: str, default_ns: str, res_list: *array.Array<ResourceSpec>) str {
+  key_kind: str = ""
+  key_name: str = map_key
+  if map_key.len > 0 {
+    for i in 0..map_key.len {
+      if map_key[i] == '.' && i > 0 && i + 1 < map_key.len {
+        key_kind = map_key[..i]
+        key_name = map_key[i + 1..]
+        break
+      }
+    }
+  }
+  rkind := val_str(dcf.get(item, "kind"), key_kind)
+  rname := val_str(dcf.get(item, "name"), key_name)
+  rns := val_str(dcf.get(item, "namespace"), default_ns)
+  if rns.len == 0 { rns = "default" }
+  if rkind.len == 0 {
+    return strings.format(arena, "resource '{}': missing required 'kind' field (or use \"<kind>.<name>\" map key)", rname)
+  }
+  if rname.len == 0 {
+    return strings.format(arena, "resource of kind '{}': missing required 'name' field", rkind)
+  }
+  array.push(res_list, ResourceSpec{
+    kind: rkind,
+    name: rname,
+    namespace: rns,
+    spec_dcf: build_cr_spec_dcf(arena, item),
+  })
+  return ""
+}
+
+fn decode_cluster_value(arena: *mem.Arena, root: *const dcf.Value, standalone: bool) LoadResult {
+  canonical := dcf.format_value(arena, root)
+  cluster := ClusterSpec{
+    name: val_str(dcf.get(root, "name"), "default"),
+    provider: val_str(dcf.get(root, "provider"), "local"),
+    state_driver: "sqlite",
+    state_path: ".desk/state.db",
+    ingress_port: 8080,
+    dns_domain: "cluster.local",
+    mesh: false,
+    verify_key: val_str(dcf.get(root, "verify_key"), ""),
+    canonical_dcf: canonical,
+    cluster_hash: short_hash(arena, canonical),
+    scope_dcf: cluster_scope_canonical(arena, root),
+  }
+
+  default_ns := val_str(dcf.get(root, "namespace"), "default")
+  if default_ns.len == 0 { default_ns = "default" }
+
+  state_val := dcf.get(root, "state")
+  if dcf.kind(state_val) == .String && state_val.text.len > 0 {
+    if bytes.starts_with(state_val.text, "postgres://") || bytes.starts_with(state_val.text, "postgresql://") {
+      cluster.state_driver = "postgres"
+      cluster.state_url = state_val.text
+    } else {
+      cluster.state_driver = "sqlite"
+      cluster.state_path = state_val.text
+    }
+  } else if dcf.kind(state_val) == .Table {
+    cluster.state_driver = val_str(dcf.get(state_val, "driver"), "sqlite")
+    cluster.state_path = val_str(dcf.get(state_val, "path"), ".desk/state.db")
+    cluster.state_url = val_str(dcf.get(state_val, "url"), "")
+  }
+
+  net_val := dcf.get(root, "network")
+  if dcf.kind(net_val) == .Table {
+    cluster.ingress_port = val_u16(dcf.get(net_val, "ingress_port"), 8080)
+    cluster.dns_domain = val_str(dcf.get(net_val, "dns_domain"), "cluster.local")
+    cluster.oci_network = val_str(dcf.get(net_val, "oci_network"), "")
+    nets := array.make_borrowing<ClusterNetworkSpec>(arena)
+    nets_err := decode_cluster_networks(arena, dcf.get(net_val, "networks"), &nets)
+    if nets_err.len > 0 { return LoadResult{ ok: false, error: nets_err } }
+    cluster.networks = nets.items
+    cluster.mesh = val_bool(dcf.get(net_val, "mesh"), false)
+    cluster.multi_tenant = val_bool(dcf.get(net_val, "multi_tenant"), false)
+  }
+
+  ns_list := array.make_in<str>(arena)
+  for ns in decode_string_list(arena, dcf.get(root, "namespaces")) {
+    push_unique_ns(&ns_list, ns)
+  }
+  if !bytes.equal(default_ns, "default") {
+    push_unique_ns(&ns_list, default_ns)
+  }
+  cluster.rbac = decode_rbac_policy(arena, dcf.get(root, "rbac"))
+
+  q_list := array.make_borrowing<NamespaceQuotaSpec>(arena)
+  q_node := dcf.get(root, "quotas")
+  if dcf.kind(q_node) == .Table {
+    qi := q_node.first
+    for qi != nil {
+      if dcf.kind(qi) == .Table && qi.key.len > 0 {
+        array.push(&q_list, NamespaceQuotaSpec{
+          namespace: qi.key,
+          max_cpu_millicores: val_u64(dcf.get(qi, "max_cpu_millicores"), 0),
+          max_memory_bytes: val_u64(dcf.get(qi, "max_memory"), 0),
+          max_replicas: val_u32(dcf.get(qi, "max_replicas"), 0),
+          max_workloads: val_u32(dcf.get(qi, "max_workloads"), 0),
+          max_pids: val_u32(dcf.get(qi, "max_pids"), 0),
+        })
+      }
+      qi = qi.next
+    }
+  }
+  cluster.quotas = q_list.items
+
+  netpols := array.make_borrowing<NetworkPolicySpec>(arena)
+  np_node := dcf.get(root, "network_policies")
+  if dcf.kind(np_node) == .List {
+    npi := np_node.first
+    for npi != nil {
+      if dcf.kind(npi) == .Table {
+        np_ports := array.make_in<u16>(arena)
+        pv := dcf.get(npi, "ports")
+        if dcf.kind(pv) == .Integer && !pv.negative && pv.magnitude <= 65535 {
+          array.push(&np_ports, #cast(u16, pv.magnitude))
+        } else if dcf.kind(pv) == .List {
+          pi := pv.first
+          for pi != nil {
+            if dcf.kind(pi) == .Integer && !pi.negative && pi.magnitude <= 65535 {
+              array.push(&np_ports, #cast(u16, pi.magnitude))
+            }
+            pi = pi.next
+          }
+        }
+        np := NetworkPolicySpec{
+          name: val_str(dcf.get(npi, "name"), ""),
+          namespace: val_str(dcf.get(npi, "namespace"), default_ns),
+          target: val_str(dcf.get(npi, "target"), ""),
+          allow_from: decode_string_list(arena, dcf.get(npi, "allow_from")),
+          ports: np_ports.items,
+        }
+        if np.namespace.len == 0 { np.namespace = "default" }
+        array.push(&netpols, np)
+      }
+      npi = npi.next
+    }
+  }
+  cluster.network_policies = netpols.items
+
+  pvc_list := array.make_borrowing<PersistentVolumeClaimSpec>(arena)
+  v_node := dcf.get(root, "volumes")
+  if dcf.kind(v_node) == .Table {
+    vi := v_node.first
+    for vi != nil {
+      if dcf.kind(vi) == .Table && vi.key.len > 0 {
+        vns := val_str(dcf.get(vi, "namespace"), default_ns)
+        if vns.len == 0 { vns = "default" }
+        push_unique_ns(&ns_list, vns)
+        pvc_size := val_u64(dcf.get(vi, "size"), 10 * 1024 * 1024 * 1024)
+        if pvc_size > MaxSizeBytes {
+          return LoadResult{ ok: false, error: strings.format(arena, "volume '{}/{}': size is too large (at most {} bytes)", vns, vi.key, MaxSizeBytes) }
+        }
+        array.push(&pvc_list, PersistentVolumeClaimSpec{
+          namespace: vns,
+          name: vi.key,
+          driver: val_str(dcf.get(vi, "driver"), "local"),
+          size_bytes: pvc_size,
+          access_mode: val_str(dcf.get(vi, "access_mode"), "ReadWriteOnce"),
+          zone: val_str(dcf.get(vi, "zone"), ""),
+          storage_class: val_str(dcf.get(vi, "storage_class"), ""),
+          csi_plugin: val_str(dcf.get(vi, "csi_plugin"), ""),
+          nfs_server: val_str(dcf.get(vi, "nfs_server"), ""),
+          nfs_path: val_str(dcf.get(vi, "nfs_path"), ""),
+        })
+      }
+      vi = vi.next
+    }
+  }
+  cluster.volumes = pvc_list.items
+
+  workloads_list := array.make_borrowing<WorkloadSpec>(arena)
+  w_node := dcf.get(root, "workloads")
+  if dcf.kind(w_node) == .List {
+    item := w_node.first
+    for item != nil {
+      err := decode_workload_item(arena, item, "", default_ns, &cluster, &workloads_list, standalone)
+      if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      item = item.next
+    }
+  } else if dcf.kind(w_node) == .Table {
+    item := w_node.first
+    for item != nil {
+      if dcf.kind(item) == .Table && item.key.len > 0 {
+        err := decode_workload_item(arena, item, item.key, default_ns, &cluster, &workloads_list, standalone)
+        if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      }
+      item = item.next
+    }
+  }
+  for w in workloads_list.items {
+    if !bytes.equal(w.namespace, "default") { push_unique_ns(&ns_list, w.namespace) }
+  }
+  // Apply namespace quota `max_pids` ceiling to workloads in that namespace automatically.
+  for i in 0..workloads_list.items.len {
+    w := &workloads_list.items[i]
+    for q in cluster.quotas {
+      if bytes.equal(q.namespace, w.namespace) && q.max_pids > 0 {
+        if w.security.pids_limit == 0 || w.security.pids_limit > q.max_pids {
+          w.security.pids_limit = q.max_pids
+          w.spec_hash = compute_workload_template_hash(arena, w)
+        }
+      }
+    }
+  }
+  cluster.workloads = workloads_list.items
+
+  res_list := array.make_borrowing<ResourceSpec>(arena)
+  r_node := dcf.get(root, "resources")
+  if dcf.kind(r_node) == .List {
+    item := r_node.first
+    for item != nil {
+      err := decode_resource_item(arena, item, "", default_ns, &res_list)
+      if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      item = item.next
+    }
+  } else if dcf.kind(r_node) == .Table {
+    item := r_node.first
+    for item != nil {
+      if dcf.kind(item) == .Table && item.key.len > 0 {
+        err := decode_resource_item(arena, item, item.key, default_ns, &res_list)
+        if err.len > 0 { return LoadResult{ ok: false, error: err } }
+      }
+      item = item.next
+    }
+  }
+  for r in res_list.items {
+    if !bytes.equal(r.namespace, "default") { push_unique_ns(&ns_list, r.namespace) }
+  }
+  cluster.resources = res_list.items
+  cluster.namespaces = ns_list.items
+  pol_val := dcf.get(root, "policies")
+  if !dcf.is_missing(pol_val) && dcf.kind(pol_val) == .Table {
+    cluster.policies = parse_policy_spec_node(arena, pol_val)
+  }
+
+  git_val := dcf.get(root, "gitops")
+  if dcf.kind(git_val) == .Table {
+    cluster.gitops = GitOpsSpec{
+      enabled: true,
+      repo: val_str(dcf.get(git_val, "repo"), ""),
+      branch: val_str(dcf.get(git_val, "branch"), "main"),
+      path: val_str(dcf.get(git_val, "path"), "cluster.dcf"),
+      interval_ns: val_u64(dcf.get(git_val, "interval"), 30000000000),
+    }
+  }
+
+  cluster.infra_path = val_str(dcf.get(root, "infra"), "")
+  return LoadResult{ cluster: cluster, ok: true }
+}
+
+// Validates that every namespace's aggregate CPU, memory, replica, and workload totals
+// stay within declared `quotas { <ns> { ... } }` ceilings. Returns "" when compliant.
+pub fn check_namespace_quotas(arena: *mem.Arena, cluster: *const ClusterSpec) str {
+  for q in cluster.quotas {
+    total_cpu: u64 = 0
+    total_mem: u64 = 0
+    total_reps: u64 = 0
+    total_wls: u32 = 0
+    // A total that would pass u64 is over every quota; it is flagged before the add overflows.
+    cpu_too_large := false
+    mem_too_large := false
+    reps_too_large := false
+    for w in cluster.workloads {
+      if !bytes.equal(w.namespace, q.namespace) { continue }
+      total_wls += 1
+      reps := #cast(u64, w.replicas)
+      if total_reps > #max(u64) - reps {
+        reps_too_large = true
+      } else {
+        total_reps += reps
+      }
+      cpu := w.cpu_millicores * reps
+      if total_cpu > #max(u64) - cpu {
+        cpu_too_large = true
+      } else {
+        total_cpu += cpu
+      }
+      if reps > 0 && w.memory_bytes > (#max(u64) - total_mem) / reps {
+        mem_too_large = true
+      } else {
+        total_mem += w.memory_bytes * reps
+      }
+    }
+    if q.max_workloads > 0 && total_wls > q.max_workloads {
+      return strings.format(arena, "quota exceeded in namespace '{}': {} workloads > max_workloads={}", q.namespace, total_wls, q.max_workloads)
+    }
+    if q.max_replicas > 0 && reps_too_large {
+      return strings.format(arena, "quota exceeded in namespace '{}': total replicas is too large to count > max_replicas={}", q.namespace, q.max_replicas)
+    }
+    if q.max_replicas > 0 && total_reps > q.max_replicas {
+      return strings.format(arena, "quota exceeded in namespace '{}': {} replicas > max_replicas={}", q.namespace, total_reps, q.max_replicas)
+    }
+    if q.max_cpu_millicores > 0 && cpu_too_large {
+      return strings.format(arena, "quota exceeded in namespace '{}': total CPU is too large to count > max_cpu_millicores={}m", q.namespace, q.max_cpu_millicores)
+    }
+    if q.max_cpu_millicores > 0 && total_cpu > q.max_cpu_millicores {
+      return strings.format(arena, "quota exceeded in namespace '{}': {}m CPU > max_cpu_millicores={}m", q.namespace, total_cpu, q.max_cpu_millicores)
+    }
+    if q.max_memory_bytes > 0 && mem_too_large {
+      return strings.format(arena, "quota exceeded in namespace '{}': total memory is too large to count > max_memory={} MiB", q.namespace, q.max_memory_bytes / (1024 * 1024))
+    }
+    if q.max_memory_bytes > 0 && total_mem > q.max_memory_bytes {
+      return strings.format(arena, "quota exceeded in namespace '{}': {} MiB memory > max_memory={} MiB", q.namespace, total_mem / (1024 * 1024), q.max_memory_bytes / (1024 * 1024))
+    }
+  }
+  return ""
+}
+
+pub struct WorkloadLoadResult {
+  workload: WorkloadSpec,
+  ok: bool,
+  error: str,
+}
+
+// Parses a standalone workload DCF document (used by worker agents receiving assignments).
+// Assignments are stored (or operator-generated) workloads, so names are not re-validated here.
+pub fn parse_workload_source(arena: *mem.Arena, source: []const u8) WorkloadLoadResult {
+  wrapped := strings.format(arena, "name = agent\nworkloads = [\n{{\n{}\n}}\n]\n", source)
+  loaded := parse_stored_source(arena, wrapped, "assignment.dcf", true)
+  if !loaded.ok || loaded.cluster.workloads.len == 0 {
+    return WorkloadLoadResult{ ok: false, error: loaded.error }
+  }
+  return WorkloadLoadResult{ workload: loaded.cluster.workloads[0], ok: true }
+}

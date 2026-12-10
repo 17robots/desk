@@ -1,0 +1,87 @@
+// Bidirectional TCP port forwarding (`desk port-forward`).
+
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+
+struct PfPipe {
+  src: *net.Connection,
+  dst: *net.Connection,
+}
+
+fn pf_copy_loop(p: *PfPipe) {
+  buf: [16384]u8
+  for {
+    n := net.connection_read(p.src, buf[..]) catch 0
+    if n == 0 { break }
+    net.connection_write(p.dst, buf[..n]) catch { break }
+  }
+}
+
+struct PfConnCtx {
+  client: net.Connection,
+  target_host: str,
+  target_port: u16,
+  arena: *mem.Arena,
+  ready_lock: sync.Mutex,
+}
+
+fn pf_handle_conn(ctx: *PfConnCtx) {
+  sync.lock(&ctx.ready_lock)
+  sync.unlock(&ctx.ready_lock)
+  mem.arena_transfer(ctx.arena)
+  defer {
+    net.connection_close(&ctx.client)
+    mem.arena_release(ctx.arena)
+  }
+  upstream := connect_tcp_host_ipv4(ctx.arena, ctx.target_host, ctx.target_port) catch {
+    return
+  }
+  defer net.connection_close(&upstream)
+
+  p1 := PfPipe{ src: &ctx.client, dst: &upstream }
+  p2 := PfPipe{ src: &upstream, dst: &ctx.client }
+  no_t: *posix.Thread = nil
+  th := posix.spawn<PfPipe>(ctx.arena, pf_copy_loop, &p1, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  pf_copy_loop(&p2)
+  socket.shutdown(ctx.client.descriptor, socket.ShutdownBoth) catch {}
+  socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+  if th != nil {
+    posix.join(th) catch {}
+  }
+}
+
+pub fn run_port_forward(local_port: u16, target_host: str, target_port: u16) !io.IoErr {
+  bind_addr := socket.ipv4(127, 0, 0, 1, local_port)
+  ln := try net.listen_tcp_ipv4(&bind_addr, 32)
+  defer net.listener_close(&ln)
+  console.println("Forwarding 127.0.0.1:{} -> {}:{} (Ctrl+C to stop)...", local_port, target_host, target_port)
+  for {
+    client := try net.listener_accept(&ln)
+    ca := mem.arena_alloc(0)
+    ctx := mem.push<PfConnCtx>(ca)
+    ctx.* = PfConnCtx{
+      client: client,
+      target_host: strings.clone(ca, target_host),
+      target_port: target_port,
+      arena: ca,
+      ready_lock: sync.mutex(),
+    }
+    sync.lock(&ctx.ready_lock)
+    no_t: *posix.Thread = nil
+    th := posix.spawn<PfConnCtx>(ca, pf_handle_conn, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    if th != nil {
+      detach_posix_thread(th)
+      sync.unlock(&ctx.ready_lock)
+    } else {
+      sync.unlock(&ctx.ready_lock)
+      pf_handle_conn(ctx)
+    }
+  }
+}
