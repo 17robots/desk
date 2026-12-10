@@ -250,7 +250,7 @@ for url in "$S1" "$S2"; do
 done
 gen="$(sql "SELECT generation FROM desk_volumes WHERE name = 'data'")"
 [[ "$(http POST "$S1/api/v1/volumes/detach" "$TOKEN" '{"namespace":"default","name":"data"}')" == 200 ]] || fail "detach through S1: $(cat "$TMP_DIR/body")"
-[[ "$(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")" == "$((gen + 1))|" ]] || fail "the detach is not the next generation: $(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")"
+[[ "$(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")" == "$((gen + 2))|" ]] || fail "the detach is not claimed and settled in the next two generations: $(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")"
 wait_for 10 get_has "$S2" /api/v1/volumes '"phase":"available"' || fail "S2 does not see the detach made through S1: $(cat "$TMP_DIR/body")"
 
 echo "==> secrets an operator returned are kept when the apply they came with is refused"

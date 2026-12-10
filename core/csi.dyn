@@ -429,8 +429,8 @@ pub const VolumeConflict: i32 = 1
 // The ledger could not be reached: nothing was written.
 pub const VolumeLedgerDown: i32 = 2
 // The connection broke while Postgres committed a claim, and reading it back failed too: it may
-// have landed. The backend is not touched, and the claim is released (the volume's previous state
-// written back in the claimed generation, if the claim is still there) once Postgres answers.
+// have landed. The backend is not touched, and the claim is released (rolled back to where the
+// volume was, in a new generation, if the claim is still there) once Postgres answers.
 pub const VolumeUnknown: i32 = 3
 
 // Writes volume record `next` to the shared ledger, but only while the ledger's record still has
@@ -523,11 +523,54 @@ pub fn volume_claim(arena: *mem.Arena, l: *VolumeLedger, next: *const Persistent
   return r
 }
 
-// Records what the backend reported for a volume this replica claimed, in the claimed generation.
-// When the ledger cannot take it now, the local record is ahead and is written later (see
-// `ha_push_volumes`); when another replica changed the volume since, its change stands.
-fn vol_settle(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord) {
-  if l != nil && l.ctx != nil { _ = l.write(l.ctx, arena, pv, pv.generation) }
+// Whether `pv` is a claimed change that its replica has not settled yet: it does not say where
+// the volume is, and no other replica acts on the volume until it is settled or stale.
+pub fn volume_in_progress(pv: *const PersistentVolumeRecord) bool {
+  return bytes.equal(pv.phase, "provisioning") || bytes.equal(pv.phase, "attaching") || bytes.equal(pv.phase, "expanding") || bytes.equal(pv.phase, "detaching")
+}
+
+// The settled phase a claim `pv` (in progress) is rolled back to: a provision that never finished
+// failed; otherwise the volume is where the claim found it (a claim keeps the fields it found and
+// notes what it is to do in `intent`).
+pub fn volume_settled_phase(pv: *const PersistentVolumeRecord) str {
+  if bytes.equal(pv.phase, "provisioning") { return "failed" }
+  if pv.attached_node.len > 0 { return "bound" }
+  return "available"
+}
+
+// Claim `pv` (settled), rolled back as `volume_settled_phase` says, in the next generation.
+pub fn volume_rolled_back(pv: *const PersistentVolumeRecord, now: i64) PersistentVolumeRecord {
+  back := pv.*
+  back.phase = volume_settled_phase(pv)
+  back.intent = ""
+  back.generation = pv.generation + 1
+  back.updated_at = now
+  return back
+}
+
+// A claim this replica makes: `pv` as it is, in phase `phase` (one `volume_in_progress` knows)
+// with `intent`, in the next generation.
+fn volume_claim_of(pv: *const PersistentVolumeRecord, phase: str, intent: str, now: i64) PersistentVolumeRecord {
+  c := pv.*
+  c.phase = phase
+  c.intent = intent
+  c.generation = pv.generation + 1
+  c.updated_at = now
+  return c
+}
+
+// Records what the backend reported for the claim this replica made in generation `claimed`:
+// `pv` is the settled record, in the generation after it. When the ledger cannot take it now, the
+// local record is ahead and is written later (see `ha_push_volumes`). When another replica took
+// the claim over meanwhile (it was stale), its record stands and the local one is not written.
+fn vol_settle(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, claimed: i64) {
+  if l != nil && l.ctx != nil {
+    r := l.write(l.ctx, arena, pv, claimed)
+    if r == VolumeConflict {
+      vol_event(store, l, pv.namespace, pv.name, "volume_settle_lost", strings.format(arena, "the claim in generation {} was taken over by another control-plane replica before this one settled it as '{}' (attached to '{}'); check the backend", claimed, pv.phase, pv.attached_node))
+      return
+    }
+  }
   vol_put(store, l, pv)
 }
 
@@ -537,8 +580,15 @@ fn vol_claim_error(arena: *mem.Arena, r: i32, ns: str, name: str) str {
   return strings.format(arena, "volume {}/{}: the shared volume records could not be reached", ns, name)
 }
 
-// A volume another replica began provisioning this recently is left to it.
-const VolumeProvisionClaimSecs: i64 = 600
+// A volume change another replica claimed this recently is left to it; an older one is stale (its
+// replica most likely died during the backend call) and is taken over.
+pub const VolumeClaimStaleSecs: i64 = 600
+
+// A change of `pv` is in progress on another replica and not stale: refused like a conflict.
+fn vol_busy(arena: *mem.Arena, l: *VolumeLedger, pv: *const PersistentVolumeRecord) str {
+  if l != nil && l.outcome == VolumeWritten { l.outcome = VolumeConflict }
+  return strings.format(arena, "volume {}/{} is being changed ({}) by another control-plane replica; retry", pv.namespace, pv.name, pv.phase)
+}
 
 // What is known of a disk a provision that never finished (`pv`, still "provisioning") may have
 // left on the backend.
@@ -558,11 +608,45 @@ pub fn orphaned_volume_message(arena: *mem.Arena, pv: *const PersistentVolumeRec
   )
 }
 
+// What a stale claim `pv` (attaching, expanding or detaching) that was rolled back may have left.
+pub fn stale_claim_message(arena: *mem.Arena, pv: *const PersistentVolumeRecord, now: i64) str {
+  what := "the change"
+  if bytes.equal(pv.phase, "attaching") { what = strings.format(arena, "the attach to '{}'", pv.intent) }
+  if bytes.equal(pv.phase, "expanding") { what = strings.format(arena, "the expansion to {} bytes", pv.intent) }
+  if bytes.equal(pv.phase, "detaching") { what = strings.format(arena, "the detach from '{}'", pv.attached_node) }
+  return strings.format(
+    arena,
+    "{} claimed {}s ago (generation {}) never finished; the volume is recorded as it was before ({}, attached to '{}', {} bytes), but the backend may have done part of it: check provider id {}",
+    what,
+    now - pv.updated_at,
+    pv.generation,
+    volume_settled_phase(pv),
+    pv.attached_node,
+    pv.size_bytes,
+    pv.provider_id,
+  )
+}
+
+// Takes over a stale claim `pv` (in progress, not a provision): rolls it back in the next
+// generation and reports it. Returns the rolled-back record, or name "" when the takeover was
+// refused (see `l.outcome`).
+fn vol_take_over(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, now: i64) PersistentVolumeRecord {
+  back := volume_rolled_back(pv, now)
+  if volume_claim(arena, l, &back, pv.generation) != VolumeWritten { return PersistentVolumeRecord{} }
+  vol_put(store, l, &back)
+  msg := stale_claim_message(arena, pv, now)
+  console.eprintln("desk server: volume {}/{}: {}", pv.namespace, pv.name, msg)
+  vol_event(store, l, pv.namespace, pv.name, "volume_stale_claim", msg)
+  return back
+}
+
 // Reconciles all declared PVCs in `cluster.volumes` against scheduled `placements`:
 // provisions missing volumes, handles online expansion if spec size grew, and fences/attaches
 // volumes to the node hosting the workload that mounts them. Every change is claimed in `l`'s
-// shared ledger first (nil: none). Returns "" on success or an error message; a failed claim is
-// also kept in `l.outcome`.
+// shared ledger first (nil: none), as an in-progress record, and settled after the backend call;
+// each write is a new generation. A change another replica has in progress is refused until it is
+// settled, or taken over once stale. Returns "" on success or an error message; a failed or
+// refused claim is also kept in `l.outcome`.
 pub fn reconcile_cluster_volumes(
   arena: *mem.Arena,
   store: *const StateStore,
@@ -574,9 +658,14 @@ pub fn reconcile_cluster_volumes(
   for claim in cluster.volumes {
     pv := vol_get(arena, store, l, claim.namespace, claim.name)
     found := pv.name.len > 0
+    if found && volume_in_progress(&pv) && !bytes.equal(pv.phase, "provisioning") {
+      if now - pv.updated_at < VolumeClaimStaleSecs { return vol_busy(arena, l, &pv) }
+      pv = vol_take_over(arena, store, l, &pv, now)
+      if pv.name.len == 0 { return vol_claim_error(arena, l.outcome, claim.namespace, claim.name) }
+    }
     if !found || bytes.equal(pv.phase, "provisioning") || bytes.equal(pv.phase, "failed") {
-      if found && bytes.equal(pv.phase, "provisioning") && now - pv.updated_at < VolumeProvisionClaimSecs {
-        return strings.format(arena, "volume {}/{} is being provisioned by another control-plane replica; retry", claim.namespace, claim.name)
+      if found && bytes.equal(pv.phase, "provisioning") && now - pv.updated_at < VolumeClaimStaleSecs {
+        return vol_busy(arena, l, &pv)
       }
       expect: i64 = 0
       if found { expect = pv.generation }
@@ -607,37 +696,36 @@ pub fn reconcile_cluster_volumes(
         vol_event(store, l, claim.namespace, claim.name, "volume_orphan", orphan)
       }
       pr := csi_provision_volume(arena, store.state_dir, &claim)
+      done := next
+      done.generation = next.generation + 1
+      done.updated_at = now_unix_secs()
       if !pr.ok {
-        next.phase = "failed"
-        next.updated_at = now_unix_secs()
-        vol_settle(arena, store, l, &next)
+        done.phase = "failed"
+        vol_settle(arena, store, l, &done, next.generation)
         return strings.format(arena, "volume {}/{} provision failed: {}", claim.namespace, claim.name, pr.error)
       }
-      next.provider_id = pr.provider_id
-      next.mount_path = pr.mount_path
-      next.phase = "available"
-      next.updated_at = now_unix_secs()
-      vol_settle(arena, store, l, &next)
-      vol_event(store, l, claim.namespace, claim.name, "volume_provision", strings.format(arena, "provisioned {} ({}, {} bytes)", next.provider_id, next.driver, next.size_bytes))
-      pv = next
+      done.provider_id = pr.provider_id
+      done.mount_path = pr.mount_path
+      done.phase = "available"
+      vol_settle(arena, store, l, &done, next.generation)
+      vol_event(store, l, claim.namespace, claim.name, "volume_provision", strings.format(arena, "provisioned {} ({}, {} bytes)", done.provider_id, done.driver, done.size_bytes))
+      pv = done
     } else if #cast(i64, claim.size_bytes) > pv.size_bytes {
-      next := pv
-      next.size_bytes = #cast(i64, claim.size_bytes)
-      next.generation = pv.generation + 1
-      next.updated_at = now
-      r := volume_claim(arena, l, &next, pv.generation)
+      c := volume_claim_of(&pv, "expanding", strings.format(arena, "{}", claim.size_bytes), now)
+      r := volume_claim(arena, l, &c, pv.generation)
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
       er := csi_expand_volume(arena, &pv, #cast(i64, claim.size_bytes))
+      done := pv
+      done.generation = c.generation + 1
+      done.updated_at = now_unix_secs()
       if !er.ok {
-        back := pv
-        back.generation = next.generation
-        back.updated_at = now_unix_secs()
-        vol_settle(arena, store, l, &back)
+        vol_settle(arena, store, l, &done, c.generation)
         return strings.format(arena, "volume {}/{} expand failed: {}", claim.namespace, claim.name, er.error)
       }
-      vol_put(store, l, &next)
-      vol_event(store, l, claim.namespace, claim.name, "volume_expand", strings.format(arena, "expanded {} to {} bytes", next.provider_id, next.size_bytes))
-      pv = next
+      done.size_bytes = #cast(i64, claim.size_bytes)
+      vol_settle(arena, store, l, &done, c.generation)
+      vol_event(store, l, claim.namespace, claim.name, "volume_expand", strings.format(arena, "expanded {} to {} bytes", done.provider_id, done.size_bytes))
+      pv = done
     }
 
     // Find target node hosting a workload that mounts this persistent volume.
@@ -662,56 +750,59 @@ pub fn reconcile_cluster_volumes(
     }
 
     if target_node.len > 0 && !(bytes.equal(pv.attached_node, target_node) && bytes.equal(pv.phase, "bound")) {
-      // Every attach is a new generation, so a replica that saw the volume before it cannot write
-      // over it.
+      // Claimed as "attaching" (the volume still recorded where it was), so no other replica
+      // takes it for attached to the target before the backend did it.
       prev_node := pv.attached_node
-      next := pv
-      next.attached_node = target_node
-      next.phase = "bound"
-      next.generation = pv.generation + 1
-      next.updated_at = now
-      r := volume_claim(arena, l, &next, pv.generation)
+      c := volume_claim_of(&pv, "attaching", target_node, now)
+      r := volume_claim(arena, l, &c, pv.generation)
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
       ar := csi_attach_volume(arena, &pv, target_node)
+      done := pv
+      done.generation = c.generation + 1
+      done.updated_at = now_unix_secs()
       if !ar.ok {
-        back := pv
-        back.generation = next.generation
-        back.updated_at = now_unix_secs()
-        vol_settle(arena, store, l, &back)
+        vol_settle(arena, store, l, &done, c.generation)
         return strings.format(arena, "volume {}/{} attach to '{}' failed: {}", claim.namespace, claim.name, target_node, ar.error)
       }
-      if ar.mount_path.len > 0 && !bytes.equal(ar.mount_path, next.mount_path) {
-        next.mount_path = ar.mount_path
-        next.updated_at = now_unix_secs()
-        vol_settle(arena, store, l, &next)
-      } else {
-        vol_put(store, l, &next)
-      }
-      vol_event(store, l, claim.namespace, claim.name, "volume_attach", strings.format(arena, "attached {} -> {} (gen={}, prev='{}')", next.provider_id, target_node, next.generation, prev_node))
+      done.attached_node = target_node
+      done.phase = "bound"
+      if ar.mount_path.len > 0 { done.mount_path = ar.mount_path }
+      vol_settle(arena, store, l, &done, c.generation)
+      vol_event(store, l, claim.namespace, claim.name, "volume_attach", strings.format(arena, "attached {} -> {} (gen={}, prev='{}')", done.provider_id, target_node, done.generation, prev_node))
     }
   }
   return ""
 }
 
 // Detaches/fences every persistent volume currently attached to `node_name` (used on node drain
-// or failure), each claimed in `l`'s shared ledger first (nil: none). A volume whose claim fails is
-// left alone (see `l.outcome`). Returns how many were fenced.
+// or failure), each claimed in `l`'s shared ledger first (nil: none). A volume whose claim fails,
+// or that another replica is changing (attached to the node, or being attached to it), is left
+// alone (see `l.outcome`); a stale change is taken over first. Returns how many were fenced.
 pub fn csi_detach_node_volumes(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, node_name: str) usize {
   vols := list_persistent_volumes(arena, store) catch []
   detached: usize = 0
   now := now_unix_secs()
   for v0 in vols {
     v := vol_get(arena, store, l, v0.namespace, v0.name)
+    if volume_in_progress(&v) && (bytes.equal(v.attached_node, node_name) || bytes.equal(v.intent, node_name)) {
+      if now - v.updated_at < VolumeClaimStaleSecs || bytes.equal(v.phase, "provisioning") {
+        _ = vol_busy(arena, l, &v)
+        continue
+      }
+      v = vol_take_over(arena, store, l, &v, now)
+      if v.name.len == 0 { continue }
+    }
     if !bytes.equal(v.attached_node, node_name) { continue }
+    c := volume_claim_of(&v, "detaching", "", now)
+    if volume_claim(arena, l, &c, v.generation) != VolumeWritten { continue }
+    // A fence stands even when the backend did not confirm the detach: the node is gone or going.
+    _ = csi_detach_volume(arena, &v)
     upd := v
     upd.attached_node = ""
     upd.phase = "available"
-    upd.generation = v.generation + 1
+    upd.generation = c.generation + 1
     upd.updated_at = now
-    if volume_claim(arena, l, &upd, v.generation) != VolumeWritten { continue }
-    // A fence stands even when the backend did not confirm the detach: the node is gone or going.
-    _ = csi_detach_volume(arena, &v)
-    vol_put(store, l, &upd)
+    vol_settle(arena, store, l, &upd, c.generation)
     vol_event(store, l, v.namespace, v.name, "volume_detach", strings.format(arena, "detached {} from node '{}' (fenced gen={})", v.provider_id, node_name, upd.generation))
     detached += 1
   }

@@ -59,6 +59,19 @@ fn cp_list_volumes(res: *http.Response, req: *const http.Request, cp: *ControlPl
   try send_json(res, 200, strings.bytes(&b))
 }
 
+// Whether a change of `pv` is in progress on another replica: the refusal (with `l.outcome` set),
+// or "" when the volume may be changed. A stale change is taken over first; `pv` is then the
+// rolled-back record.
+fn cp_volume_busy_locked(arena: *mem.Arena, cp: *ControlPlane, l: *VolumeLedger, pv: *PersistentVolumeRecord) str {
+  if !volume_in_progress(pv) { return "" }
+  now := now_unix_secs()
+  if bytes.equal(pv.phase, "provisioning") || now - pv.updated_at < VolumeClaimStaleSecs { return vol_busy(arena, l, pv) }
+  back := vol_take_over(arena, cp.store, l, pv, now)
+  if back.name.len == 0 { return vol_claim_error(arena, l.outcome, pv.namespace, pv.name) }
+  pv.* = back
+  return ""
+}
+
 fn cp_expand_volume(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -97,27 +110,31 @@ fn cp_expand_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
   vl := cp_volume_ledger(arena, cp, false)
-  next := pv
-  next.size_bytes = new_size
-  next.generation = pv.generation + 1
-  next.updated_at = now_unix_secs()
-  claimed := volume_claim(arena, &vl, &next, pv.generation)
+  busy := cp_volume_busy_locked(arena, cp, &vl, &pv)
+  if busy.len > 0 {
+    sync.unlock(&cp.lock)
+    try send_json(res, volume_claim_status(vl.outcome), json_err(arena, busy))
+    return
+  }
+  c := volume_claim_of(&pv, "expanding", strings.format(arena, "{}", new_size), now_unix_secs())
+  claimed := volume_claim(arena, &vl, &c, pv.generation)
   if claimed != VolumeWritten {
     sync.unlock(&cp.lock)
     try send_json(res, volume_claim_status(claimed), json_err(arena, vol_claim_error(arena, claimed, ns, name)))
     return
   }
   er := csi_expand_volume(arena, &pv, new_size)
+  next := pv
+  next.generation = c.generation + 1
+  next.updated_at = now_unix_secs()
   if !er.ok {
-    back := pv
-    back.generation = next.generation
-    back.updated_at = now_unix_secs()
-    vol_settle(arena, cp.store, &vl, &back)
+    vol_settle(arena, cp.store, &vl, &next, c.generation)
     sync.unlock(&cp.lock)
     try send_json(res, 400, json_err(arena, er.error))
     return
   }
-  upsert_persistent_volume(cp.store, &next) catch {}
+  next.size_bytes = new_size
+  vol_settle(arena, cp.store, &vl, &next, c.generation)
   record_audit(cp.store, auth.subject, "volume_expand", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "size_bytes={}", new_size)) catch {}
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"namespace\":{},\"name\":{},\"size_bytes\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), new_size))
@@ -153,28 +170,32 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
   vl := cp_volume_ledger(arena, cp, false)
-  next := pv
-  next.attached_node = ""
-  next.phase = "available"
-  next.generation = pv.generation + 1
-  next.updated_at = now_unix_secs()
-  claimed := volume_claim(arena, &vl, &next, pv.generation)
+  busy := cp_volume_busy_locked(arena, cp, &vl, &pv)
+  if busy.len > 0 {
+    sync.unlock(&cp.lock)
+    try send_json(res, volume_claim_status(vl.outcome), json_err(arena, busy))
+    return
+  }
+  c := volume_claim_of(&pv, "detaching", "", now_unix_secs())
+  claimed := volume_claim(arena, &vl, &c, pv.generation)
   if claimed != VolumeWritten {
     sync.unlock(&cp.lock)
     try send_json(res, volume_claim_status(claimed), json_err(arena, vol_claim_error(arena, claimed, ns, name)))
     return
   }
   dr := csi_detach_volume(arena, &pv)
+  next := pv
+  next.generation = c.generation + 1
+  next.updated_at = now_unix_secs()
   if !dr.ok {
-    back := pv
-    back.generation = next.generation
-    back.updated_at = now_unix_secs()
-    vol_settle(arena, cp.store, &vl, &back)
+    vol_settle(arena, cp.store, &vl, &next, c.generation)
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, dr.error))
     return
   }
-  upsert_persistent_volume(cp.store, &next) catch {}
+  next.attached_node = ""
+  next.phase = "available"
+  vol_settle(arena, cp.store, &vl, &next, c.generation)
   record_audit(cp.store, auth.subject, "volume_detach", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "gen={}", next.generation)) catch {}
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"namespace\":{},\"name\":{},\"generation\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), next.generation))
