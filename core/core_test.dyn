@@ -1012,3 +1012,45 @@ fn test_oci_image_lockfile_and_cron_failure_events() {
   auds := list_audit_records(arena, &store, 10) catch []
   testing.expect(auds.len >= 1 && bytes.equal(auds[0].action, "cron_failed"), "cron_failed recorded in tamper-evident audit chain")
 }
+
+// Only one node at a time can attach a ReadWriteOnce volume, so every replica that mounts one (of
+// any workload) is placed where the first was, while those of a shared volume still spread; a
+// daemon may not mount one, and replicas that would need two such volumes on two nodes are refused.
+fn test_replicas_sharing_a_read_write_once_volume_share_a_node() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  now: i64 = 1000
+  nodes: [3]NodeRecord = [
+    NodeRecord{ name: "n1", address: "10.0.0.1", cpu_total: 4000, mem_total: 4294967296, status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "n2", address: "10.0.0.2", cpu_total: 4000, mem_total: 4294967296, status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "n3", address: "10.0.0.3", cpu_total: 4000, mem_total: 4294967296, status: "ready", last_heartbeat: now },
+  ]
+  src := "name = rwo\nvolumes {\n  data { driver = local, size = 1GiB }\n  shared { driver = nfs, size = 1GiB, access_mode = ReadWriteMany }\n}\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true], replicas = 3, volumes = [\"data:/data\"] }\n  { name = backup, runtime = process, cmd = [/bin/true], replicas = 1, volumes = [\"data:/data\"] }\n  { name = web, runtime = process, cmd = [/bin/true], replicas = 3, volumes = [\"shared:/s\"] }\n]\n"
+  loaded := parse_cluster_source(arena, src, "rwo.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  res := schedule_cluster(arena, &loaded.cluster, nodes[..], now, 30)
+  testing.expect(res.ok && res.placements.len == 7, res.error)
+  first := res.placements[0].node_name
+  for p in res.placements {
+    if bytes.equal(p.workload, "web") { continue }
+    testing.expect(bytes.equal(p.node_name, first), strings.format(arena, "{} replica {} is on {}, not {}", p.workload, p.replica_index, p.node_name, first))
+  }
+  testing.expect(!bytes.equal(res.placements[4].node_name, res.placements[5].node_name), "a ReadWriteMany volume's replicas still spread")
+
+  // The node that holds the volume has room for two replicas only: the third is not put elsewhere.
+  small: [2]NodeRecord = [
+    NodeRecord{ name: "n1", address: "10.0.0.1", cpu_total: 250, mem_total: 4294967296, status: "ready", last_heartbeat: now },
+    NodeRecord{ name: "n2", address: "10.0.0.2", cpu_total: 250, mem_total: 4294967296, status: "ready", last_heartbeat: now },
+  ]
+  tight := "name = rwo\nvolumes {\n  data { driver = local, size = 1GiB }\n}\nworkloads = [\n  { name = db, runtime = process, cmd = [/bin/true], replicas = 3, resources { cpu_millicores = 100 }, volumes = [\"data:/data\"] }\n]\n"
+  l2 := parse_cluster_source(arena, tight, "tight.dcf")
+  testing.expect(l2.ok, l2.error)
+  r2 := schedule_cluster(arena, &l2.cluster, small[..], now, 30)
+  testing.expect(!r2.ok && bytes.contains(r2.error, "ReadWriteOnce volume data runs on node"), r2.error)
+
+  daemon := "name = rwo\nvolumes {\n  data { driver = local, size = 1GiB }\n}\nworkloads = [\n  { name = agent, mode = daemon, runtime = process, cmd = [/bin/true], volumes = [\"data:/data\"] }\n]\n"
+  l3 := parse_cluster_source(arena, daemon, "daemon.dcf")
+  testing.expect(l3.ok, l3.error)
+  r3 := schedule_cluster(arena, &l3.cluster, nodes[..], now, 30)
+  testing.expect(!r3.ok && bytes.contains(r3.error, "mode = daemon"), r3.error)
+}

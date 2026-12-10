@@ -465,7 +465,7 @@ fn test_a_change_moves_no_volume_before_it_is_published() {
   testing.expect(fake.rec.generation == 2, "nothing claimed in the shared ledger")
   testing.expect(read_text(arena, strings.format(arena, "{}/ops.log", dir)).len == 0, "no backend call")
   pvs := list_persistent_volumes(arena, store) catch []
-  testing.expect(volume_moves_pending(arena, pvs, placed[..]), "the placement on n2 waits for a move")
+  testing.expect(volumes_to_move(arena, &cluster, on_n2[..], pvs).len == 1, "the volume is to be moved to n2")
   testing.expect(bytes.contains(placement_volume_wait(arena, pvs, &placed[0], "n2"), "attached to node n1, not n2"), "and says so")
 
   // Published: the move is made, fence first.
@@ -478,7 +478,7 @@ fn test_a_change_moves_no_volume_before_it_is_published() {
   ops := read_text(arena, strings.format(arena, "{}/ops.log", dir))
   testing.expect(bytes.equal(ops, "detach\nattach\n"), ops)
   pvs = list_persistent_volumes(arena, store) catch []
-  testing.expect(!volume_moves_pending(arena, pvs, placed[..]) && placement_volumes_ready(arena, pvs, &placed[0], "n2"), "nothing waits any more")
+  testing.expect(volumes_to_move(arena, &cluster, on_n2[..], pvs).len == 0 && placement_volumes_ready(arena, pvs, &placed[0], "n2"), "nothing waits any more")
 
   // A volume attached nowhere is no move: attached even while moves are left.
   loose := cur
@@ -512,4 +512,59 @@ fn test_local_revocations_count_before_postgres_was_reached() {
   testing.expect(!cp_pull_shared_locked(arena, cp), "Postgres is not reached")
   sync.unlock(&cp.lock)
   testing.expect(!cp.operators_seeded && cp_is_revoked(cp, "jti-local"), "the local revocation is refused all the same")
+}
+
+fn assignment_of(arena: *mem.Arena, cluster: *const ClusterSpec, workload: str, node: str) AssignmentRecord {
+  for w in cluster.workloads {
+    if bytes.equal(w.name, workload) {
+      return AssignmentRecord{ instance_id: strings.format(arena, "{}-0", workload), node_name: node, namespace: "default", workload: workload, workload_dcf: w.canonical_dcf, status: "running", healthy: true }
+    }
+  }
+  return AssignmentRecord{}
+}
+
+// After an apply is published, the volumes it left are moved to where the latest published
+// revision and the placements as they are now put them, never where that apply's own plan did: a
+// later apply that gave the volume to another workload, which runs where the volume is, keeps it.
+fn test_volumes_move_after_a_publish_to_where_the_latest_change_wants_them() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "move-latest")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/ops.log\"\necho '{\"ok\":true,\"provider_id\":\"vol-1\"}'\n")
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  now := now_unix_secs()
+  upsert_node(cp.store, &NodeRecord{ name: "n2", address: "127.0.0.2", status: "ready", last_heartbeat: now, joined_at: now }) catch {}
+  vols := strings.format(arena, "volumes {{\n  data {{\n    driver = csi-exec\n    csi_plugin = \"{}\"\n    size = 1GiB\n  }}\n}}\n", plugin)
+  // Apply A: store mounts the volume and is placed on n2. Apply B, published after it: other
+  // mounts it instead and runs on n1, where the volume is.
+  a := parse_cluster_source(arena, strings.format(arena, "name = t\n{}workloads = [\n  {{ name = store, runtime = process, cmd = [/bin/true], volumes = [\"data:/data\"] }}\n  {{ name = other, runtime = process, cmd = [/bin/true] }}\n]\n", vols), "a.dcf")
+  b := parse_cluster_source(arena, strings.format(arena, "name = t\n{}workloads = [\n  {{ name = store, runtime = process, cmd = [/bin/true] }}\n  {{ name = other, runtime = process, cmd = [/bin/true], volumes = [\"data:/data\"] }}\n]\n", vols), "b.dcf")
+  testing.expect(a.ok && b.ok, b.error)
+  _ = save_revision(cp.store, "t", a.cluster.cluster_hash, a.cluster.canonical_dcf, "a") catch 0
+  _ = save_revision(cp.store, "t", b.cluster.cluster_hash, b.cluster.canonical_dcf, "b") catch 0
+  delete_all_assignments(cp.store) catch {}
+  store_on_n2 := assignment_of(arena, &b.cluster, "store", "n2")
+  other_on_n1 := assignment_of(arena, &b.cluster, "other", "n1")
+  upsert_assignment(cp.store, &store_on_n2) catch {}
+  upsert_assignment(cp.store, &other_on_n1) catch {}
+  upsert_persistent_volume(cp.store, &PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, access_mode: "ReadWriteOnce", attached_node: "n1", phase: "bound", generation: 2, updated_at: now }) catch {}
+
+  // A's move runs late, after B was published: the volume stays with other on n1.
+  cp_move_published_volumes(arena, cp, "")
+  empty := PersistentVolumeRecord{}
+  cur := get_persistent_volume(arena, cp.store, "default", "data") catch empty
+  testing.expect(bytes.equal(cur.attached_node, "n1") && bytes.equal(cur.phase, "bound") && cur.generation == 2, "the volume is left with the workload that mounts it now")
+  testing.expect(read_text(arena, strings.format(arena, "{}/ops.log", dir)).len == 0, "and the backend is not asked anything")
+
+  // Once other is placed on n2, the next move takes the volume there.
+  other_on_n2 := assignment_of(arena, &b.cluster, "other", "n2")
+  upsert_assignment(cp.store, &other_on_n2) catch {}
+  cp_move_published_volumes(arena, cp, "")
+  cur = get_persistent_volume(arena, cp.store, "default", "data") catch empty
+  testing.expect(bytes.equal(cur.attached_node, "n2") && bytes.equal(cur.phase, "bound"), "moved to n2")
+  ops := read_text(arena, strings.format(arena, "{}/ops.log", dir))
+  testing.expect(bytes.equal(ops, "detach\nattach\n"), ops)
 }
