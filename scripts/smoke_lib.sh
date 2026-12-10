@@ -2,10 +2,12 @@
 #
 # Gives each suite: DESK (absolute path to the binary under test, from $1), REPO (the repository
 # root), TMP_DIR (a scratch directory, removed on exit, and the working directory), fail, wait_for,
-# http, manifest_json, start_server / start_agent (killed and drained on exit), and
+# http, manifest_json, free_ports, start_server / start_agent (killed and drained on exit), and
 # install_fake_runtimes (a fake podman and crun that log every call).
+# shellcheck shell=bash
 set -euo pipefail
 
+# shellcheck disable=SC2034 # used by the suites that source this file
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DESK="${1:-./build/desk}"
 if [[ ! -x "$DESK" ]]; then
@@ -22,6 +24,9 @@ PIDS=""
 AGENT_DBS=""
 LAST_PID=""
 FAILED=0
+# Loopback ports this run reserved with free_ports, released on exit.
+SMOKE_PORTS=""
+SMOKE_PORT_DIR="/tmp/desk-smoke-ports"
 # Extra cleanup a suite needs (a function name), run before the processes are stopped.
 SMOKE_CLEANUP=""
 
@@ -30,6 +35,7 @@ smoke_cleanup() {
   for p in $PIDS; do kill "$p" 2>/dev/null || true; done
   for p in $PIDS; do wait "$p" 2>/dev/null || true; done
   for db in $AGENT_DBS; do "$DESK" down --state "$db" >/dev/null 2>&1 || true; done
+  for port in $SMOKE_PORTS; do rm -rf "${SMOKE_PORT_DIR:?}/$port"; done
   rm -rf "$TMP_DIR"
 }
 trap smoke_cleanup EXIT
@@ -71,6 +77,81 @@ out_has() {
 
 wait_health() {
   wait_for 10 curl -sf "$1/api/v1/health" || fail "server at $1 did not come up"
+}
+
+# free_ports N: sets FREE_PORTS to N distinct loopback port numbers that are free for both TCP and
+# UDP. Each one is reserved for this run (a directory under SMOKE_PORT_DIR naming this shell's PID,
+# released on exit; a dead run's reservations are reclaimed), so suites running at once never pick
+# the same port. Ports come from 20000-32767, below the kernel's ephemeral range, so client
+# connections never take them first. Call it directly, not in $(...), so the reservations are
+# recorded for the cleanup: `free_ports 2; read -r A B <<<"$FREE_PORTS"`.
+free_ports() {
+  local ports
+  mkdir -p "$SMOKE_PORT_DIR"
+  ports="$(python3 -I - "$1" "$SMOKE_PORT_DIR" "$$" <<'PY'
+import os, random, shutil, socket, sys
+count, base, owner = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True  # another user's process
+    except (OSError, ValueError):
+        return False
+    return True
+
+def reserve(port):
+    path = os.path.join(base, str(port))
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        try:
+            with open(os.path.join(path, "pid")) as f:
+                holder = f.read().strip()
+        except OSError:
+            return False  # being reserved right now
+        if alive(holder):
+            return False
+        try:
+            os.rename(path, f"{path}.stale.{owner}")
+        except OSError:
+            return False
+        shutil.rmtree(f"{path}.stale.{owner}", ignore_errors=True)
+        return reserve(port)
+    with open(os.path.join(path, "pid"), "w") as f:
+        f.write(owner)
+    return True
+
+def bindable(port):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, kind)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+picked = []
+for port in random.sample(range(20000, 32768), 12768):
+    if len(picked) == count:
+        break
+    if not reserve(port):
+        continue
+    if bindable(port):
+        picked.append(port)
+    else:
+        shutil.rmtree(os.path.join(base, str(port)), ignore_errors=True)
+if len(picked) < count:
+    sys.exit("no free loopback ports")
+print(" ".join(map(str, picked)))
+PY
+)" || fail "free_ports: $ports"
+  SMOKE_PORTS="$SMOKE_PORTS $ports"
+  # shellcheck disable=SC2034 # read by the suites
+  FREE_PORTS="$ports"
 }
 
 # http METHOD URL TOKEN [BODY]: prints the status code; the response body is in $TMP_DIR/body.

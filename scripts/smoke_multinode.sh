@@ -5,14 +5,13 @@
 # remote exec and logs, the edge ingress (HTTP headers, SSE, WebSocket), secret rotation without
 # a re-apply, remote down, and rescheduling off a dead node.
 # Usage: scripts/smoke_multinode.sh [path/to/desk]
+# shellcheck source=smoke_lib.sh
 . "$(dirname "$0")/smoke_lib.sh" "$@"
 
 TOKEN="desk_smoke_token_multinode"
-PORT=17443
+free_ports 5
+read -r PORT ING_PORT DNS_PORT APP_PORT DB_PORT <<<"$FREE_PORTS"
 URL="http://127.0.0.1:$PORT"
-ING_PORT=18080
-DNS_PORT=15354
-APP_PORT=19081
 W1_DB="$TMP_DIR/worker1.db"
 W2_DB="$TMP_DIR/worker2.db"
 # Workload processes an agent killed with -9 leaves behind (paths are unique to this run).
@@ -154,7 +153,7 @@ echo "==> an HTTP + WebSocket + SSE workload on both nodes"
 cat >"$TMP_DIR/app_server.py" <<'PY'
 import base64, hashlib, os, socket, struct, sys, threading
 
-PORT = int(os.environ.get("PORT", "19081"))
+PORT = int(os.environ["PORT"])
 GREETING = os.environ.get("API_GREETING", "unset")
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -266,7 +265,7 @@ workloads {
     runtime = process
     cmd = [/bin/sh, "-c", "sleep 300"]
     replicas = 1
-    port = 19432
+    port = $DB_PORT
     allow_from = "app"
   }
 }

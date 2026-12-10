@@ -4,6 +4,7 @@
 # UDP ports, argv, `network = none`, internal cluster networks, exec and tcp health probes (on
 # apply and on an agent's refresh pass), and workload config files (locally and on an agent).
 # Usage: scripts/smoke_containers.sh [path/to/desk]
+# shellcheck source=smoke_lib.sh
 . "$(dirname "$0")/smoke_lib.sh" "$@"
 
 install_fake_runtimes
@@ -13,6 +14,9 @@ TRAP_BIN="$TMP_DIR/trapbin"
 mkdir -p "$TRAP_BIN"
 printf '#!/bin/sh\necho "$*" >> "%s/host-probe.log"\nexit 1\n' "$FAKE_STATE" > "$TRAP_BIN/valkey-cli"
 chmod +x "$TRAP_BIN/valkey-cli"
+# file_mode PATH: `ls -l`-style mode string (-rw-r--r--); file_owner PATH: uid:gid (GNU and BSD alike).
+file_mode() { python3 -c 'import os, stat, sys; print(stat.filemode(os.lstat(sys.argv[1]).st_mode))' "$1"; }
+file_owner() { python3 -c 'import os, sys; s = os.lstat(sys.argv[1]); print("%d:%d" % (s.st_uid, s.st_gid))' "$1"; }
 no_host_probe() { [[ ! -e "$FAKE_STATE/host-probe.log" ]] || fail "exec probe ran on the host $1: $(cat "$FAKE_STATE/host-probe.log")"; }
 
 echo "==> crun instances are adopted and exec'd via crun; crashed OCI containers are removed"
@@ -38,7 +42,8 @@ chmod +x "$FAKE_BIN/exec-trap"
 grep -E '^crun exec [^ ]*boxed[^ ]* exec-trap now$' "$FAKE_STATE/calls.log" >/dev/null || fail "desk exec did not use crun exec: $(grep '^crun exec' "$FAKE_STATE/calls.log")"
 [[ ! -e "$FAKE_STATE/host-exec.log" ]] || fail "desk exec ran on the host: $(cat "$FAKE_STATE/host-exec.log")"
 # Crash the OCI container: the next apply removes it before forgetting its row.
-OLD_CID="$(ls "$FAKE_STATE" | sed -n 's/^oci-//p' | head -n 1)"
+OLD_CID=""
+for f in "$FAKE_STATE"/oci-*; do [[ -e "$f" ]] && OLD_CID="${f##*/oci-}" && break; done
 [[ -n "$OLD_CID" ]] || fail "no OCI container started"
 echo false > "$FAKE_STATE/oci-$OLD_CID"
 echo "---crash---" >> "$FAKE_STATE/calls.log"
@@ -184,11 +189,13 @@ no_host_probe "during apply"
 
 # One control plane and one worker agent (with the fakes and the valkey-cli trap on its PATH) for
 # the agent-side checks below. The agent re-probes running replicas on every refresh pass.
-SRV_URL="http://127.0.0.1:17491"
+free_ports 3
+read -r SRV_PORT WEB_PORT EPH_PORT <<<"$FREE_PORTS"
+SRV_URL="http://127.0.0.1:$SRV_PORT"
 TOKEN="desk_smoke_token_containers"
 W_DB="$TMP_DIR/agent/worker.db"
 mkdir -p "$TMP_DIR/agent"
-start_server 17491 "$TMP_DIR/server.log" --token "$TOKEN" --state "$TMP_DIR/agent/server.db"
+start_server "$SRV_PORT" "$TMP_DIR/server.log" --token "$TOKEN" --state "$TMP_DIR/agent/server.db"
 PATH="$FAKE_BIN:$TRAP_BIN:$PATH" start_agent "$W_DB" "$TMP_DIR/agent.log" --server "$SRV_URL" --token "$TOKEN" \
   --name fake-worker --address 127.0.0.1 --interval 250
 wait_for 4 out_has 'fake-worker.*status=ready' "$DESK" nodes --server "$SRV_URL" --token "$TOKEN" || fail "fake-worker not ready"
@@ -218,8 +225,8 @@ no_host_probe "during agent refresh"
 remote_down
 
 echo "==> tcp probes: the agent refresh pass uses the start path's target (published host port, or in the container)"
-# web publishes 18991; its extra replica gets an ephemeral host port, which the fake `podman port`
-# reports as 18992. A listener on each logs every connection, so the probes' targets are visible.
+# web publishes WEB_PORT; its extra replica gets an ephemeral host port, which the fake `podman port`
+# reports as EPH_PORT. A listener on each logs every connection, so the probes' targets are visible.
 # valkey sits only on an internal network and publishes nothing: its tcp probe must run inside the
 # container (`podman exec <container> sh -c ...`), at start and on every refresh pass alike.
 TGT_LOG="$FAKE_STATE/tgt-conns.log"
@@ -236,21 +243,21 @@ def serve(port):
 for p in sys.argv[2:]: threading.Thread(target=serve, args=(int(p),), daemon=True).start()
 threading.Event().wait()
 PY
-python3 "$TMP_DIR/tgt_listen.py" "$TGT_LOG" 18991 18992 &
+python3 "$TMP_DIR/tgt_listen.py" "$TGT_LOG" "$WEB_PORT" "$EPH_PORT" &
 TGT_LISTEN_PID=$!
 PIDS="$PIDS $TGT_LISTEN_PID"
-echo "18991 127.0.0.1:18992" > "$FAKE_STATE/port-map"
+echo "$WEB_PORT 127.0.0.1:$EPH_PORT" > "$FAKE_STATE/port-map"
 cat > "$TMP_DIR/tgt.dcf" <<DCF
 name = tgt-smoke
 network { networks { "cache-net" { internal = true } } }
 workloads = [
-  { name = web, namespace = tgt, runtime = oci, image = "localhost/fake:1", replicas = 2, port = 18991, health = "tcp:18991" }
+  { name = web, namespace = tgt, runtime = oci, image = "localhost/fake:1", replicas = 2, port = $WEB_PORT, health = "tcp:$WEB_PORT" }
   { name = valkey, namespace = tgt, runtime = oci, image = "localhost/fake:1", networks = [cache-net], health = "tcp:6379" }
 ]
 DCF
 mark ---tgt-agent---
 "$DESK" apply "$TMP_DIR/tgt.dcf" --server "$SRV_URL" --token "$TOKEN" >/dev/null
-tgt_ephemeral() { grep -cx 18992 "$TGT_LOG" 2>/dev/null || true; }
+tgt_ephemeral() { grep -cx "$EPH_PORT" "$TGT_LOG" 2>/dev/null || true; }
 tgt_in_container() {
   local cid; cid="$(run_cid ---tgt-agent--- valkey)"
   [[ -n "$cid" ]] || { echo 0; return; }
@@ -259,10 +266,10 @@ tgt_in_container() {
 # One probe when each replica starts, then at least two refresh passes.
 tgt_probed() { [[ "$(tgt_ephemeral)" -ge 3 && "$(tgt_in_container)" -ge 3 ]]; }
 wait_for 12 tgt_probed || true
-[[ "$(tgt_ephemeral)" -ge 3 ]] || fail "refresh did not probe web's extra replica at its host port 18992 ($(tgt_ephemeral) connections): $(sort "$TGT_LOG" 2>/dev/null | uniq -c)"
+[[ "$(tgt_ephemeral)" -ge 3 ]] || fail "refresh did not probe web's extra replica at its host port $EPH_PORT ($(tgt_ephemeral) connections): $(sort "$TGT_LOG" 2>/dev/null | uniq -c)"
 [[ "$(tgt_in_container)" -ge 3 ]] || fail "valkey's unpublished tcp probe did not run in the container on start and refresh ($(tgt_in_container)): $(since ---tgt-agent--- | grep '^\[exec\]')"
 # The extra replica records its host port, and every replica stays healthy across refresh passes.
-"$DESK" get instances --state "$W_DB" | grep 'tgt/web .*port=18992$' >/dev/null || fail "web replica 1 host port not recorded: $("$DESK" get instances --state "$W_DB")"
+"$DESK" get instances --state "$W_DB" | grep "tgt/web .*port=$EPH_PORT\$" >/dev/null || fail "web replica 1 host port not recorded: $("$DESK" get instances --state "$W_DB")"
 sleep 1
 [[ "$(wstatus | grep -c 'tgt/.*running.*healthy=yes')" -eq 3 ]] || fail "a replica turned unhealthy on refresh: $(wstatus)"
 # The in-container check decides valkey's health, as for exec probes.
@@ -314,21 +321,24 @@ printf 'raw: "as is"\nno = rendering' | cmp - "$ROOT1/etc/app/raw.conf" || fail 
 printf '{\n  "name": "app",\n  "ports": [\n    8080\n  ]\n}\n' | cmp - "$ROOT1/etc/app/app.json" || fail "app.json differs"
 printf '%s' "$CFG_SECRET" | cmp - "$ROOT1/run/secrets/key" || fail "secret file differs"
 # Modes: 0644 by default, as declared, 0600 for a secret; owner as declared; the files root is private.
-[[ "$(ls -l "$ROOT1/etc/searxng/settings.yml" | cut -c1-10)" == "-rw-r--r--" ]] || fail "settings.yml mode: $(ls -l "$ROOT1/etc/searxng/settings.yml")"
-[[ "$(ls -l "$ROOT1/etc/app/raw.conf" | cut -c1-10)" == "-rw-r-----" ]] || fail "raw.conf mode: $(ls -l "$ROOT1/etc/app/raw.conf")"
-[[ "$(ls -l "$ROOT1/run/secrets/key" | cut -c1-10)" == "-rw-------" ]] || fail "secret file mode: $(ls -l "$ROOT1/run/secrets/key")"
-[[ "$(ls -ln "$ROOT1/etc/app/raw.conf" | awk '{print $3":"$4}')" == "$(id -u):$(id -g)" ]] || fail "raw.conf owner: $(ls -ln "$ROOT1/etc/app/raw.conf")"
-[[ "$(ls -ld "$TMP_DIR/cfg/files" | cut -c1-10)" == "drwx------" ]] || fail "files root mode: $(ls -ld "$TMP_DIR/cfg/files")"
+[[ "$(file_mode "$ROOT1/etc/searxng/settings.yml")" == "-rw-r--r--" ]] || fail "settings.yml mode: $(file_mode "$ROOT1/etc/searxng/settings.yml")"
+[[ "$(file_mode "$ROOT1/etc/app/raw.conf")" == "-rw-r-----" ]] || fail "raw.conf mode: $(file_mode "$ROOT1/etc/app/raw.conf")"
+[[ "$(file_mode "$ROOT1/run/secrets/key")" == "-rw-------" ]] || fail "secret file mode: $(file_mode "$ROOT1/run/secrets/key")"
+[[ "$(file_owner "$ROOT1/etc/app/raw.conf")" == "$(id -u):$(id -g)" ]] || fail "raw.conf owner: $(file_owner "$ROOT1/etc/app/raw.conf")"
+[[ "$(file_mode "$TMP_DIR/cfg/files")" == "drwx------" ]] || fail "files root mode: $(file_mode "$TMP_DIR/cfg/files")"
 # The secret's value never shows in desk's output, status, events or the runtime's arguments.
 for out in "$TMP_DIR/cfg-apply.out" "$FAKE_STATE/argv.log"; do
   if grep -F "$KEY_PART" "$out" >/dev/null; then fail "secret value leaked into $out"; fi
 done
 for sub in "status" "get instances" "get events" "get workloads" "describe web"; do
-  if "$DESK" $sub --state "$CFG_DB" 2>&1 | grep -F "$KEY_PART" >/dev/null; then fail "secret value shown by desk $sub"; fi
+  read -r -a sub_args <<<"$sub"
+  if "$DESK" "${sub_args[@]}" --state "$CFG_DB" 2>&1 | grep -F "$KEY_PART" >/dev/null; then fail "secret value shown by desk $sub"; fi
 done
 # crun: the bundle's config.json bind-mounts the file read-only.
-BUNDLE="$(ls -d "$TMP_DIR"/.desk/bundles/desk-cfg-boxed-* | head -n 1)"
-BOXED_SRC="$(ls -d "$TMP_DIR"/cfg/files/cfg/boxed/*/root/etc/boxed.yml)"
+bundles=("$TMP_DIR"/.desk/bundles/desk-cfg-boxed-*)
+BUNDLE="${bundles[0]}"
+boxed_srcs=("$TMP_DIR"/cfg/files/cfg/boxed/*/root/etc/boxed.yml)
+BOXED_SRC="${boxed_srcs[*]}"
 grep -F "{\"destination\":\"/etc/boxed.yml\",\"type\":\"bind\",\"source\":\"$BOXED_SRC\",\"options\":[\"rbind\",\"ro\"]}" "$BUNDLE/config.json" >/dev/null || fail "crun bundle lacks the file mount: $(cat "$BUNDLE/config.json")"
 # The same manifest again: nothing to roll out.
 mark ---cfg-same---
@@ -371,8 +381,9 @@ mark ---cfgmn---
 mn_run() { since ---cfgmn--- | grep '^\[run\].*\[desk.workload=web\]'; }
 wait_for 8 mn_run || fail "agent did not start the workload with files"
 MN_RUN="$(mn_run)"
-MN_KEY="$(ls -d "$TMP_DIR"/agent/files/cfg/web/*/root/run/secrets/key | head -n 1)"
-[[ -n "$MN_KEY" ]] || fail "agent wrote no secret file"
+mn_keys=("$TMP_DIR"/agent/files/cfg/web/*/root/run/secrets/key)
+MN_KEY="${mn_keys[0]}"
+[[ -e "$MN_KEY" ]] || fail "agent wrote no secret file"
 printf '%s' "$CFG_SECRET" | cmp - "$MN_KEY" || fail "agent secret file differs"
 printf 'greeting: hello\nport: 8080\n' | cmp - "$(dirname "$(dirname "$(dirname "$MN_KEY")")")/etc/app/app.yml" || fail "agent yaml file differs"
 echo "$MN_RUN" | grep -F "[-v][$MN_KEY:/run/secrets/key:ro]" >/dev/null || fail "agent did not mount the secret file: $MN_RUN"

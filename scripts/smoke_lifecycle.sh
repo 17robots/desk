@@ -3,9 +3,12 @@
 # `--help` everywhere, encrypted secrets, diff / apply / update / rollback / history, the
 # `desk dev` ingress proxy, and down.
 # Usage: scripts/smoke_lifecycle.sh [path/to/desk]
+# shellcheck source=smoke_lib.sh
 . "$(dirname "$0")/smoke_lib.sh" "$@"
 
 STATE_DB="$TMP_DIR/state.db"
+free_ports 2
+read -r ING_PORT APP_PORT <<<"$FREE_PORTS"
 down_local() { "$DESK" down --state "$STATE_DB" >/dev/null 2>&1; }
 SMOKE_CLEANUP=down_local
 
@@ -24,7 +27,8 @@ for c in $HELP_CMDS $HELP_SUBS; do
   for flag in --help -h; do
     out="$TMP_DIR/help.out"
     # Run in an empty directory with an empty HOME: nothing may be created, nothing may listen.
-    ( cd "$HELP_DIR" && HOME="$HELP_DIR" DESK_TOKEN= exec "$DESK" $(echo "$c" | tr '_' ' ') "$flag" ) >"$out" 2>&1 &
+    read -r -a sub <<<"${c//_/ }"
+    ( cd "$HELP_DIR" && HOME="$HELP_DIR" DESK_TOKEN='' exec "$DESK" "${sub[@]}" "$flag" ) >"$out" 2>&1 &
     pid=$!
     n=0
     while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
@@ -52,7 +56,7 @@ import http.server, os, sys
 
 ver = os.environ.get("APP_VERSION", "unknown")
 sec = os.environ.get("GREETING_SECRET", "missing")
-port = int(os.environ.get("PORT", "18911"))
+port = int(os.environ["PORT"])
 print(f"booted version={ver} secret_ok={sec == 'hello-from-secret'}", flush=True)
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -73,7 +77,7 @@ cat > "$TMP_DIR/v1.dcf" <<DCF
 name = smoke-cluster
 provider = local
 network {
-  ingress_port = 18910
+  ingress_port = $ING_PORT
 }
 workloads = [
   {
@@ -82,10 +86,10 @@ workloads = [
     cmd = [python3, "$TMP_DIR/server.py"]
     replicas = 1
     ports {
-      http = 18911
+      http = $APP_PORT
     }
     env {
-      PORT = "18911"
+      PORT = "$APP_PORT"
       APP_VERSION = v1
     }
     secrets {
@@ -94,14 +98,14 @@ workloads = [
     health {
       kind = http
       path = /healthz
-      port = 18911
+      port = $APP_PORT
       interval = 1s
       timeout = 1s
     }
     ingress {
       host = localhost
       path = /
-      port = 18911
+      port = $APP_PORT
     }
   }
 ]
@@ -128,12 +132,12 @@ echo "==> rollback to v1"
 "$DESK" history --state "$STATE_DB" | grep 'rollback to rev 1' >/dev/null || fail "history lacks the rollback"
 
 echo "==> live HTTP ingress proxy via desk dev"
-"$DESK" dev "$TMP_DIR/v1.dcf" --state "$STATE_DB" --port 18910 >"$TMP_DIR/dev.log" 2>&1 &
+"$DESK" dev "$TMP_DIR/v1.dcf" --state "$STATE_DB" --port "$ING_PORT" >"$TMP_DIR/dev.log" 2>&1 &
 DEV_PID=$!
 PIDS="$PIDS $DEV_PID"
-wait_for 3 curl -sf http://127.0.0.1:18910/_desk/health || true
-curl -sf http://127.0.0.1:18910/_desk/health | grep '"status":"ok"' >/dev/null || fail "desk dev health"
-curl -sf http://127.0.0.1:18910/hello | grep 'version=v1 path=/hello' >/dev/null || fail "desk dev proxy"
+wait_for 3 curl -sf "http://127.0.0.1:$ING_PORT/_desk/health" || true
+curl -sf "http://127.0.0.1:$ING_PORT/_desk/health" | grep '"status":"ok"' >/dev/null || fail "desk dev health"
+curl -sf "http://127.0.0.1:$ING_PORT/hello" | grep 'version=v1 path=/hello' >/dev/null || fail "desk dev proxy"
 stop_pid "$DEV_PID"
 
 echo "==> down"

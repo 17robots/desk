@@ -11,6 +11,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -66,10 +67,16 @@ def api(url, token, method, path, body=None):
         return r.status, json.loads(r.read().decode())
 
 
+def start_server(work, name, args):
+    # Output goes to a log file in `work`: an undrained pipe would stall a chatty server.
+    log = open(f"{work}/{name}.log", "w")
+    p = subprocess.Popen([DESK_BIN, "server"] + args, stdout=log, stderr=subprocess.STDOUT)
+    log.close()
+    return p
+
+
 def run_suite():
-    work = "/tmp/desk-chaos-bench"
-    shutil.rmtree(work, ignore_errors=True)
-    os.makedirs(work)
+    work = tempfile.mkdtemp(prefix="desk-chaos-bench-")
     procs = []
     results = {}
 
@@ -78,20 +85,18 @@ def run_suite():
         # DRILL 1: High-Concurrency API + Web UI Soak Test (10,000 requests)
         # ------------------------------------------------------------------
         p1 = free_port()
-        srv = subprocess.Popen(
-            [DESK_BIN, "server", "--port", str(p1), "--token", "tok-bench", "--state", f"{work}/bench.db", "--ui", "--node-ttl", "2"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        srv = start_server(work, "bench", ["--port", str(p1), "--token", "tok-bench", "--state", f"{work}/bench.db", "--ui", "--node-ttl", "2"])
         procs.append(srv)
         u1 = f"http://127.0.0.1:{p1}"
         wait_health(u1)
 
-        # Register 2 nodes
+        # Register 2 nodes; each heartbeats with the node credential its registration returns.
+        node_tokens = {}
         for n in ("worker-a", "worker-b"):
-            api(u1, "tok-bench", "POST", "/api/v1/nodes/register", {
+            _, reg = api(u1, "tok-bench", "POST", "/api/v1/nodes/register", {
                 "name": n, "address": "127.0.0.1", "cpu_total": 8000, "mem_total": 8589934592
             })
+            node_tokens[n] = reg["node_token"]
 
         rss_before = proc_rss_mib(srv.pid)
         fds_before = proc_fds(srv.pid)
@@ -164,7 +169,7 @@ def run_suite():
         t_fail = time.perf_counter()
         healed_ms = None
         for _ in range(45):
-            api(u1, "tok-bench", "POST", "/api/v1/nodes/worker-b/heartbeat", {"cpu_used": 100, "mem_used": 64 * 1024 * 1024})
+            api(u1, node_tokens["worker-b"], "POST", "/api/v1/nodes/worker-b/heartbeat", {"cpu_used": 100, "mem_used": 64 * 1024 * 1024})
             _, st = api(u1, "tok-bench", "GET", "/api/v1/status")
             _, nd = api(u1, "tok-bench", "GET", "/api/v1/nodes")
             nodes = {n["name"]: n["status"] for n in nd["nodes"]}
@@ -184,8 +189,8 @@ def run_suite():
         p_eu = free_port()
         with open(f"{work}/eu_pol.dcf", "w") as f:
             f.write("require_read_only_rootfs = true\n")
-        s_us = subprocess.Popen([DESK_BIN, "server", "--port", str(p_us), "--token", "tok-us", "--state", f"{work}/us.db"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        s_eu = subprocess.Popen([DESK_BIN, "server", "--port", str(p_eu), "--token", "tok-eu", "--state", f"{work}/eu.db", "--policy", f"{work}/eu_pol.dcf"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        s_us = start_server(work, "us", ["--port", str(p_us), "--token", "tok-us", "--state", f"{work}/us.db"])
+        s_eu = start_server(work, "eu", ["--port", str(p_eu), "--token", "tok-eu", "--state", f"{work}/eu.db", "--policy", f"{work}/eu_pol.dcf"])
         procs.extend([s_us, s_eu])
         u_us, u_eu = f"http://127.0.0.1:{p_us}", f"http://127.0.0.1:{p_eu}"
         wait_health(u_us)

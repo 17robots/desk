@@ -1,6 +1,6 @@
 # Desk Benchmarks & Chaos Engineering Proof
 
-Most measurements below are reproducible on this repository with [`scripts/chaos_bench.py`](scripts/chaos_bench.py); the multi-AZ CSI, GPU and 6-node soak rows with [`scripts/enterprise_soak.py`](scripts/enterprise_soak.py) (`python3 scripts/enterprise_soak.py ./build/desk`).
+Most measurements below are reproducible on this repository with [`scripts/chaos_bench.py`](scripts/chaos_bench.py); the multi-AZ CSI, GPU and 6-node soak rows with [`scripts/enterprise_soak.py`](scripts/enterprise_soak.py) (`python3 scripts/enterprise_soak.py ./build/desk`). Both run weekly against a release build ([`.github/workflows/soak.yml`](.github/workflows/soak.yml)).
 
 ```bash
 dyn build --release --output build/desk .

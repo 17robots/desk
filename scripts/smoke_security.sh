@@ -4,9 +4,11 @@
 # ownership, exec jobs bound to their creator and node, namespace-scoped listings, client token
 # precedence, OCI job exit codes on agents, and OIDC-only clusters.
 # Usage: scripts/smoke_security.sh [path/to/desk]   (needs curl and python3; podman is not needed)
+# shellcheck source=smoke_lib.sh
 . "$(dirname "$0")/smoke_lib.sh" "$@"
 
-PORT=17861
+free_ports 4
+read -r PORT PORT2 IDP_PORT PORT3 <<<"$FREE_PORTS"
 URL="http://127.0.0.1:$PORT"
 TOKEN="sec-master-token"
 STATE="$TMP_DIR/srv"
@@ -174,7 +176,6 @@ HOME="$TMP_DIR/home" DESK_TOKEN="$TOKEN" "$DESK" status --server "$URL" >/dev/nu
 
 echo "==> an OCI job that outlives ready_timeout on an agent reports its real exit code"
 install_fake_runtimes
-PORT2=17862
 URL2="http://127.0.0.1:$PORT2"
 start_server "$PORT2" "$TMP_DIR/server2.log" --token "$TOKEN" --state "$TMP_DIR/srv2.db"
 PATH="$FAKE_BIN:$PATH" start_agent "$TMP_DIR/j1.db" "$TMP_DIR/j1.log" --server "$URL2" --token "$TOKEN" --name j1 --address 127.0.0.1 --cpu 4000 --interval 250
@@ -213,16 +214,13 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
-  IDP_PORT=17863
   python3 -I "$TMP_DIR/idp.py" "$IDP_PORT" "$TMP_DIR/jwt" >"$TMP_DIR/idp.log" 2>&1 &
   PIDS="$PIDS $!"
   wait_for 10 test -s "$TMP_DIR/jwt" || fail "IdP did not start"
   JWT="$(cat "$TMP_DIR/jwt")"
-  OIDC_FLAGS="--oidc-issuer http://127.0.0.1:$IDP_PORT --oidc-jwks-url http://127.0.0.1:$IDP_PORT/jwks --oidc-audience desk"
-  PORT3=17864
+  OIDC_FLAGS=(--oidc-issuer "http://127.0.0.1:$IDP_PORT" --oidc-jwks-url "http://127.0.0.1:$IDP_PORT/jwks" --oidc-audience desk)
   URL3="http://127.0.0.1:$PORT3"
-  # shellcheck disable=SC2086
-  "$DESK" server --port "$PORT3" $OIDC_FLAGS --state "$TMP_DIR/srv3/s.db" >"$TMP_DIR/server3a.log" 2>&1 &
+  "$DESK" server --port "$PORT3" "${OIDC_FLAGS[@]}" --state "$TMP_DIR/srv3/s.db" >"$TMP_DIR/server3a.log" 2>&1 &
   S3=$!
   if wait_for 5 grep 'bootstrap-subject' "$TMP_DIR/server3a.log"; then
     wait "$S3" 2>/dev/null && fail "the refusing server exited 0"
@@ -230,8 +228,7 @@ PY
     stop_pid "$S3"
     fail "an OIDC-only server without --bootstrap-subject started"
   fi
-  # shellcheck disable=SC2086
-  start_server "$PORT3" "$TMP_DIR/server3.log" $OIDC_FLAGS --bootstrap-subject ops --state "$TMP_DIR/srv3/s.db"
+  start_server "$PORT3" "$TMP_DIR/server3.log" "${OIDC_FLAGS[@]}" --bootstrap-subject ops --state "$TMP_DIR/srv3/s.db"
   S3=$LAST_PID
   grep 'join token' "$TMP_DIR/server3.log" >/dev/null && fail "an OIDC-only server printed a join token"
   start_agent "$TMP_DIR/o1.db" "$TMP_DIR/o1.log" --server "$URL3" --token "$JWT" --name o1 --address 127.0.0.1 --cpu 4000 --interval 250
@@ -242,8 +239,7 @@ PY
   wait_for 20 status_has "$URL3" "$JWT" '"status":"running"' || fail "o1 never ran the workload (node credential heartbeats)"
   # After a restart (a revision exists) no bootstrap subject is needed and node credentials stay valid.
   stop_pid "$S3"
-  # shellcheck disable=SC2086
-  start_server "$PORT3" "$TMP_DIR/server3b.log" $OIDC_FLAGS --state "$TMP_DIR/srv3/s.db"
+  start_server "$PORT3" "$TMP_DIR/server3b.log" "${OIDC_FLAGS[@]}" --state "$TMP_DIR/srv3/s.db"
   : > "$TMP_DIR/o1.log"
   sleep 2
   grep 'rejected' "$TMP_DIR/o1.log" >/dev/null && fail "node credential rejected after a restart"

@@ -20,8 +20,8 @@ import concurrent.futures
 import http.server
 import json
 import os
-import resource
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -49,6 +49,20 @@ def count_proc_fds(pid: int) -> int:
         return len(os.listdir(f"/proc/{pid}/fd"))
     except Exception:
         return 0
+
+
+def free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def spawn(cmd, env, log_path):
+    # Output goes to a log file: an undrained pipe would stall a chatty server or agent.
+    with open(log_path, "w") as log:
+        return subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
 
 def main():
@@ -111,7 +125,7 @@ def main():
     ebs_port = ebs_srv.server_address[1]
     threading.Thread(target=ebs_srv.serve_forever, daemon=True).start()
 
-    srv_port = 18443
+    srv_port = free_port()
     token = "soak-enterprise-token"
     base = f"http://127.0.0.1:{srv_port}"
     hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -141,10 +155,10 @@ def main():
     procs = []
     agents = {}
     try:
-        srv = subprocess.Popen(
+        srv = spawn(
             [desk_bin, "server", "--state", state_db, "--port", str(srv_port),
              "--token", token, "--node-ttl", "2", "--ui"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env, os.path.join(tmp, "server.log"),
         )
         procs.append(srv)
 
@@ -176,7 +190,7 @@ def main():
             ]
             if gmod:
                 cmd += ["--gpu-model", gmod]
-            p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p = spawn(cmd, env, os.path.join(tmp, f"agent-{nm}.log"))
             procs.append(p)
             agents[nm] = p
 
@@ -188,7 +202,7 @@ def main():
             time.sleep(0.15)
         _, nr = api("GET", "/api/v1/nodes")
         assert len(nr["nodes"]) == 6, f"expected 6 live nodes, got {len(nr['nodes'])}"
-        print(f"[PASS] 6 live multi-AZ worker agents registered (az1 H100x4 + 2xCPU, az2 A100x4 + 2xCPU)")
+        print("[PASS] 6 live multi-AZ worker agents registered (az1 H100x4 + 2xCPU, az2 A100x4 + 2xCPU)")
 
         rss_before = read_proc_rss_mib(srv.pid)
         fds_before = count_proc_fds(srv.pid)

@@ -2,6 +2,7 @@
 # DCF packages (`desk pkg` with SHA-256 pinned desk.lock) and the GitOps sync controller
 # (`desk gitops --once` against a local Git repository that uses the package).
 # Usage: scripts/smoke_gitops.sh [path/to/desk]
+# shellcheck source=smoke_lib.sh
 . "$(dirname "$0")/smoke_lib.sh" "$@"
 
 STATE_DB="$TMP_DIR/state.db"

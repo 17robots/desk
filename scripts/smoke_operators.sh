@@ -2,12 +2,15 @@
 # Operators and CRDs on a single node, driven through a saved context: the built-in postgres CRD,
 # an external HTTP operator (redis), kubectl-style get / describe / exec, and the `desk ui` snapshot.
 # Usage: scripts/smoke_operators.sh [path/to/desk]
+# shellcheck source=smoke_lib.sh
 . "$(dirname "$0")/smoke_lib.sh" "$@"
 
 STATE_DB="$TMP_DIR/state.db"
 export DESK_CONFIG="$TMP_DIR/config.dcf"
 down_local() { "$DESK" down --state "$STATE_DB" >/dev/null 2>&1; }
 SMOKE_CLEANUP=down_local
+free_ports 1
+OP_PORT="$FREE_PORTS"
 
 echo "==> contexts (~/.desk/config.dcf via DESK_CONFIG)"
 "$DESK" context set dev --state "$STATE_DB"
@@ -70,10 +73,10 @@ replicas = 1
 
 http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 PY
-python3 "$TMP_DIR/redis_operator.py" 17922 &
+python3 "$TMP_DIR/redis_operator.py" "$OP_PORT" &
 PIDS="$PIDS $!"
-wait_for 3 curl -sf http://127.0.0.1:17922/schema || fail "operator did not start"
-"$DESK" operator register redis http://127.0.0.1:17922 --state "$STATE_DB"
+wait_for 3 curl -sf "http://127.0.0.1:$OP_PORT/schema" || fail "operator did not start"
+"$DESK" operator register redis "http://127.0.0.1:$OP_PORT" --state "$STATE_DB"
 "$DESK" operator list --state "$STATE_DB" | grep 'redis.*\[http\]' >/dev/null || fail "operator list"
 
 echo "==> apply the built-in postgres CRD and the external redis CRD (state from the active context)"

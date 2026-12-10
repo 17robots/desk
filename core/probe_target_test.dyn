@@ -12,7 +12,6 @@ use "std/net"
 use "std/net/socket"
 use "std/process"
 use "std/testing"
-use "std/time"
 
 fn target_is(t: ProbeTarget, kind: ProbeTargetKind, port: u16) bool {
   return t.kind == kind && t.port == port
@@ -123,22 +122,6 @@ fn test_container_port_probe_cmd_shape() {
   testing.expect(!bytes.contains(ContainerHttpProbeScript, "rm -rf"), "path not spliced")
 }
 
-fn probe_target_test_dir(arena: *mem.Arena, name: str) str {
-  dir := strings.format(arena, "/tmp/desk-probe-target-test/{}", name)
-  if fs.exists(dir) {
-    fs.remove_tree_in(arena, dir) catch {}
-  }
-  fs.make_directory_all(dir) catch {}
-  return dir
-}
-
-fn write_script(arena: *mem.Arena, path: str, body: str) {
-  fs.write_all(path, body) catch {}
-  args: [3][]const u8 = ["/bin/chmod", "+x", path]
-  no_cap := process.Captured{}
-  _ = process.capture(arena, "/bin/chmod", args[..], process.Options{ group: true }, process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 1024, error_limit: 1024 }) catch no_cap
-}
-
 // A container CLI stand-in that logs its argv bracketed and then runs the in-container command on
 // this machine (`<cli> exec <container> <cmd...>`), so the real check script runs against a real
 // listener on 127.0.0.1.
@@ -167,30 +150,28 @@ fn log_lines(arena: *mem.Arena, text: str) []str {
   return out
 }
 
-fn read_log(arena: *mem.Arena, path: str) str {
-  empty: []u8
-  return fs.read_all(arena, path, 64 * 1024) catch empty
-}
-
 // The in-container tcp check goes through `<cli> exec <container> sh -c ...` and its exit status
 // decides health: open port healthy, closed port unhealthy.
 fn test_container_port_probe_runs_through_runtime_exec() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := probe_target_test_dir(arena, "port-probe")
+  dir := new_test_dir(arena, "probe-target-port-probe")
+  defer remove_test_dir(arena, dir)
   cli := write_passthrough_cli(arena, dir)
-  port: u16 = 19437
-  addr := socket.ipv4(127, 0, 0, 1, port)
+  // Port 0: the kernel picks a free port, so concurrent test runs never collide.
+  addr := socket.ipv4(127, 0, 0, 1, 0)
   ln := net.listen_tcp_ipv4(&addr, 8) catch {
     testing.expect(false, "listen failed")
     return
   }
+  port := bound_port_of(ln.descriptor)
+  testing.expect(port != 0, "listener bound a port")
   inst := InstanceRecord{ runtime: "oci", container_id: "desk-cache-valkey-0-abc" }
   probe := ProbeSpec{ kind: .Tcp, port: port, timeout_ns: 2000000000 }
   ok := run_container_port_probe(arena, cli, &inst, &probe, port)
   testing.expect(ok.ok, ok.detail)
   testing.expect(bytes.contains(ok.detail, "in container"), ok.detail)
-  log := read_log(arena, strings.format(arena, "{}/argv.log", dir))
+  log := read_text(arena, strings.format(arena, "{}/argv.log", dir))
   want := strings.format(arena, "[exec][desk-cache-valkey-0-abc][sh][-c][{}][desk-probe][{}][2]\n", ContainerTcpProbeScript, port)
   testing.expect(bytes.equal(log, want), log)
 
@@ -240,7 +221,8 @@ fn write_exec_trap(arena: *mem.Arena, dir: str) str {
 fn test_desk_exec_containerd_and_crun_run_in_container() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := probe_target_test_dir(arena, "desk-exec")
+  dir := new_test_dir(arena, "probe-target-desk-exec")
+  defer remove_test_dir(arena, dir)
   ctr := write_fake_runtime_cli(arena, dir, "ctr")
   crun := write_fake_runtime_cli(arena, dir, "crun")
   trap := write_exec_trap(arena, dir)
@@ -255,7 +237,7 @@ fn test_desk_exec_containerd_and_crun_run_in_container() {
   c2 := runtime_exec_in_container(arena, crun, &crun_inst, cmd[..]) catch empty_cap
   testing.expect(c2.exit.finished && c2.exit.code == 7, "crun exit status propagated")
 
-  log := read_log(arena, strings.format(arena, "{}/argv.log", dir))
+  log := read_text(arena, strings.format(arena, "{}/argv.log", dir))
   lines := log_lines(arena, log)
   testing.expect(lines.len >= 2, log)
   if lines.len >= 2 {
@@ -268,7 +250,7 @@ fn test_desk_exec_containerd_and_crun_run_in_container() {
   // Without a container id there is nothing to exec into.
   c3 := runtime_exec_in_container(arena, crun, &InstanceRecord{ runtime: "crun" }, cmd[..]) catch empty_cap
   testing.expect(!c3.exit.finished, "exec without a container id")
-  testing.expect(bytes.equal(read_log(arena, strings.format(arena, "{}/argv.log", dir)), log), "no exec without a container id")
+  testing.expect(bytes.equal(read_text(arena, strings.format(arena, "{}/argv.log", dir)), log), "no exec without a container id")
 }
 
 // Through the public entry point, a containerd or crun instance never runs the command on the host,
@@ -276,7 +258,8 @@ fn test_desk_exec_containerd_and_crun_run_in_container() {
 fn test_desk_exec_never_falls_back_to_host() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := probe_target_test_dir(arena, "no-host-fallback")
+  dir := new_test_dir(arena, "probe-target-no-host-fallback")
+  defer remove_test_dir(arena, dir)
   trap := write_exec_trap(arena, dir)
   cmd: [2]str = [trap, "x"]
   empty_cap := process.Captured{}
@@ -289,5 +272,5 @@ fn test_desk_exec_never_falls_back_to_host() {
   proc := InstanceRecord{ id: "y", runtime: "process", pid: 1 }
   pc := runtime_exec(arena, &proc, cmd[..]) catch empty_cap
   testing.expect(pc.exit.finished && pc.exit.code == 0, "process exec")
-  testing.expect(bytes.equal(read_log(arena, strings.format(arena, "{}/host-ran", dir)), "x\n"), "process exec runs on the host")
+  testing.expect(bytes.equal(read_text(arena, strings.format(arena, "{}/host-ran", dir)), "x\n"), "process exec runs on the host")
 }
