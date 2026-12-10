@@ -6,7 +6,9 @@
 # the old leader, back as a standby, can scale the workload up and down for that agent. A publish
 # and a volume claim whose COMMIT reply the Postgres proxy drops are each kept when the COMMIT
 # landed, refused when it did not, and answered 503 when Postgres cannot be asked afterwards; operator
-# registrations are shared through either replica.
+# registrations are shared through either replica. A drain whose publish is lost touches no disk a
+# running replica uses, and a placement waiting for its volume says so; one that lands moves the
+# volumes after its publish.
 #
 # Postgres comes from DESK_HA_PG_URL when it is set (a server this run may create a database on,
 # such as CI's service container; needs psql), else from a throwaway podman container of
@@ -601,5 +603,69 @@ span="$(sql "SELECT (max(due_at) - min(due_at)) / 60 + 1 FROM desk_schedule_runs
 # above: one row per due minute (unique index), every row closed ok by its node exactly once, and
 # as many commands run as rows.
 [[ "$(sql "SELECT count(*) FROM desk_node_jobs WHERE state <> 'done'")" == 0 ]] || fail "jobs left over: $(sql 'SELECT req_id, state FROM desk_node_jobs')"
+
+echo "==> a drain whose publish is lost leaves every disk where it was; one that lands moves them after"
+# A csi-exec plugin that logs each operation with its request, and two workloads that mount its
+# volumes, placed on ha-w1 before a second node joins.
+cat > "$TMP_DIR/csi.sh" <<'SH'
+#!/bin/sh
+printf '%s %s\n' "$1" "$DESK_CSI_REQUEST" >> "$(dirname "$0")/csi_ops.log"
+echo '{"ok":true,"provider_id":"smoke-vol"}'
+SH
+chmod +x "$TMP_DIR/csi.sh"
+: > "$TMP_DIR/csi_ops.log"
+cat > "$TMP_DIR/cluster4.dcf" <<DCF
+name = ha-smoke
+workloads = [
+  { name = store, runtime = process, cmd = [/bin/sh, "-c", "sleep 600"], volumes = ["vdata:/data:1GiB"] },
+  { name = cache, runtime = process, cmd = [/bin/sh, "-c", "sleep 600"], volumes = ["vdata2:/data:1GiB"] }
+]
+volumes {
+  vdata { driver = csi-exec, csi_plugin = "$TMP_DIR/csi.sh", size = 1GiB }
+  vdata2 { driver = csi-exec, csi_plugin = "$TMP_DIR/csi.sh", size = 1GiB }
+}
+DCF
+cli "$S1" apply "$TMP_DIR/cluster4.dcf" >"$TMP_DIR/apply4.out" 2>&1 || fail "apply the volume workloads: $(cat "$TMP_DIR/apply4.out")"
+# pv NAME: where volume NAME is, its phase and generation.
+pv() { sql "SELECT attached_node || '|' || phase || '|' || generation FROM desk_volumes WHERE name = '$1'"; }
+pv_on() { [[ "$(pv "$1")" == "$2|bound|"* ]]; }
+runs_on() { "$DESK" status --state "$1" | grep "default/$2.*running" >/dev/null; }
+for v in vdata vdata2; do pv_on "$v" ha-w1 || fail "$v is not attached to ha-w1 after the apply: $(pv "$v")"; done
+for w in store cache; do wait_for 15 runs_on "$TMP_DIR/agent.db" "$w" || fail "ha-w1 does not run $w: $("$DESK" status --state "$TMP_DIR/agent.db")"; done
+start_agent "$TMP_DIR/agent2.db" "$TMP_DIR/agent2.log" --server "$S1" --token "$TOKEN" --name ha-w2 \
+  --address 127.0.0.1 --cpu 4000 --interval 250
+wait_for 10 out_has 'ha-w2.*status=ready' cli "$S2" nodes || fail "the second node did not join: $(cli "$S2" nodes)"
+# vdata2's provision failed (as far as the records say): cache waits for it, and says why.
+sql "UPDATE desk_volumes SET phase = 'failed', attached_node = '', generation = generation + 1, seq = nextval('desk_volumes_seq') WHERE name = 'vdata2'" >/dev/null
+waiting='default/cache  node=ha-w1  waiting_for_volume (volume default/vdata2 failed to provision and will be provisioned again)'
+for url in "$S1" "$S2"; do
+  wait_for 10 out_has "$waiting" cli "$url" status || fail "$url does not show cache waiting for its volume: $(cli "$url" status)"
+done
+get_has "$S2" /api/v1/status '"status":"waiting_for_volume","reason":"volume default/vdata2 failed to provision' || fail "the status API has no reason: $(cat "$TMP_DIR/body")"
+vdata_before="$(pv vdata)"
+ops_before="$(wc -l < "$TMP_DIR/csi_ops.log")"
+# The drain needs vdata2 provisioned first, so it is planned twice; the second plan's publish is
+# lost. vdata, which has to move off ha-w1, is not touched: store keeps running with its disk.
+arm lost 'pg_advisory_xact_lock\(7357003\)' 'ha-w2'
+c="$(http POST "$S1/api/v1/nodes/ha-w1/drain" "$TOKEN" '{}')"; fired
+if [[ "$c" != 503 ]] || ! grep -F 'was not applied' "$TMP_DIR/body" >/dev/null; then fail "a drain whose publish was lost answered HTTP $c: $(cat "$TMP_DIR/body")"; fi
+new_ops="$(tail -n +"$((ops_before + 1))" "$TMP_DIR/csi_ops.log")"
+grep -E '^provision .*"name":"vdata2"' <<<"$new_ops" >/dev/null || fail "the drain did not provision vdata2 before its publish: $new_ops"
+grep -F '"name":"vdata"' <<<"$new_ops" && fail "the refused drain touched vdata: $new_ops"
+[[ "$(pv vdata)" == "$vdata_before" ]] || fail "the refused drain changed vdata's record: $vdata_before -> $(pv vdata)"
+runs_on "$TMP_DIR/agent.db" store || fail "store stopped on ha-w1: $("$DESK" status --state "$TMP_DIR/agent.db")"
+runs_on "$TMP_DIR/agent2.db" store && fail "the refused drain started store on ha-w2"
+out_has 'ha-w1.*status=ready' cli "$S2" nodes || fail "the refused drain left ha-w1 cordoned: $(cli "$S2" nodes)"
+# vdata2 was attached to ha-w2 for the plan that lost (no replica used it there): the leader moves
+# it to ha-w1, where cache waits for it.
+wait_for 45 pv_on vdata2 ha-w1 || fail "the leader did not move vdata2 to the replica waiting for it: $(pv vdata2)"
+wait_for 15 runs_on "$TMP_DIR/agent.db" cache || fail "cache does not run on ha-w1 again: $("$DESK" status --state "$TMP_DIR/agent.db")"
+ops_before="$(wc -l < "$TMP_DIR/csi_ops.log")"
+[[ "$(http POST "$S1/api/v1/nodes/ha-w1/drain" "$TOKEN" '{}')" == 200 ]] || fail "drain ha-w1: $(cat "$TMP_DIR/body")"
+for v in vdata vdata2; do wait_for 15 pv_on "$v" ha-w2 || fail "$v did not move with the drain: $(pv "$v")"; done
+new_ops="$(tail -n +"$((ops_before + 1))" "$TMP_DIR/csi_ops.log")"
+grep -E '^detach .*"name":"vdata".*"node":"ha-w1"' <<<"$new_ops" >/dev/null || fail "vdata was not fenced off ha-w1: $new_ops"
+for w in store cache; do wait_for 15 runs_on "$TMP_DIR/agent2.db" "$w" || fail "ha-w2 does not run $w: $("$DESK" status --state "$TMP_DIR/agent2.db")"; done
+wait_for 15 out_has 'ha-w1.*status=cordoned' cli "$S2" nodes || fail "ha-w1 is not cordoned: $(cli "$S2" nodes)"
 
 pass "HA SMOKE TEST PASSED! ($runs cron runs over $span minutes, leader failover)"
