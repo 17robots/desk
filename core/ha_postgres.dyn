@@ -19,6 +19,8 @@ use "std/sync"
 use "std/time"
 
 pub const DeskLeaderLockId: i64 = 7357001
+// Transaction advisory lock that serializes replicas publishing the placement set.
+const DeskPlacementsLockId: i64 = 7357003
 const PgPoolSize: usize = 8
 
 pub struct PgUrl {
@@ -493,27 +495,33 @@ pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
   return won
 }
 
-// Persists a cluster revision row into PostgreSQL `desk_revisions` and points the active revision
-// at it. Its version is assigned by Postgres (one more than the last published by any replica), so
-// every replica, this one included, sees each publish exactly once in `ha_sync_from_postgres`.
-pub fn ha_publish_revision(arena: *mem.Arena, ha: *HaPostgres, cluster_name: str, canonical_dcf: str) {
-  if !ha.enabled { return }
+// A cluster revision to make the active one, published with the placements planned from it (see
+// `ha_publish_placements`); `name` "" for none.
+pub struct HaRevision {
+  name: str,
+  canonical_dcf: str,
+}
+
+// Within a publish transaction: persists a cluster revision row into `desk_revisions` and points
+// the active revision at it. Its version is assigned by Postgres (one more than the last published
+// by any replica), so every replica, this one included, sees each publish exactly once in
+// `ha_sync_from_postgres`. Returns that version, 0 on failure.
+fn pg_publish_revision(arena: *mem.Arena, cli: *pgdb.Client, rev: HaRevision, healthy: *bool) i64 {
   now := strings.format(arena, "{}", now_unix_secs())
-  rparams: [5][]const u8 = [cluster_name, short_hash(arena, canonical_dcf), canonical_dcf, now, "published"]
-  ins := ha_query(arena, ha, "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5)", rparams[..])
-  if !ins.ok { return }
-  params: [2][]const u8 = [strings.format(arena, "{}\n{}", cluster_name, canonical_dcf), now]
-  res := ha_query(
+  rparams: [5][]const u8 = [rev.name, short_hash(arena, rev.canonical_dcf), rev.canonical_dcf, now, "published"]
+  if !pg_tx_step(arena, cli, "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5)", rparams[..], healthy) { return 0 }
+  params: [2][]const u8 = [strings.format(arena, "{}\n{}", rev.name, rev.canonical_dcf), now]
+  res := pgdb.query_params(
+    cli,
     arena,
-    ha,
     "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('active_revision', $1, 1, $2::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver",
     params[..],
-  )
-  if !res.ok || res.rows.len == 0 || res.rows[0].fields.len == 0 { return }
-  ver := pg_i64(res.rows[0].fields[0].value)
-  sync.lock(&ha.lock)
-  if ver > ha.last_synced_ver { ha.last_synced_ver = ver }
-  sync.unlock(&ha.lock)
+  ) catch {
+    healthy.* = false
+    return 0
+  }
+  if res.has_error || res.rows.len != 1 || res.rows[0].fields.len == 0 { return 0 }
+  return pg_i64(res.rows[0].fields[0].value)
 }
 
 // Row-level node upsert into PostgreSQL `desk_nodes` via the connection pool.
@@ -633,17 +641,46 @@ fn pg_replace_placements(arena: *mem.Arena, cli: *pgdb.Client, assigns: []const 
 
 // Replaces the shared placement set (every assignment and DNS record) with this replica's, after
 // it changed them, in one transaction, and bumps its version so the other replicas reload the
-// whole set (see `ha_sync_from_postgres`): removals reach them too.
-pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord) {
-  if !ha.enabled { return }
+// whole set (see `ha_sync_from_postgres`): removals reach them too. Publishes are serialized by an
+// advisory lock and succeed only when the shared set is still the version this replica last
+// loaded or published, so a replica never overwrites a change it has not seen. `rev`, when named,
+// becomes the active revision in the same transaction: every revision change also replaces the
+// placements, so the version check covers a revision this replica has not seen too. Returns false
+// when the set moved on (or Postgres failed): nothing was shared, and the caller reloads.
+pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, rev: HaRevision) bool {
+  if !ha.enabled { return true }
+  sync.lock(&ha.lock)
+  have := ha.placements_ver
+  sync.unlock(&ha.lock)
   idx := ha_pool_acquire(arena, ha)
-  if idx >= PgPoolSize { return }
+  if idx >= PgPoolSize { return false }
   cli := &ha.pool[idx].client
   healthy := true
   none: [0][]const u8
   ver: i64 = 0
+  rev_ver: i64 = 0
+  conflict := false
   if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
-    ver = pg_replace_placements(arena, cli, assigns, dns, &healthy)
+    lock_sql := strings.format(arena, "SELECT pg_advisory_xact_lock({})", DeskPlacementsLockId)
+    if pg_tx_step(arena, cli, lock_sql, none[..], &healthy) {
+      cur := pgdb.query_params(cli, arena, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..]) catch {
+        healthy = false
+        break pgdb.QueryResult{ has_error: true }
+      }
+      if !cur.has_error {
+        shared: i64 = 0
+        if cur.rows.len > 0 && cur.rows[0].fields.len > 0 { shared = pg_i64(cur.rows[0].fields[0].value) }
+        if shared != have {
+          conflict = true
+        } else {
+          ver = pg_replace_placements(arena, cli, assigns, dns, &healthy)
+          if ver > 0 && rev.name.len > 0 {
+            rev_ver = pg_publish_revision(arena, cli, rev, &healthy)
+            if rev_ver == 0 { ver = 0 }
+          }
+        }
+      }
+    }
     if healthy {
       fin := "COMMIT"
       if ver == 0 { fin = "ROLLBACK" }
@@ -651,13 +688,28 @@ pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []cons
     }
   }
   ha_pool_release(ha, idx, healthy)
-  if ver > 0 {
-    sync.lock(&ha.lock)
-    if ver > ha.placements_ver { ha.placements_ver = ver }
-    sync.unlock(&ha.lock)
-  } else {
-    console.eprintln("desk ha: could not publish the assignments to PostgreSQL; other replicas keep the previous set")
+  if ver == 0 {
+    if conflict {
+      console.eprintln("desk ha: another replica changed the assignments first; this change is dropped and the shared ones reloaded")
+    } else {
+      console.eprintln("desk ha: could not publish the assignments to PostgreSQL; the shared ones are reloaded")
+    }
+    return false
   }
+  sync.lock(&ha.lock)
+  if ver > ha.placements_ver { ha.placements_ver = ver }
+  if rev_ver > ha.last_synced_ver { ha.last_synced_ver = rev_ver }
+  sync.unlock(&ha.lock)
+  return true
+}
+
+// Makes the next `ha_sync_from_postgres` reload the shared placement set and active revision
+// whatever this replica last saw, after a change of its own could not be shared.
+pub fn ha_force_resync(ha: *HaPostgres) {
+  sync.lock(&ha.lock)
+  ha.placements_ver = -1
+  ha.last_synced_ver = 0
+  sync.unlock(&ha.lock)
 }
 
 // Loads the whole shared placement set when another replica published a newer one. Returns true
@@ -668,8 +720,10 @@ fn ha_load_placements(arena: *mem.Arena, ha: *HaPostgres, store: *const StateSto
   sync.unlock(&ha.lock)
   none: [0][]const u8
   vres := ha_query(arena, ha, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..])
-  if !vres.ok || vres.rows.len == 0 || vres.rows[0].fields.len == 0 { return false }
-  ver := pg_i64(vres.rows[0].fields[0].value)
+  if !vres.ok { return false }
+  // No set published yet: version 0, the shared assignments are whatever rows exist.
+  ver: i64 = 0
+  if vres.rows.len > 0 && vres.rows[0].fields.len > 0 { ver = pg_i64(vres.rows[0].fields[0].value) }
   if ver <= have { return false }
   ares := ha_query(arena, ha, "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments", none[..])
   if !ares.ok { return false }
@@ -691,7 +745,7 @@ fn ha_load_placements(arena: *mem.Arena, ha: *HaPostgres, store: *const StateSto
   }
   store_commit(store)
   sync.lock(&ha.lock)
-  if ver > ha.placements_ver { ha.placements_ver = ver }
+  ha.placements_ver = ver
   sync.unlock(&ha.lock)
   return true
 }

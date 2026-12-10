@@ -142,6 +142,28 @@ wait_for 15 agent_replicas 2 || fail "the agent did not start the second replica
 cli "$S1" scale app 1 >/dev/null || fail "scale down through the standby"
 wait_for 15 agent_replicas 1 || fail "the agent did not stop the removed replica: $("$DESK" status --state "$TMP_DIR/agent.db")"
 
+echo "==> concurrent scales through both replicas: each is applied whole or refused with a retry"
+shared_app() { sql "SELECT count(*) FROM desk_assignments WHERE namespace = 'default' AND workload = 'app'"; }
+shared_rev_replicas() { sql "SELECT coalesce(substring(v from 'replicas *= *([0-9]+)'), '1') FROM desk_ha_kv WHERE k = 'active_revision'"; }
+replica_app() { [[ "$(cli "$1" status | grep -c 'default/app')" == "$2" ]]; }
+applied=0
+for i in 1 2 3 4 5 6; do
+  cli "$S1" scale app 3 >"$TMP_DIR/race1.$i" 2>&1 & r1=$!
+  cli "$S2" scale app 2 >"$TMP_DIR/race2.$i" 2>&1 & r2=$!
+  wait "$r1" && applied=$((applied + 1)) || grep -q 'retry' "$TMP_DIR/race1.$i" || fail "scale through S1: $(cat "$TMP_DIR/race1.$i")"
+  wait "$r2" && applied=$((applied + 1)) || grep -q 'retry' "$TMP_DIR/race2.$i" || fail "scale through S2: $(cat "$TMP_DIR/race2.$i")"
+  want="$(shared_rev_replicas)"
+  [[ "$(shared_app)" == "$want" ]] || fail "round $i: $(shared_app) shared assignments for a revision of $want replicas"
+done
+[[ "$applied" -gt 0 ]] || fail "no concurrent scale was applied"
+want="$(shared_rev_replicas)"
+wait_for 10 replica_app "$S1" "$want" || fail "S1 shows $(cli "$S1" status | grep -c 'default/app') replicas, not $want"
+wait_for 10 replica_app "$S2" "$want" || fail "S2 shows $(cli "$S2" status | grep -c 'default/app') replicas, not $want"
+wait_for 15 agent_replicas "$want" || fail "the agent runs $("$DESK" status --state "$TMP_DIR/agent.db" | grep -c 'default/app.*running') replicas, not $want"
+echo "    $applied of 12 scales applied, the others refused; both replicas and the agent agree on $want"
+cli "$S2" scale app 1 >/dev/null || fail "scale back down"
+wait_for 15 agent_replicas 1 || fail "the agent did not go back to one replica"
+
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3

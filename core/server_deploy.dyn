@@ -366,7 +366,11 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       return
     }
   }
-  cp_assignments_changed_locked(arena, cp)
+  if !cp_cluster_changed_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 409, json_err(arena, HaConflictError))
+    return
+  }
   if prev_rev.id > 0 && !bytes.equal(prev_rev.cluster_hash, loaded.cluster.cluster_hash) && sched.placements.len > 0 {
     max_to: i64 = 30
     for w in expanded.cluster.workloads {
@@ -391,7 +395,6 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       ns_lock_key = loaded.cluster.workloads[0].namespace
     }
     _ = ha_ns_lock(arena, &cp.ha, ns_lock_key)
-    ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf)
     ha_record_audit(arena, &cp.ha, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len))
     ha_ns_unlock(arena, &cp.ha, ns_lock_key)
   }
@@ -550,11 +553,12 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
   _ = save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
   record_event(cp.store, "system", "rollout", "auto-rollback", note) catch {}
   store_commit(cp.store)
-  cp_assignments_changed_locked(arena, cp)
-  cp.last_rollout_state = "rolled_back"
-  if cp.ha.enabled {
-    ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf)
+  if !cp_cluster_changed_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }) {
+    // Lost to another replica's change, which supersedes the failed rollout.
+    cp.last_rollout_state = "failed"
+    return
   }
+  cp.last_rollout_state = "rolled_back"
   console.eprintln("desk server: {}", note)
 }
 
@@ -696,7 +700,11 @@ fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   clear_dns_records(cp.store) catch {}
   record_audit(cp.store, auth.subject, "down", "cluster", "ok", strings.format(arena, "cleared={}", existing.len)) catch {}
   store_commit(cp.store)
-  cp_assignments_changed_locked(arena, cp)
+  if !cp_assignments_changed_locked(arena, cp) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 409, json_err(arena, HaConflictError))
+    return
+  }
   sync.unlock(&cp.lock)
   console.println("desk server: cleared {} assignment(s) (workers will drain on next heartbeat)", existing.len)
   try send_json(res, 200, strings.format(arena, "{{\"cleared\":{}}}", existing.len))
@@ -811,9 +819,10 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   rev_id := save_revision(cp.store, next_loaded.cluster.name, next_loaded.cluster.cluster_hash, next_loaded.cluster.canonical_dcf, note) catch 0
   record_event(cp.store, ns, wl, "scale", note) catch {}
   store_commit(cp.store)
-  cp_assignments_changed_locked(arena, cp)
-  if cp.ha.enabled {
-    ha_publish_revision(arena, &cp.ha, next_loaded.cluster.name, next_loaded.cluster.canonical_dcf)
+  if !cp_cluster_changed_locked(arena, cp, HaRevision{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 409, json_err(arena, HaConflictError))
+    return
   }
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"revision\":{},\"namespace\":{},\"workload\":{},\"replicas\":{},\"placements\":{}}}", rev_id, json.write_string(arena, ns), json.write_string(arena, wl), replicas, sched.placements.len))
@@ -864,7 +873,11 @@ fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
     record_event(cp.store, ns, wl, "restart", strings.format(arena, "remote restart ({} replica(s))", restarted)) catch {}
   }
   store_commit(cp.store)
-  if restarted > 0 { cp_assignments_changed_locked(arena, cp) }
+  if restarted > 0 && !cp_assignments_changed_locked(arena, cp) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 409, json_err(arena, HaConflictError))
+    return
+  }
   sync.unlock(&cp.lock)
 
   if restarted == 0 {
@@ -1034,14 +1047,17 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   note := strings.format(arena, "rollback to rev {}", rev_num)
   new_rev := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
   store_commit(cp.store)
-  cp_assignments_changed_locked(arena, cp)
+  if !cp_cluster_changed_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 409, json_err(arena, HaConflictError))
+    return
+  }
   if cp.ha.enabled {
     ns_lock_key := loaded.cluster.name
     if loaded.cluster.workloads.len > 0 && loaded.cluster.workloads[0].namespace.len > 0 {
       ns_lock_key = loaded.cluster.workloads[0].namespace
     }
     _ = ha_ns_lock(arena, &cp.ha, ns_lock_key)
-    ha_publish_revision(arena, &cp.ha, loaded.cluster.name, loaded.cluster.canonical_dcf)
     ha_record_audit(arena, &cp.ha, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", new_rev, sched.placements.len))
     ha_ns_unlock(arena, &cp.ha, ns_lock_key)
   }

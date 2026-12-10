@@ -61,6 +61,9 @@ struct ControlPlane {
   rollout_timeout_secs: i64,
   last_rollout_state: str,
   last_autoscale_at: i64,
+  // HA: rescheduling off a dead node could not be shared (another replica changed the
+  // assignments first), so the leader places again on its next pass.
+  reheal_pending: bool,
   // Heartbeat statuses dropped because they named instances not assigned to the reporting node.
   ignored_status_count: u64,
   ignored_status_logged: bool,
@@ -205,13 +208,35 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
 
 // Notes that this replica changed the assignments or DNS records: its agents fetch them again,
 // and under --pg-url the shared set in Postgres is replaced with this replica's, so every other
-// replica (and the agents that heartbeat to it) gets the change too, removals included.
-fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) {
+// replica (and the agents that heartbeat to it) gets the change too, removals included. Returns
+// false when the change could not be shared because another replica changed the set first (or
+// Postgres failed): this replica then drops it, reloads the shared set and active revision, and
+// the caller reports the conflict (or tries again on a later pass).
+fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
+  return cp_cluster_changed_locked(arena, cp, HaRevision{})
+}
+
+// As `cp_assignments_changed_locked`, for a change that also made `rev` the active revision; under
+// --pg-url both are shared in one transaction, or neither is.
+fn cp_cluster_changed_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision) bool {
   cp.assignments_version += 1
-  if !cp.ha.enabled { return }
-  assigns := list_assignments(arena, cp.store) catch { return }
-  dns := list_dns_records(arena, cp.store) catch { return }
-  ha_publish_placements(arena, &cp.ha, assigns, dns)
+  if !cp.ha.enabled { return true }
+  assigns := list_assignments(arena, cp.store) catch []
+  dns := list_dns_records(arena, cp.store) catch []
+  if ha_publish_placements(arena, &cp.ha, assigns, dns, rev) { return true }
+  ha_force_resync(&cp.ha)
+  _ = ha_sync_from_postgres(arena, &cp.ha, cp.store)
+  cp.assignments_version += 1
+  return false
+}
+
+// The error a request gets when its change lost a race with another replica's (see above).
+const HaConflictError: str = "another control-plane replica changed the cluster at the same time; this change was not applied, retry it"
+
+struct RotatedSecret {
+  namespace: str,
+  workload: str,
+  prev: str,
 }
 
 fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
@@ -224,6 +249,7 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
   if !expanded.ok { return 0 }
   assigns := list_assignments(arena, cp.store) catch []
   rolled: usize = 0
+  restore := array.make_borrowing<RotatedSecret>(arena)
   now := now_unix_secs()
   for i in 0..expanded.cluster.workloads.len {
     w := &expanded.cluster.workloads[i]
@@ -236,6 +262,7 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     }
     if bytes.equal(prev, fp) { continue }
     put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
+    array.push(&restore, RotatedSecret{ namespace: w.namespace, workload: w.name, prev: prev })
     for j in 0..assigns.len {
       a := assigns[j]
       if !bytes.equal(a.namespace, w.namespace) || !bytes.equal(a.workload, w.name) { continue }
@@ -252,7 +279,11 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     record_audit(cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
     rolled += 1
   }
-  if rolled > 0 { cp_assignments_changed_locked(arena, cp) }
+  if rolled > 0 && !cp_assignments_changed_locked(arena, cp) {
+    // Lost to another replica's change: restore the old fingerprints so the next pass rolls again.
+    for r in restore.items { put_secret_version_fp(cp.store, r.namespace, r.workload, r.prev) catch {} }
+    return 0
+  }
   return rolled
 }
 
@@ -464,7 +495,15 @@ fn cp_health_loop(cp: *ControlPlane) {
     if is_leader {
       cp_check_rollout_locked(tick_arena, cp)
       healed := heal_failed_nodes_once(tick_arena, cp.store, cp.cloud_cfg.node_ttl_secs)
-      if healed > 0 { cp_assignments_changed_locked(tick_arena, cp) }
+      changed := healed > 0
+      if healed == 0 && cp.reheal_pending {
+        // The last rescheduling lost to another replica's change: place again on the set reloaded
+        // since, unless that set already moved everything off the dead nodes.
+        ttl := cp.cloud_cfg.node_ttl_secs
+        if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
+        changed = reschedule_active_revision(tick_arena, cp.store, ttl)
+      }
+      cp.reheal_pending = changed && !cp_assignments_changed_locked(tick_arena, cp)
       if tick % 5 == 0 {
         scaled := cp_autoscale_once_locked(tick_arena, cp)
         if scaled > 0 {
@@ -668,6 +707,11 @@ pub fn serve_control_plane_opts(
   }
   if cp.ha.enabled {
     _ = ha_elect_leader(tok_arena, &cp.ha)
+    // Load the shared state before serving: a change made from a cache that has not seen the
+    // shared placement set would only be refused as a conflict.
+    sync_arena := mem.arena_alloc(0)
+    _ = ha_sync_from_postgres(sync_arena, &cp.ha, cp.store)
+    mem.arena_release(sync_arena)
   }
   defer ha_disconnect(&cp.ha)
   no_t: *posix.Thread = nil
