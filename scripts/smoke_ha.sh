@@ -176,7 +176,10 @@ span="$(sql "SELECT (max(due_at) - min(due_at)) / 60 + 1 FROM desk_schedule_runs
 [[ "$ok_runs" == "$runs" ]] || fail "not every run finished ok: $(sql 'SELECT * FROM desk_schedule_runs')"
 [[ "$runs" == "$span" ]] || fail "$runs runs over $span due minutes: $(sql 'SELECT due_at FROM desk_schedule_runs ORDER BY due_at')"
 [[ "$(cron_lines)" == "$runs" ]] || fail "the agent ran $(cron_lines) cron commands for $runs due minutes: $(cat "$TMP_DIR/cron.log")"
-[[ "$(sort "$TMP_DIR/cron.log" | uniq -d)" == "" ]] || fail "a minute ran twice: $(cat "$TMP_DIR/cron.log")"
+# cron.log holds the wall-clock minute each command ran, not its due minute: the run that waited
+# for the paused agent can run in the same minute as the next one. Once per due minute is proven
+# above: one row per due minute (unique index), every row closed ok by its node exactly once, and
+# as many commands run as rows.
 [[ "$(sql "SELECT count(*) FROM desk_node_jobs WHERE state <> 'done'")" == 0 ]] || fail "jobs left over: $(sql 'SELECT req_id, state FROM desk_node_jobs')"
 
 pass "HA SMOKE TEST PASSED! ($runs cron runs over $span minutes, leader failover)"
