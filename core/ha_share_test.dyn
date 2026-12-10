@@ -206,11 +206,14 @@ struct FakeVolumeLedger {
   rec: PersistentVolumeRecord,
   seq: i64,
   down: bool,
+  // Claims get no answer at COMMIT and cannot be read back (settles still go through).
+  unknown: bool,
 }
 
 fn fake_volume_write(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVolumeRecord, expect: i64) i32 {
   f := #cast(*FakeVolumeLedger, ctx)
   if f.down { return VolumeLedgerDown }
+  if f.unknown && next.generation != expect { return VolumeUnknown }
   if expect == 0 && f.have { return VolumeConflict }
   if expect != 0 && (!f.have || f.rec.generation != expect) { return VolumeConflict }
   f.rec = next.*
@@ -493,5 +496,41 @@ fn test_seq_pulls_ignore_writer_clocks() {
   testing.expect(second.next == 13 && !second.changed, "a status update is applied without counting as a move")
   got := list_assignments(arena, &store) catch []
   testing.expect(got.len == 1 && bytes.equal(got[0].status, "running") && got[0].healthy, "the status stamped at t=1 is applied")
+}
+
+// A claim whose COMMIT got no answer is read back: it went through only if the ledger holds it
+// (its generation and nonce); untouched, it did not land; changed since, another replica won.
+// When that cannot be told, nothing is done on the backend and nothing is recorded locally.
+fn test_volume_claim_lost_at_commit() {
+  testing.expect(volume_claim_outcome(true, 3, "n-1", "n-1", 3, 2) == VolumeWritten, "the claim landed")
+  testing.expect(volume_claim_outcome(true, 2, "n-0", "n-1", 3, 2) == VolumeLedgerDown, "the record is untouched: it did not land")
+  testing.expect(volume_claim_outcome(false, 0, "", "n-1", 1, 0) == VolumeLedgerDown, "no record yet: the provision claim did not land")
+  testing.expect(volume_claim_outcome(true, 3, "n-2", "n-1", 3, 2) == VolumeConflict, "another replica claimed the same generation")
+  testing.expect(volume_claim_outcome(true, 4, "n-2", "n-1", 3, 2) == VolumeConflict, "another replica changed it since")
+  testing.expect(volume_claim_outcome(true, 1, "n-2", "n-1", 1, 0) == VolumeConflict, "another replica provisioned it")
+  testing.expect(volume_claim_status(VolumeUnknown) == 503, "an unknown claim is a 503")
+
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-unknown")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log))
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{ unknown: true }
+  l := volume_ledger(arena, fake_volume_write, fake, false)
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  err := reconcile_cluster_volumes(arena, &store, &l, &cluster, on_n1[..])
+  testing.expect(bytes.contains(err, "did not confirm the claim"), strings.format(arena, "the reconcile stops, got '{}'", err))
+  testing.expect(l.outcome == VolumeUnknown, "with the claim's outcome unknown")
+  testing.expect(read_text(arena, csi_log).len == 0, "the backend was never asked")
+  testing.expect((list_persistent_volumes(arena, &store) catch []).len == 0, "nothing is recorded locally")
 }
 

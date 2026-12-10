@@ -75,6 +75,10 @@ pub struct HaPostgres {
   secrets_next_seq: i64,
   revoked_next_seq: i64,
   assignments_next_seq: i64,
+  // Volume claims whose COMMIT got no answer and could not be read back (`VolumeUnknown`), to be
+  // released by `ha_release_volume_claims`; their strings live in `release_arena`.
+  releases: array.Array<VolumeRelease>,
+  release_arena: *mem.Arena,
   lock: sync.Mutex,
   pool: [PgPoolSize]PgPoolSlot,
   pool_hits: u64,
@@ -235,7 +239,7 @@ pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
 // Then, under the write locks of the tables pulled by sequence (volumes, secrets, revoked tokens
 // and assignments; see `pg_seq_write`), each gains its `seq` column, and the rows that have none
 // (written before, or by an older release) are numbered, so the other replicas pull them.
-const PgInitSchemaSql: str = "SELECT pg_advisory_xact_lock(7357002); CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS origin_id BIGINT NOT NULL DEFAULT 0; CREATE UNIQUE INDEX IF NOT EXISTS desk_audit_log_origin ON desk_audit_log (origin, origin_id) WHERE origin <> ''; ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS segment INTEGER NOT NULL DEFAULT 0; CREATE TABLE IF NOT EXISTS desk_replicas (origin TEXT PRIMARY KEY, nonce TEXT NOT NULL, seen_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at)); CREATE TABLE IF NOT EXISTS desk_node_jobs (req_id TEXT PRIMARY KEY, creator TEXT NOT NULL, node_name TEXT NOT NULL, instance_id TEXT NOT NULL, cmd_json TEXT NOT NULL, cron_run BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL, exit_code BIGINT NOT NULL DEFAULT -1, output TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, sent_at BIGINT NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS desk_node_jobs_by_node ON desk_node_jobs (node_name, state); CREATE TABLE IF NOT EXISTS desk_dns_records (fqdn TEXT NOT NULL, address TEXT NOT NULL, port BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (fqdn, address, port)); CREATE TABLE IF NOT EXISTS desk_custom_resources (namespace TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, spec_dcf TEXT NOT NULL, phase TEXT NOT NULL, message TEXT NOT NULL, children_dcf TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, kind, name)); CREATE TABLE IF NOT EXISTS desk_volumes (namespace TEXT NOT NULL, name TEXT NOT NULL, driver TEXT NOT NULL, provider_id TEXT NOT NULL, size_bytes BIGINT NOT NULL, access_mode TEXT NOT NULL, zone TEXT NOT NULL, storage_class TEXT NOT NULL, csi_plugin TEXT NOT NULL, attached_node TEXT NOT NULL, mount_path TEXT NOT NULL, phase TEXT NOT NULL, generation BIGINT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); ALTER TABLE desk_volumes ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_volumes_seq; CREATE INDEX IF NOT EXISTS desk_volumes_by_seq ON desk_volumes (seq); CREATE TABLE IF NOT EXISTS desk_events (id BIGSERIAL PRIMARY KEY, origin TEXT NOT NULL, origin_id BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at BIGINT NOT NULL, UNIQUE (origin, origin_id)); CREATE TABLE IF NOT EXISTS desk_live_metrics (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, cpu_pct BIGINT NOT NULL, mem_mib BIGINT NOT NULL, log_tail TEXT NOT NULL, updated_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS desk_live_metrics_by_time ON desk_live_metrics (updated_at); DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_schedule_runs' AND column_name = 'ran_at') THEN ALTER TABLE desk_schedule_runs ADD COLUMN IF NOT EXISTS id BIGSERIAL, ADD COLUMN IF NOT EXISTS node TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS dispatched_at BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS exit_code BIGINT NOT NULL DEFAULT -1, ADD COLUMN IF NOT EXISTS output TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS ran_at BIGINT NOT NULL DEFAULT 1; CREATE UNIQUE INDEX IF NOT EXISTS desk_schedule_runs_id ON desk_schedule_runs (id); END IF; IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_nodes' AND column_name = 'gpu_total') THEN ALTER TABLE desk_nodes ADD COLUMN IF NOT EXISTS gpu_total BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_used BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_model TEXT NOT NULL DEFAULT ''; ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS gpu_indices TEXT NOT NULL DEFAULT ''; END IF; END $$; SELECT pg_advisory_xact_lock(7357005), pg_advisory_xact_lock(7357006), pg_advisory_xact_lock(7357007), pg_advisory_xact_lock(7357008); ALTER TABLE desk_secrets ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT false; CREATE SEQUENCE IF NOT EXISTS desk_secrets_seq; CREATE INDEX IF NOT EXISTS desk_secrets_by_seq ON desk_secrets (seq); ALTER TABLE desk_revoked_tokens ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_revoked_tokens_seq; CREATE INDEX IF NOT EXISTS desk_revoked_tokens_by_seq ON desk_revoked_tokens (seq); ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_assignments_seq; CREATE INDEX IF NOT EXISTS desk_assignments_by_seq ON desk_assignments (seq); ALTER TABLE desk_volumes ALTER COLUMN seq SET DEFAULT nextval('desk_volumes_seq'); ALTER TABLE desk_secrets ALTER COLUMN seq SET DEFAULT nextval('desk_secrets_seq'); ALTER TABLE desk_revoked_tokens ALTER COLUMN seq SET DEFAULT nextval('desk_revoked_tokens_seq'); ALTER TABLE desk_assignments ALTER COLUMN seq SET DEFAULT nextval('desk_assignments_seq'); UPDATE desk_volumes SET seq = nextval('desk_volumes_seq') WHERE seq = 0; UPDATE desk_secrets SET seq = nextval('desk_secrets_seq') WHERE seq = 0; UPDATE desk_revoked_tokens SET seq = nextval('desk_revoked_tokens_seq') WHERE seq = 0; UPDATE desk_assignments SET seq = nextval('desk_assignments_seq') WHERE seq = 0;"
+const PgInitSchemaSql: str = "SELECT pg_advisory_xact_lock(7357002); CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS origin_id BIGINT NOT NULL DEFAULT 0; CREATE UNIQUE INDEX IF NOT EXISTS desk_audit_log_origin ON desk_audit_log (origin, origin_id) WHERE origin <> ''; ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS segment INTEGER NOT NULL DEFAULT 0; CREATE TABLE IF NOT EXISTS desk_replicas (origin TEXT PRIMARY KEY, nonce TEXT NOT NULL, seen_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at)); CREATE TABLE IF NOT EXISTS desk_node_jobs (req_id TEXT PRIMARY KEY, creator TEXT NOT NULL, node_name TEXT NOT NULL, instance_id TEXT NOT NULL, cmd_json TEXT NOT NULL, cron_run BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL, exit_code BIGINT NOT NULL DEFAULT -1, output TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, sent_at BIGINT NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS desk_node_jobs_by_node ON desk_node_jobs (node_name, state); CREATE TABLE IF NOT EXISTS desk_dns_records (fqdn TEXT NOT NULL, address TEXT NOT NULL, port BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (fqdn, address, port)); CREATE TABLE IF NOT EXISTS desk_custom_resources (namespace TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, spec_dcf TEXT NOT NULL, phase TEXT NOT NULL, message TEXT NOT NULL, children_dcf TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, kind, name)); CREATE TABLE IF NOT EXISTS desk_volumes (namespace TEXT NOT NULL, name TEXT NOT NULL, driver TEXT NOT NULL, provider_id TEXT NOT NULL, size_bytes BIGINT NOT NULL, access_mode TEXT NOT NULL, zone TEXT NOT NULL, storage_class TEXT NOT NULL, csi_plugin TEXT NOT NULL, attached_node TEXT NOT NULL, mount_path TEXT NOT NULL, phase TEXT NOT NULL, generation BIGINT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); ALTER TABLE desk_volumes ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS claim TEXT NOT NULL DEFAULT ''; CREATE SEQUENCE IF NOT EXISTS desk_volumes_seq; CREATE INDEX IF NOT EXISTS desk_volumes_by_seq ON desk_volumes (seq); CREATE TABLE IF NOT EXISTS desk_events (id BIGSERIAL PRIMARY KEY, origin TEXT NOT NULL, origin_id BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at BIGINT NOT NULL, UNIQUE (origin, origin_id)); CREATE TABLE IF NOT EXISTS desk_live_metrics (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, cpu_pct BIGINT NOT NULL, mem_mib BIGINT NOT NULL, log_tail TEXT NOT NULL, updated_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS desk_live_metrics_by_time ON desk_live_metrics (updated_at); DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_schedule_runs' AND column_name = 'ran_at') THEN ALTER TABLE desk_schedule_runs ADD COLUMN IF NOT EXISTS id BIGSERIAL, ADD COLUMN IF NOT EXISTS node TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS dispatched_at BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS exit_code BIGINT NOT NULL DEFAULT -1, ADD COLUMN IF NOT EXISTS output TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS ran_at BIGINT NOT NULL DEFAULT 1; CREATE UNIQUE INDEX IF NOT EXISTS desk_schedule_runs_id ON desk_schedule_runs (id); END IF; IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_nodes' AND column_name = 'gpu_total') THEN ALTER TABLE desk_nodes ADD COLUMN IF NOT EXISTS gpu_total BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_used BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_model TEXT NOT NULL DEFAULT ''; ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS gpu_indices TEXT NOT NULL DEFAULT ''; END IF; END $$; SELECT pg_advisory_xact_lock(7357005), pg_advisory_xact_lock(7357006), pg_advisory_xact_lock(7357007), pg_advisory_xact_lock(7357008); ALTER TABLE desk_secrets ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT false; CREATE SEQUENCE IF NOT EXISTS desk_secrets_seq; CREATE INDEX IF NOT EXISTS desk_secrets_by_seq ON desk_secrets (seq); ALTER TABLE desk_revoked_tokens ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_revoked_tokens_seq; CREATE INDEX IF NOT EXISTS desk_revoked_tokens_by_seq ON desk_revoked_tokens (seq); ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_assignments_seq; CREATE INDEX IF NOT EXISTS desk_assignments_by_seq ON desk_assignments (seq); ALTER TABLE desk_volumes ALTER COLUMN seq SET DEFAULT nextval('desk_volumes_seq'); ALTER TABLE desk_secrets ALTER COLUMN seq SET DEFAULT nextval('desk_secrets_seq'); ALTER TABLE desk_revoked_tokens ALTER COLUMN seq SET DEFAULT nextval('desk_revoked_tokens_seq'); ALTER TABLE desk_assignments ALTER COLUMN seq SET DEFAULT nextval('desk_assignments_seq'); UPDATE desk_volumes SET seq = nextval('desk_volumes_seq') WHERE seq = 0; UPDATE desk_secrets SET seq = nextval('desk_secrets_seq') WHERE seq = 0; UPDATE desk_revoked_tokens SET seq = nextval('desk_revoked_tokens_seq') WHERE seq = 0; UPDATE desk_assignments SET seq = nextval('desk_assignments_seq') WHERE seq = 0;"
 
 fn pg_close_slot_conn(slot: *PgPoolSlot) {
   if slot.connected {
@@ -639,41 +643,88 @@ fn pg_volume_params(arena: *mem.Arena, v: *const PersistentVolumeRecord) [14][]c
 }
 
 const PgVolumeColumns: str = "namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at"
+const PgVolumeSelect: str = "SELECT namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at FROM desk_volumes"
 const PgVolumeValues: str = "$1, $2, $3, $4, $5::bigint, $6, $7, $8, $9, $10, $11, $12, $13::bigint, $14::bigint"
 const PgVolumeSet: str = "driver = $3, provider_id = $4, size_bytes = $5::bigint, access_mode = $6, zone = $7, storage_class = $8, csi_plugin = $9, attached_node = $10, mount_path = $11, phase = $12, generation = $13::bigint, updated_at = $14::bigint"
 
-// The shared volume ledger's write (a `VolumeWriteFn`, with `ctx` the replica's HaPostgres):
-// writes `next` only while the shared record still has generation `expect` (0: only when there is
-// none). Writes are serialized by an advisory lock and each takes the next `seq`, so replicas pull
-// them in the order they were committed whatever the clocks of the replicas that made them.
+// A volume claim to release: `rec` is the volume's state before the claim, in the claimed
+// generation; it is written only where the ledger still holds claim `nonce`.
+pub struct VolumeRelease {
+  rec: PersistentVolumeRecord,
+  nonce: str,
+}
+
+// What a claim of generation `claim_gen` over `expect` (0: none) came to, read back after its
+// COMMIT got no answer: `found` whether the volume has a record, with `gen` and `claim` (the
+// nonce of the claim that wrote it).
+pub fn volume_claim_outcome(found: bool, gen: i64, claim: str, nonce: str, claim_gen: i64, expect: i64) i32 {
+  if found && gen == claim_gen && bytes.equal(claim, nonce) { return VolumeWritten }
+  // Untouched: the claim did not land.
+  if (!found && expect == 0) || (found && gen == expect) { return VolumeLedgerDown }
+  // Another replica changed the volume (over this claim, if it landed: its record is gone).
+  return VolumeConflict
+}
+
+// Writes volume record `next` to `desk_volumes` if the shared record has generation `expect` (0:
+// none). A claim (a new generation) is tagged with a random nonce, so one whose COMMIT got no
+// answer is read back on another connection (`ha_volume_claim_readback`): if it landed the caller
+// goes on with the backend call; if that cannot be told the claim is queued to be released
+// (`ha_release_volume_claims`), and the caller does nothing on the backend. A settle (`next` in
+// generation `expect`) whose COMMIT got no answer is written again later by `ha_push_volumes`.
 pub fn ha_write_volume(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVolumeRecord, expect: i64) i32 {
   ha := #cast(*HaPostgres, ctx)
   if !ha.enabled { return VolumeWritten }
+  is_claim := next.generation != expect
+  nonce: str = ""
+  if is_claim {
+    raw: [12]u8
+    random.fill(raw[..]) catch {}
+    nonce = hex_encode(arena, raw[..])
+  }
+  // What a release writes back: the record the claim replaces, or a failed provision.
+  release := next.*
+  if expect == 0 {
+    release.phase = "failed"
+    release.attached_node = ""
+    release.mount_path = ""
+  }
   idx := ha_pool_acquire(arena, ha)
   if idx >= PgPoolSize { return VolumeLedgerDown }
   cli := &ha.pool[idx].client
   healthy := true
   none: [0][]const u8
   outcome := VolumeLedgerDown
+  commit_lost := false
   if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
     lock_sql := strings.format(arena, "SELECT pg_advisory_xact_lock({})", DeskVolumesLockId)
     if pg_tx_step(arena, cli, lock_sql, none[..], &healthy) {
       vp := pg_volume_params(arena, next)
+      params := array.make_borrowing<[]const u8>(arena)
+      for p in vp { array.push(&params, p) }
+      array.push(&params, nonce)
       res := pgdb.QueryResult{ has_error: true }
       if expect == 0 {
-        sql := strings.format(arena, "INSERT INTO desk_volumes ({}, seq) VALUES ({}, nextval('desk_volumes_seq')) ON CONFLICT (namespace, name) DO NOTHING RETURNING seq", PgVolumeColumns, PgVolumeValues)
-        res = pgdb.query_params(cli, arena, sql, vp[..]) catch {
+        sql := strings.format(arena, "INSERT INTO desk_volumes ({}, claim, seq) VALUES ({}, $15, nextval('desk_volumes_seq')) ON CONFLICT (namespace, name) DO NOTHING RETURNING seq", PgVolumeColumns, PgVolumeValues)
+        res = pgdb.query_params(cli, arena, sql, params.items) catch {
           healthy = false
           break pgdb.QueryResult{ has_error: true }
         }
       } else {
-        params := array.make_borrowing<[]const u8>(arena)
-        for p in vp { array.push(&params, p) }
+        if is_claim {
+          key: [3][]const u8 = [next.namespace, next.name, strings.format(arena, "{}", expect)]
+          cur := pgdb.query_params(cli, arena, strings.format(arena, "{} WHERE namespace = $1 AND name = $2 AND generation = $3::bigint", PgVolumeSelect), key[..]) catch {
+            healthy = false
+            break pgdb.QueryResult{ has_error: true }
+          }
+          if !cur.has_error && cur.rows.len == 1 && cur.rows[0].fields.len >= 14 { release = pg_volume(cur.rows[0].fields) }
+        }
         array.push(&params, strings.format(arena, "{}", expect))
-        sql := strings.format(arena, "UPDATE desk_volumes SET {}, seq = nextval('desk_volumes_seq') WHERE namespace = $1 AND name = $2 AND generation = $15::bigint RETURNING seq", PgVolumeSet)
-        res = pgdb.query_params(cli, arena, sql, params.items) catch {
-          healthy = false
-          break pgdb.QueryResult{ has_error: true }
+        sql := strings.format(arena, "UPDATE desk_volumes SET {}, claim = $15, seq = nextval('desk_volumes_seq') WHERE namespace = $1 AND name = $2 AND generation = $16::bigint RETURNING seq", PgVolumeSet)
+        if healthy {
+          res = pgdb.query_params(cli, arena, sql, params.items) catch {
+            healthy = false
+            break pgdb.QueryResult{ has_error: true }
+          }
         }
       }
       if !res.has_error {
@@ -686,13 +737,122 @@ pub fn ha_write_volume(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVo
     if healthy {
       fin := "COMMIT"
       if outcome != VolumeWritten { fin = "ROLLBACK" }
-      if !pg_tx_step(arena, cli, fin, none[..], &healthy) && outcome == VolumeWritten { outcome = VolumeLedgerDown }
+      if !pg_tx_step(arena, cli, fin, none[..], &healthy) && outcome == VolumeWritten {
+        outcome = VolumeLedgerDown
+        commit_lost = true
+      }
     } else {
       outcome = VolumeLedgerDown
     }
   }
   ha_pool_release(ha, idx, healthy)
+  if commit_lost && is_claim {
+    outcome = ha_volume_claim_readback(arena, ha, next, expect, nonce)
+    if outcome == VolumeUnknown {
+      release.generation = next.generation
+      release.updated_at = now_unix_secs()
+      if release.updated_at <= next.updated_at { release.updated_at = next.updated_at + 1 }
+      ha_queue_volume_release(ha, &release, nonce)
+      console.eprintln("desk ha: the claim on volume {}/{} (generation {}) got no answer; it is released once PostgreSQL answers", next.namespace, next.name, next.generation)
+    }
+  }
   return outcome
+}
+
+// Reads back on another connection what became of a claim whose COMMIT got no answer (see
+// `volume_claim_outcome`). Taking the volumes lock waits for that transaction if Postgres is still
+// running it; VolumeUnknown when the read fails too.
+fn ha_volume_claim_readback(arena: *mem.Arena, ha: *HaPostgres, next: *const PersistentVolumeRecord, expect: i64, nonce: str) i32 {
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return VolumeUnknown }
+  cli := &ha.pool[idx].client
+  healthy := true
+  none: [0][]const u8
+  outcome := VolumeUnknown
+  if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
+    lock_sql := strings.format(arena, "SELECT pg_advisory_xact_lock({})", DeskVolumesLockId)
+    if pg_tx_step(arena, cli, "SET LOCAL lock_timeout = '5s'", none[..], &healthy) && pg_tx_step(arena, cli, lock_sql, none[..], &healthy) {
+      key: [2][]const u8 = [next.namespace, next.name]
+      cur := pgdb.query_params(cli, arena, "SELECT generation, claim FROM desk_volumes WHERE namespace = $1 AND name = $2", key[..]) catch {
+        healthy = false
+        break pgdb.QueryResult{ has_error: true }
+      }
+      if !cur.has_error {
+        found := cur.rows.len > 0 && cur.rows[0].fields.len >= 2
+        gen: i64 = 0
+        claim: str = ""
+        if found {
+          gen = pg_i64(cur.rows[0].fields[0].value)
+          claim = cur.rows[0].fields[1].value
+        }
+        outcome = volume_claim_outcome(found, gen, claim, nonce, next.generation, expect)
+      }
+    }
+    if healthy { _ = pg_tx_step(arena, cli, "ROLLBACK", none[..], &healthy) }
+  }
+  ha_pool_release(ha, idx, healthy)
+  return outcome
+}
+
+fn ha_queue_volume_release(ha: *HaPostgres, rec: *const PersistentVolumeRecord, nonce: str) {
+  sync.lock(&ha.lock)
+  defer sync.unlock(&ha.lock)
+  if ha.release_arena == nil {
+    ha.release_arena = mem.arena_alloc(0)
+    ha.releases = array.make_borrowing<VolumeRelease>(ha.release_arena)
+  }
+  a := ha.release_arena
+  c := rec.*
+  c.namespace = strings.clone(a, rec.namespace)
+  c.name = strings.clone(a, rec.name)
+  c.driver = strings.clone(a, rec.driver)
+  c.provider_id = strings.clone(a, rec.provider_id)
+  c.access_mode = strings.clone(a, rec.access_mode)
+  c.zone = strings.clone(a, rec.zone)
+  c.storage_class = strings.clone(a, rec.storage_class)
+  c.csi_plugin = strings.clone(a, rec.csi_plugin)
+  c.attached_node = strings.clone(a, rec.attached_node)
+  c.mount_path = strings.clone(a, rec.mount_path)
+  c.phase = strings.clone(a, rec.phase)
+  array.push(&ha.releases, VolumeRelease{ rec: c, nonce: strings.clone(a, nonce) })
+}
+
+// Releases the volume claims queued by `ha_write_volume`: each writes the volume's previous state
+// back, in the claimed generation, where the ledger still holds that claim (a claim that never
+// landed, or that another replica already changed, is left alone). Kept queued while Postgres
+// does not answer. Returns how many are still queued.
+pub fn ha_release_volume_claims(arena: *mem.Arena, ha: *HaPostgres) usize {
+  if !ha.enabled { return 0 }
+  // Copied out (the queue is only appended to while this runs); the strings stay in
+  // `release_arena`, which is reset only once the queue is empty.
+  todo := array.make_borrowing<VolumeRelease>(arena)
+  sync.lock(&ha.lock)
+  if ha.release_arena != nil {
+    for r in ha.releases.items { array.push(&todo, r) }
+  }
+  sync.unlock(&ha.lock)
+  if todo.items.len == 0 { return 0 }
+  done: usize = 0
+  for r in todo.items {
+    params := array.make_borrowing<[]const u8>(arena)
+    vp := pg_volume_params(arena, &r.rec)
+    for p in vp { array.push(&params, p) }
+    array.push(&params, r.nonce)
+    sql := strings.format(arena, "UPDATE desk_volumes SET {}, claim = '', seq = nextval('desk_volumes_seq') WHERE namespace = $1 AND name = $2 AND generation = $13::bigint AND claim = $15", PgVolumeSet)
+    if !pg_seq_write(arena, ha, DeskVolumesLockId, sql, params.items) { break }
+    done += 1
+  }
+  sync.lock(&ha.lock)
+  defer sync.unlock(&ha.lock)
+  rest := array.make_borrowing<VolumeRelease>(ha.release_arena)
+  for k in done..ha.releases.items.len { array.push(&rest, ha.releases.items[k]) }
+  if rest.items.len == 0 {
+    mem.arena_reset(ha.release_arena)
+    rest = array.make_borrowing<VolumeRelease>(ha.release_arena)
+  }
+  left := rest.items.len
+  ha.releases = #take(&rest)
+  return left
 }
 
 // Writes the local volume records `vols` that are ahead of the shared ones: what the backend reported for
