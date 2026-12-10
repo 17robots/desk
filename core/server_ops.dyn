@@ -41,6 +41,21 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
   try send_json(res, 200, strings.bytes(&b))
 }
 
+// Under --pg-url, for a secret this replica never loaded (it knows no shared version of it, say
+// because another replica created it after this one last pulled): the version Postgres holds,
+// read without cp.lock, for the write to be based on (`outbox_add_based`). Without it the write
+// would be based on version 0 and refused as superseded by a row this replica never saw. 0 when
+// the secret is known here, or Postgres cannot be reached: a write queued then is based on what
+// this replica knows.
+fn cp_unloaded_secret_seq(arena: *mem.Arena, cp: *ControlPlane, ns: str, name: str) i64 {
+  if !cp.ha.enabled { return 0 }
+  sync.lock(&cp.lock)
+  known := secret_shared_seq(cp.store, ns, name)
+  sync.unlock(&cp.lock)
+  if known > 0 { return 0 }
+  return ha_read_secret_seq(arena, &cp.ha, ns, name)
+}
+
 fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -64,6 +79,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
     return
   }
+  shared_seq := cp_unloaded_secret_seq(arena, cp, ns, name)
   sync.lock(&cp.lock)
   cp_catch_up_locked(arena, cp)
   // The secret and (under --pg-url) the queued write that shares it are one local transaction.
@@ -77,7 +93,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if queued == 0 && cp.ha.enabled {
     cipher := get_secret_ciphertext(arena, cp.store, ns, name) catch ""
     queued = -1
-    if cipher.len > 0 { queued = outbox_add(cp.store, OutboxSecretPut, ns, name, cipher) catch -1 }
+    if cipher.len > 0 { queued = outbox_add_based(cp.store, OutboxSecretPut, ns, name, cipher, shared_seq) catch -1 }
   }
   if queued < 0 || !store_commit(cp.store) {
     if queued < 0 { store_rollback(cp.store) }
@@ -178,6 +194,7 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
     return
   }
+  shared_seq := cp_unloaded_secret_seq(arena, cp, ns, name)
   sync.lock(&cp.lock)
   cp_catch_up_locked(arena, cp)
   if !store_begin(cp.store) {
@@ -188,7 +205,7 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
   queued: i64 = 0
   delete_secret(cp.store, ns, name) catch { queued = -1 }
   record_audit(cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
-  if queued == 0 && cp.ha.enabled { queued = outbox_add(cp.store, OutboxSecretDelete, ns, name, "") catch -1 }
+  if queued == 0 && cp.ha.enabled { queued = outbox_add_based(cp.store, OutboxSecretDelete, ns, name, "", shared_seq) catch -1 }
   if queued < 0 || !store_commit(cp.store) {
     if queued < 0 { store_rollback(cp.store) }
     sync.unlock(&cp.lock)

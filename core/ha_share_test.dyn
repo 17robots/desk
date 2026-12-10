@@ -1070,3 +1070,46 @@ fn test_a_rollback_shares_the_secrets_it_generates() {
   refused.ha.enabled = false
   close_test_control_plane(refused)
 }
+
+// A write to a secret this replica never loaded (another replica created it after this one last
+// pulled) is based on the version Postgres held when the write was asked for, so it lands instead
+// of being refused as superseded by a row this replica never saw. Based on what this replica
+// knows (none), as when Postgres could not be asked, it is dropped as superseded.
+fn test_a_write_to_a_secret_never_loaded_is_based_on_the_shared_version() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "outbox-unloaded")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  guard := sync.mutex()
+  share := mem.push<FakeSecretShare>(arena)
+  share.* = FakeSecretShare{ seq: 4 }
+  // R3 created the secret (version 5); this replica never pulled it.
+  fake_secret_write(share, true, "r3-cipher")
+  testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 0, "no version known here")
+
+  testing.expect(store_begin(cp.store), "a write starts")
+  put_secret(arena, cp.store, "default", "api-key", "mine") catch {}
+  mine := get_secret_ciphertext(arena, cp.store, "default", "api-key") catch ""
+  _ = outbox_add_based(cp.store, OutboxSecretPut, "default", "api-key", mine, share.row_seq) catch 0
+  testing.expect(store_commit(cp.store), "committed with its queued write")
+  superseded := mem.push<array.Array<i64>>(arena)
+  superseded.* = array.make_borrowing<i64>(arena)
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, superseded) == 0, "sent")
+  testing.expect(superseded.items.len == 0 && bytes.equal(share.row_cipher, mine) && share.row_seq == 6, "the write lands on version 5")
+  testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 6, "and its version is noted")
+
+  // Another secret R3 created, written here while Postgres could not be asked: based on 0.
+  share2 := mem.push<FakeSecretShare>(arena)
+  share2.* = FakeSecretShare{ seq: 8 }
+  fake_secret_write(share2, true, "r3-other")
+  testing.expect(store_begin(cp.store), "a second write starts")
+  put_secret(arena, cp.store, "default", "other", "mine-too") catch {}
+  other := get_secret_ciphertext(arena, cp.store, "default", "other") catch ""
+  _ = outbox_add_based(cp.store, OutboxSecretPut, "default", "other", other, 0) catch 0
+  testing.expect(store_commit(cp.store), "committed")
+  superseded.* = array.make_borrowing<i64>(arena)
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share2, superseded) == 0, "settled")
+  testing.expect(superseded.items.len == 1 && bytes.equal(share2.row_cipher, "r3-other"), "based on no version, it does not overwrite R3's")
+}

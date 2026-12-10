@@ -1131,7 +1131,7 @@ pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []cons
     outcome = PublishFailed
     if conflict { outcome = PublishConflict }
   } else if commit_sent && !healthy {
-    outcome = ha_publish_outcome(arena, ha, nonce, have)
+    outcome = ha_publish_outcome(arena, ha, nonce, have, secrets, seqs)
   }
   if outcome == PublishConflict {
     console.eprintln("desk ha: another replica changed the assignments first; this change is dropped and the shared ones reloaded")
@@ -1156,8 +1156,9 @@ pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []cons
 // Taking the publish lock first waits for the server to finish the transaction if it still runs
 // (up to 5s). The publish landed when the shared version carries its `nonce`, and did not when the
 // version is still `have`. A newer version with another nonce could be one published on top of
-// it, so that, like any failure here, is PublishUnknown.
-fn ha_publish_outcome(arena: *mem.Arena, ha: *HaPostgres, nonce: str, have: i64) i32 {
+// it, so that, like any failure here, is PublishUnknown. When it landed, the shared version of each
+// of the `secrets` it wrote is read again into `seqs` (see `ha_reread_secret_seqs`).
+fn ha_publish_outcome(arena: *mem.Arena, ha: *HaPostgres, nonce: str, have: i64, secrets: []const SecretCipher, seqs: []i64) i32 {
   idx := ha_pool_acquire(arena, ha)
   if idx >= PgPoolSize { return PublishUnknown }
   cli := &ha.pool[idx].client
@@ -1180,6 +1181,7 @@ fn ha_publish_outcome(arena: *mem.Arena, ha: *HaPostgres, nonce: str, have: i64)
         }
         if bytes.equal(tag, nonce) {
           outcome = PublishOk
+          ha_reread_secret_seqs(arena, cli, secrets, seqs, &healthy)
         } else if shared == have {
           outcome = PublishFailed
         }
@@ -1189,6 +1191,37 @@ fn ha_publish_outcome(arena: *mem.Arena, ha: *HaPostgres, nonce: str, have: i64)
   }
   ha_pool_release(ha, idx, healthy)
   return outcome
+}
+
+// After a publish whose COMMIT got no answer turned out to have landed: the versions its secret
+// statements returned came over the connection that broke, so each is read again. A secret that
+// still holds the value the publish wrote gets that row's version; one another replica wrote
+// since gets 0, so none is noted for it here: the next pull takes the newer row and its version,
+// and a write made here before then is not based on a version whose value this replica never
+// had. When the read fails, the versions the publish returned are kept (the change landed with
+// them).
+fn ha_reread_secret_seqs(arena: *mem.Arena, cli: *pgdb.Client, secrets: []const SecretCipher, seqs: []i64, healthy: *bool) {
+  for k in 0..secrets.len {
+    if k >= seqs.len || !healthy.* { return }
+    s := &secrets[k]
+    p: [3][]const u8 = [s.namespace, s.name, s.ciphertext]
+    res := pgdb.query_params(cli, arena, "SELECT seq FROM desk_secrets WHERE namespace = $1 AND name = $2 AND ciphertext = $3 AND NOT deleted", p[..]) catch {
+      healthy.* = false
+      return
+    }
+    if res.has_error { return }
+    seqs[k] = 0
+    if res.rows.len > 0 && res.rows[0].fields.len > 0 { seqs[k] = pg_i64(res.rows[0].fields[0].value) }
+  }
+}
+
+// The shared version (`desk_secrets.seq`, a tombstone's too) of secret `ns`/`name`: 0 when
+// Postgres holds none or cannot be reached.
+pub fn ha_read_secret_seq(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) i64 {
+  p: [2][]const u8 = [ns, name]
+  res := ha_query(arena, ha, "SELECT seq FROM desk_secrets WHERE namespace = $1 AND name = $2", p[..])
+  if !res.ok || res.rows.len == 0 || res.rows[0].fields.len == 0 { return 0 }
+  return pg_i64(res.rows[0].fields[0].value)
 }
 
 // Makes the next `ha_sync_from_postgres` reload the shared placement set, active revision and
