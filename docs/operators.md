@@ -100,3 +100,5 @@ An operator exposes just two endpoints:
 - `POST /reconcile` — receives `{"kind","name","namespace","spec_dcf"}` and returns `{"phase","message","workloads":[...],"secrets":[{"name","value"}]}`.
 
 The operator is called when desk places workloads (on apply, and when it reschedules them), never for a preview such as `desk diff`. The workloads it returns are placed like declared ones, and their `schedules` run too: `desk server` takes them from the spec stored with each placed replica, so it does not call the operator again on every cron pass.
+
+The secrets an operator returns are stored encrypted in the state store as soon as it returns them, and `desk server` keeps them even when the apply they came with is then refused (denied by RBAC, a quota or a policy, unschedulable, or lost to another control-plane replica's change): the operator may already use them, such as the password of a database user it created. Everything else the refused apply wrote is rolled back.

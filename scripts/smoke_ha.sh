@@ -200,6 +200,49 @@ wait_for 10 get_has "$S2" /api/v1/volumes '"size_bytes":1073741824' || fail "S2 
 wait_for 10 get_has "$S1" /api/v1/volumes '"size_bytes":2147483648' || fail "S1 does not see the expansion made through S2: $(cat "$TMP_DIR/body")"
 wait_for 15 out_has 'default/pg-db.*running' "$DESK" status --state "$TMP_DIR/agent.db" || fail "the agent does not run the resource's workload"
 
+echo "==> secrets an operator returned are kept when the apply they came with is refused"
+# The operator's workload asks for more CPU than any node has, so the apply cannot be scheduled.
+cat > "$TMP_DIR/vault_operator.py" <<'PY'
+import http.server, json, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply(200, b"size: u16 = 1\n", "text/plain") if self.path == "/schema" else self.reply(404, b"", "text/plain")
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        wl = 'name = "vault-%s"\nruntime = process\ncmd = [/bin/sh, "-c", "sleep 600"]\nresources { cpu_millicores = 64000 }\n' % req.get("name", "x")
+        out = {"phase": "Ready", "workloads": [wl], "secrets": [{"name": "vault-%s-token" % req.get("name", "x"), "value": "issued-by-the-operator"}]}
+        self.reply(200, json.dumps(out).encode(), "application/json")
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+free_ports 1
+OP_PORT="$FREE_PORTS"
+python3 -I "$TMP_DIR/vault_operator.py" "$OP_PORT" &
+PIDS="$PIDS $!"
+wait_for 5 curl -sf "http://127.0.0.1:$OP_PORT/schema" >/dev/null || fail "the operator did not start"
+"$DESK" operator register vault "http://127.0.0.1:$OP_PORT" --state "$TMP_DIR/s1.db" >/dev/null || fail "register the operator on S1"
+cat "$TMP_DIR/cluster2.dcf" > "$TMP_DIR/cluster3.dcf"
+sed -i 's/^resources = \[/resources = [{ kind = vault, name = kv, spec { size = 2 } }, /' "$TMP_DIR/cluster3.dcf"
+grep -q 'kind = vault' "$TMP_DIR/cluster3.dcf" || fail "cluster3.dcf has no vault resource"
+revs_before="$(sql 'SELECT count(*) FROM desk_revisions')"
+if cli "$S1" apply "$TMP_DIR/cluster3.dcf" >"$TMP_DIR/apply3.out" 2>&1; then fail "an apply that cannot be scheduled went through: $(cat "$TMP_DIR/apply3.out")"; fi
+[[ "$(sql 'SELECT count(*) FROM desk_revisions')" == "$revs_before" ]] || fail "the refused apply left a revision"
+get_has "$S1" /api/v1/secrets '"name":"vault-kv-token"' || fail "S1 dropped the secret the operator returned: $(cat "$TMP_DIR/body") (apply: $(cat "$TMP_DIR/apply3.out"))"
+wait_for 10 get_has "$S2" /api/v1/secrets '"name":"vault-kv-token"' || fail "S2 does not have the operator's secret: $(cat "$TMP_DIR/body")"
+get_has "$S1" /api/v1/resources '"name":"kv"' && fail "the refused apply left its custom resource"
+
 echo "==> events, the audit log, logs and live metrics read the same through either replica"
 # The agent reports to S2 only; S1 serves its logs and metrics from Postgres.
 wait_for 20 get_has "$S1" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S1 does not serve the log tail the agent sent to S2: $(cat "$TMP_DIR/body")"
