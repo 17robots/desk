@@ -24,40 +24,44 @@ fn test_rolled_back_change_leaves_no_trace() {
 
   revs_before := (list_revisions(arena, cp.store, 100) catch []).len
   events_before := (list_events(arena, cp.store, 100) catch []).len
-  since := now_unix_secs()
   testing.expect(store_begin(cp.store), "a change starts")
+  written := mem.push<array.Array<SecretCipher>>(arena)
+  written.* = array.make_borrowing<SecretCipher>(arena)
+  cp.store.change_secrets = written
   _ = save_revision(cp.store, "c", "h-refused", "name = c\n", "scale default/db -> 3") catch 0
   record_event(cp.store, "default", "db", "scale", "scale default/db -> 3") catch {}
   record_audit(cp.store, "alice", "scale", "default/db", "ok", "") catch {}
   put_secret(arena, cp.store, "default", "pg-db-password", "s3cret") catch {}
   delete_all_assignments(cp.store) catch {}
-  testing.expect(list_secrets_changed_since(arena, cp.store, since).len == 1, "the change's secret is listed for sharing")
+  cp.store.change_secrets = nil
+  testing.expect(written.items.len == 1, "the change's secret is noted for sharing")
   store_rollback(cp.store)
 
   testing.expect((list_revisions(arena, cp.store, 100) catch []).len == revs_before, "no revision is left")
   testing.expect((list_events(arena, cp.store, 100) catch []).len == events_before, "no event is left")
   testing.expect((get_stored_secret(arena, cp.store, "default", "pg-db-password") catch "").len == 0, "no secret is left")
   testing.expect((list_assignments(arena, cp.store) catch []).len == 1, "the assignments are as they were")
-  testing.expect(list_secrets_changed_since(arena, cp.store, since).len == 0, "nothing is left to share")
 
   testing.expect(store_begin(cp.store), "a second change starts")
   _ = save_revision(cp.store, "c", "h-kept", "name = c\n", "scale default/db -> 2") catch 0
   record_event(cp.store, "default", "db", "scale", "scale default/db -> 2") catch {}
-  testing.expect(cp_finish_change_locked(arena, cp, HaRevision{}, 0) == ChangeKept, "without --pg-url a change is always kept")
+  testing.expect(cp_finish_change_locked(arena, cp, HaRevision{}, []) == ChangeKept, "without --pg-url a change is always kept")
   revs := list_revisions(arena, cp.store, 100) catch []
   testing.expect(revs.len == revs_before + 1 && bytes.equal(revs[0].note, "scale default/db -> 2"), "the kept change's revision is there")
   testing.expect((list_events(arena, cp.store, 100) catch []).len == events_before + 1, "and its event")
-  testing.expect(list_secrets_changed_since(arena, cp.store, 0).len == 0, "since 0 lists no secrets")
 }
 
 struct FakePublish {
   outcome: i32,
   calls: usize,
+  // The secrets the last publish shared.
+  secrets: []const SecretCipher,
 }
 
-fn fake_publish(ctx: rawptr) i32 {
+fn fake_publish(ctx: rawptr, secrets: []const SecretCipher) i32 {
   f := #cast(*FakePublish, ctx)
   f.calls += 1
+  f.secrets = secrets
   return f.outcome
 }
 
@@ -88,7 +92,7 @@ fn test_change_outcome_follows_the_shared_commit() {
     revs_before := (list_revisions(arena, cp.store, 100) catch []).len
     testing.expect(store_begin(cp.store), "the change starts")
     _ = save_revision(cp.store, "c", strings.format(arena, "h{}", i), "name = c\n", strings.format(arena, "change {}", i)) catch 0
-    got := cp_finish_change_locked(arena, cp, HaRevision{}, 0)
+    got := cp_finish_change_locked(arena, cp, HaRevision{}, [])
     testing.expect(got == wants[i], strings.format(arena, "publish outcome {} gives change outcome {}, got {}", outcomes[i], wants[i], got))
     revs_after := (list_revisions(arena, cp.store, 100) catch []).len
     if got == ChangeKept {
@@ -599,4 +603,38 @@ fn test_origin_lock_proves_the_previous_process_is_gone() {
   testing.expect(bytes.equal(origin_holder_name(arena, "h1", "state.db", "/srv"), "h1:/srv/state.db"), "a relative one, from the working directory")
   testing.expect(origin_holder_name(arena, "", "/var/lib/desk/state.db", "/tmp").len == 0, "no host name: nothing to prove a restart with")
   testing.expect(host_name(arena).len > 0, "the host name is read")
+}
+
+// A change shares exactly the secrets it stored, never one it pulled from another replica on the
+// way: otherwise a secret another replica rotated (and then deleted or rotated again) would be
+// published again by this change, with the newest sequence number, and come back everywhere.
+fn test_a_change_shares_only_the_secrets_it_wrote() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "change-secrets")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  fake := mem.push<FakePublish>(arena)
+  fake.* = FakePublish{ outcome: PublishOk }
+  cp.ha.enabled = true
+  cp.publish = fake_publish
+  cp.publish_ctx = fake
+  defer cp.ha.enabled = false
+
+  // Another replica rotated api-key; this replica pulls it as its change begins (same second).
+  rotated := pg_test_row(arena, ["default", "api-key", "v2:rotated", "f", strings.format(arena, "{}", now_unix_secs()), "1"])
+  rows: [1]pgdb.Row = [rotated]
+  _ = apply_secret_rows(cp.store, rows[..], 0)
+  testing.expect(store_begin(cp.store), "the change starts")
+  written := mem.push<array.Array<SecretCipher>>(arena)
+  written.* = array.make_borrowing<SecretCipher>(arena)
+  cp.store.change_secrets = written
+  put_secret(arena, cp.store, "default", "db-pass", "generated") catch {}
+  cp.store.change_secrets = nil
+  testing.expect(cp_finish_change_locked(arena, cp, HaRevision{}, written.items) == ChangeKept, "the change is kept")
+  testing.expect(fake.secrets.len == 1 && bytes.equal(fake.secrets[0].name, "db-pass"), "only the secret the change stored is shared with it")
+  for sc in fake.secrets { testing.expect(!bytes.equal(sc.name, "api-key"), "the pulled secret is not published again") }
 }
