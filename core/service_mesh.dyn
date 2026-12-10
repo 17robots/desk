@@ -553,6 +553,23 @@ pub struct ServiceProxy {
   local_port: u16,
   running: atomic.AtomicU32,
   thread: *posix.Thread,
+  // The arena that holds this struct and the accept thread.
+  home: *mem.Arena,
+  // One reference for the owner (dropped by `service_proxy_stop`) and one per connection thread:
+  // whoever drops the last one frees the proxy, so connections that outlive the stop can finish.
+  refs: atomic.AtomicU32,
+}
+
+fn sp_release(sp: *ServiceProxy) {
+  if atomic.fetch_sub_u32(&sp.refs, 1, atomic.SeqCst) != 1 { return }
+  // The last holder may be a connection thread: it takes the arenas over before freeing them.
+  if sp.arena != nil {
+    mem.arena_transfer(sp.arena)
+    mem.arena_release(sp.arena)
+  }
+  home := sp.home
+  mem.arena_transfer(home)
+  mem.arena_release(home)
 }
 
 struct SpConnCtx {
@@ -589,6 +606,7 @@ fn sp_handle_conn(ctx: *SpConnCtx) {
     sync.lock(&proxy.lock)
     mem.arena_release(arena)
     sync.unlock(&proxy.lock)
+    sp_release(proxy)
   }
 
   // Snapshot endpoint list and pick starting index under lock.
@@ -654,6 +672,7 @@ fn sp_accept_loop(sp: *ServiceProxy) {
     ctx.client = client
     ctx.ready_lock = sync.mutex()
     sync.lock(&ctx.ready_lock)
+    _ = atomic.fetch_add_u32(&sp.refs, 1, atomic.SeqCst)
     no_t: *posix.Thread = nil
     t := posix.spawn<SpConnCtx>(c_arena, sp_handle_conn, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
     if t != nil {
@@ -665,6 +684,8 @@ fn sp_accept_loop(sp: *ServiceProxy) {
       sync.lock(&sp.lock)
       mem.arena_release(c_arena)
       sync.unlock(&sp.lock)
+      // The owner's reference is held while this loop runs, so this is never the last one.
+      _ = atomic.fetch_sub_u32(&sp.refs, 1, atomic.SeqCst)
     }
   }
 }
@@ -678,12 +699,15 @@ pub fn start_service_proxy(local_port: u16, initial: []const ServiceEndpoint) *S
   sp.lock = sync.mutex()
   sp.listener = listener
   sp.local_port = local_port
+  sp.home = sp_arena
   atomic.store_u32(&sp.running, 1, atomic.SeqCst)
+  atomic.store_u32(&sp.refs, 1, atomic.SeqCst)
   service_proxy_update(sp, initial)
   no_t: *posix.Thread = nil
   sp.thread = posix.spawn<ServiceProxy>(sp_arena, sp_accept_loop, sp, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   if sp.thread == nil {
     net.listener_close(&listener)
+    if sp.arena != nil { mem.arena_release(sp.arena) }
     mem.arena_release(sp_arena)
     fail .InvalidInput
   }
@@ -712,6 +736,8 @@ fn sp_wake_accept(port: u16) {
   net.connection_close(&wake)
 }
 
+// Stops accepting and joins the accept thread. Connections already open keep running; the proxy
+// is freed when the last of them ends (or now, when there are none). `sp` is invalid afterwards.
 pub fn service_proxy_stop(sp: *ServiceProxy) {
   if sp == nil { return }
   atomic.store_u32(&sp.running, 0, atomic.SeqCst)
@@ -722,4 +748,5 @@ pub fn service_proxy_stop(sp: *ServiceProxy) {
     posix.join(sp.thread) catch {}
   }
   net.listener_close(&sp.listener)
+  sp_release(sp)
 }
