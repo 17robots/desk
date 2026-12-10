@@ -63,8 +63,9 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
     if bytes.equal(cp.metrics.items[i].instance_id, iid) {
       cp.metrics.items[i].cpu_pct = cpu
       cp.metrics.items[i].mem_mib = mem_m
-      if log_tail.len > 0 {
+      if log_tail.len > 0 && !bytes.equal(cp.metrics.items[i].log_tail, log_tail) {
         cp.metrics.items[i].log_tail = strings.clone(cp.metrics_arena, log_tail)
+        cp.metrics.items[i].log_dirty = true
       }
       cp.metrics.items[i].updated_at = now
       return
@@ -81,6 +82,7 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
     mem_mib: mem_m,
     log_tail: lt,
     updated_at: now,
+    log_dirty: lt.len > 0,
   })
 }
 
@@ -234,13 +236,44 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
 }
 
 // Passes a heartbeat on to the other HA replicas through Postgres (nothing to do without HA): the
-// node is alive, and the replica statuses that changed. Called without cp.lock.
+// node is alive, the replica statuses that changed, and the live metrics of its replicas with their
+// log tails (a tail only when it changed). Called without cp.lock.
 fn ha_share_heartbeat(arena: *mem.Arena, cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used: i64, gpu_used: i64, wg_pubkey: str, now: i64, changes: []const StatusChange) {
   if !cp.ha.enabled { return }
   ha_touch_node(arena, &cp.ha, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now)
   for c in changes {
     ha_set_assignment_status(arena, &cp.ha, node_name, c.instance_id, c.status, c.healthy, now)
   }
+  reported := array.make_borrowing<LiveMetric>(arena)
+  sync.lock(&cp.metrics_lock)
+  for i in 0..cp.metrics.items.len {
+    m := &cp.metrics.items[i]
+    if m.updated_at != now || !bytes.equal(m.node_name, node_name) { continue }
+    lt: str = ""
+    if m.log_dirty { lt = strings.clone(arena, m.log_tail) }
+    m.log_dirty = false
+    array.push(&reported, LiveMetric{
+      instance_id: strings.clone(arena, m.instance_id),
+      node_name: strings.clone(arena, m.node_name),
+      namespace: strings.clone(arena, m.namespace),
+      workload: strings.clone(arena, m.workload),
+      cpu_pct: m.cpu_pct,
+      mem_mib: m.mem_mib,
+      log_tail: lt,
+      updated_at: m.updated_at,
+    })
+  }
+  sync.unlock(&cp.metrics_lock)
+  if ha_share_live_metrics(arena, &cp.ha, reported.items) { return }
+  // Not written: send the log tails again with the next heartbeat.
+  sync.lock(&cp.metrics_lock)
+  for r in reported.items {
+    if r.log_tail.len == 0 { continue }
+    for i in 0..cp.metrics.items.len {
+      if bytes.equal(cp.metrics.items[i].instance_id, r.instance_id) { cp.metrics.items[i].log_dirty = true }
+    }
+  }
+  sync.unlock(&cp.metrics_lock)
 }
 
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -520,6 +553,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
 
   sync.lock(&cp.lock)
+  cp_catch_up_locked(arena, cp)
   empty_rev := RevisionRecord{ id: 0 }
   rev := latest_revision(arena, cp.store) catch empty_rev
   if rev.id == 0 || rev.canonical_dcf.len == 0 {

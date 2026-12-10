@@ -27,6 +27,8 @@ struct LiveMetric {
   mem_mib: u64,
   log_tail: str,
   updated_at: i64,
+  // HA: the log tail changed since it was last written to Postgres.
+  log_dirty: bool,
 }
 
 struct ControlPlane {
@@ -64,6 +66,11 @@ struct ControlPlane {
   // HA: rescheduling off a dead node could not be shared (another replica changed the
   // assignments first), so the leader places again on its next pass.
   reheal_pending: bool,
+  // HA: this replica's name for its own events in `desk_events`, the id of its last event copied
+  // there, and the time up to which live metrics were pulled.
+  event_origin: str,
+  events_shared_upto: i64,
+  metrics_synced_ts: i64,
   // Heartbeat statuses dropped because they named instances not assigned to the reporting node.
   ignored_status_count: u64,
   ignored_status_logged: bool,
@@ -196,6 +203,7 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
         mem_mib: m.mem_mib,
         log_tail: lt,
         updated_at: m.updated_at,
+        log_dirty: m.log_dirty,
       })
     }
     old_ma := cp.metrics_arena
@@ -220,6 +228,14 @@ fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
   if ha_publish_placements(arena, &cp.ha, assigns, dns, crs, HaRevision{}, []) { return true }
   cp_reload_shared_locked(arena, cp)
   return false
+}
+
+// Before a change is planned under --pg-url: takes in what other replicas changed since the last
+// pull, so a change made through one replica right after one made through another is planned on
+// top of it rather than refused as a conflict.
+fn cp_catch_up_locked(arena: *mem.Arena, cp: *ControlPlane) {
+  if !cp.ha.enabled { return }
+  if ha_sync_from_postgres(arena, &cp.ha, cp.store) { cp.assignments_version += 1 }
 }
 
 // Drops what this replica knows of the shared state and loads it again.
@@ -264,6 +280,76 @@ fn cp_share_volumes_locked(arena: *mem.Arena, cp: *ControlPlane, since: i64) {
     if v.updated_at >= since { array.push(&changed, v) }
   }
   if changed.items.len > 0 { ha_share_volumes(arena, &cp.ha, changed.items) }
+}
+
+// Loads (or makes) this replica's event origin, and how far its events were copied to Postgres.
+fn cp_init_event_sharing(arena: *mem.Arena, cp: *ControlPlane) {
+  origin := local_meta_get(arena, cp.store, "ha_event_origin")
+  if origin.len == 0 {
+    raw: [12]u8
+    random.fill(raw[..]) catch {}
+    origin = hex_encode(arena, raw[..])
+    local_meta_set(cp.store, "ha_event_origin", origin)
+  }
+  cp.event_origin = origin
+  cp.events_shared_upto = parse.value<i64>(local_meta_get(arena, cp.store, "ha_events_shared_upto")) catch 0
+}
+
+// Copies the events recorded here since the last copy to Postgres, where every replica reads them.
+fn cp_share_events_locked(arena: *mem.Arena, cp: *ControlPlane) {
+  if !cp.ha.enabled || cp.event_origin.len == 0 { return }
+  for _ in 0..20 {
+    evs := list_events_after(arena, cp.store, cp.events_shared_upto, 200)
+    if evs.len == 0 { return }
+    if !ha_share_events(arena, &cp.ha, cp.event_origin, evs) { return }
+    cp.events_shared_upto = evs[evs.len - 1].id
+    local_meta_set(cp.store, "ha_events_shared_upto", strings.format(arena, "{}", cp.events_shared_upto))
+    if evs.len < 200 { return }
+  }
+}
+
+// Takes the live metrics and log tails other replicas received into this one's view.
+fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
+  if !cp.ha.enabled { return }
+  since := cp.metrics_synced_ts
+  started := now_unix_secs()
+  pulled := ha_pull_live_metrics(arena, &cp.ha, since)
+  if !pulled.ok { return }
+  sync.lock(&cp.metrics_lock)
+  for r in pulled.rows {
+    found := false
+    for i in 0..cp.metrics.items.len {
+      m := &cp.metrics.items[i]
+      if !bytes.equal(m.instance_id, r.instance_id) { continue }
+      found = true
+      if m.updated_at >= r.updated_at { break }
+      m.node_name = strings.clone(cp.metrics_arena, r.node_name)
+      m.namespace = strings.clone(cp.metrics_arena, r.namespace)
+      m.workload = strings.clone(cp.metrics_arena, r.workload)
+      m.cpu_pct = r.cpu_pct
+      m.mem_mib = r.mem_mib
+      if r.log_tail.len > 0 && !bytes.equal(m.log_tail, r.log_tail) { m.log_tail = strings.clone(cp.metrics_arena, r.log_tail) }
+      m.updated_at = r.updated_at
+      m.log_dirty = false
+      break
+    }
+    if found { continue }
+    lt: str = ""
+    if r.log_tail.len > 0 { lt = strings.clone(cp.metrics_arena, r.log_tail) }
+    array.push(&cp.metrics, LiveMetric{
+      instance_id: strings.clone(cp.metrics_arena, r.instance_id),
+      node_name: strings.clone(cp.metrics_arena, r.node_name),
+      namespace: strings.clone(cp.metrics_arena, r.namespace),
+      workload: strings.clone(cp.metrics_arena, r.workload),
+      cpu_pct: r.cpu_pct,
+      mem_mib: r.mem_mib,
+      log_tail: lt,
+      updated_at: r.updated_at,
+    })
+  }
+  sync.unlock(&cp.metrics_lock)
+  // Reports land with the reporting replica's clock: look back a little each time.
+  cp.metrics_synced_ts = started - 5
 }
 
 // The error a request gets when its change lost a race with another replica's (see above).
@@ -527,6 +613,15 @@ fn cp_health_loop(cp: *ControlPlane) {
       if ha_sync_from_postgres(tick_arena, &cp.ha, cp.store) {
         cp.assignments_version += 1
       }
+      cp_share_events_locked(tick_arena, cp)
+      cp_pull_live_metrics(tick_arena, cp)
+      if is_leader && tick % 60 == 0 { ha_prune_shared(tick_arena, &cp.ha, now_unix_secs()) }
+    }
+    if tick % 60 == 0 {
+      // Keep the newest EventKeepCount events, but none not yet copied to Postgres.
+      keep_after: i64 = -1
+      if cp.ha.enabled { keep_after = cp.events_shared_upto }
+      prune_events(cp.store, EventKeepCount, keep_after)
     }
     if is_leader {
       cp_check_rollout_locked(tick_arena, cp)
@@ -751,6 +846,7 @@ pub fn serve_control_plane_opts(
     sync_arena := mem.arena_alloc(0)
     _ = ha_sync_from_postgres(sync_arena, &cp.ha, cp.store)
     mem.arena_release(sync_arena)
+    cp_init_event_sharing(tok_arena, &cp)
   }
   defer ha_disconnect(&cp.ha)
   no_t: *posix.Thread = nil

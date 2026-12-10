@@ -172,6 +172,9 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
   m15 := "CREATE UNIQUE INDEX IF NOT EXISTS schedule_runs_once ON schedule_runs (namespace, workload, schedule_name, due_at);"
   m15_buf := mem.push_bytes(arena, m15.len + 1)
   sq.execute(db, m15, m15_buf) catch {}
+  m18 := "CREATE TABLE IF NOT EXISTS local_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+  m18_buf := mem.push_bytes(arena, m18.len + 1)
+  sq.execute(db, m18, m18_buf) catch {}
   key := try ensure_master_key(arena, state_dir)
   return StateStore{
     db: db,
@@ -645,6 +648,58 @@ pub fn list_events(arena: *mem.Arena, store: *const StateStore, limit: i64) []Ev
     })
   }
   return rows.items
+}
+
+// How many events the state store keeps (and, under --pg-url, Postgres keeps of every replica's).
+pub const EventKeepCount: i64 = 10000
+
+// The events after id `after_id`, oldest first, at most `limit`.
+pub fn list_events_after(arena: *mem.Arena, store: *const StateStore, after_id: i64, limit: i64) []EventRecord {
+  prep := sq.prepare(store.db, "SELECT id, namespace, workload, kind, message, created_at FROM events WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, after_id) catch { return [] }
+  sq.bind_i64(&prep.statement, 2, limit) catch { return [] }
+  rows := array.make_borrowing<EventRecord>(arena)
+  for sq.next(&prep.statement) catch false {
+    array.push(&rows, EventRecord{
+      id: sq.integer(&prep.statement, 0),
+      namespace: sq.text(arena, &prep.statement, 1),
+      workload: sq.text(arena, &prep.statement, 2),
+      kind: sq.text(arena, &prep.statement, 3),
+      message: sq.text(arena, &prep.statement, 4),
+      created_at: sq.integer(&prep.statement, 5),
+    })
+  }
+  return rows.items
+}
+
+// Drops all but the newest `keep` events, but none after id `keep_after` (events not yet passed on
+// to the other HA replicas); `keep_after` < 0 for no such limit.
+pub fn prune_events(store: *const StateStore, keep: i64, keep_after: i64) {
+  limit := keep_after
+  if limit < 0 { limit = 9223372036854775807 }
+  prep := sq.prepare(store.db, "DELETE FROM events WHERE id <= (SELECT max(id) FROM events) - ? AND id <= ?") catch { return }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, keep) catch { return }
+  sq.bind_i64(&prep.statement, 2, limit) catch { return }
+  _ = sq.step(&prep.statement) catch { return }
+}
+
+// A value this state store keeps about itself ("" when unset).
+pub fn local_meta_get(arena: *mem.Arena, store: *const StateStore, k: str) str {
+  prep := sq.prepare(store.db, "SELECT v FROM local_meta WHERE k = ?") catch { return "" }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, k) catch { return "" }
+  if !(sq.next(&prep.statement) catch false) { return "" }
+  return sq.text(arena, &prep.statement, 0)
+}
+
+pub fn local_meta_set(store: *const StateStore, k: str, v: str) {
+  prep := sq.prepare(store.db, "INSERT INTO local_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v") catch { return }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, k) catch { return }
+  sq.bind_text(&prep.statement, 2, v) catch { return }
+  _ = sq.step(&prep.statement) catch { return }
 }
 
 pub fn compute_audit_hash(

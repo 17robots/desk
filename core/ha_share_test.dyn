@@ -3,6 +3,7 @@
 
 use "core/bytes"
 use "heap/mem"
+use "heap/container/array"
 use "heap/strings"
 use "std/sync"
 use "std/testing"
@@ -60,4 +61,59 @@ fn test_volume_record_order() {
   testing.expect(volume_not_older(&grown, &fenced) && !volume_not_older(&fenced, &grown), "an expansion in the same generation wins by time")
   testing.expect(volume_not_older(&fenced, &fenced), "an equal record is not older")
   testing.expect(volume_differs(&grown, &fenced) && !volume_differs(&fenced, &fenced), "differences are seen")
+}
+
+// The state store keeps the newest events and, under --pg-url, never drops one not yet copied to
+// Postgres; replicas copy them from where they left off.
+fn test_event_retention_and_copy_order() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "event-retention")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  for i in 0..10 {
+    record_event(cp.store, "default", "db", "test", strings.format(arena, "event {}", i)) catch {}
+  }
+  all := list_events(arena, cp.store, 100) catch []
+  testing.expect(all.len == 10, "ten events")
+  first := all[all.len - 1].id
+  after := list_events_after(arena, cp.store, first + 2, 3)
+  testing.expect(after.len == 3 && after[0].id == first + 3 && bytes.equal(after[0].message, "event 3"), "copied oldest first from where the last copy stopped")
+
+  // Under --pg-url only events up to the last one copied may go.
+  prune_events(cp.store, 4, first + 2)
+  testing.expect((list_events(arena, cp.store, 100) catch []).len == 7, "uncopied events are kept")
+  prune_events(cp.store, 4, -1)
+  left := list_events(arena, cp.store, 100) catch []
+  testing.expect(left.len == 4 && bytes.equal(left[0].message, "event 9"), "the newest are kept")
+
+  testing.expect(local_meta_get(arena, cp.store, "k").len == 0, "unset meta is empty")
+  local_meta_set(cp.store, "k", "1")
+  local_meta_set(cp.store, "k", "2")
+  testing.expect(bytes.equal(local_meta_get(arena, cp.store, "k"), "2"), "meta is replaced")
+}
+
+// A heartbeat's log tail is passed on to the other replicas only when it changed.
+fn test_live_metric_log_tail_marked_when_changed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "live-metric")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  ma := mem.arena_alloc(0)
+  defer mem.arena_release(ma)
+  cp.metrics_arena = ma
+  cp.metrics = array.make_borrowing<LiveMetric>(ma)
+  cp.metrics_lock = sync.mutex()
+  upsert_live_metric(cp, "db-0", "n1", "default", "db", 10, 64, "line 1\n", 100)
+  testing.expect(cp.metrics.items.len == 1 && cp.metrics.items[0].log_dirty, "a first tail is to be passed on")
+  cp.metrics.items[0].log_dirty = false
+  upsert_live_metric(cp, "db-0", "n1", "default", "db", 20, 64, "line 1\n", 101)
+  testing.expect(!cp.metrics.items[0].log_dirty && cp.metrics.items[0].cpu_pct == 20, "the same tail is not, the metrics change")
+  upsert_live_metric(cp, "db-0", "n1", "default", "db", 20, 64, "", 102)
+  testing.expect(!cp.metrics.items[0].log_dirty && bytes.equal(cp.metrics.items[0].log_tail, "line 1\n"), "no tail keeps the last one")
+  upsert_live_metric(cp, "db-0", "n1", "default", "db", 20, 64, "line 1\nline 2\n", 103)
+  testing.expect(cp.metrics.items[0].log_dirty, "a new tail is")
 }

@@ -182,7 +182,7 @@ wait_for 15 agent_replicas 1 || fail "the agent did not go back to one replica"
 echo "==> a custom resource and a volume applied through one replica show on the other"
 cat "$TMP_DIR/cluster.dcf" > "$TMP_DIR/cluster2.dcf"
 cat >> "$TMP_DIR/cluster2.dcf" <<DCF
-resources = [{ kind = postgres, name = db, spec { runtime = process, cmd = [/bin/sh, "-c", "sleep 600"] } }]
+resources = [{ kind = postgres, name = db, spec { runtime = process, cmd = [/bin/sh, "-c", "echo ha-log-marker; sleep 600"] } }]
 volumes {
   data {
     driver = local
@@ -200,6 +200,18 @@ wait_for 10 get_has "$S2" /api/v1/volumes '"size_bytes":1073741824' || fail "S2 
 wait_for 10 get_has "$S1" /api/v1/volumes '"size_bytes":2147483648' || fail "S1 does not see the expansion made through S2: $(cat "$TMP_DIR/body")"
 wait_for 15 out_has 'default/pg-db.*running' "$DESK" status --state "$TMP_DIR/agent.db" || fail "the agent does not run the resource's workload"
 
+echo "==> events, logs and live metrics read the same through either replica"
+# The agent reports to S2 only; S1 serves its logs and metrics from Postgres.
+wait_for 20 get_has "$S1" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S1 does not serve the log tail the agent sent to S2: $(cat "$TMP_DIR/body")"
+wait_for 20 get_has "$S2" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S2 does not serve the agent's log tail: $(cat "$TMP_DIR/body")"
+metrics_has() { curl -sf "$1/metrics" | grep -F 'desk_instance_memory_mib{namespace="default",workload="pg-db"' >/dev/null; }
+wait_for 20 metrics_has "$S1" || fail "S1 has no live metrics of the agent that reports to S2"
+wait_for 20 metrics_has "$S2" || fail "S2 has no live metrics of its agent"
+# Events recorded by each replica (S1 applied the resource, S2 scaled during the race).
+for url in "$S1" "$S2"; do
+  wait_for 10 get_has "$url" /api/v1/events '"kind":"resource"' || fail "$url does not show the resource event recorded on S1: $(cat "$TMP_DIR/body")"
+  wait_for 10 get_has "$url" /api/v1/events '"message":"scale default/app -> 1"' || fail "$url does not show the scale event recorded on S2: $(cat "$TMP_DIR/body")"
+done
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3
