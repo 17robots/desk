@@ -56,6 +56,118 @@ pub fn volume_provision_key(arena: *mem.Arena, ns: str, name: str, generation: i
   return strings.format(arena, "desk-pv-{}", h[..40])
 }
 
+// The labels (GCE) and tags (EBS) a disk desk makes carries: the volume's namespace and name, each
+// whole (both may contain '-', so no name made of them both is unambiguous), and its provision key.
+pub const DiskLabelNamespace: str = "desk-namespace"
+pub const DiskLabelName: str = "desk-name"
+pub const DiskLabelKey: str = "desk-provision-key"
+
+// The GCE disk name of a new volume `ns`/`name`: "desk-", a hash of the two, then the name made
+// fit for GCE (`[a-z]([-a-z0-9]*[a-z0-9])?`, 63 characters at most). Disks made before v0.26 were
+// named "desk-<ns>-<name>", which two volumes can share (`team-a/db` and `team/a-db`); they keep
+// that name, as their provider id records it (`gce_disk_name`).
+pub fn gce_disk_name_for(arena: *mem.Arena, ns: str, name: str) str {
+  h := sha256_hex(arena, strings.format(arena, "{}/{}", ns, name))
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "desk-")
+  strings.push(&b, h[..10])
+  strings.push(&b, "-")
+  room: usize = 63 - 16
+  tail := name
+  if tail.len > room { tail = tail[..room] }
+  end := tail.len
+  for end > 0 && (tail[end - 1] == '-' || tail[end - 1] == '_') { end -= 1 }
+  for i in 0..end {
+    c := tail[i]
+    if c == '_' { c = '-' }
+    strings.push_byte(&b, c)
+  }
+  out := strings.bytes(&b)
+  if out[out.len - 1] == '-' { return out[..out.len - 1] }
+  return out
+}
+
+// The GCE disk of volume `pv`: the one its provider id names (`gce://<project>/<zone>/<disk>`),
+// else the one a provision of it makes.
+pub fn gce_disk_name(arena: *mem.Arena, pv: *const PersistentVolumeRecord) str {
+  if bytes.starts_with(pv.provider_id, "gce://") { return csi_last_path_segment(pv.provider_id) }
+  return gce_disk_name_for(arena, pv.namespace, pv.name)
+}
+
+// The GCE `requestId` (a UUID) of a provision under `key`: an insert sent again under it is the
+// same request, not a second disk.
+pub fn gce_request_id(arena: *mem.Arena, key: str) str {
+  h := sha256_hex(arena, strings.format(arena, "desk-gce-request\n{}", key))
+  // Version 4, RFC 4122 variant (8, 9, a or b).
+  c := h[16]
+  n: usize = 0
+  if c >= 'a' { n = #cast(usize, c - 'a') + 10 } else { n = c - '0' }
+  variant := "89ab"
+  return strings.format(arena, "{}-{}-4{}-{}{}-{}", h[..8], h[8..12], h[13..16], variant[n % 4..n % 4 + 1], h[17..20], h[20..32])
+}
+
+// The GCE disk insert body for volume `claim` provisioned under `key`.
+pub fn gce_disk_insert_payload(arena: *mem.Arena, disk_name: str, gib: i64, ns: str, name: str, key: str) str {
+  return strings.format(
+    arena,
+    "{{\"name\":{},\"sizeGb\":\"{}\",\"description\":{},\"labels\":{{\"{}\":{},\"{}\":{},\"{}\":{}}}}}",
+    json.write_string(arena, disk_name),
+    gib,
+    json.write_string(arena, strings.format(arena, "desk volume {}/{} (provision key {})", ns, name, key)),
+    DiskLabelNamespace,
+    json.write_string(arena, ns),
+    DiskLabelName,
+    json.write_string(arena, name),
+    DiskLabelKey,
+    json.write_string(arena, key),
+  )
+}
+
+// Whether GCE disk `disk` carries desk's volume labels.
+fn gce_disk_labeled(disk: *const json.Value) bool {
+  labels := json.object_get(disk, "labels")
+  if labels == nil || !json.is_object(labels) { return false }
+  return (json.get<str>(labels, DiskLabelNamespace) catch "").len > 0 || (json.get<str>(labels, DiskLabelName) catch "").len > 0
+}
+
+// Whether GCE disk `disk` (a disks.get answer) belongs to volume `ns`/`name`: "" when its labels
+// say so (and, with `key`, that it was made under that provision key), else why not. A disk with no
+// desk labels belongs to no volume here.
+
+pub fn gce_disk_identity_problem(arena: *mem.Arena, disk: *const json.Value, ns: str, name: str, key: str) str {
+  labels := json.object_get(disk, "labels")
+  lns := ""
+  lname := ""
+  lkey := ""
+  if labels != nil && json.is_object(labels) {
+    lns = json.get<str>(labels, DiskLabelNamespace) catch ""
+    lname = json.get<str>(labels, DiskLabelName) catch ""
+    lkey = json.get<str>(labels, DiskLabelKey) catch ""
+  }
+  if lns.len == 0 && lname.len == 0 { return "it carries no desk volume labels" }
+  if !bytes.equal(lns, ns) || !bytes.equal(lname, name) {
+    return strings.format(arena, "it belongs to volume {}/{}", printable_name(arena, lns), printable_name(arena, lname))
+  }
+  if key.len > 0 && !bytes.equal(lkey, key) { return "it was made under another provision key" }
+  return ""
+}
+
+// The value of tag `key` in an EBS DescribeVolumes answer ("" when it has none).
+pub fn ebs_tag_value(body: []const u8, key: str) str {
+  open_k := "<key>"
+  pos: usize = 0
+  for pos < body.len {
+    at := bytes.find(body[pos..], open_k) catch { return "" }
+    k0 := pos + at + open_k.len
+    k1 := bytes.find(body[k0..], "</key>") catch { return "" }
+    if bytes.equal(body[k0..k0 + k1], key) {
+      return csi_extract_xml_tag(body[k0 + k1..], "<value>", "</value>")
+    }
+    pos = k0 + k1
+  }
+  return ""
+}
+
 fn csi_env(arena: *mem.Arena, key: str, fallback: str) str {
   empty_e: []u8
   v := process.environment(arena, key) catch empty_e
@@ -212,8 +324,10 @@ fn csi_exec_run(arena: *mem.Arena, plugin: str, op: str, payload_json: str) CsiE
 
 // Provisions a new volume on its configured CSI / cloud / local backend. `key` (see
 // `volume_provision_key`) makes it idempotent where the backend allows: EBS takes it as the
-// ClientToken, a csi-exec plugin gets it as `idempotency_key`, and a GCE disk is named after the
-// volume, so an insert that finds the disk there adopts it.
+// ClientToken, GCE as the insert's requestId, and a csi-exec plugin gets it as `idempotency_key`
+// (with the volume's namespace and name as fields of their own). EBS volumes and GCE disks are
+// tagged (labeled) with the volume's namespace, name and key; a GCE disk of the same name that
+// already exists is adopted only when its labels say this provision made it.
 pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const PersistentVolumeClaimSpec, key: str) CsiOpResult {
   size_i64 := #cast(i64, claim.size_bytes)
   gib := csi_bytes_to_gib(size_i64)
@@ -248,6 +362,9 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
     reg := csi_region_from_zone(az)
     body := strings.format(arena, "Action=CreateVolume&Version=2016-11-15&AvailabilityZone={}&Size={}&VolumeType={}", az, gib, vtype)
     if key.len > 0 { body = strings.format(arena, "{}&ClientToken={}", body, key) }
+    // Tagged with the volume it is for, so a status lookup can tell it is this volume's.
+    body = strings.format(arena, "{}&TagSpecification.1.ResourceType=volume&TagSpecification.1.Tag.1.Key={}&TagSpecification.1.Tag.1.Value={}&TagSpecification.1.Tag.2.Key={}&TagSpecification.1.Tag.2.Value={}", body, DiskLabelNamespace, claim.namespace, DiskLabelName, claim.name)
+    if key.len > 0 { body = strings.format(arena, "{}&TagSpecification.1.Tag.3.Key={}&TagSpecification.1.Tag.3.Value={}", body, DiskLabelKey, key) }
     resp := csi_aws_ec2_call(arena, reg, body) catch {
       return CsiOpResult{ ok: false, error: "EBS CreateVolume HTTP call failed" }
     }
@@ -259,7 +376,7 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
       parsed := json.parse(arena, resp.body) catch nil
       if parsed != nil { vol_id = json.get<str>(parsed, "volume_id") catch "" }
     }
-    if vol_id.len == 0 { vol_id = strings.format(arena, "vol-{}-{}", claim.namespace, claim.name) }
+    if vol_id.len == 0 { return CsiOpResult{ ok: false, error: "EBS CreateVolume answered no volume id" } }
     return CsiOpResult{
       ok: true,
       provider_id: vol_id,
@@ -272,25 +389,32 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
     tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
     az := claim.zone
     if az.len == 0 { az = "us-central1-a" }
-    disk_name := strings.format(arena, "desk-{}-{}", claim.namespace, claim.name)
+    disk_name := gce_disk_name_for(arena, claim.namespace, claim.name)
     url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks", ep, proj, az)
-    payload := strings.format(arena, "{{\"name\":{},\"sizeGb\":\"{}\"}}", json.write_string(arena, disk_name), gib)
+    if key.len > 0 { url = strings.format(arena, "{}?requestId={}", url, gce_request_id(arena, key)) }
+    payload := gce_disk_insert_payload(arena, disk_name, gib, claim.namespace, claim.name, key)
     hdrs := array.make_borrowing<http.Header>(arena)
     array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
     if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
     resp := native_http_do(arena, "POST", url, hdrs.items, payload, true, 30) catch {
       return CsiOpResult{ ok: false, error: "GCE Compute Disk insert call failed" }
     }
-    // 409: the disk of that name exists, made by an earlier attempt whose answer was lost. It is
-    // adopted, unless it is smaller than asked for.
+    // 409: a disk of that name exists. It is adopted only when its labels say an earlier attempt
+    // of this very provision made it (the same volume and provision key) and it is not smaller
+    // than asked for; any other disk is left alone and the provision fails.
     if !resp.ok && resp.status != 409 {
       return CsiOpResult{ ok: false, error: strings.format(arena, "GCE Disk insert failed (HTTP {})", resp.status) }
     }
     if resp.status == 409 {
-      found := PersistentVolumeRecord{ namespace: claim.namespace, name: claim.name, driver: "gce-pd", zone: az, size_bytes: size_i64 }
-      st := csi_volume_status(arena, &found)
-      if st.known && st.exists && st.size_bytes < size_i64 {
-        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE disk {} exists with {} bytes, less than the {} asked for: resize or delete it", disk_name, st.size_bytes, size_i64) }
+      gurl := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, proj, az, disk_name)
+      gh := array.make_borrowing<http.Header>(arena)
+      if tok.len > 0 { array.push(&gh, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+      gresp := native_http_do(arena, "GET", gurl, gh.items, "", true, 30) catch {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE disk {} exists and could not be read", disk_name) }
+      }
+      problem := gce_adopt_problem(arena, gresp.ok, gresp.body, claim.namespace, claim.name, key, size_i64)
+      if problem.len > 0 {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE disk {} already exists and is not adopted: {}", disk_name, problem) }
       }
     }
     return CsiOpResult{
@@ -315,6 +439,22 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
   return CsiOpResult{ ok: false, error: strings.format(arena, "unsupported volume driver '{}'", claim.driver) }
 }
 
+// Why the GCE disk answered by a disks.get (`ok`, `body`) is not adopted for a provision of
+// `ns`/`name` under `key` asking for `size` bytes ("" when it is).
+pub fn gce_adopt_problem(arena: *mem.Arena, ok: bool, body: []const u8, ns: str, name: str, key: str, size: i64) str {
+  if !ok { return "it could not be read" }
+  no_disk: *const json.Value = nil
+  disk := json.parse(arena, body) catch no_disk
+  if disk == nil { return "it could not be read" }
+  who := gce_disk_identity_problem(arena, disk, ns, name, key)
+  if who.len > 0 { return who }
+  gib := parse.value<i64>(json.get<str>(disk, "sizeGb") catch "") catch 0
+  if gib > 0 && gib * 1073741824 < size {
+    return strings.format(arena, "it has {} bytes, less than the {} asked for: resize or delete it", gib * 1073741824, size)
+  }
+  return ""
+}
+
 // Asks the backend what became of `pv`'s disk: EBS DescribeVolumes, GCE disks.get, or the
 // optional `status` op of a csi-exec plugin. `known` is false when the driver has no such call,
 // the call failed, or the disk is changing on the backend right now.
@@ -335,7 +475,7 @@ pub fn csi_volume_status(arena: *mem.Arena, pv: *const PersistentVolumeRecord) C
     tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
     az := pv.zone
     if az.len == 0 { az = "us-central1-a" }
-    disk_name := strings.format(arena, "desk-{}-{}", pv.namespace, pv.name)
+    disk_name := gce_disk_name(arena, pv)
     url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, proj, az, disk_name)
     hdrs := array.make_borrowing<http.Header>(arena)
     if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
@@ -377,10 +517,15 @@ pub fn csi_exec_status(reply: *const json.Value, pv: *const PersistentVolumeReco
   }
 }
 
-// The status in an EBS DescribeVolumes answer for one volume.
+// The status in an EBS DescribeVolumes answer for one volume (looked up by the id `pv` records).
+// A volume tagged for another desk volume says nothing about this one: not known. One with no desk
+// tags (made before v0.26) is taken by the id recorded for it.
 pub fn ebs_volume_status(arena: *mem.Arena, body: []const u8, pv: *const PersistentVolumeRecord) CsiVolumeStatus {
   vid := csi_extract_xml_tag(body, "<volumeId>", "</volumeId>")
   if vid.len == 0 { return CsiVolumeStatus{ known: true, exists: false } }
+  tns := ebs_tag_value(body, DiskLabelNamespace)
+  tname := ebs_tag_value(body, DiskLabelName)
+  if (tns.len > 0 || tname.len > 0) && (!bytes.equal(tns, pv.namespace) || !bytes.equal(tname, pv.name)) { return CsiVolumeStatus{} }
   // A disk being made, attached or detached right now says nothing settled.
   state := csi_extract_xml_tag(body, "<status>", "</status>")
   if bytes.equal(state, "creating") || bytes.equal(state, "deleting") || bytes.equal(state, "error") { return CsiVolumeStatus{} }
@@ -396,11 +541,18 @@ pub fn ebs_volume_status(arena: *mem.Arena, body: []const u8, pv: *const Persist
   return CsiVolumeStatus{ known: true, exists: true, provider_id: vid, attached_node: node, size_bytes: size }
 }
 
-// The status in a GCE disks.get answer.
+// The status in a GCE disks.get answer for `pv`'s disk (`gce_disk_name`). Only a disk labeled for
+// this volume counts, or, with no desk labels, one its recorded provider id names (made before
+// v0.26); any other says nothing about this volume: not known.
 pub fn gce_disk_status(arena: *mem.Arena, body: []const u8, pv: *const PersistentVolumeRecord) CsiVolumeStatus {
   no_disk: *const json.Value = nil
   disk := json.parse(arena, body) catch no_disk
   if disk == nil { return CsiVolumeStatus{} }
+  if gce_disk_labeled(disk) {
+    if gce_disk_identity_problem(arena, disk, pv.namespace, pv.name, "").len > 0 { return CsiVolumeStatus{} }
+  } else if !bytes.starts_with(pv.provider_id, "gce://") {
+    return CsiVolumeStatus{}
+  }
   if !bytes.equal(json.get<str>(disk, "status") catch "", "READY") { return CsiVolumeStatus{} }
   size := pv.size_bytes
   gib := parse.value<i64>(json.get<str>(disk, "sizeGb") catch "") catch 0
@@ -570,7 +722,7 @@ pub fn csi_expand_volume(arena: *mem.Arena, pv: *const PersistentVolumeRecord, n
     tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
     az := pv.zone
     if az.len == 0 { az = "us-central1-a" }
-    disk_name := strings.format(arena, "desk-{}-{}", pv.namespace, pv.name)
+    disk_name := gce_disk_name(arena, pv)
     url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks/{}/resize", ep, proj, az, disk_name)
     payload := strings.format(arena, "{{\"sizeGb\":\"{}\"}}", gib)
     hdrs := array.make_borrowing<http.Header>(arena)

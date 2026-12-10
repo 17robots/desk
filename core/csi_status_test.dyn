@@ -152,3 +152,52 @@ fn test_a_provision_started_again_uses_the_same_key() {
   failed.size_bytes = #cast(i64, cluster.volumes[0].size_bytes)
   testing.expect(bytes.equal(provision_key_for(arena, &failed, true, &cluster.volumes[0], 9, now), "desk-pv-k2"), "the same disk keeps it")
 }
+
+// Volumes whose namespace and name join to the same text (`team-a/db` and `team/a-db`) get
+// different GCE disks, and neither adopts, or reads the status of, the other's disk.
+fn test_colliding_volume_names_never_share_a_disk() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  a := gce_disk_name_for(arena, "team-a", "db")
+  b := gce_disk_name_for(arena, "team", "a-db")
+  testing.expect(!bytes.equal(a, b), "the two volumes get different disk names")
+  testing.expect(bytes.starts_with(a, "desk-") && bytes.ends_with(a, "-db") && a.len <= 63, a)
+  long := gce_disk_name_for(arena, "ns", "a_very_long_name_with_underscores_that_goes_on_and_on_past_the_limit")
+  testing.expect(long.len <= 63 && !bytes.contains(long, "_") && long[long.len - 1] != '-', long)
+  // A volume recorded before v0.26 keeps the disk its provider id names.
+  old := PersistentVolumeRecord{ namespace: "team-a", name: "db", driver: "gce-pd", provider_id: "gce://p/z/desk-team-a-db" }
+  testing.expect(bytes.equal(gce_disk_name(arena, &old), "desk-team-a-db"), "an existing disk keeps its name")
+  fresh := PersistentVolumeRecord{ namespace: "team-a", name: "db", driver: "gce-pd" }
+  testing.expect(bytes.equal(gce_disk_name(arena, &fresh), a), "a new one gets the unambiguous name")
+
+  // The insert carries the identity and the key; the request id is a UUID fixed by the key.
+  key := volume_provision_key(arena, "team-a", "db", 1, 1700000000)
+  payload := gce_disk_insert_payload(arena, a, 10, "team-a", "db", key)
+  testing.expect(bytes.contains(payload, "\"desk-namespace\":\"team-a\"") && bytes.contains(payload, "\"desk-name\":\"db\"") && bytes.contains(payload, key), payload)
+  rid := gce_request_id(arena, key)
+  testing.expect(rid.len == 36 && rid[8] == '-' && rid[14] == '4' && bytes.equal(rid, gce_request_id(arena, key)), rid)
+  testing.expect(!bytes.equal(rid, gce_request_id(arena, volume_provision_key(arena, "team", "a-db", 1, 1700000000))), "another claim, another request")
+
+  // A 409 adopts only this provision's own disk.
+  theirs := "{\"name\":\"desk-team-a-db\",\"sizeGb\":\"10\",\"status\":\"READY\",\"labels\":{\"desk-namespace\":\"team\",\"desk-name\":\"a-db\",\"desk-provision-key\":\"desk-pv-x\"}}"
+  testing.expect(bytes.contains(gce_adopt_problem(arena, true, theirs, "team-a", "db", key, 1073741824), "belongs to volume team/a-db"), "another volume's disk is not adopted")
+  unlabeled := "{\"name\":\"desk-team-a-db\",\"sizeGb\":\"10\",\"status\":\"READY\"}"
+  testing.expect(gce_adopt_problem(arena, true, unlabeled, "team-a", "db", key, 1073741824).len > 0, "nor is a disk with no desk labels")
+  other_key := strings.format(arena, "{{\"sizeGb\":\"10\",\"labels\":{{\"desk-namespace\":\"team-a\",\"desk-name\":\"db\",\"desk-provision-key\":\"desk-pv-y\"}}}}")
+  testing.expect(gce_adopt_problem(arena, true, other_key, "team-a", "db", key, 1073741824).len > 0, "nor one made under another key")
+  mine := strings.format(arena, "{{\"sizeGb\":\"10\",\"labels\":{{\"desk-namespace\":\"team-a\",\"desk-name\":\"db\",\"desk-provision-key\":\"{}\"}}}}", key)
+  testing.expect(gce_adopt_problem(arena, true, mine, "team-a", "db", key, 1073741824).len == 0, "its own disk is adopted")
+  testing.expect(gce_adopt_problem(arena, true, mine, "team-a", "db", key, 20 * 1073741824).len > 0, "unless it is too small")
+  testing.expect(gce_adopt_problem(arena, false, "", "team-a", "db", key, 1).len > 0, "and not when it cannot be read")
+
+  // The status of a disk labeled for the other volume says nothing about this one.
+  st := gce_disk_status(arena, theirs, &old)
+  testing.expect(!st.known, "a status lookup ignores another volume's disk")
+  testing.expect(gce_disk_status(arena, unlabeled, &old).known, "an unlabeled disk the provider id names is taken")
+  testing.expect(!gce_disk_status(arena, unlabeled, &fresh).known, "an unlabeled disk found by name alone is not")
+  ebs := PersistentVolumeRecord{ namespace: "team-a", name: "db", driver: "ebs", provider_id: "vol-1" }
+  tagged := "<DescribeVolumesResponse><volumeSet><item><volumeId>vol-1</volumeId><size>1</size><status>available</status><tagSet><item><key>desk-namespace</key><value>team</value></item><item><key>desk-name</key><value>a-db</value></item></tagSet></item></volumeSet></DescribeVolumesResponse>"
+  testing.expect(!ebs_volume_status(arena, tagged, &ebs).known, "an EBS volume tagged for another volume says nothing")
+  ours := "<DescribeVolumesResponse><volumeSet><item><volumeId>vol-1</volumeId><size>1</size><status>available</status><tagSet><item><key>desk-namespace</key><value>team-a</value></item><item><key>desk-name</key><value>db</value></item></tagSet></item></volumeSet></DescribeVolumesResponse>"
+  testing.expect(ebs_volume_status(arena, ours, &ebs).known, "one tagged for this volume is read")
+}
