@@ -53,8 +53,8 @@ desk down
 desk server --port 7443 --token my-cluster-secret
 
 # Worker nodes
-desk agent --server http://127.0.0.1:7443 --token my-cluster-secret --name worker-1 --labels "{ zone = a }"
-desk agent --server http://127.0.0.1:7443 --token my-cluster-secret --name worker-2 --labels "{ zone = b }"
+desk agent --server http://127.0.0.1:7443 --token my-cluster-secret --name worker-1 --labels "zone = a"
+desk agent --server http://127.0.0.1:7443 --token my-cluster-secret --name worker-2 --labels "zone = b"
 
 # Multi-node edge ingress load balancer
 desk ingress --server http://127.0.0.1:7443 --token my-cluster-secret --port 8080
@@ -83,7 +83,7 @@ desk drain worker-1
 
 Upgrade the server and its agents together: state databases from earlier releases keep working. Removed after 0.21.0:
 
-- Command aliases `top`, `pf`, `ctx`, `op`, `snap`, `vol` and `fed`, `desk get` kind aliases (`pods`, `po`, `wl`, `no`, `ev`, ...; use `instances`, `workloads`, `nodes`, `events`, ...), `-n` (use `--ns`), `import --output` (use `-o`), and the `delete`/`ls` subcommand spellings (use `rm`/`list`).
+- Command aliases `top`, `pf`, `ctx`, `op`, `snap`, `vol` and `fed`, `desk get` kind aliases (`pods`, `po`, `wl`, `no`, `ev`, ...; use `instances`, `workloads`, `nodes`, `events`, ...), `-n` (use `--ns`), `-A`/`--all-namespaces` (omit `--ns`), `import --output` (use `-o`), and the `delete`/`ls` subcommand spellings (use `rm`/`list`).
 - `dsk1.` tokens: `desk token mint` without `--ttl` now mints a revocable `dsk2.` token that never expires; re-mint any `dsk1.` token.
 - The master token on agent endpoints (agents use their `dskn.` node credential since 0.19), and a join token stored before an OIDC-only server's upgrade.
 - `DESK_KMS_VAULT_ADDR`/`DESK_KMS_VAULT_TOKEN` (use `DIAL_ADDR`/`DIAL_TOKEN`), `GOOGLE_OAUTH_ACCESS_TOKEN` (use `GCP_ACCESS_TOKEN`), and the undocumented `DESK_POLICY_FILE`, `DESK_OTLP_ENDPOINT` and `DESK_UI` (use `--policy`, `--otlp-endpoint`, `--ui`).

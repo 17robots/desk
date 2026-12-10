@@ -1,6 +1,6 @@
 # Workloads & Rollouts
 
-Workloads are the core execution unit in Desk. Every workload runs on either an OCI container runtime (`podman`, `docker`, `nerdctl`) or as a supervised native OS process (`runtime = process`).
+Workloads are the core execution unit in Desk. Every workload runs on an OCI container runtime (`podman`, `docker`, `nerdctl`; or `runtime = containerd` / `crun`) or as a supervised native OS process (`runtime = process`).
 
 ## Modes
 

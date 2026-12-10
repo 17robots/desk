@@ -48,7 +48,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 
 | Command | Description |
 | --- | --- |
-| `desk server [--port 7443] [--ui] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console, `dial://` secret rotation watch, and cron failure webhook alerts. |
+| `desk server [--bind 127.0.0.1] [--port 7443] [--ui] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console and `dial://` secret rotation watch. It listens on `127.0.0.1` unless `--bind` names another address. Cron `schedules` run under `desk dev`. |
 | `desk agent --server URL --token TOK --name NODE [--dns-port P] [--mesh-conf F]` | Join cluster as a worker node with X25519 WireGuard mesh & optional live UDP DNS. |
 | `desk ingress --server URL [--acme-domain D]` | Run edge load balancer (HTTP/1.1, WebSocket, SSE, failover retry, optional ACME v2 TLS). |
 | `desk nodes` / `desk dns` / `desk mesh` / `desk netpol` | Inspect nodes, DNS records, X25519 WireGuard mesh, and L3/L4 network policies (`--nft`). |
@@ -58,6 +58,12 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk audit [--verify] [--limit 50] [--json]` | Read or verify the tamper-evident audit chain. |
 | `desk snapshot push\|restore <src\|s3://b/k> <s3://b/k\|dst>` | AEAD-encrypted S3 volume/directory snapshots (`--region`, `--endpoint`). |
 | `desk gitops <cluster.dcf> [--once]` | Sync cluster state from a Git repository. |
+| `desk volumes list\|expand\|detach` | Manage CSI persistent volumes (EBS/GCE/NFS/exec). |
+| `desk upgrade [--node NAME] [--dry-run]` | Rolling node maintenance that respects disruption budgets. |
+| `desk federation status\|apply\|rollout <fed.dcf> [cluster]` | Multi-region progressive rollout and failover. |
+| `desk policy check <cluster.dcf> [--policy p.dcf] [--json]` | Evaluate Policy-as-Code admission rules against a manifest. |
+| `desk secret rewrap --kms-key URI [--old-kms-key URI]` | Re-wrap the cluster master key with a KMS key (`vault://`, `aws-kms://`, `gcp-kms://`). |
+| `desk self-update [VERSION] [--check] [--force]` / `desk version` | Upgrade this binary to the latest (or a given) release; print the version. |
 
 Secrets can come from the environment instead of flags, so they don't show in `ps` or `/proc/<pid>/cmdline`. A flag wins when both are set.
 
@@ -66,7 +72,7 @@ Secrets can come from the environment instead of flags, so they don't show in `p
 | `DESK_TOKEN` | `--token` | `desk server`, `desk agent`, and client commands that talk to a server (see below) |
 | `DESK_PG_URL` | `--pg-url` | `desk server` |
 | `DESK_BOOTSTRAP_SUBJECT` | `--bootstrap-subject` | `desk server` (OIDC-only clusters, see [multinode.md](multinode.md#oidc-only-clusters)) |
-| `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server` |
+| `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server`; `desk dev` sends cron failure alerts to it |
 | `DESK_AUDIT_WEBHOOK` | `--audit-webhook` | `desk server` |
 
 Client commands pick the token in this order: `--token`, then the token of the active context when the server comes from that context, then `DESK_TOKEN`. So `DESK_TOKEN` is used with an explicit `--server`, or when the active context has no token, and never replaces a saved context's token: a token exported for one cluster is not sent to another cluster's server.

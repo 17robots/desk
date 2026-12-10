@@ -3,7 +3,7 @@
 Desk Mega-Enterprise Live Multi-Node Chaos, CSI EBS Failover, GPU Scheduling & Soak Harness.
 
 Spins up:
-  - 1 live `desk server` with Policy-as-Code + Web Console v0.17 + `--node-ttl 2`
+  - 1 live `desk server` with Policy-as-Code + the Web Console + `--node-ttl 2`
   - 6 live `desk agent` worker processes across 2 AZs (us-east-1a / us-east-1b)
     with heterogeneous GPU pools (nvidia-h100-sxm5, nvidia-a100-80gb, cpu-only)
   - 1 live mock AWS EC2/EBS CSI API server verifying pure-Dyn AWS SigV4 calls under PATH without curl

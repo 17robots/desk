@@ -35,7 +35,7 @@ resources {
 }
 ```
 
-Automatically provisions `redis-cache-password` (AEAD encrypted), runs Redis with `--requirepass` and `--maxmemory`, and exposes TCP readiness checks. Registering an external HTTP operator named `redis` overrides the built-in operator seamlessly.
+Automatically provisions `redis-cache-password` (AEAD encrypted), runs Redis with `--requirepass` and `--appendonly yes`, sets the container memory limit from `memory`, and exposes TCP readiness checks. Registering an external HTTP operator named `redis` overrides the built-in operator seamlessly.
 
 ## Declarative `bind` & Cross-Namespace Secrets
 

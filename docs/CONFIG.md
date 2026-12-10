@@ -10,7 +10,7 @@ Install `desk`'s schemas once:
 ```bash
 desk schemas
 # -> writes ~/.desk/schemas/{cluster,workload,probe,rbac,resource}.schema.dcf
-# -> writes ~/.desk/schemas/operators/postgres.schema.dcf
+# -> writes ~/.desk/schemas/operators/{postgres,redis}.schema.dcf
 ```
 
 Then put `//@schema` on line 1 of any manifest (or run `desk init` / `desk import`, which adds it automatically):
@@ -82,7 +82,7 @@ Declare workloads as a keyed map (`workloads { api { ... } }`, where the key set
 
 ```dcf
 // Inside `workloads { api { ... } }` (name & namespace inherited automatically):
-runtime = oci              // oci | process (default: oci)
+runtime = oci              // oci | containerd | crun | process (default: oci)
 mode = service             // service | daemon (1 per node) | job (run once, no restart loop)
 
 image = "localhost/api:v1" // required when runtime = oci (or derived from env.IMAGE)
@@ -297,7 +297,7 @@ A value in `secrets { ENV = "<ref>" }`, or a `secret = "<ref>"` config file, is 
 
 - Adding or changing an `env://` or `file://` reference, or a `dial://` reference without a namespace (`dial://path`), needs `admin` on `namespaces = ["*"]`. A reference that is already in the active revision for the same workload does not block an unrelated change by a namespace user.
 - `dial://<ns>/<path>` is a reference into namespace `<ns>`: it needs `apply` in `<ns>`, like a cross-namespace `ns/name` reference.
-- No one, the master token and cluster admins included, may reference the server's own credentials and files: `env://` naming a variable the server reads (`DESK_*` such as `DESK_TOKEN`, `DESK_PG_URL`, `DESK_ALERT_WEBHOOK`, `DESK_AUDIT_WEBHOOK`, `DESK_OIDC_*`, `DESK_MASTER_KEY`; `DIAL_*` such as `DIAL_TOKEN`; `VAULT_*`; cloud credentials such as `AWS_SECRET_ACCESS_KEY`), or `file://` paths inside the server's state directory (`master.key`, the database), the server's `--tls-key` file, or under `/proc`, `/sys` and `/dev/fd`. Paths are normalized and symlinks resolved before the check. `DESK_SECRET_*` variables stay allowed: that prefix is the convention for values an operator exports for workloads. Such a manifest is rejected with a message that names the rule.
+- No one, the master token and cluster admins included, may reference the server's own credentials and files: `env://` naming a variable the server reads (`DESK_*` such as `DESK_TOKEN`, `DESK_PG_URL`, `DESK_ALERT_WEBHOOK`, `DESK_AUDIT_WEBHOOK`, `DESK_MASTER_KEY`; `DIAL_*` such as `DIAL_TOKEN`; `VAULT_*`; cloud credentials such as `AWS_SECRET_ACCESS_KEY`), or `file://` paths inside the server's state directory (`master.key`, the database), the server's `--tls-key` file, or under `/proc`, `/sys` and `/dev/fd`. Paths are normalized and symlinks resolved before the check. `DESK_SECRET_*` variables stay allowed: that prefix is the convention for values an operator exports for workloads. Such a manifest is rejected with a message that names the rule.
 
 ## 4. Custom Resources / Operators (`resources { "<kind>.<name>" { ... } }`)
 
@@ -353,4 +353,4 @@ Run `desk gitops cluster.dcf` (or `--once` in CI) to pull and reconcile continuo
 
 ## 7. CLI
 
-Every command and flag is in the [CLI reference](cli.md); `desk help` and `desk <command> --help` print the same usage lines.
+Every command is in the [CLI reference](cli.md), which lists the common flags; `desk help` and `desk <command> --help` print the usage lines.

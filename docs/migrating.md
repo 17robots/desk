@@ -154,7 +154,7 @@ Desk shares Nomad's single-binary, low-overhead philosophy — with typed DCF sc
 | `type = "service"` / `"system"` / `"batch"` | `mode = service` / `daemon` / `job` |
 | `periodic { crons = [...] }` | `schedules = [{ name, cron, cmd }]` |
 | `driver = "docker"` / `"exec"` | `runtime = oci` / `process` |
-| `constraint` / `spread` | `placement { labels, anti_affinity }` |
+| `constraint` / `spread` | `labels { ... }` (matched against agent `--labels`); replicas spread across nodes automatically |
 | `update { max_parallel, auto_revert = true }` | `rollout { strategy = rolling, max_surge, ready_timeout }` (auto-rollback built in) |
 | Consul DNS + Connect mesh | Built-in `desk dns` + WireGuard `network { mesh = true }` (`desk mesh`) |
 | Vault `template` secrets | Built-in AEAD `desk secret` + `secrets { ... }` |

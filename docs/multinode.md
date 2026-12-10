@@ -4,10 +4,10 @@ The same `desk` binary runs the control plane server, worker node agents, multi-
 
 ## Control Plane & Worker Agents
 
-Start the control plane server (with SQLite or PostgreSQL state via `--pg-url`):
+Start the control plane server (with SQLite or PostgreSQL state via `--pg-url`). It listens on `127.0.0.1` unless `--bind` says otherwise, so agents on other machines need `--bind 0.0.0.0` (or a specific address):
 
 ```bash
-desk server --port 7443 --token "$MASTER_TOKEN" --tls-cert cert.pem --tls-key key.pem
+desk server --bind 0.0.0.0 --port 7443 --token "$MASTER_TOKEN" --tls-cert cert.pem --tls-key key.pem
 ```
 
 Join worker nodes with capacity, scheduling labels, embedded live UDP DNS, and automated WireGuard mesh sync:

@@ -54,24 +54,6 @@ pub struct IngressProxy {
   rr_tick: u64,
 }
 
-fn pick_upstream_port(arena: *mem.Arena, proxy: *IngressProxy, route: *const IngressRoute) u16 {
-  if proxy.state_path.len == 0 { return route.port }
-  store := open_sqlite_store(arena, proxy.state_path) catch { return route.port }
-  defer close_store(&store)
-  instances := list_workload_instances(arena, &store, route.namespace, route.workload) catch { return route.port }
-  ports := array.make_in<u16>(arena)
-  for inst in instances {
-    if bytes.equal(inst.status, "running") && inst.port > 0 && inst.port <= 65535 {
-      array.push(&ports, #cast(u16, inst.port))
-    }
-  }
-  if ports.items.len == 0 { return route.port }
-  if ports.items.len == 1 { return ports.items[0] }
-  idx := #cast(usize, proxy.rr_tick % ports.items.len)
-  proxy.rr_tick += 1
-  return ports.items[idx]
-}
-
 pub fn extract_ingress_routes(arena: *mem.Arena, cluster: *const ClusterSpec) []IngressRoute {
   list := array.make_borrowing<IngressRoute>(arena)
   for w in cluster.workloads {
@@ -110,70 +92,6 @@ pub fn match_ingress_route(routes: []const IngressRoute, req_host: []const u8, r
     }
   }
   return best
-}
-
-fn proxy_handler(res: *http.Response, req: *const http.Request, proxy: *IngressProxy) !io.IoErr {
-  arena := evented.arena(res)
-  if bytes.equal(req.path, "/_desk/health") {
-    body := strings.format(arena, "{{\"status\":\"ok\",\"cluster\":\"{}\",\"routes\":{}}}\n", proxy.cluster_name, proxy.routes.len)
-    try http.respond(res, body, http.ResponseOptions{
-      status: 200,
-      content_type: "application/json",
-    })
-    return
-  }
-
-  req_host := http.header(req.raw, "Host") catch "localhost"
-  sync.lock(&proxy.lock)
-  matched := match_ingress_route(proxy.routes, req_host, req.path)
-  has_route := matched != nil
-  route_copy := IngressRoute{}
-  if matched != nil {
-    route_copy = IngressRoute{
-      namespace: strings.format(arena, "{}", matched.namespace),
-      workload: strings.format(arena, "{}", matched.workload),
-      host: strings.format(arena, "{}", matched.host),
-      path: strings.format(arena, "{}", matched.path),
-      port: matched.port,
-    }
-  }
-  sync.unlock(&proxy.lock)
-  if !has_route {
-    body := strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", req_host, req.path)
-    try http.respond(res, body, http.ResponseOptions{
-      status: 404,
-      content_type: "text/plain",
-    })
-    return
-  }
-  route := &route_copy
-
-  target_port := pick_upstream_port(arena, proxy, route)
-  addr := socket.ipv4(127, 0, 0, 1, target_port)
-  conn := net.connect_tcp_ipv4(&addr) catch {
-    body := strings.format(arena, "desk ingress: upstream {}/{} on 127.0.0.1:{} unavailable\n", route.namespace, route.workload, target_port)
-    try http.respond(res, body, http.ResponseOptions{
-      status: 502,
-      content_type: "text/plain",
-    })
-    return
-  }
-  defer net.connection_close(&conn)
-
-  upstream_host := strings.format(arena, "127.0.0.1:{}", target_port)
-  resp := http.client_do_connection(arena, &conn, req.method, req.target, upstream_host, req.body) catch {
-    try http.respond(res, "desk ingress: upstream proxy error\n", http.ResponseOptions{
-      status: 502,
-      content_type: "text/plain",
-    })
-    return
-  }
-
-  ctype := http.client_header(&resp, "Content-Type") catch "application/octet-stream"
-  try http.respond(res, resp.body, http.ResponseOptions{
-    status: resp.status,
-    content_type: ctype,
-  })
 }
 
 fn proxy_stream_to_endpoints(

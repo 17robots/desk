@@ -4,9 +4,9 @@
 
 | Release Track | Status | Security Fixes |
 | --- | --- | --- |
-| `0.17.x` (Current) | Active | Yes (critical & high patches within 72h) |
-| `0.16.x` | Maintenance | Critical security patches |
-| `< 0.16.0` | End of Life | Upgrade to `0.17.x` |
+| `0.22.x` (Current) | Active | Yes (critical & high patches within 72h) |
+| `0.21.x` | Maintenance | Critical security patches |
+| `< 0.21.0` | End of Life | Upgrade to `0.22.x` |
 
 ## Reporting a Vulnerability
 
@@ -20,7 +20,7 @@ We acknowledge reports within 24 hours and coordinate disclosure after a patched
 
 ## Cryptographic Inventory
 
-All cryptographic primitives in `desk` are implemented in memory-safe pure Dyn (no OpenSSL / libcurl subprocess dependencies):
+The cryptographic primitives in `desk` are implemented in memory-safe pure Dyn, except TLS on Linux (control plane and ingress termination, Postgres STARTTLS), which uses the system OpenSSL 3 library. There are no OpenSSL or curl subprocesses:
 
 | Subsystem | Primitive | Standard / Notes |
 | --- | --- | --- |
