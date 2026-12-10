@@ -1,0 +1,96 @@
+// Runtime objects outside workloads: declared cluster networks (created before workloads start,
+// removed by `desk down`) and named persistent volumes (removed by `desk down --volumes`).
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/time"
+
+// Creates (or adopts) the declared cluster networks that OCI workloads join, before any workload
+// starts. Networks no OCI workload uses are left alone, so a manifest without them runs no extra
+// runtime commands. Returns "" or an error message.
+pub fn ensure_cluster_networks(arena: *mem.Arena, cluster: *const ClusterSpec) str {
+  if cluster.networks.len == 0 { return "" }
+  cli: str = ""
+  for cnet in cluster.networks {
+    used := false
+    for i in 0..cluster.workloads.len {
+      w := &cluster.workloads[i]
+      if w.runtime == .Oci && workload_uses_cluster_network(w, cnet.name) {
+        used = true
+        break
+      }
+    }
+    if !used { continue }
+    if cli.len == 0 {
+      cli = detect_oci_cli(arena)
+      if cli.len == 0 {
+        return strings.format(arena, "network '{}': no OCI runtime CLI (podman, docker or nerdctl) found to create it", cnet.name)
+      }
+    }
+    err := oci_ensure_network(arena, cli, cnet.name, cnet.internal)
+    if err.len > 0 { return err }
+  }
+  return ""
+}
+
+// Removes the latest revision's declared cluster networks that desk created (for `desk down`),
+// after their workloads have stopped. A network still in use, or made by hand, is kept.
+pub fn remove_managed_networks(arena: *mem.Arena, store: *const StateStore) usize {
+  empty_rev := RevisionRecord{}
+  latest := latest_revision(arena, store) catch empty_rev
+  if latest.canonical_dcf.len == 0 { return 0 }
+  parsed := parse_stored_cluster_source(arena, latest.canonical_dcf, "teardown.dcf")
+  if !parsed.ok || parsed.cluster.networks.len == 0 { return 0 }
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 { return 0 }
+  removed: usize = 0
+  for cnet in parsed.cluster.networks {
+    if oci_remove_managed_network(arena, cli, cnet.name) { removed += 1 }
+  }
+  return removed
+}
+
+// Removes named persistent OCI volumes referenced by the latest revision's workloads (for `desk down --volumes`).
+pub fn remove_managed_volumes(arena: *mem.Arena, store: *const StateStore) usize {
+  empty_rev := RevisionRecord{}
+  latest := latest_revision(arena, store) catch empty_rev
+  if latest.canonical_dcf.len == 0 { return 0 }
+  parsed := parse_stored_cluster_source(arena, latest.canonical_dcf, "teardown.dcf")
+  if !parsed.ok { return 0 }
+  expanded := expand_cluster_resources(arena, store, &parsed.cluster)
+  eff := parsed.cluster
+  if expanded.ok { eff = expanded.cluster }
+
+  cli := detect_oci_cli(arena)
+  if cli.len == 0 { return 0 }
+  removed: usize = 0
+  seen := array.make_in<str>(arena)
+  for w in eff.workloads {
+    for v in w.volumes {
+      if v.name.len == 0 || v.name[0] == '/' || v.name[0] == '.' { continue }
+      if !bytes.equal(v.kind, "persistent") && v.kind.len > 0 { continue }
+      dup := false
+      for sv in seen.items {
+        if bytes.equal(sv, v.name) {
+          dup = true
+          break
+        }
+      }
+      if dup { continue }
+      array.push(&seen, v.name)
+      vargs: [5][]const u8 = [cli, "volume", "rm", "-f", v.name]
+      no_cap := process.Captured{}
+      cap := process.capture(
+        arena,
+        cli,
+        vargs[..],
+        process.Options{ environment: inherit_base_env(arena), group: true },
+        process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch no_cap
+      if cap.exit.finished && cap.exit.code == 0 { removed += 1 }
+    }
+  }
+  return removed
+}

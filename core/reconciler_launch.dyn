@@ -1,0 +1,540 @@
+// Replica launch and stop for the reconciler: resolves secrets into env, writes config files,
+// starts replicas (in parallel batches) and waits for their readiness probes, and stops
+// instances in parallel with a drain timeout.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+const MaxParallelWorkers: usize = 16
+
+struct StopTask {
+  inst: *const InstanceRecord,
+  drain_ns: u64,
+  worker_arena: *mem.Arena,
+}
+
+fn run_stop_task(t: *StopTask) {
+  runtime_stop(t.worker_arena, t.inst, t.drain_ns) catch {}
+}
+
+fn parallel_stop_instances(arena: *mem.Arena, store: *const StateStore, instances: []const InstanceRecord, drain_ns: u64) usize {
+  if instances.len == 0 { return 0 }
+  if instances.len == 1 {
+    runtime_stop(arena, &instances[0], drain_ns) catch {}
+    delete_instance(store, instances[0].id) catch {}
+    return 1
+  }
+  offset: usize = 0
+  for offset < instances.len {
+    end := offset + MaxParallelWorkers
+    if end > instances.len { end = instances.len }
+    batch_len := end - offset
+    tasks := mem.push_array<StopTask>(arena, batch_len)
+    threads := mem.push_array<*posix.Thread>(arena, batch_len)
+    for i in 0..batch_len {
+      tasks[i] = StopTask{
+        inst: &instances[offset + i],
+        drain_ns: drain_ns,
+        worker_arena: mem.arena_alloc(0),
+      }
+      no_t: *posix.Thread = nil
+      th := posix.spawn<StopTask>(arena, run_stop_task, &tasks[i], thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+      threads[i] = th
+      if th == nil { run_stop_task(&tasks[i]) }
+    }
+    for i in 0..batch_len {
+      if threads[i] != nil {
+        posix.join(threads[i]) catch {}
+      }
+      mem.arena_release(tasks[i].worker_arena)
+    }
+    offset = end
+  }
+  store_begin(store)
+  for inst in instances {
+    delete_instance(store, inst.id) catch {}
+  }
+  store_commit(store)
+  return instances.len
+}
+
+struct LaunchTask {
+  w: *const WorkloadSpec,
+  req: StartRequest,
+  replica_idx: i64,
+  ts: i64,
+  worker_arena: *mem.Arena,
+  store: *const StateStore,
+  db_lock: *sync.Mutex,
+  started_ok: bool,
+  probe_ok: bool,
+  probe_detail: str,
+  runtime_id: str,
+  pid: i64,
+  pid_start: i64,
+  host_port: i64,
+  job_failed: bool,
+  exit_code: i64,
+}
+
+fn run_launch_task(t: *LaunchTask) {
+  started := runtime_start(t.worker_arena, &t.req) catch {
+    t.started_ok = false
+    return
+  }
+  t.started_ok = true
+  t.runtime_id = started.runtime_id
+  t.pid = started.pid
+  t.pid_start = started.pid_start
+  inst_port := primary_port(t.w)
+  if started.host_port > 0 { inst_port = started.host_port }
+  t.host_port = inst_port
+
+  tmp_rec := InstanceRecord{
+    id: t.req.instance_id,
+    namespace: t.w.namespace,
+    workload: t.w.name,
+    replica_index: t.replica_idx,
+    runtime: runtime_name(t.w.runtime),
+    container_id: started.runtime_id,
+    pid: started.pid,
+    pid_start: started.pid_start,
+    spec_hash: t.w.spec_hash,
+    status: "starting",
+    healthy: false,
+    port: inst_port,
+    log_path: t.req.log_path,
+    started_at: t.ts,
+    updated_at: t.ts,
+  }
+  // Record the instance as soon as it exists so a crash mid-apply never orphans the process:
+  // the next apply sees the `starting` row and adopts or stops it.
+  sync.lock(t.db_lock)
+  upsert_instance(t.store, &tmp_rec) catch {}
+  sync.unlock(t.db_lock)
+  exit_code: i64 = 0
+  probe := wait_instance_ready_ex(t.worker_arena, &tmp_rec, t.w, &exit_code)
+  t.probe_ok = probe.ok
+  t.probe_detail = probe.detail
+  t.exit_code = exit_code
+  if !probe.ok {
+    t.job_failed = is_failed_job_exit(t.w, exit_code)
+    if !t.job_failed || bytes.equal(tmp_rec.runtime, "process") {
+      runtime_stop(t.worker_arena, &tmp_rec, 2000000000) catch {}
+    }
+  }
+}
+
+// True for the row of a one-shot job that finished `failed` with the workload's CURRENT spec: it is
+// kept (not cleaned up, not treated as a crash, not re-run) until the spec changes.
+fn is_failed_job_row(cluster: *const ClusterSpec, inst: *const InstanceRecord) bool {
+  if !bytes.equal(inst.status, "failed") { return false }
+  w := find_workload(cluster, inst.namespace, inst.workload)
+  return w != nil && bytes.equal(w.mode, "job") && bytes.equal(inst.spec_hash, w.spec_hash)
+}
+
+// True when a launch failed because a one-shot job ran and exited non-zero (as opposed to a crash
+// or probe failure of a long-running replica). Failed jobs keep their row (status `failed`).
+fn is_failed_job_exit(w: *const WorkloadSpec, exit_code: i64) bool {
+  return bytes.equal(w.mode, "job") && exit_code != 0
+}
+
+// Path of the exit-status file a one-shot process job writes next to its log ("" otherwise).
+fn job_exit_file_for(arena: *mem.Arena, w: *const WorkloadSpec, log_path: str) str {
+  if !bytes.equal(w.mode, "job") { return "" }
+  if w.runtime != .Process && w.runtime != .Crun && w.runtime != .Containerd { return "" }
+  return job_exit_file(arena, log_path)
+}
+
+fn key_in(list: []const str, key: str) bool {
+  for k in list {
+    if bytes.equal(k, key) { return true }
+  }
+  return false
+}
+
+// Handles a replica that failed to become ready after `launch_replica_opts`: a job that exited non-zero
+// keeps its row as `failed` (so status shows it and dependents stay blocked); anything else is stopped
+// and its row removed.
+fn finish_failed_launch(arena: *mem.Arena, store: *const StateStore, inst: *const InstanceRecord, w: *const WorkloadSpec, exit_code: i64) {
+  if is_failed_job_exit(w, exit_code) {
+    if bytes.equal(inst.runtime, "process") {
+      runtime_stop(arena, inst, 2000000000) catch {}
+    }
+    update_instance_exit(store, inst.id, "failed", false, exit_code) catch {}
+    record_event(store, w.namespace, w.name, "job_failed", strings.format(arena, "job {} exited with code {}", inst.id, exit_code)) catch {}
+    return
+  }
+  runtime_stop(arena, inst, 2000000000) catch {}
+  delete_instance(store, inst.id) catch {}
+}
+
+struct BatchLaunchResult {
+  instances: []InstanceRecord,
+  ok: bool,
+  error: str,
+}
+
+fn parallel_launch_replicas(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  w: *const WorkloadSpec,
+  indices: []const i64,
+  ephemeral_port: bool,
+) BatchLaunchResult {
+  if indices.len == 0 { return BatchLaunchResult{ ok: true } }
+  env := resolve_workload_env(arena, store, w) catch {
+    return BatchLaunchResult{ ok: false, error: strings.format(arena, "failed to resolve secrets/env for {}/{}", w.namespace, w.name) }
+  }
+  fprep := prepare_workload_files(arena, store, w, w.spec_hash)
+  if fprep.error.len > 0 {
+    return BatchLaunchResult{ ok: false, error: strings.format(arena, "{}/{}: {}", w.namespace, w.name, fprep.error) }
+  }
+  if w.init_cmd.len > 0 {
+    ir := run_rollout_hook(arena, w.init_cmd, env, w.workdir)
+    if !ir.ok {
+      return BatchLaunchResult{ ok: false, error: strings.format(arena, "init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output) }
+    }
+  }
+  hash_prefix := w.spec_hash
+  if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
+  log_dir := store.state_dir
+  if bytes.equal(log_dir, ":memory:") || log_dir.len == 0 { log_dir = "/tmp/desk-logs" }
+  ts := now_unix_secs()
+
+  launched := array.make_borrowing<InstanceRecord>(arena)
+  db_lock := mem.push<sync.Mutex>(arena)
+  db_lock.* = sync.mutex()
+  offset: usize = 0
+  for offset < indices.len {
+    end := offset + MaxParallelWorkers
+    if end > indices.len { end = indices.len }
+    batch_len := end - offset
+    tasks := mem.push_array<LaunchTask>(arena, batch_len)
+    threads := mem.push_array<*posix.Thread>(arena, batch_len)
+
+    for i in 0..batch_len {
+      ridx := indices[offset + i]
+      inst_id := strings.format(arena, "desk-{}-{}-{}-{}-{}", w.namespace, w.name, ridx, hash_prefix, ts)
+      log_path := strings.format(arena, "{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, inst_id)
+      tasks[i] = LaunchTask{
+        w: w,
+        req: StartRequest{
+          instance_id: inst_id,
+          namespace: w.namespace,
+          workload: w.name,
+          replica_index: ridx,
+          runtime: w.runtime,
+          image: w.image,
+          cmd: w.cmd,
+          workdir: w.workdir,
+          oci_network: w.network,
+          oci_networks: w.networks,
+          ephemeral_port: ephemeral_port,
+          env: env,
+          ports: w.ports,
+          volumes: w.volumes,
+          files: fprep.mounts,
+          log_path: log_path,
+          cpu_millicores: w.cpu_millicores,
+          memory_bytes: w.memory_bytes,
+          gpus: w.gpus,
+          gpu_mig: w.gpu_mig,
+          devices: w.devices,
+          security: w.security,
+          exit_file: job_exit_file_for(arena, w, log_path),
+        },
+        replica_idx: ridx,
+        ts: ts,
+        worker_arena: mem.arena_alloc(0),
+        store: store,
+        db_lock: db_lock,
+      }
+      if batch_len == 1 {
+        run_launch_task(&tasks[i])
+      } else {
+        no_t: *posix.Thread = nil
+        th := posix.spawn<LaunchTask>(arena, run_launch_task, &tasks[i], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+        threads[i] = th
+        if th == nil { run_launch_task(&tasks[i]) }
+      }
+    }
+
+    batch_err: str = ""
+    for i in 0..batch_len {
+      if threads[i] != nil {
+        posix.join(threads[i]) catch {}
+      }
+    }
+    store_begin(store)
+    for i in 0..batch_len {
+      t := &tasks[i]
+      if !t.started_ok {
+        if batch_err.len == 0 {
+          batch_err = strings.format(arena, "failed to start {}/{} replica {}", w.namespace, w.name, t.replica_idx)
+        }
+        mem.arena_release(t.worker_arena)
+        continue
+      }
+      if !t.probe_ok {
+        detail := strings.format(arena, "{}", t.probe_detail)
+        if t.job_failed {
+          update_instance_exit(store, t.req.instance_id, "failed", false, t.exit_code) catch {}
+          record_event(store, w.namespace, w.name, "job_failed", strings.format(arena, "job {} exited with code {}", t.req.instance_id, t.exit_code)) catch {}
+          if batch_err.len == 0 {
+            batch_err = strings.format(arena, "job {}/{} failed: {}", w.namespace, w.name, detail)
+          }
+        } else {
+          delete_instance(store, t.req.instance_id) catch {}
+          if batch_err.len == 0 {
+            batch_err = strings.format(arena, "workload {}/{} failed health check: {}", w.namespace, w.name, detail)
+          }
+        }
+        mem.arena_release(t.worker_arena)
+        continue
+      }
+      cid_copy := strings.format(arena, "{}", t.runtime_id)
+      inst_status: str = "running"
+      if bytes.equal(t.probe_detail, "completed") { inst_status = "completed" }
+      mem.arena_release(t.worker_arena)
+      rec := InstanceRecord{
+        id: t.req.instance_id,
+        namespace: w.namespace,
+        workload: w.name,
+        replica_index: t.replica_idx,
+        runtime: runtime_name(w.runtime),
+        container_id: cid_copy,
+        pid: t.pid,
+        pid_start: t.pid_start,
+        spec_hash: w.spec_hash,
+        status: inst_status,
+        healthy: true,
+        port: t.host_port,
+        log_path: t.req.log_path,
+        started_at: t.ts,
+        updated_at: t.ts,
+      }
+      upsert_instance(store, &rec) catch {}
+      array.push(&launched, rec)
+    }
+    store_commit(store)
+
+    if batch_err.len > 0 {
+      _ = parallel_stop_instances(arena, store, launched.items, 2000000000)
+      return BatchLaunchResult{ ok: false, error: batch_err }
+    }
+    offset = end
+  }
+  return BatchLaunchResult{ instances: launched.items, ok: true }
+}
+
+fn resolve_workload_env(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec) []KvPair!io.IoErr {
+  list := array.make_borrowing<KvPair>(arena)
+  for kv in w.env {
+    array.push(&list, kv)
+  }
+  for sec in w.secrets {
+    ref := parse_secret_ref(w.namespace, sec.value)
+    val := try get_secret(arena, store, ref.namespace, ref.name)
+    array.push(&list, KvPair{ key: sec.key, value: val })
+  }
+  return list.items
+}
+
+struct FilesPrep {
+  mounts: []FileMount,
+  error: str,
+}
+
+// Writes `w`'s config files for revision `rev` under the state directory, resolving `secret` files
+// from desk's secret store, and returns their mounts. An error names the file and the secret
+// reference, never a secret's value.
+fn prepare_workload_files(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, rev: str) FilesPrep {
+  if w.files.len == 0 { return FilesPrep{} }
+  values := array.make_borrowing<KvPair>(arena)
+  for f in w.files {
+    if !bytes.equal(f.source, FileSourceSecret) { continue }
+    ref := parse_secret_ref(w.namespace, f.secret)
+    missing := false
+    empty_v: str = ""
+    v := get_secret(arena, store, ref.namespace, ref.name) catch {
+      missing = true
+      break empty_v
+    }
+    if missing {
+      return FilesPrep{ error: strings.format(arena, "secret '{}' for file {} could not be resolved", f.secret, f.path) }
+    }
+    array.push(&values, KvPair{ key: f.path, value: v })
+  }
+  keep := array.make_borrowing<str>(arena)
+  insts := list_workload_instances(arena, store, w.namespace, w.name) catch []
+  for inst in insts { array.push(&keep, inst.spec_hash) }
+  root := config_files_root(arena, store.state_dir)
+  failed := false
+  no_mounts: []FileMount
+  mounts := write_config_files(arena, root, w.namespace, w.name, rev, w.files, values.items, keep.items) catch {
+    failed = true
+    break no_mounts
+  }
+  if failed {
+    return FilesPrep{ error: strings.format(arena, "could not write its config files under {}/{}/{}", root, w.namespace, w.name) }
+  }
+  return FilesPrep{ mounts: mounts }
+}
+
+// After a rollout: removes `w`'s config file revisions that no replica runs any more.
+fn prune_unused_config_files(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec) {
+  insts := list_workload_instances(arena, store, w.namespace, w.name) catch { return }
+  keep := array.make_borrowing<str>(arena)
+  for inst in insts { array.push(&keep, inst.spec_hash) }
+  if keep.items.len == 0 { return }
+  prune_config_revisions(arena, strings.format(arena, "{}/{}/{}", config_files_root(arena, store.state_dir), w.namespace, w.name), keep.items[0], keep.items)
+}
+
+fn primary_port(w: *const WorkloadSpec) i64 {
+  if w.ingress.enabled && w.ingress.port > 0 { return w.ingress.port }
+  if w.health.port > 0 { return w.health.port }
+  // The first TCP port: ingress, probes, DNS and port-forward dial this over TCP, so never a UDP port.
+  return primary_tcp_port(w.ports)
+}
+
+fn launch_replica(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, replica_idx: i64) InstanceRecord!io.IoErr {
+  return try launch_replica_opts(arena, store, w, replica_idx, false)
+}
+
+fn launch_replica_opts(arena: *mem.Arena, store: *const StateStore, w: *const WorkloadSpec, replica_idx: i64, ephemeral_port: bool) InstanceRecord!io.IoErr {
+  env := try resolve_workload_env(arena, store, w)
+  fprep := prepare_workload_files(arena, store, w, w.spec_hash)
+  if fprep.error.len > 0 {
+    console.eprintln("{}/{}: {}", w.namespace, w.name, fprep.error)
+    fail .InvalidInput
+  }
+  if w.init_cmd.len > 0 {
+    ir := run_rollout_hook(arena, w.init_cmd, env, w.workdir)
+    if !ir.ok {
+      console.eprintln("init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output)
+      fail .InvalidInput
+    }
+  }
+  hash_prefix := w.spec_hash
+  if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
+  ts := now_unix_secs()
+  inst_id := strings.format(arena, "desk-{}-{}-{}-{}-{}", w.namespace, w.name, replica_idx, hash_prefix, ts)
+  log_dir := store.state_dir
+  if bytes.equal(log_dir, ":memory:") || log_dir.len == 0 {
+    log_dir = "/tmp/desk-logs"
+  }
+  log_path := strings.format(arena, "{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, inst_id)
+
+  req := StartRequest{
+    instance_id: inst_id,
+    namespace: w.namespace,
+    workload: w.name,
+    replica_index: replica_idx,
+    runtime: w.runtime,
+    image: w.image,
+    cmd: w.cmd,
+    workdir: w.workdir,
+    oci_network: w.network,
+    oci_networks: w.networks,
+    ephemeral_port: ephemeral_port,
+    env: env,
+    ports: w.ports,
+    volumes: w.volumes,
+    files: fprep.mounts,
+    log_path: log_path,
+    cpu_millicores: w.cpu_millicores,
+    memory_bytes: w.memory_bytes,
+    gpus: w.gpus,
+    gpu_mig: w.gpu_mig,
+    devices: w.devices,
+    security: w.security,
+    exit_file: job_exit_file_for(arena, w, log_path),
+  }
+  started := try runtime_start(arena, &req)
+  inst_port := primary_port(w)
+  if started.host_port > 0 {
+    inst_port = started.host_port
+  }
+  rec := InstanceRecord{
+    id: inst_id,
+    namespace: w.namespace,
+    workload: w.name,
+    replica_index: replica_idx,
+    runtime: runtime_name(w.runtime),
+    container_id: started.runtime_id,
+    pid: started.pid,
+    pid_start: started.pid_start,
+    spec_hash: w.spec_hash,
+    status: "running",
+    healthy: w.health.kind == .None,
+    port: inst_port,
+    log_path: log_path,
+    started_at: ts,
+    updated_at: ts,
+  }
+  try upsert_instance(store, &rec)
+  return rec
+}
+
+fn wait_instance_ready(arena: *mem.Arena, inst: *const InstanceRecord, w: *const WorkloadSpec) ProbeResult {
+  ignored: i64 = 0
+  return wait_instance_ready_ex(arena, inst, w, &ignored)
+}
+
+// Waits for an instance to become ready. For one-shot jobs it waits for the job to exit and stores
+// its exit code in `exit_code`: a non-zero exit fails the probe so dependents never start.
+fn wait_instance_ready_ex(arena: *mem.Arena, inst: *const InstanceRecord, w: *const WorkloadSpec, exit_code: *i64) ProbeResult {
+  if w.health.kind == .None {
+    if bytes.equal(w.mode, "job") {
+      // Wait for one-shot jobs (e.g. DB migrations) to complete cleanly before dependents start!
+      j_timeout_ns := #cast(i64, w.rollout.ready_timeout_ns)
+      if j_timeout_ns <= 0 { j_timeout_ns = 30 * time.Second }
+      j_deadline := time.deadline_after(j_timeout_ns)
+      for {
+        time.sleep(50 * time.Millisecond)
+        insp := runtime_inspect(arena, inst)
+        if !insp.running {
+          exit_code.* = insp.exit_code
+          if insp.exit_code != 0 {
+            return ProbeResult{ ok: false, detail: strings.format(arena, "job exited with code {}", insp.exit_code) }
+          }
+          return ProbeResult{ ok: true, detail: "completed" }
+        }
+        if time.deadline_expired(&j_deadline) { return ProbeResult{ ok: true, detail: "running" } }
+      }
+    }
+    // Brief grace check to make sure the process did not crash immediately on startup.
+    time.sleep(50 * time.Millisecond)
+    insp := runtime_inspect(arena, inst)
+    if !insp.running {
+      return ProbeResult{ ok: false, detail: "instance exited immediately after startup" }
+    }
+    return ProbeResult{ ok: true, detail: "running" }
+  }
+
+  timeout_ns := #cast(i64, w.rollout.ready_timeout_ns)
+  if timeout_ns <= 0 { timeout_ns = 15 * time.Second }
+  deadline := time.deadline_after(timeout_ns)
+  last := ProbeResult{ ok: false, detail: "probe pending" }
+
+  for {
+    insp := runtime_inspect(arena, inst)
+    if !insp.running {
+      return ProbeResult{ ok: false, detail: "instance exited before becoming healthy" }
+    }
+    // The same target as the agent's refresh pass: the published host port, or inside the
+    // container for an unpublished port and for exec probes (see `run_instance_probe`).
+    last = run_instance_probe(arena, inst, w)
+    if last.ok { return last }
+    if time.deadline_expired(&deadline) { return last }
+    time.sleep(150 * time.Millisecond)
+  }
+}

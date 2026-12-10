@@ -1,0 +1,206 @@
+// Periodic controllers run by `desk dev` and agents: cron schedules, dial:// secret rotation,
+// CPU autoscaling and crash supervision with exponential restart backoff.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/time"
+
+// Evaluates all workloads[].schedules against the given UTC DateTime and executes matching jobs.
+pub fn run_due_schedules(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec, dt: *const time.DateTime) usize {
+  ran: usize = 0
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    for sch in w.schedules {
+      if !cron_matches(sch.cron, dt) { continue }
+      env := resolve_workload_env(arena, store, w) catch []
+      hr := run_rollout_hook(arena, sch.cmd, env, w.workdir)
+      msg := strings.format(arena, "cron '{}' ({}) -> ok={} exit={}", sch.name, sch.cron, hr.ok, hr.exit_code)
+      if !hr.ok || hr.exit_code != 0 {
+        detail := trim_ascii(hr.output)
+        if detail.len > 240 { detail = detail[..240] }
+        full_msg := msg
+        if detail.len > 0 { full_msg = strings.format(arena, "{} output={}", msg, detail) }
+        record_event(store, w.namespace, w.name, "cron_failed", full_msg) catch {}
+        record_audit(store, "cron", "cron_failed", strings.format(arena, "{}/{}:{}", w.namespace, w.name, sch.name), "error", full_msg) catch {}
+        alert_url := store.alert_webhook_url
+        if alert_url.len == 0 { alert_url = store.audit_webhook_url }
+        dispatch_alert_webhook(
+          alert_url,
+          "error",
+          strings.format(arena, "Cron '{}' failed on {}/{}", sch.name, w.namespace, w.name),
+          full_msg,
+        )
+      } else {
+        record_event(store, w.namespace, w.name, "cron", msg) catch {}
+      }
+      ran += 1
+    }
+  }
+  return ran
+}
+
+// Watches `dial://` secret versions referenced by workloads and triggers an automatic rolling restart
+// whenever a secret rotates in `dial` (e.g. v1 -> v2) — preventing stale in-memory secrets!
+pub fn check_dial_secret_rotations_once(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec) usize {
+  if !has_dial_configured(arena) { return 0 }
+  restarted: usize = 0
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    fp := compute_workload_dial_secret_fingerprint(arena, w)
+    if fp.len == 0 { continue }
+    prev := get_secret_version_fp(arena, store, w.namespace, w.name)
+    if prev.len == 0 {
+      put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
+      continue
+    }
+    if bytes.equal(prev, fp) { continue }
+    put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
+    msg := strings.format(arena, "dial:// secret rotated ({} -> {}); rolling restart triggered", prev, fp)
+    record_event(store, w.namespace, w.name, "secret_rotated", msg) catch {}
+    res := restart_workload(arena, store, w.namespace, w.name)
+    if res.ok { restarted += 1 }
+  }
+  return restarted
+}
+
+// Evaluates `scale { min, max, target_cpu }` policies using live CPU metrics and scales within [min, max].
+pub fn autoscale_cluster_once(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec) usize {
+  changes: usize = 0
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    if !w.scale.enabled { continue }
+    insts := list_workload_instances(arena, store, w.namespace, w.name) catch []
+    oci_cids := array.make_in<str>(arena)
+    proc_insts := array.make_borrowing<InstanceRecord>(arena)
+    for inst in insts {
+      if !bytes.equal(inst.status, "running") { continue }
+      if bytes.equal(inst.runtime, "oci") {
+        array.push(&oci_cids, inst.container_id)
+      } else {
+        array.push(&proc_insts, inst)
+      }
+    }
+    running_n: u32 = 0
+    total_cpu: u32 = 0
+    if oci_cids.items.len > 0 {
+      batch := collect_oci_metrics_batch(arena, oci_cids.items)
+      for m in batch {
+        if m.ok {
+          total_cpu += m.cpu_pct
+          running_n += 1
+        }
+      }
+    }
+    for pinst in proc_insts.items {
+      m := collect_instance_metrics(arena, &pinst)
+      if m.ok {
+        total_cpu += m.cpu_pct
+        running_n += 1
+      }
+    }
+    if running_n == 0 { continue }
+    avg_cpu := total_cpu / running_n
+    target := #cast(u32, w.scale.target_cpu)
+    if target == 0 { target = 70 }
+
+    desired := running_n
+    if avg_cpu > target && running_n < w.scale.max {
+      desired = running_n + 1
+    } else if avg_cpu < target / 2 && running_n > w.scale.min {
+      desired = running_n - 1
+    }
+    if desired != running_n {
+      res := scale_workload(arena, store, w.namespace, w.name, desired)
+      if res.ok {
+        record_event(store, w.namespace, w.name, "autoscale", strings.format(arena, "avg_cpu={}% target={}% scaled {} -> {}", avg_cpu, target, running_n, desired)) catch {}
+        changes += 1
+      }
+    }
+  }
+  return changes
+}
+
+// Single supervision tick for local `desk dev`: detects crashed/exited instances
+// and reconciles against the latest active revision (preserving live scaling & CRD resources).
+// Crashed workloads restart with exponential backoff (1s, 2s, 4s, ... capped at
+// `CrashBackoffMaxSecs`); a workload is held back until its `next_restart_at`.
+pub fn supervise_cluster_once(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec) usize {
+  return supervise_cluster_at(arena, store, cluster, now_unix_secs())
+}
+
+pub fn supervise_cluster_at(arena: *mem.Arena, store: *const StateStore, cluster: *const ClusterSpec, now: i64) usize {
+  current := refresh_instances(arena, store) catch { return 0 }
+  eff := cluster.*
+  empty_rev := RevisionRecord{}
+  latest := latest_revision(arena, store) catch empty_rev
+  if latest.canonical_dcf.len > 0 {
+    parsed := parse_stored_cluster_source(arena, latest.canonical_dcf, "supervise.dcf")
+    if parsed.ok { eff = parsed.cluster }
+  }
+  expanded := expand_cluster_resources(arena, store, &eff)
+  if !expanded.ok { return 0 }
+
+  // Workloads with crashed replicas (a stopped job that exited 0 just completed: not a crash).
+  crashed := array.make_in<str>(arena)
+  for inst in current {
+    if bytes.equal(inst.status, "running") || bytes.equal(inst.status, "completed") { continue }
+    w := find_workload(&expanded.cluster, inst.namespace, inst.workload)
+    // A finished job is not a crash: one that exited 0 just completed, and a failed one is not re-run
+    // until its spec changes (a stopped job is moved to completed/failed by the next reconcile).
+    if w != nil && bytes.equal(w.mode, "job") && (bytes.equal(inst.status, "stopped") || bytes.equal(inst.status, "failed")) { continue }
+    key := workload_key(arena, inst.namespace, inst.workload)
+    if !key_in(crashed.items, key) { array.push(&crashed, key) }
+  }
+  hold := array.make_in<str>(arena)
+  restarting: usize = 0
+  for key in crashed.items {
+    b := get_crash_backoff(arena, store, key)
+    if b.next_restart_at > now {
+      array.push(&hold, key)
+      continue
+    }
+    ns := key_namespace(key)
+    wl := key_name(key)
+    nb := record_crash_failure(arena, store, key, ns, wl, "crashed", now)
+    if nb.restarts > 1 {
+      record_event(store, ns, wl, "crash_backoff", strings.format(arena, "restart #{} after crash; next restart no sooner than {}s", nb.restarts, nb.next_restart_at - now)) catch {}
+    }
+    restarting += 1
+  }
+  // Forget the backoff of workloads that have stayed up long enough since their last restart.
+  for b in list_crash_backoffs(arena, store) {
+    if key_in(crashed.items, b.key) { continue }
+    if now - b.last_failure_at >= CrashBackoffResetSecs { clear_crash_backoff(store, b.key) }
+  }
+
+  if restarting == 0 {
+    plan := build_plan(arena, &expanded.cluster, current)
+    other_changes := false
+    for act in plan.actions {
+      if act.kind == .Unchanged { continue }
+      if key_in(hold.items, workload_key(arena, act.namespace, act.name)) { continue }
+      other_changes = true
+      break
+    }
+    if !other_changes { return 0 }
+  }
+  res := reconcile_cluster_impl(arena, store, &eff, "supervisor auto-restart", false, hold.items)
+  if !res.ok { return 0 }
+  return res.started
+}
+
+fn key_namespace(key: str) str {
+  for i in 0..key.len {
+    if key[i] == '/' { return key[..i] }
+  }
+  return "default"
+}
+
+fn key_name(key: str) str {
+  for i in 0..key.len {
+    if key[i] == '/' { return key[i + 1..] }
+  }
+  return key
+}
