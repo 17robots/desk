@@ -7,6 +7,7 @@ use "heap/container/array"
 use "heap/strings"
 use "std/sync"
 use "std/testing"
+use pgdb "std/db/postgres"
 
 // A change that is rolled back (as one refused by another replica is) leaves no revision, event,
 // audit entry, secret or assignment behind; one that is finished keeps all of them.
@@ -432,3 +433,65 @@ fn test_copy_batches_are_bounded_and_checks_stream() {
   testing.expect(streamed.checked == all.len && local.checked == all.len, "every record is checked")
   testing.expect(bytes.equal(streamed.head_hash, all[all.len - 1].entry_hash) && bytes.equal(local.head_hash, whole.head_hash), "to the same head")
 }
+
+fn pg_test_row(arena: *mem.Arena, vals: []const str) pgdb.Row {
+  fields := array.make_borrowing<pgdb.Field>(arena)
+  for v in vals { array.push(&fields, pgdb.Field{ value: v }) }
+  return pgdb.Row{ fields: fields.items }
+}
+
+// Revoked tokens, secrets and assignments are pulled in the order they were written (`seq`): rows
+// stamped far in the past (a writer whose clock is behind, a slow commit) or far in the future
+// are applied, and the cursor moves on by sequence alone.
+fn test_seq_pulls_ignore_writer_clocks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "seq-pull")
+  defer remove_test_dir(arena, dir)
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+
+  // Revoked tokens.
+  past := pg_test_row(arena, ["jti-past", "admin", "leaked", "1", "7"])
+  future := pg_test_row(arena, ["jti-future", "admin", "rotated", "99999999999", "8"])
+  rows1: [2]pgdb.Row = [past, future]
+  next := apply_revoked_rows(&store, rows1[..], 7)
+  testing.expect(next == 9, "the cursor moves past the last sequence pulled")
+  testing.expect(is_token_revoked(&store, "jti-past"), "a revocation stamped at t=1 is applied")
+  testing.expect(is_token_revoked(&store, "jti-future"), "a revocation stamped far ahead is applied")
+  // Written after the rows above but stamped before all of them: the next pull still takes it.
+  late := pg_test_row(arena, ["jti-late", "admin", "skewed", "0", "9"])
+  rows2: [1]pgdb.Row = [late]
+  testing.expect(apply_revoked_rows(&store, rows2[..], next) == 10, "the cursor moves on")
+  testing.expect(is_token_revoked(&store, "jti-late"), "a revocation committed late with an old stamp is applied")
+  testing.expect(apply_revoked_rows(&store, rows2[..0], 10) == 10, "an empty pull keeps the cursor")
+
+  // Secrets, and a deletion carried as a tombstone.
+  s1 := pg_test_row(arena, ["default", "db-pass", "v2:old", "f", "99999999999", "3"])
+  s2 := pg_test_row(arena, ["default", "api-key", "v2:key", "f", "1", "4"])
+  rows3: [2]pgdb.Row = [s1, s2]
+  testing.expect(apply_secret_rows(&store, rows3[..], 0) == 5, "the secrets cursor follows the sequence")
+  testing.expect(bytes.equal(get_secret_ciphertext(arena, &store, "default", "api-key") catch "", "v2:key"), "a secret stamped at t=1 is applied")
+  rotated := pg_test_row(arena, ["default", "db-pass", "v2:new", "f", "2", "5"])
+  gone := pg_test_row(arena, ["default", "api-key", "", "t", "2", "6"])
+  rows4: [2]pgdb.Row = [rotated, gone]
+  testing.expect(apply_secret_rows(&store, rows4[..], 5) == 7, "the cursor moves on")
+  testing.expect(bytes.equal(get_secret_ciphertext(arena, &store, "default", "db-pass") catch "", "v2:new"), "a rotation stamped before the old value replaces it")
+  testing.expect((get_secret_ciphertext(arena, &store, "default", "api-key") catch "").len == 0, "a tombstone deletes the local copy")
+
+  // Assignments: a status update stamped in the past is applied and does not count as a move.
+  a1 := pg_test_row(arena, ["i-1", "n1", "default", "app", "0", "h1", "{}", "pending", "f", "0", "99999999999", "", "11"])
+  rows5: [1]pgdb.Row = [a1]
+  first := apply_assignment_rows(arena, &store, rows5[..], 0)
+  testing.expect(first.next == 12 && first.changed, "a new assignment is a change")
+  a2 := pg_test_row(arena, ["i-1", "n1", "default", "app", "0", "h1", "{}", "running", "t", "0", "1", "", "12"])
+  rows6: [1]pgdb.Row = [a2]
+  second := apply_assignment_rows(arena, &store, rows6[..], first.next)
+  testing.expect(second.next == 13 && !second.changed, "a status update is applied without counting as a move")
+  got := list_assignments(arena, &store) catch []
+  testing.expect(got.len == 1 && bytes.equal(got[0].status, "running") && got[0].healthy, "the status stamped at t=1 is applied")
+}
+

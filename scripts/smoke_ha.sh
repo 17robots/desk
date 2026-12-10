@@ -276,6 +276,29 @@ get_has "$S2" /api/v1/audit/verify '"ok":true' || fail "a legacy entry fails the
 grep -F '"legacy":{"ok":false' "$TMP_DIR/body" >/dev/null || fail "the forked legacy entry is not reported: $(cat "$TMP_DIR/body")"
 [[ "$(sql "SELECT count(*) FROM desk_replicas")" == 2 ]] || fail "the two replicas do not hold one origin each: $(sql 'SELECT * FROM desk_replicas')"
 [[ "$(sql "SELECT count(DISTINCT origin) FROM desk_audit_log WHERE segment = 1")" == 2 ]] || fail "the shared chain does not hold both replicas' entries: $(sql 'SELECT origin, count(*) FROM desk_audit_log GROUP BY origin')"
+echo "==> a token revoked through one replica is refused by the other, whatever its timestamp"
+mint() { "$DESK" token mint "$1" --token "$TOKEN" | tail -n 1; }
+status_of() { http GET "$1/api/v1/nodes" "$2"; }
+refused() { [[ "$(status_of "$1" "$2")" == 401 ]]; }
+T1="$(mint ha-revoke-1)"
+T2="$(mint ha-revoke-2)"
+for t in "$T1" "$T2"; do [[ "$(status_of "$S2" "$t")" != 401 ]] || fail "S2 refuses a fresh token: $(cat "$TMP_DIR/body")"; done
+cli "$S1" token revoke "$(cut -d. -f4 <<<"$T1")" --reason smoke >/dev/null || fail "revoke a token through S1"
+wait_for 5 refused "$S2" "$T1" || fail "S2 accepts the token revoked through S1"
+# Backdated: the row as a replica whose clock is far behind, or whose commit came long after it
+# took the time, writes it.
+sql "UPDATE desk_revoked_tokens SET revoked_at = 1" >/dev/null
+refused "$S2" "$T1" || fail "S2 accepts the revoked token once its row is backdated"
+sql "INSERT INTO desk_revoked_tokens (jti, revoked_by, reason, revoked_at, seq) SELECT '$(cut -d. -f4 <<<"$T2")', 'smoke', 'skewed', 1, nextval('desk_revoked_tokens_seq')" >/dev/null
+wait_for 5 refused "$S2" "$T2" || fail "S2 accepts a token whose revocation is stamped at t=1"
+# Each replica keeps its own copy of the revocation (it is refused even when Postgres cannot be
+# asked): with the shared rows gone, only a revocation both replicas pulled still refuses them.
+sleep 3
+sql "DELETE FROM desk_revoked_tokens" >/dev/null
+for url in "$S1" "$S2"; do
+  for t in "$T1" "$T2"; do refused "$url" "$t" || fail "$url did not pull a revocation (HTTP $(status_of "$url" "$t"))"; done
+done
+
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3
