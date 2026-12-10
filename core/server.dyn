@@ -76,8 +76,14 @@ struct ControlPlane {
   // Heartbeat statuses dropped because they named instances not assigned to the reporting node.
   ignored_status_count: u64,
   ignored_status_logged: bool,
+  // Tests only: when `publish_ctx` is set, `publish` stands in for `ha_publish_placements`.
+  publish: PlacementPublishFn,
+  publish_ctx: rawptr,
   lock: sync.Mutex,
 }
+
+// Stands in for `ha_publish_placements` in tests; returns one of its Publish* outcomes.
+pub type PlacementPublishFn = fn(rawptr) i32
 
 server_routes: [40]http.Route<ControlPlane> = [
   http.get("/ui", cp_web_ui),
@@ -227,9 +233,14 @@ fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
   crs := list_custom_resources(arena, cp.store) catch []
-  if ha_publish_placements(arena, &cp.ha, assigns, dns, crs, HaRevision{}, []) { return true }
+  if cp_publish_locked(arena, cp, assigns, dns, crs, HaRevision{}, []) == PublishOk { return true }
   cp_reload_shared_locked(arena, cp)
   return false
+}
+
+fn cp_publish_locked(arena: *mem.Arena, cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher) i32 {
+  if cp.publish_ctx != nil { return cp.publish(cp.publish_ctx) }
+  return ha_publish_placements(arena, &cp.ha, assigns, dns, crs, rev, secrets)
 }
 
 // Before a change is planned under --pg-url: takes in what other replicas changed since the last
@@ -247,30 +258,68 @@ fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
   cp.assignments_version += 1
 }
 
+// What became of a change (`cp_finish_change_locked`).
+const ChangeKept: i32 = 0
+// Another replica changed the cluster first: rolled back here, nothing shared (409).
+const ChangeRefused: i32 = 1
+// PostgreSQL failed before the change was committed there: rolled back, nothing shared (503).
+const ChangeUnshared: i32 = 2
+// The connection to PostgreSQL broke at COMMIT and whether the change landed is not known:
+// rolled back here and the shared state reloaded, which holds it if it landed (503).
+const ChangeUnknown: i32 = 3
+// The local state store could not commit the change (500). Under --pg-url it was shared, and this
+// replica loads it back from PostgreSQL.
+const ChangeNotStored: i32 = 4
+// The local state store could not open a transaction: nothing was changed (503).
+const ChangeNotStarted: i32 = 5
+
+// The HTTP status a change that was not kept answers with.
+fn change_status(outcome: i32) u16 {
+  if outcome == ChangeRefused { return 409 }
+  if outcome == ChangeNotStored { return 500 }
+  return 503
+}
+
+fn change_error(outcome: i32) str {
+  if outcome == ChangeRefused { return HaConflictError }
+  if outcome == ChangeUnshared { return "the shared PostgreSQL state could not be reached; this change was not applied, retry it" }
+  if outcome == ChangeUnknown { return "the connection to PostgreSQL broke while committing this change, so whether it was applied is not known; check `desk history` and `desk status` before retrying" }
+  if outcome == ChangeNotStored { return "the change could not be saved to this server's state store" }
+  return "this server's state store could not start a change; nothing was applied, retry it"
+}
+
 // Ends a change written inside `store_begin`: its assignments, DNS records, revision `rev` (when
 // named), events, audit entries and the secrets written at or after `secrets_since` (0: none).
 // Under --pg-url it is shared first, and committed only when that worked. A change that lost to
 // another replica's (or that Postgres refused) is rolled back, so it leaves no trace here (no
-// revision in the history, no event), and the shared state is reloaded. Returns whether the
-// change was kept.
-fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, secrets_since: i64) bool {
+// revision in the history, no event), and the shared state is reloaded. When the connection broke
+// at COMMIT, whether it landed is read back; if that cannot be learned it is rolled back here
+// and the shared state reloaded, which holds it if it landed. Returns a Change* outcome.
+fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, secrets_since: i64) i32 {
   if !cp.ha.enabled {
-    store_commit(cp.store)
+    if !store_commit(cp.store) { return ChangeNotStored }
     cp.assignments_version += 1
-    return true
+    return ChangeKept
   }
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
   crs := list_custom_resources(arena, cp.store) catch []
   secrets := list_secrets_changed_since(arena, cp.store, secrets_since)
-  if ha_publish_placements(arena, &cp.ha, assigns, dns, crs, rev, secrets) {
-    store_commit(cp.store)
-    cp.assignments_version += 1
-    return true
+  published := cp_publish_locked(arena, cp, assigns, dns, crs, rev, secrets)
+  if published == PublishOk {
+    if store_commit(cp.store) {
+      cp.assignments_version += 1
+      return ChangeKept
+    }
+    console.eprintln("desk server: a change shared through PostgreSQL could not be committed to the local state store; reloading the shared state")
+    cp_reload_shared_locked(arena, cp)
+    return ChangeNotStored
   }
   store_rollback(cp.store)
   cp_reload_shared_locked(arena, cp)
-  return false
+  if published == PublishConflict { return ChangeRefused }
+  if published == PublishUnknown { return ChangeUnknown }
+  return ChangeUnshared
 }
 
 // Under --pg-url, shares the volume records written at or after `since` (see `ha_share_volumes`).
@@ -384,7 +433,7 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
   now := now_unix_secs()
   // The fingerprints, restarts, events and audit entries are one change: rolled back when another
   // replica's change wins, so the next pass rolls again.
-  store_begin(cp.store)
+  if !store_begin(cp.store) { return 0 }
   for i in 0..expanded.cluster.workloads.len {
     w := &expanded.cluster.workloads[i]
     fp := compute_workload_dial_secret_fingerprint(arena, w)
@@ -413,10 +462,10 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     rolled += 1
   }
   if rolled == 0 {
-    store_commit(cp.store)
+    _ = store_commit(cp.store)
     return 0
   }
-  if !cp_finish_change_locked(arena, cp, HaRevision{}, 0) { return 0 }
+  if cp_finish_change_locked(arena, cp, HaRevision{}, 0) != ChangeKept { return 0 }
   return rolled
 }
 

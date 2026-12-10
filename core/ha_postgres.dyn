@@ -13,6 +13,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/crypto/random"
 use pgdb "std/db/postgres"
 use "std/net"
 use "std/net/socket"
@@ -646,7 +647,9 @@ fn pg_tx_step(arena: *mem.Arena, cli: *pgdb.Client, sql: str, params: []const []
   return true
 }
 
-fn pg_replace_placements(arena: *mem.Arena, cli: *pgdb.Client, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, healthy: *bool) i64 {
+// `nonce` is kept with the new version, so a publish whose COMMIT got no answer can tell whether it
+// landed (see `ha_publish_outcome`).
+fn pg_replace_placements(arena: *mem.Arena, cli: *pgdb.Client, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, nonce: str, healthy: *bool) i64 {
   none: [0][]const u8
   if !pg_tx_step(arena, cli, "DELETE FROM desk_assignments", none[..], healthy) { return 0 }
   for a in assigns {
@@ -678,14 +681,23 @@ fn pg_replace_placements(arena: *mem.Arena, cli: *pgdb.Client, assigns: []const 
     params: [8][]const u8 = [c.namespace, c.kind, c.name, c.spec_dcf, c.phase, c.message, c.children_dcf, strings.format(arena, "{}", c.updated_at)]
     if !pg_tx_step(arena, cli, "INSERT INTO desk_custom_resources (namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint) ON CONFLICT DO NOTHING", params[..], healthy) { return 0 }
   }
-  now: [1][]const u8 = [strings.format(arena, "{}", now_unix_secs())]
-  res := pgdb.query_params(cli, arena, "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('placements', '', 1, $1::bigint) ON CONFLICT (k) DO UPDATE SET ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver", now[..]) catch {
+  kv: [2][]const u8 = [strings.format(arena, "{}", now_unix_secs()), nonce]
+  res := pgdb.query_params(cli, arena, "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('placements', $2, 1, $1::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver", kv[..]) catch {
     healthy.* = false
     return 0
   }
   if res.has_error || res.rows.len != 1 || res.rows[0].fields.len == 0 { return 0 }
   return pg_i64(res.rows[0].fields[0].value)
 }
+
+// What became of a publish (`ha_publish_placements`).
+pub const PublishOk: i32 = 0
+// The shared set moved on since this replica last loaded it: nothing was shared.
+pub const PublishConflict: i32 = 1
+// PostgreSQL failed before the change could be committed there: nothing was shared.
+pub const PublishFailed: i32 = 2
+// The connection broke at COMMIT and it could not be learned whether the change landed.
+pub const PublishUnknown: i32 = 3
 
 // Replaces the shared placement set (every assignment, DNS record and custom resource) with this
 // replica's, after it changed them, in one transaction, and bumps its version so the other replicas reload the
@@ -694,21 +706,29 @@ fn pg_replace_placements(arena: *mem.Arena, cli: *pgdb.Client, assigns: []const 
 // loaded or published, so a replica never overwrites a change it has not seen. `rev`, when named,
 // becomes the active revision in the same transaction: every revision change also replaces the
 // placements, so the version check covers a revision this replica has not seen too. So are
-// `secrets`, the ones the change wrote. Returns false when the set moved on (or Postgres failed):
-// nothing was shared, and the caller reloads.
-pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher) bool {
-  if !ha.enabled { return true }
+// `secrets`, the ones the change wrote. Returns PublishOk, or why nothing was shared
+// (PublishConflict, PublishFailed) or whether it was is not known (PublishUnknown); the caller
+// then reloads.
+pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher) i32 {
+  if !ha.enabled { return PublishOk }
   sync.lock(&ha.lock)
   have := ha.placements_ver
   sync.unlock(&ha.lock)
+  raw: [12]u8
+  random.fill(raw[..]) catch {}
+  nonce := hex_encode(arena, raw[..])
   idx := ha_pool_acquire(arena, ha)
-  if idx >= PgPoolSize { return false }
+  if idx >= PgPoolSize {
+    console.eprintln("desk ha: could not reach PostgreSQL to publish the assignments; the change is not applied")
+    return PublishFailed
+  }
   cli := &ha.pool[idx].client
   healthy := true
   none: [0][]const u8
   ver: i64 = 0
   rev_ver: i64 = 0
   conflict := false
+  commit_sent := false
   if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
     lock_sql := strings.format(arena, "SELECT pg_advisory_xact_lock({})", DeskPlacementsLockId)
     if pg_tx_step(arena, cli, lock_sql, none[..], &healthy) {
@@ -722,7 +742,7 @@ pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []cons
         if shared != have {
           conflict = true
         } else {
-          ver = pg_replace_placements(arena, cli, assigns, dns, crs, &healthy)
+          ver = pg_replace_placements(arena, cli, assigns, dns, crs, nonce, &healthy)
           if ver > 0 && rev.name.len > 0 {
             rev_ver = pg_publish_revision(arena, cli, rev, &healthy)
             if rev_ver == 0 { ver = 0 }
@@ -737,25 +757,79 @@ pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []cons
       }
     }
     if healthy {
-      fin := "COMMIT"
-      if ver == 0 { fin = "ROLLBACK" }
-      if !pg_tx_step(arena, cli, fin, none[..], &healthy) { ver = 0 }
+      if ver == 0 {
+        _ = pg_tx_step(arena, cli, "ROLLBACK", none[..], &healthy)
+      } else {
+        commit_sent = true
+        // An error answer means the transaction was rolled back; no answer leaves it open to doubt.
+        if !pg_tx_step(arena, cli, "COMMIT", none[..], &healthy) && healthy { ver = 0 }
+      }
     }
   }
   ha_pool_release(ha, idx, healthy)
+  outcome := PublishOk
   if ver == 0 {
-    if conflict {
-      console.eprintln("desk ha: another replica changed the assignments first; this change is dropped and the shared ones reloaded")
-    } else {
-      console.eprintln("desk ha: could not publish the assignments to PostgreSQL; the shared ones are reloaded")
-    }
-    return false
+    outcome = PublishFailed
+    if conflict { outcome = PublishConflict }
+  } else if commit_sent && !healthy {
+    outcome = ha_publish_outcome(arena, ha, nonce, have)
+  }
+  if outcome == PublishConflict {
+    console.eprintln("desk ha: another replica changed the assignments first; this change is dropped and the shared ones reloaded")
+    return outcome
+  }
+  if outcome == PublishFailed {
+    console.eprintln("desk ha: could not publish the assignments to PostgreSQL; the change is not applied and the shared ones are reloaded")
+    return outcome
+  }
+  if outcome == PublishUnknown {
+    console.eprintln("desk ha: the connection to PostgreSQL broke while committing the assignments and whether they were applied could not be learned; the shared ones are reloaded")
+    return outcome
   }
   sync.lock(&ha.lock)
   if ver > ha.placements_ver { ha.placements_ver = ver }
   if rev_ver > ha.last_synced_ver { ha.last_synced_ver = rev_ver }
   sync.unlock(&ha.lock)
-  return true
+  return PublishOk
+}
+
+// After the connection broke at COMMIT: whether that publish landed, read on another connection.
+// Taking the publish lock first waits for the server to finish the transaction if it still runs
+// (up to 5s). The publish landed when the shared version carries its `nonce`, and did not when the
+// version is still `have`. A newer version with another nonce could be one published on top of
+// it, so that, like any failure here, is PublishUnknown.
+fn ha_publish_outcome(arena: *mem.Arena, ha: *HaPostgres, nonce: str, have: i64) i32 {
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return PublishUnknown }
+  cli := &ha.pool[idx].client
+  healthy := true
+  none: [0][]const u8
+  outcome := PublishUnknown
+  if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
+    lock_sql := strings.format(arena, "SELECT pg_advisory_xact_lock({})", DeskPlacementsLockId)
+    if pg_tx_step(arena, cli, "SET LOCAL lock_timeout = '5s'", none[..], &healthy) && pg_tx_step(arena, cli, lock_sql, none[..], &healthy) {
+      cur := pgdb.query_params(cli, arena, "SELECT ver, v FROM desk_ha_kv WHERE k = 'placements'", none[..]) catch {
+        healthy = false
+        break pgdb.QueryResult{ has_error: true }
+      }
+      if !cur.has_error {
+        shared: i64 = 0
+        tag: str = ""
+        if cur.rows.len > 0 && cur.rows[0].fields.len > 1 {
+          shared = pg_i64(cur.rows[0].fields[0].value)
+          tag = cur.rows[0].fields[1].value
+        }
+        if bytes.equal(tag, nonce) {
+          outcome = PublishOk
+        } else if shared == have {
+          outcome = PublishFailed
+        }
+      }
+    }
+    if healthy { _ = pg_tx_step(arena, cli, "ROLLBACK", none[..], &healthy) }
+  }
+  ha_pool_release(ha, idx, healthy)
+  return outcome
 }
 
 // Makes the next `ha_sync_from_postgres` reload the shared placement set and active revision
@@ -786,7 +860,7 @@ fn ha_load_placements(arena: *mem.Arena, ha: *HaPostgres, store: *const StateSto
   if !dres.ok { return false }
   cres := ha_query(arena, ha, "SELECT namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at FROM desk_custom_resources", none[..])
   if !cres.ok { return false }
-  store_begin(store)
+  if !store_begin(store) { return false }
   delete_all_assignments(store) catch {}
   for row in ares.rows {
     if row.fields.len < 12 { continue }
@@ -807,7 +881,7 @@ fn ha_load_placements(arena: *mem.Arena, ha: *HaPostgres, store: *const StateSto
     c := CustomResourceRecord{ namespace: f[0].value, kind: f[1].value, name: f[2].value, spec_dcf: f[3].value, phase: f[4].value, message: f[5].value, children_dcf: f[6].value, updated_at: pg_i64(f[7].value) }
     upsert_custom_resource(store, &c) catch {}
   }
-  store_commit(store)
+  if !store_commit(store) { return false }
   sync.lock(&ha.lock)
   ha.placements_ver = ver
   sync.unlock(&ha.lock)

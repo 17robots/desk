@@ -23,7 +23,7 @@ fn test_rolled_back_change_leaves_no_trace() {
   revs_before := (list_revisions(arena, cp.store, 100) catch []).len
   events_before := (list_events(arena, cp.store, 100) catch []).len
   since := now_unix_secs()
-  store_begin(cp.store)
+  testing.expect(store_begin(cp.store), "a change starts")
   _ = save_revision(cp.store, "c", "h-refused", "name = c\n", "scale default/db -> 3") catch 0
   record_event(cp.store, "default", "db", "scale", "scale default/db -> 3") catch {}
   record_audit(cp.store, "alice", "scale", "default/db", "ok", "") catch {}
@@ -38,14 +38,69 @@ fn test_rolled_back_change_leaves_no_trace() {
   testing.expect((list_assignments(arena, cp.store) catch []).len == 1, "the assignments are as they were")
   testing.expect(list_secrets_changed_since(arena, cp.store, since).len == 0, "nothing is left to share")
 
-  store_begin(cp.store)
+  testing.expect(store_begin(cp.store), "a second change starts")
   _ = save_revision(cp.store, "c", "h-kept", "name = c\n", "scale default/db -> 2") catch 0
   record_event(cp.store, "default", "db", "scale", "scale default/db -> 2") catch {}
-  testing.expect(cp_finish_change_locked(arena, cp, HaRevision{}, 0), "without --pg-url a change is always kept")
+  testing.expect(cp_finish_change_locked(arena, cp, HaRevision{}, 0) == ChangeKept, "without --pg-url a change is always kept")
   revs := list_revisions(arena, cp.store, 100) catch []
   testing.expect(revs.len == revs_before + 1 && bytes.equal(revs[0].note, "scale default/db -> 2"), "the kept change's revision is there")
   testing.expect((list_events(arena, cp.store, 100) catch []).len == events_before + 1, "and its event")
   testing.expect(list_secrets_changed_since(arena, cp.store, 0).len == 0, "since 0 lists no secrets")
+}
+
+struct FakePublish {
+  outcome: i32,
+  calls: usize,
+}
+
+fn fake_publish(ctx: rawptr) i32 {
+  f := #cast(*FakePublish, ctx)
+  f.calls += 1
+  return f.outcome
+}
+
+// Under --pg-url a change is kept here only when it landed in PostgreSQL, including when the
+// connection broke at COMMIT and the shared state shows it did; a refused one answers 409, and one
+// whose outcome is unknown (or that PostgreSQL never took) is rolled back and answers 503.
+fn test_change_outcome_follows_the_shared_commit() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "change-outcome")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  fake := mem.push<FakePublish>(arena)
+  fake.* = FakePublish{}
+  cp.ha.enabled = true
+  cp.publish = fake_publish
+  cp.publish_ctx = fake
+  defer cp.ha.enabled = false
+
+  outcomes: [4]i32 = [PublishOk, PublishConflict, PublishFailed, PublishUnknown]
+  wants: [4]i32 = [ChangeKept, ChangeRefused, ChangeUnshared, ChangeUnknown]
+  statuses: [4]u16 = [0, 409, 503, 503]
+  for i in 0..outcomes.len {
+    fake.outcome = outcomes[i]
+    revs_before := (list_revisions(arena, cp.store, 100) catch []).len
+    testing.expect(store_begin(cp.store), "the change starts")
+    _ = save_revision(cp.store, "c", strings.format(arena, "h{}", i), "name = c\n", strings.format(arena, "change {}", i)) catch 0
+    got := cp_finish_change_locked(arena, cp, HaRevision{}, 0)
+    testing.expect(got == wants[i], strings.format(arena, "publish outcome {} gives change outcome {}, got {}", outcomes[i], wants[i], got))
+    revs_after := (list_revisions(arena, cp.store, 100) catch []).len
+    if got == ChangeKept {
+      testing.expect(revs_after == revs_before + 1, "a change that landed is committed here")
+    } else {
+      testing.expect(revs_after == revs_before, "a change that did not land (or may not have) leaves no trace")
+      testing.expect(change_status(got) == statuses[i], "and answers with its status")
+    }
+    // The state store is usable again afterwards: no transaction is left open.
+    testing.expect(store_begin(cp.store), "no transaction is left open")
+    store_rollback(cp.store)
+  }
+  testing.expect(fake.calls == 4, "every change was published")
+  testing.expect(change_status(ChangeNotStored) == 500 && change_status(ChangeNotStarted) == 503, "a local store failure is a server error")
 }
 
 // A shared volume record replaces another replica's copy only when it is not older: a later

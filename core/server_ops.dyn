@@ -73,7 +73,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   // Automatically roll any active assignments referencing the rotated secret!
   rotated: usize = 0
-  rolled_ok := true
+  roll_change := ChangeKept
   empty_rev := RevisionRecord{ id: 0 }
   rev := latest_revision(arena, cp.store) catch empty_rev
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
@@ -84,26 +84,29 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
         fold_secret_hashes(arena, cp.store, &expanded.cluster)
         cur_asgn := list_assignments(arena, cp.store) catch []
         now := now_unix_secs()
-        store_begin(cp.store)
-        for a in cur_asgn {
-          for w in expanded.cluster.workloads {
-            if bytes.equal(w.namespace, a.namespace) && bytes.equal(w.name, a.workload) && !bytes.equal(w.spec_hash, a.spec_hash) {
-              updated := a
-              updated.spec_hash = w.spec_hash
-              updated.status = "scheduled"
-              updated.healthy = false
-              updated.updated_at = now
-              upsert_assignment(cp.store, &updated) catch {}
-              rotated += 1
-              break
+        roll_change = ChangeNotStarted
+        if store_begin(cp.store) {
+          roll_change = ChangeKept
+          for a in cur_asgn {
+            for w in expanded.cluster.workloads {
+              if bytes.equal(w.namespace, a.namespace) && bytes.equal(w.name, a.workload) && !bytes.equal(w.spec_hash, a.spec_hash) {
+                updated := a
+                updated.spec_hash = w.spec_hash
+                updated.status = "scheduled"
+                updated.healthy = false
+                updated.updated_at = now
+                upsert_assignment(cp.store, &updated) catch {}
+                rotated += 1
+                break
+              }
             }
           }
-        }
-        if rotated > 0 {
-          record_event(cp.store, ns, name, "secret_rotated", strings.format(arena, "rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
-          rolled_ok = cp_finish_change_locked(arena, cp, HaRevision{}, 0)
-        } else {
-          store_commit(cp.store)
+          if rotated > 0 {
+            record_event(cp.store, ns, name, "secret_rotated", strings.format(arena, "rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
+            roll_change = cp_finish_change_locked(arena, cp, HaRevision{}, 0)
+          } else {
+            _ = store_commit(cp.store)
+          }
         }
       }
     }
@@ -118,8 +121,12 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if cp.ha.enabled && cipher_for_ha.len > 0 {
     ha_put_secret_ciphertext(arena, &cp.ha, ns, name, cipher_for_ha)
   }
-  if !rolled_ok {
+  if roll_change == ChangeRefused {
     try send_json(res, 409, json_err(arena, strings.format(arena, "secret {}/{} was stored, but restarting the replicas that use it lost to a change on another control-plane replica; run `desk restart` for them", ns, name)))
+    return
+  }
+  if roll_change != ChangeKept {
+    try send_json(res, change_status(roll_change), json_err(arena, strings.format(arena, "secret {}/{} was stored, but restarting the replicas that use it failed: {}", ns, name, change_error(roll_change))))
     return
   }
   try send_json(res, 200, strings.format(arena, "{{\"stored\":true,\"namespace\":{},\"name\":{},\"reloaded\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated))

@@ -308,7 +308,11 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   pending_execs_json := cp_take_pending_execs(arena, cp, node_name)
 
   sync.lock(&cp.lock)
-  store_begin(cp.store)
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
   touch_node_heartbeat_full(cp.store, node_name, cpu_used, mem_used, gpu_used, wg_pubkey) catch {}
 
   // Update status & live CPU/RAM metrics of the instances this worker reports, in one batched
@@ -319,7 +323,11 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   own_assigned := list_node_assignments(arena, cp.store, node_name) catch []
   status_changes := array.make_borrowing<StatusChange>(arena)
   ignored_n := ingest_node_statuses(cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb, &status_changes)
-  store_commit(cp.store)
+  if !store_commit(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 500, json_err(arena, "the heartbeat could not be saved to this server's state store"))
+    return
+  }
   if ignored_n > 0 {
     cp.ignored_status_count += ignored_n
     if !cp.ignored_status_logged {
@@ -589,7 +597,11 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   // Cordoning, the new placements, the event and the audit entry are one change: kept together,
   // or rolled back when it is refused.
-  store_begin(cp.store)
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
   set_node_status(cp.store, node_name, "cordoned") catch {}
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
@@ -629,9 +641,10 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
   record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
-  if !cp_finish_change_locked(arena, cp, HaRevision{}, 0) {
+  change := cp_finish_change_locked(arena, cp, HaRevision{}, 0)
+  if change != ChangeKept {
     sync.unlock(&cp.lock)
-    try send_json(res, 409, json_err(arena, HaConflictError))
+    try send_json(res, change_status(change), json_err(arena, change_error(change)))
     return
   }
   // Fence the node's volumes, then attach them where their workloads now run.
