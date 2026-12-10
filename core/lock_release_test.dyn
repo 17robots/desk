@@ -282,3 +282,94 @@ fn test_shared_volume_claims_run_without_the_callers_lock() {
   pv := get_persistent_volume(arena, store, "default", "data") catch empty
   testing.expect(pv.generation == 4 && bytes.equal(pv.phase, "bound"), "and the settle is the local record")
 }
+
+// A placement is handed to its node only once the persistent volumes desk manages for it are ready
+// there: a ReadWriteOnce one attached to that node (bound, or being expanded), a shared one once it
+// was provisioned. A named volume desk does not manage holds nothing back.
+fn test_a_placement_waits_for_its_volume_on_its_node() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  a := AssignmentRecord{ instance_id: "db-0", node_name: "n2", namespace: "default", workload: "db", workload_dcf: "name = db\nruntime = process\ncmd = [/bin/true]\nvolumes = [\"data:/data:1GiB\"]\n" }
+  moving := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteOnce", attached_node: "n1", phase: "attaching", intent: "n2" }]
+  testing.expect(!placement_volumes_ready(arena, moving[..], &a, "n2"), "not while the volume is being moved to the node")
+  old := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteOnce", attached_node: "n1", phase: "bound" }]
+  testing.expect(!placement_volumes_ready(arena, old[..], &a, "n2"), "nor while it is still attached to the old one")
+  there := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteOnce", attached_node: "n2", phase: "bound" }]
+  testing.expect(placement_volumes_ready(arena, there[..], &a, "n2"), "once it is bound there")
+  growing := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteOnce", attached_node: "n2", phase: "expanding" }]
+  testing.expect(placement_volumes_ready(arena, growing[..], &a, "n2"), "an expansion in place keeps it")
+  leaving := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteOnce", attached_node: "n2", phase: "detaching" }]
+  testing.expect(!placement_volumes_ready(arena, leaving[..], &a, "n2"), "a detach from the node does not")
+  shared := [PersistentVolumeRecord{ namespace: "default", name: "data", access_mode: "ReadWriteMany", attached_node: "n1", phase: "bound" }]
+  testing.expect(placement_volumes_ready(arena, shared[..], &a, "n2"), "a shared volume is ready on every node")
+  other := [PersistentVolumeRecord{ namespace: "other", name: "data", access_mode: "ReadWriteOnce", attached_node: "n1", phase: "attaching" }]
+  testing.expect(placement_volumes_ready(arena, other[..], &a, "n2"), "another namespace's volume of that name does not count")
+}
+
+struct FailoverWrites {
+  store: *StateStore,
+  fake: *FakeVolumeLedger,
+  // Claims made while the store already placed db on the new node.
+  claims_after_placement: i64,
+  claims: i64,
+}
+
+fn failover_volume_write(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  f := #cast(*FailoverWrites, ctx)
+  if volume_in_progress(next) {
+    f.claims += 1
+    for a in list_assignments(arena, f.store) catch [] {
+      if bytes.equal(a.workload, "db") && bytes.equal(a.node_name, "n2") { f.claims_after_placement += 1 }
+    }
+  }
+  return fake_volume_write(f.fake, arena, next, expect)
+}
+
+// When a node is lost, the volume its replica mounts is fenced off it and attached to the new node
+// before the new placement is written, with the caller's lock let go around those calls; no node
+// is handed the replica before its volume is there.
+fn test_failover_attaches_volumes_before_writing_the_placements() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "failover-volumes")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, "#!/bin/sh\necho '{\"ok\":true,\"provider_id\":\"vol-1\"}'\n")
+  store := mem.push<StateStore>(arena)
+  store.* = open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(store)
+  lock := mem.push<sync.Mutex>(arena)
+  lock.* = sync.mutex()
+  now := now_unix_secs()
+  upsert_node(store, &NodeRecord{ name: "n1", address: "10.0.0.1", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now - 600, joined_at: now }) catch {}
+  upsert_node(store, &NodeRecord{ name: "n2", address: "10.0.0.2", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now, joined_at: now }) catch {}
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  _ = save_revision(store, "t", cluster.cluster_hash, cluster.canonical_dcf, "v1") catch 0
+  wdcf := "name = db\nruntime = process\ncmd = [/bin/sh, \"-c\", \"sleep 1\"]\nvolumes = [\"data:/data:1GiB\"]\n"
+  upsert_assignment(store, &AssignmentRecord{ instance_id: "db-0", node_name: "n1", namespace: "default", workload: "db", workload_dcf: wdcf, status: "running", healthy: true, updated_at: now }) catch {}
+  pv := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, access_mode: "ReadWriteOnce", attached_node: "n1", phase: "bound", generation: 2, updated_at: now }
+  upsert_persistent_volume(store, &pv) catch {}
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{ have: true, rec: pv }
+  f := mem.push<FailoverWrites>(arena)
+  f.* = FailoverWrites{ store: store, fake: fake }
+
+  sync.lock(lock)
+  l := volume_ledger_releasing(arena, failover_volume_write, f, lock)
+  testing.expect(heal_failed_nodes_once(arena, store, &l, 30) == 1, "n1 is lost")
+  testing.expect(sync.try_lock(lock) == false, "the caller holds its lock again after")
+  sync.unlock(lock)
+
+  testing.expect(f.claims >= 2, "the fence and the attach were claimed")
+  testing.expect(f.claims_after_placement == 0, "before the placement on n2 was written")
+  after := get_persistent_volume(arena, store, "default", "data") catch pv
+  testing.expect(bytes.equal(after.attached_node, "n2") && bytes.equal(after.phase, "bound"), "the volume is bound to n2")
+  moved := false
+  for a in list_assignments(arena, store) catch [] {
+    if bytes.equal(a.workload, "db") && bytes.equal(a.node_name, "n2") { moved = true }
+  }
+  testing.expect(moved, "and the replica placed there")
+}

@@ -176,64 +176,95 @@ pub fn heal_failed_nodes_once(arena: *mem.Arena, store: *const StateStore, l: *V
 // Places the active revision again on the nodes that are ready (keeping the instance ids of
 // replicas that stay where they are), rewriting the assignments and DNS records. Returns false
 // when there is nothing to place or no placement fits.
+//
+// The volumes the new placements mount are fenced and attached before the placements are written,
+// so no node is handed a replica before its volume is there (and off the node it was on). With a
+// ledger that lets go of the caller's lock around the backend (`VolumeLedger.release`), that is
+// done first, and the placements are then planned again on what the volumes became, under the
+// lock; a volume that still needs work then is reconciled with the lock held. A volume that could
+// not be reconciled is reported, and the placements are written anyway: a node is not handed a
+// placement whose volume is not ready on it (`placement_volumes_ready`).
 pub fn reschedule_active_revision(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, ttl: i64) bool {
-  now := now_unix_secs()
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, store) catch empty_rev
-  if rev.id == 0 || rev.canonical_dcf.len == 0 { return false }
+  releasing := l != nil && l.release != nil
+  for attempt in 0..2 {
+    now := now_unix_secs()
+    empty_rev := RevisionRecord{ id: 0 }
+    rev := latest_revision(arena, store) catch empty_rev
+    if rev.id == 0 || rev.canonical_dcf.len == 0 { return false }
 
-  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "reschedule.dcf")
-  if !loaded.ok { return false }
-  expanded := expand_cluster_resources(arena, store, &loaded.cluster)
-  if !expanded.ok { return false }
-  // Same spec hashes as apply (secret values folded in), so replicas on surviving nodes keep their
-  // instance ids and are not restarted.
-  fold_secret_hashes(arena, store, &expanded.cluster)
+    loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "reschedule.dcf")
+    if !loaded.ok { return false }
+    expanded := expand_cluster_resources(arena, store, &loaded.cluster)
+    if !expanded.ok { return false }
+    // Same spec hashes as apply (secret values folded in), so replicas on surviving nodes keep their
+    // instance ids and are not restarted.
+    fold_secret_hashes(arena, store, &expanded.cluster)
 
-  fresh_nodes := list_nodes(arena, store) catch []
-  sched := schedule_cluster(arena, &expanded.cluster, fresh_nodes, now, ttl)
-  if !sched.ok {
-    record_event(store, "system", "scheduler", "reschedule_failed", sched.error) catch {}
-    console.eprintln("desk server: auto-reschedule failed: {}", sched.error)
-    return false
-  }
-
-  if !store_begin(store) {
-    console.eprintln("desk server: auto-reschedule failed: could not open a state transaction")
-    return false
-  }
-  delete_all_assignments(store) catch {}
-  for p in sched.placements {
-    a := AssignmentRecord{
-      instance_id: p.instance_id,
-      node_name: p.node_name,
-      namespace: p.namespace,
-      workload: p.workload,
-      replica_index: p.replica_index,
-      spec_hash: p.spec_hash,
-      workload_dcf: p.workload_dcf,
-      status: "scheduled",
-      healthy: false,
-      port: p.port,
-      gpu_indices: p.gpu_indices,
-      updated_at: now,
+    fresh_nodes := list_nodes(arena, store) catch []
+    sched := schedule_cluster(arena, &expanded.cluster, fresh_nodes, now, ttl)
+    if !sched.ok {
+      record_event(store, "system", "scheduler", "reschedule_failed", sched.error) catch {}
+      console.eprintln("desk server: auto-reschedule failed: {}", sched.error)
+      return false
     }
-    upsert_assignment(store, &a) catch {}
+
+    if expanded.cluster.volumes.len > 0 {
+      vol_err := ""
+      if attempt == 0 && releasing {
+        vol_err = reconcile_cluster_volumes(arena, store, l, &expanded.cluster, sched.placements)
+        if vol_err.len > 0 { console.eprintln("desk server: failover volume re-attach warning: {}", vol_err) }
+        // The caller's lock was let go meanwhile: planned again on what the volumes became.
+        continue
+      }
+      if releasing {
+        // With the lock held from here to the commit below.
+        held := l.release
+        l.release = nil
+        vol_err = reconcile_cluster_volumes(arena, store, l, &expanded.cluster, sched.placements)
+        l.release = held
+      } else {
+        vol_err = reconcile_cluster_volumes(arena, store, l, &expanded.cluster, sched.placements)
+      }
+      if vol_err.len > 0 {
+        record_event(store, "system", "scheduler", "reschedule_volume_failed", vol_err) catch {}
+        console.eprintln("desk server: failover volume re-attach warning: {}", vol_err)
+      }
+    }
+
+    if !store_begin(store) {
+      console.eprintln("desk server: auto-reschedule failed: could not open a state transaction")
+      return false
+    }
+    delete_all_assignments(store) catch {}
+    for p in sched.placements {
+      a := AssignmentRecord{
+        instance_id: p.instance_id,
+        node_name: p.node_name,
+        namespace: p.namespace,
+        workload: p.workload,
+        replica_index: p.replica_index,
+        spec_hash: p.spec_hash,
+        workload_dcf: p.workload_dcf,
+        status: "scheduled",
+        healthy: false,
+        port: p.port,
+        gpu_indices: p.gpu_indices,
+        updated_at: now,
+      }
+      upsert_assignment(store, &a) catch {}
+    }
+    clear_dns_records(store) catch {}
+    dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
+    for d in dns_recs {
+      upsert_dns_record(store, &d) catch {}
+    }
+    record_event(store, "system", "scheduler", "rescheduled", strings.format(arena, "rescued {} placement(s) onto surviving nodes", sched.placements.len)) catch {}
+    if !store_commit(store) {
+      console.eprintln("desk server: auto-reschedule failed: could not commit the new placements")
+      return false
+    }
+    console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", sched.placements.len)
+    return true
   }
-  clear_dns_records(store) catch {}
-  dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
-  for d in dns_recs {
-    upsert_dns_record(store, &d) catch {}
-  }
-  record_event(store, "system", "scheduler", "rescheduled", strings.format(arena, "rescued {} placement(s) onto surviving nodes", sched.placements.len)) catch {}
-  if !store_commit(store) {
-    console.eprintln("desk server: auto-reschedule failed: could not commit the new placements")
-    return false
-  }
-  vol_err := reconcile_cluster_volumes(arena, store, l, &expanded.cluster, sched.placements)
-  if vol_err.len > 0 {
-    console.eprintln("desk server: failover volume re-attach warning: {}", vol_err)
-  }
-  console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", sched.placements.len)
-  return true
+  return false
 }
