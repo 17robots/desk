@@ -373,3 +373,68 @@ fn test_failover_attaches_volumes_before_writing_the_placements() {
   }
   testing.expect(moved, "and the replica placed there")
 }
+
+fn volume_events_of(arena: *mem.Arena, store: *const StateStore, kind: str) i64 {
+  n: i64 = 0
+  for e in list_events(arena, store, 200) catch [] {
+    if bytes.equal(e.kind, kind) { n += 1 }
+  }
+  return n
+}
+
+// A change that moved a volume (fenced it off its node and attached it to another) and was then
+// refused moves it back under new claims, so the replica still running where it was keeps its
+// disk; a volume changed by something else since is left alone. Events record both.
+fn test_volumes_a_refused_change_moved_are_moved_back() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-undo")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/ops.log\"\necho '{\"ok\":true,\"provider_id\":\"vol-1\"}'\n")
+  store := mem.push<StateStore>(arena)
+  store.* = open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(store)
+  lock := mem.push<sync.Mutex>(arena)
+  lock.* = sync.mutex()
+  now := now_unix_secs()
+  pv := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, access_mode: "ReadWriteOnce", attached_node: "n1", phase: "bound", generation: 2, updated_at: now }
+  upsert_persistent_volume(store, &pv) catch {}
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{ have: true, rec: pv }
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n2 := db_on("n2")
+
+  // The change (a drain of n1, say) moves the volume to n2 with the lock let go...
+  sync.lock(lock)
+  l := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
+  testing.expect(reconcile_cluster_volumes(arena, store, &l, &cluster, on_n2[..]).len == 0, "moved")
+  testing.expect(l.moves.items.len == 1 && bytes.equal(l.moves.items[0].from_node, "n1"), "the ledger notes where it was")
+  // ...and is refused: the volume goes back to n1, fenced off n2 first.
+  back := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
+  testing.expect(undo_volume_moves(arena, store, &back, l.moves.items, "the drain of node 'n1' was not applied") == 1, "moved back")
+  sync.unlock(lock)
+  empty := PersistentVolumeRecord{}
+  cur := get_persistent_volume(arena, store, "default", "data") catch empty
+  testing.expect(bytes.equal(cur.attached_node, "n1") && bytes.equal(cur.phase, "bound") && cur.generation == 6, "bound to n1 again, in new generations")
+  testing.expect(bytes.equal(fake.rec.attached_node, "n1") && fake.rec.generation == 6, "and so in the shared ledger")
+  ops := read_text(arena, strings.format(arena, "{}/ops.log", dir))
+  testing.expect(bytes.equal(ops, "detach\nattach\ndetach\nattach\n"), ops)
+  testing.expect(volume_events_of(arena, store, "volume_move_undone") == 1, "an event says so")
+
+  // Moved again, then changed by something else (an expansion): left as it is.
+  sync.lock(lock)
+  l2 := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
+  testing.expect(reconcile_cluster_volumes(arena, store, &l2, &cluster, on_n2[..]).len == 0, "moved again")
+  grown := get_persistent_volume(arena, store, "default", "data") catch empty
+  grown.generation += 1
+  grown.size_bytes = 2147483648
+  upsert_persistent_volume(store, &grown) catch {}
+  back2 := volume_ledger_releasing(arena, fake_volume_write, fake, lock)
+  testing.expect(undo_volume_moves(arena, store, &back2, l2.moves.items, "the apply of 't' was not applied") == 0, "not moved back")
+  sync.unlock(lock)
+  testing.expect(volume_events_of(arena, store, "volume_move_kept") == 1, "an event says why")
+}
