@@ -98,3 +98,5 @@ Outputs are stored as encrypted secrets (`uploads-bucket`, `uploads-arn`) and ca
 An operator exposes just two endpoints:
 - `GET /schema` — returns a `.schema.dcf` document defining valid `spec { ... }` fields.
 - `POST /reconcile` — receives `{"kind","name","namespace","spec_dcf"}` and returns `{"phase","message","workloads":[...],"secrets":[{"name","value"}]}`.
+
+The operator is called when desk places workloads (on apply, and when it reschedules them), never for a preview such as `desk diff`. The workloads it returns are placed like declared ones, and their `schedules` run too: `desk server` takes them from the spec stored with each placed replica, so it does not call the operator again on every cron pass.
