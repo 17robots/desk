@@ -1,0 +1,119 @@
+#target(kernel: linux)
+// Canary rollback through the TLS proxy paths of `desk ingress` (Linux only, like TLS itself):
+// TLS HTTP/1.1 (remote_tls_stream_handle_conn) and the HTTP/2 handler
+// (evented_h2_ingress_handler). The rig is in ingress_canary_test.dyn.
+
+use "core/fmt"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/net/tls"
+use "std/sync"
+use "core/sync/atomic"
+use "std/testing"
+use "std/thread"
+use "std/thread/posix"
+
+// A self-signed P-256 certificate for CN=localhost, valid until 2126. Test use only.
+const CanaryTestCert: str = "-----BEGIN CERTIFICATE-----\nMIIBXjCCAQSgAwIBAgIUOK9/DF1q2YGJr1JMzwKRqka36LMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxMDAyMTY1OVoYDzIxMjYxMTE2\nMDIxNjU5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAATBO2zr6KuaN9Ru9uL5nDxfQxP/Bhyw1Hgx4IDG4IxY0iwUTwb4OABG\nVois4P3cNorMQwp0glcWgJY348ScsOKwozIwMDAdBgNVHQ4EFgQU5/E0dDI5dz0n\nJK8JdJYPmH66++4wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA\nmcN5ElYEx3+Ve5H87sjFU+wZaT4/PNQQcPLbyfQyaqICIAUvrKBOpuC9y8pjdK+6\ndKGWtUh/GTHUsEXjtZgLkeTd\n-----END CERTIFICATE-----\n"
+const CanaryTestKey: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYjQb/KP3lwDpyDMz\nhJaEw7J62TMHfrCuOH77HEDUrUqhRANCAATBO2zr6KuaN9Ru9uL5nDxfQxP/Bhyw\n1Hgx4IDG4IxY0iwUTwb4OABGVois4P3cNorMQwp0glcWgJY348ScsOKw\n-----END PRIVATE KEY-----\n"
+
+struct TlsIngressOnce {
+  ln: net.Listener,
+  proxy: *RemoteIngressProxy,
+  holder: *TlsContextHolder,
+}
+
+// Accepts one client and serves it as the `desk ingress` TLS accept loop does.
+fn tls_ingress_once_entry(o: *TlsIngressOnce) {
+  c := net.listener_accept(&o.ln) catch { return }
+  _ = atomic.fetch_add_u32(&o.proxy.active_conns, 1, atomic.SeqCst)
+  ca := mem.arena_alloc(0)
+  ctx := mem.push<RemoteTlsStreamConnCtx>(ca)
+  ctx.* = RemoteTlsStreamConnCtx{ client: c, proxy: o.proxy, holder: o.holder, arena: ca, ready_lock: sync.mutex() }
+  remote_tls_stream_handle_conn(ctx)
+}
+
+// One request over TLS (the test client does not verify the self-signed certificate).
+fn send_tls_http(rig: *CanaryRig) u16 {
+  holder := mem.push<TlsContextHolder>(rig.arena)
+  srv_ctx := tls.server_config_alloc(rig.arena, rig.tls_cert, rig.tls_key) catch { return 0 }
+  holder.* = TlsContextHolder{ ctx: srv_ctx, lock: sync.mutex() }
+  defer tls.config_release(&holder.ctx)
+
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  ln := net.listen_tcp_ipv4(&addr, 1) catch { return 0 }
+  port := bound_port_of(ln.descriptor)
+  once := TlsIngressOnce{ ln: ln, proxy: rig.proxy, holder: holder }
+  no_t: *posix.Thread = nil
+  th := posix.spawn<TlsIngressOnce>(rig.arena, tls_ingress_once_entry, &once, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+  if th == nil {
+    net.listener_close(&once.ln)
+    return 0
+  }
+
+  resp := mem.push_array<u8>(rig.arena, 4096)
+  total: usize = 0
+  caddr := socket.ipv4(127, 0, 0, 1, port)
+  c := net.connect_tcp_ipv4(&caddr) catch net.Connection{}
+  if c.descriptor > 0 {
+    no_ctx: tls.Context = nil
+    cli_ctx := tls.client_config_alloc() catch no_ctx
+    if cli_ctx != nil {
+      c_ssl_ctx_set_verify(cli_ctx, 0, nil)
+      no_conn: tls.Connection = nil
+      tconn := tls.client_connection_alloc(rig.arena, cli_ctx, #cast(i32, c.descriptor), "localhost") catch no_conn
+      if tconn != nil {
+        if c_pg_ssl_connect(tconn) == 1 {
+          io.write(tls.writer(&tconn), CanaryTestRequest) catch {}
+          for total < resp.len {
+            n := io.read(tls.reader(&tconn), resp[total..]) catch 0
+            if n == 0 { break }
+            total += n
+          }
+        }
+        tls.connection_release(&tconn)
+      }
+      tls.config_release(&cli_ctx)
+    }
+    net.connection_close(&c)
+  }
+  posix.join(th) catch {}
+  net.listener_close(&once.ln)
+  return http_status_of(resp[..total])
+}
+
+fn test_canary_rollback_over_tls_http1() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "canary-tls")
+  defer remove_test_dir(arena, dir)
+  crt := strings.format(arena, "{}/tls.crt", dir)
+  key := strings.format(arena, "{}/tls.key", dir)
+  fs.write_all(crt, CanaryTestCert) catch {}
+  fs.write_all(key, CanaryTestKey) catch {}
+  expect_canary_rollback("TLS HTTP/1.1", send_tls_http, crt, key)
+}
+
+// One request through the handler the evented server runs for every HTTP/2 (and HTTP/3) stream.
+// The handler sees only http.Request and http.Response, so an HTTP/1.1 framing of the request
+// exercises the same code as an HTTP/2 stream does.
+fn send_h2_handler(rig: *CanaryRig) u16 {
+  app := EventedH2IngressApp{ proxy: rig.proxy, http3: false }
+  cur := io.cursor(CanaryTestRequest)
+  storage := mem.push_array<u8>(rig.arena, 8192)
+  out_storage := mem.push_array<u8>(rig.arena, 8192)
+  out := fmt.buffer(out_storage)
+  srv := http.server(io.cursor_reader(&cur), io.buffer_writer(&out), storage)
+  rcv := http.receive(&srv) catch { return 0 }
+  evented_h2_ingress_handler(&rcv.response, &rcv.request, &app) catch { return 0 }
+  return rcv.response.status
+}
+
+fn test_canary_rollback_over_http2_handler() {
+  expect_canary_rollback("HTTP/2 handler", send_h2_handler, "", "")
+}

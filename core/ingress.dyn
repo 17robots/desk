@@ -103,9 +103,11 @@ fn proxy_stream_to_endpoints(
   wl_ns: str,
   wl_name: str,
 ) {
-  proxy_stream_to_endpoints_pooled(arena, client, raw_req, parsed, endpoints, wl_ns, wl_name, nil)
+  _ = proxy_stream_to_endpoints_pooled(arena, client, raw_req, parsed, endpoints, wl_ns, wl_name, nil)
 }
 
+// Proxies one HTTP/1.1 request and returns the status the client got: the upstream's, 502 or 503
+// from desk when no upstream answered, or 0 when it is unknown (a WebSocket upgrade).
 fn proxy_stream_to_endpoints_pooled(
   arena: *mem.Arena,
   client: *net.Connection,
@@ -115,7 +117,7 @@ fn proxy_stream_to_endpoints_pooled(
   wl_ns: str,
   wl_name: str,
   pool: *UpstreamConnPool,
-) {
+) u16 {
   if endpoints.len == 0 {
     write_http_response(
       arena,
@@ -125,7 +127,7 @@ fn proxy_stream_to_endpoints_pooled(
       "text/plain",
       strings.format(arena, "desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
     )
-    return
+    return 503
   }
 
   use_pool := pool != nil && !parsed.is_upgrade
@@ -170,7 +172,7 @@ fn proxy_stream_to_endpoints_pooled(
         "text/plain",
         strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
       )
-      return
+      return 502
     }
 
     write_ok := true
@@ -182,7 +184,7 @@ fn proxy_stream_to_endpoints_pooled(
       net.connection_close(&upstream)
       if from_pool && can_retry && attempt == 0 { continue }
       write_http_response(arena, client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
-      return
+      return 502
     }
 
     if parsed.is_upgrade {
@@ -197,7 +199,7 @@ fn proxy_stream_to_endpoints_pooled(
       if th != nil {
         posix.join(th) catch {}
       }
-      return
+      return 0
     }
 
     // Forward remaining HTTP/1.1 request body (chunked or fixed Content-Length).
@@ -210,7 +212,7 @@ fn proxy_stream_to_endpoints_pooled(
         if n == 0 { break }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return 502
         }
         done = chunk_tail_feed(&matcher, tmp[..n])
       }
@@ -224,7 +226,7 @@ fn proxy_stream_to_endpoints_pooled(
         if n == 0 { break }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return 502
         }
         rem -= n
       }
@@ -249,18 +251,20 @@ fn proxy_stream_to_endpoints_pooled(
 
   if resp_total == 0 {
     net.connection_close(&upstream)
-    return
+    return 502
+  }
+
+  meta := UpstreamRespMeta{ ok: false }
+  status: u16 = 0
+  if resp_hdr_end > 0 {
+    meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+    if meta.ok { status = meta.status }
   }
 
   // Forward initial response bytes to client.
   write_all_conn(client, resp_buf[..resp_total]) catch {
     net.connection_close(&upstream)
-    return
-  }
-
-  meta := UpstreamRespMeta{ ok: false }
-  if resp_hdr_end > 0 {
-    meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+    return status
   }
 
   if use_pool && meta.ok && meta.keep_alive {
@@ -273,11 +277,11 @@ fn proxy_stream_to_endpoints_pooled(
         n := net.connection_read(&upstream, buf[..]) catch 0
         if n == 0 {
           net.connection_close(&upstream)
-          return
+          return status
         }
         write_all_conn(client, buf[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return status
         }
         done = chunk_tail_feed(&cm, buf[..n])
       }
@@ -290,17 +294,17 @@ fn proxy_stream_to_endpoints_pooled(
         n := net.connection_read(&upstream, buf[..want]) catch 0
         if n == 0 {
           net.connection_close(&upstream)
-          return
+          return status
         }
         write_all_conn(client, buf[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return status
         }
         rem -= n
       }
     }
     upstream_pool_release(pool, chosen_host, chosen_port, upstream)
-    return
+    return status
   }
 
   // Non-keep-alive or SSE: stream until upstream EOF and close.
@@ -311,6 +315,7 @@ fn proxy_stream_to_endpoints_pooled(
     if n == 0 { break }
     write_all_conn(client, buf[..n]) catch { break }
   }
+  return status
 }
 
 fn collect_local_endpoints(arena: *mem.Arena, proxy: *IngressProxy, route: *const IngressRoute) []RemoteEndpoint {

@@ -1,0 +1,227 @@
+// Tests that every `desk ingress` proxy path counts canary responses, so a canary that answers
+// with 5xx errors is rolled back to 0%. This file has the shared rig and the plain HTTP/1.1 path;
+// ingress_canary_linux_test.dyn has the TLS HTTP/1.1 and HTTP/2 paths (TLS needs Linux).
+
+use "core/bytes"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/socket"
+use "std/sync"
+use "core/sync/atomic"
+use "std/testing"
+use "std/thread"
+use "std/thread/posix"
+
+// A loopback HTTP server that answers every request with `status` and closes the connection.
+struct FakeUpstream {
+  ln: net.Listener,
+  port: u16,
+  status: u16,
+  stop: atomic.AtomicU32,
+  thread: *posix.Thread,
+}
+
+fn fake_upstream_entry(u: *FakeUpstream) {
+  for {
+    c := net.listener_accept(&u.ln) catch { break }
+    if atomic.load_u32(&u.stop, atomic.SeqCst) != 0 {
+      net.connection_close(&c)
+      break
+    }
+    buf: [4096]u8
+    total: usize = 0
+    for total < buf.len {
+      n := net.connection_read(&c, buf[total..]) catch 0
+      if n == 0 { break }
+      total += n
+      if find_header_end(buf[..total]) > 0 { break }
+    }
+    a := mem.arena_alloc(0)
+    write_all_conn(&c, strings.format(a, "HTTP/1.1 {} Test\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n", u.status)) catch {}
+    mem.arena_release(a)
+    net.connection_close(&c)
+  }
+}
+
+fn start_fake_upstream(arena: *mem.Arena, status: u16) *FakeUpstream {
+  u := mem.push<FakeUpstream>(arena)
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  ln := net.listen_tcp_ipv4(&addr, 16) catch {
+    testing.expect(false, "fake upstream listen")
+    return u
+  }
+  u.* = FakeUpstream{ ln: ln, port: bound_port_of(ln.descriptor), status: status }
+  no_t: *posix.Thread = nil
+  u.thread = posix.spawn<FakeUpstream>(arena, fake_upstream_entry, u, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  testing.expect(u.thread != nil && u.port != 0, "fake upstream started")
+  return u
+}
+
+// Wakes the accept loop with one last connection, joins it and closes the listener.
+fn stop_fake_upstream(u: *FakeUpstream) {
+  atomic.store_u32(&u.stop, 1, atomic.SeqCst)
+  addr := socket.ipv4(127, 0, 0, 1, u.port)
+  c := net.connect_tcp_ipv4(&addr) catch net.Connection{}
+  if c.descriptor > 0 { net.connection_close(&c) }
+  if u.thread != nil { posix.join(u.thread) catch {} }
+  net.listener_close(&u.ln)
+}
+
+// A proxy with one route, `default/api` on every host and path, that sends all of its traffic
+// to the canary until the canary is rolled back. Four canary responses decide: more than 10%
+// of them 5xx trips the rollback.
+fn canary_test_proxy(arena: *mem.Arena, stable_port: u16, canary_port: u16) *RemoteIngressProxy {
+  stable := mem.push_array<RemoteEndpoint>(arena, 1)
+  stable[0] = RemoteEndpoint{ address: "127.0.0.1", port: stable_port, healthy: true }
+  canary := mem.push_array<RemoteEndpoint>(arena, 1)
+  canary[0] = RemoteEndpoint{ address: "127.0.0.1", port: canary_port, healthy: true }
+  routes := mem.push_array<RemoteIngressRoute>(arena, 1)
+  routes[0] = RemoteIngressRoute{
+    base: IngressRoute{ namespace: "default", workload: "api", host: "*", path: "/" },
+    endpoints: stable,
+    canary_target: "api_canary",
+    canary_weight: 100,
+    canary_max_error_rate: 10,
+    canary_min_requests: 4,
+    canary_endpoints: canary,
+  }
+  proxy := mem.push<RemoteIngressProxy>(arena)
+  proxy.* = RemoteIngressProxy{ routes: routes, lock: sync.mutex() }
+  edge_rate_limiter_init(&proxy.rate_limiter, 0)
+  upstream_pool_init(&proxy.upstream_pool)
+  return proxy
+}
+
+fn canary_state_of(proxy: *RemoteIngressProxy) CanaryRouterState {
+  sync.lock(&proxy.lock)
+  st := proxy.routes[0].canary_state
+  sync.unlock(&proxy.lock)
+  return st
+}
+
+// The status code of a raw HTTP/1.x response (0 when there is none).
+fn http_status_of(resp: []const u8) u16 {
+  if resp.len < 12 || !bytes.starts_with(resp, "HTTP/1.") { return 0 }
+  return parse.value<u16>(resp[9..12]) catch 0
+}
+
+// What a path's `send` gets: the proxy under test, the arena to use and, for TLS, the files.
+struct CanaryRig {
+  arena: *mem.Arena,
+  proxy: *RemoteIngressProxy,
+  tls_cert: str,
+  tls_key: str,
+}
+
+// Drives one proxy path (`send` makes one request through it and returns the status the client
+// got) against a canary that always answers 500: the first four requests reach the canary, the
+// fourth trips the rollback, and the next request goes to the stable endpoint.
+fn expect_canary_rollback(path_name: str, send: fn(*CanaryRig) u16, tls_cert: str, tls_key: str) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  stable := start_fake_upstream(arena, 200)
+  canary := start_fake_upstream(arena, 500)
+  rig := CanaryRig{ arena: arena, proxy: canary_test_proxy(arena, stable.port, canary.port), tls_cert: tls_cert, tls_key: tls_key }
+  for i in 0..4 {
+    st := send(&rig)
+    testing.expect(st == 500, strings.format(arena, "{}: request {} reaches the failing canary, got {}", path_name, i + 1, st))
+    rolled := canary_state_of(rig.proxy).rolled_back
+    testing.expect(rolled == (i == 3), strings.format(arena, "{}: rolled back after request {}: {}", path_name, i + 1, rolled))
+  }
+  st := send(&rig)
+  testing.expect(st == 200, strings.format(arena, "{}: after the rollback traffic goes to the stable endpoint, got {}", path_name, st))
+  upstream_pool_close_all(&rig.proxy.upstream_pool)
+  stop_fake_upstream(stable)
+  stop_fake_upstream(canary)
+}
+
+struct PlainIngressOnce {
+  ln: net.Listener,
+  proxy: *RemoteIngressProxy,
+}
+
+// Accepts one client and serves it as the `desk ingress` accept loop does.
+fn plain_ingress_once_entry(o: *PlainIngressOnce) {
+  c := net.listener_accept(&o.ln) catch { return }
+  _ = atomic.fetch_add_u32(&o.proxy.active_conns, 1, atomic.SeqCst)
+  ca := mem.arena_alloc(0)
+  ctx := mem.push<RemoteStreamConnCtx>(ca)
+  ctx.* = RemoteStreamConnCtx{ client: c, proxy: o.proxy, arena: ca, ready_lock: sync.mutex() }
+  remote_stream_handle_conn(ctx)
+}
+
+const CanaryTestRequest: str = "GET /hello HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n"
+
+fn send_plain_http(rig: *CanaryRig) u16 {
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  ln := net.listen_tcp_ipv4(&addr, 1) catch { return 0 }
+  port := bound_port_of(ln.descriptor)
+  once := PlainIngressOnce{ ln: ln, proxy: rig.proxy }
+  no_t: *posix.Thread = nil
+  th := posix.spawn<PlainIngressOnce>(rig.arena, plain_ingress_once_entry, &once, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+  if th == nil {
+    net.listener_close(&once.ln)
+    return 0
+  }
+  caddr := socket.ipv4(127, 0, 0, 1, port)
+  resp := mem.push_array<u8>(rig.arena, 4096)
+  total: usize = 0
+  c := net.connect_tcp_ipv4(&caddr) catch net.Connection{}
+  if c.descriptor > 0 {
+    write_all_conn(&c, CanaryTestRequest) catch {}
+    for total < resp.len {
+      n := net.connection_read(&c, resp[total..]) catch 0
+      if n == 0 { break }
+      total += n
+    }
+    net.connection_close(&c)
+  }
+  posix.join(th) catch {}
+  net.listener_close(&once.ln)
+  return http_status_of(resp[..total])
+}
+
+fn test_canary_rollback_over_plain_http() {
+  expect_canary_rollback("plain HTTP/1.1", send_plain_http, "", "")
+}
+
+// A canary that answers 2xx is counted but never rolled back.
+fn test_healthy_canary_stays_in_rotation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  stable := start_fake_upstream(arena, 200)
+  canary := start_fake_upstream(arena, 201)
+  rig := CanaryRig{ arena: arena, proxy: canary_test_proxy(arena, stable.port, canary.port) }
+  for _ in 0..6 {
+    st := send_plain_http(&rig)
+    testing.expect(st == 201, strings.format(arena, "the healthy canary answers, got {}", st))
+  }
+  state := canary_state_of(rig.proxy)
+  testing.expect(state.total == 6 && state.errors_5xx == 0 && !state.rolled_back, strings.format(arena, "6 canary responses counted, got {}", state.total))
+  upstream_pool_close_all(&rig.proxy.upstream_pool)
+  stop_fake_upstream(stable)
+  stop_fake_upstream(canary)
+}
+
+// A response recorded after the poll loop replaced the routes still counts against the route.
+fn test_canary_response_counts_after_route_refresh() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  proxy := canary_test_proxy(arena, 1, 2)
+  wl_ns: str = ""
+  wl_name: str = ""
+  matched := false
+  pick := CanaryPick{}
+  _ = select_remote_endpoints(arena, proxy, "api.test", "/x", &wl_ns, &wl_name, &matched, &pick)
+  testing.expect(matched && pick.used && bytes.equal(pick.target, "api_canary"), "the request went to the canary")
+  fresh := canary_test_proxy(arena, 1, 2)
+  carry_canary_state(proxy.routes, fresh.routes)
+  proxy.routes = fresh.routes
+  _ = record_canary_response(proxy, &pick, 503)
+  testing.expect(canary_state_of(proxy).errors_5xx == 1, "the 503 counted against the refreshed route")
+  none := CanaryPick{}
+  _ = record_canary_response(proxy, &none, 500)
+  testing.expect(canary_state_of(proxy).total == 1, "a request that went to the stable endpoints is not counted")
+}

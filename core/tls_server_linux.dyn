@@ -354,6 +354,8 @@ fn tls_pipe_c2u_loop(p: *TlsPipeC2U) {
   }
 }
 
+// Proxies one HTTP/1.1 request and returns the status the client got: the upstream's, 502 or 503
+// from desk when no upstream answered, or 0 when it is unknown (a WebSocket upgrade).
 fn tls_proxy_stream_to_endpoints(
   arena: *mem.Arena,
   client_fd: isize,
@@ -364,7 +366,7 @@ fn tls_proxy_stream_to_endpoints(
   wl_ns: str,
   wl_name: str,
   pool: *UpstreamConnPool,
-) {
+) u16 {
   if endpoints.len == 0 {
     tls_write_http_response(
       arena,
@@ -374,7 +376,7 @@ fn tls_proxy_stream_to_endpoints(
       "text/plain",
       strings.format(arena, "desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
     )
-    return
+    return 503
   }
 
   use_pool := pool != nil && !parsed.is_upgrade
@@ -419,7 +421,7 @@ fn tls_proxy_stream_to_endpoints(
         "text/plain",
         strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
       )
-      return
+      return 502
     }
 
     write_ok := true
@@ -431,7 +433,7 @@ fn tls_proxy_stream_to_endpoints(
       net.connection_close(&upstream)
       if from_pool && can_retry && attempt == 0 { continue }
       tls_write_http_response(arena, tconn, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
-      return
+      return 502
     }
 
     if parsed.is_upgrade {
@@ -450,7 +452,7 @@ fn tls_proxy_stream_to_endpoints(
       if th != nil {
         posix.join(th) catch {}
       }
-      return
+      return 0
     }
 
     if parsed.is_chunked {
@@ -462,7 +464,7 @@ fn tls_proxy_stream_to_endpoints(
         if n == 0 { break }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return 502
         }
         done = chunk_tail_feed(&matcher, tmp[..n])
       }
@@ -476,7 +478,7 @@ fn tls_proxy_stream_to_endpoints(
         if n == 0 { break }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return 502
         }
         rem -= n
       }
@@ -500,17 +502,19 @@ fn tls_proxy_stream_to_endpoints(
 
   if resp_total == 0 {
     net.connection_close(&upstream)
-    return
+    return 502
+  }
+
+  meta := UpstreamRespMeta{ ok: false }
+  status: u16 = 0
+  if resp_hdr_end > 0 {
+    meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+    if meta.ok { status = meta.status }
   }
 
   tls_write_all(tconn, resp_buf[..resp_total]) catch {
     net.connection_close(&upstream)
-    return
-  }
-
-  meta := UpstreamRespMeta{ ok: false }
-  if resp_hdr_end > 0 {
-    meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+    return status
   }
 
   if use_pool && meta.ok && meta.keep_alive {
@@ -523,11 +527,11 @@ fn tls_proxy_stream_to_endpoints(
         n := net.connection_read(&upstream, buf[..]) catch 0
         if n == 0 {
           net.connection_close(&upstream)
-          return
+          return status
         }
         tls_write_all(tconn, buf[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return status
         }
         done = chunk_tail_feed(&cm, buf[..n])
       }
@@ -540,17 +544,17 @@ fn tls_proxy_stream_to_endpoints(
         n := net.connection_read(&upstream, buf[..want]) catch 0
         if n == 0 {
           net.connection_close(&upstream)
-          return
+          return status
         }
         tls_write_all(tconn, buf[..n]) catch {
           net.connection_close(&upstream)
-          return
+          return status
         }
         rem -= n
       }
     }
     upstream_pool_release(pool, chosen_host, chosen_port, upstream)
-    return
+    return status
   }
 
   defer net.connection_close(&upstream)
@@ -560,6 +564,7 @@ fn tls_proxy_stream_to_endpoints(
     if n == 0 { break }
     tls_write_all(tconn, buf[..n]) catch { break }
   }
+  return status
 }
 
 struct RemoteTlsStreamConnCtx {
@@ -648,7 +653,8 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
   wl_ns: str = ""
   wl_name: str = ""
   matched := false
-  eps := select_remote_endpoints(arena, ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched)
+  pick := CanaryPick{}
+  eps := select_remote_endpoints(arena, ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched, &pick)
   if !matched {
     tls_write_http_response(
       arena,
@@ -663,7 +669,8 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
   if parsed.is_upgrade {
     socket.receive_timeout(ctx.client.descriptor, 0) catch {}
   }
-  tls_proxy_stream_to_endpoints(arena, ctx.client.descriptor, tconn, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
+  status := tls_proxy_stream_to_endpoints(arena, ctx.client.descriptor, tconn, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
+  _ = record_canary_response(ctx.proxy, &pick, status)
 }
 
 fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
@@ -965,7 +972,8 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
   wl_ns: str = ""
   wl_name: str = ""
   matched := false
-  eps := select_remote_endpoints(arena, proxy, host, req.path, &wl_ns, &wl_name, &matched)
+  pick := CanaryPick{}
+  eps := select_remote_endpoints(arena, proxy, host, req.path, &wl_ns, &wl_name, &matched, &pick)
   if !matched {
     try http.respond(
       res,
@@ -975,6 +983,7 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     return
   }
   if eps.len == 0 {
+    _ = record_canary_response(proxy, &pick, 503)
     try http.respond(
       res,
       strings.format(arena, "desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
@@ -1041,6 +1050,7 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
   }
 
   if !got_resp {
+    _ = record_canary_response(proxy, &pick, 502)
     try http.respond(
       res,
       strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", eps.len, wl_ns, wl_name),
@@ -1049,6 +1059,7 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     return
   }
 
+  _ = record_canary_response(proxy, &pick, up_resp.status)
   ctype: str = "application/octet-stream"
   extra_hdrs := copy_upstream_resp_headers(arena, up_resp.raw, &ctype)
   try http.respond(res, up_resp.body, http.ResponseOptions{

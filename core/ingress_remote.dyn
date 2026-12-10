@@ -91,9 +91,64 @@ fn carry_canary_state(old: []const RemoteIngressRoute, next: []RemoteIngressRout
 }
 
 fn same_canary_route(a: *const RemoteIngressRoute, b: *const RemoteIngressRoute) bool {
-  if !bytes.equal(a.base.namespace, b.base.namespace) || !bytes.equal(a.base.workload, b.base.workload) { return false }
-  if !bytes.equal(a.base.host, b.base.host) || !bytes.equal(a.base.path, b.base.path) { return false }
-  return bytes.equal(a.canary_target, b.canary_target) && a.canary_weight == b.canary_weight
+  ka := canary_pick_of(a)
+  kb := canary_pick_of(b)
+  return same_canary_pick(&ka, &kb)
+}
+
+// The canary route a request was sent to. The proxy paths hand it back with the response
+// status (`record_canary_response`), which finds the route again by these fields, so a
+// response still counts after the poll loop replaced the routes.
+pub struct CanaryPick {
+  used: bool,
+  namespace: str,
+  workload: str,
+  host: str,
+  path: str,
+  target: str,
+  weight: u8,
+}
+
+fn canary_pick_of(r: *const RemoteIngressRoute) CanaryPick {
+  return CanaryPick{
+    used: true,
+    namespace: r.base.namespace,
+    workload: r.base.workload,
+    host: r.base.host,
+    path: r.base.path,
+    target: r.canary_target,
+    weight: r.canary_weight,
+  }
+}
+
+fn same_canary_pick(a: *const CanaryPick, b: *const CanaryPick) bool {
+  if !bytes.equal(a.namespace, b.namespace) || !bytes.equal(a.workload, b.workload) { return false }
+  if !bytes.equal(a.host, b.host) || !bytes.equal(a.path, b.path) { return false }
+  return bytes.equal(a.target, b.target) && a.weight == b.weight
+}
+
+// Counts the response to a request sent to a canary (`status` 0: there was none to count, as
+// for a WebSocket upgrade) and rolls the route's canary back to 0% once its 5xx rate passes
+// `max_error_rate`. A 502 or 503 from desk itself (canary unreachable) counts as a 5xx.
+// Returns true when this response tripped the rollback.
+fn record_canary_response(proxy: *RemoteIngressProxy, pick: *const CanaryPick, status: u16) bool {
+  if !pick.used || status == 0 { return false }
+  tripped := false
+  sync.lock(&proxy.lock)
+  for i in 0..proxy.routes.len {
+    r := &proxy.routes[i]
+    if r.canary_endpoints.len == 0 { continue }
+    key := canary_pick_of(r)
+    if !same_canary_pick(&key, pick) { continue }
+    was := r.canary_state.rolled_back
+    tripped = canary_record_outcome(&r.canary_state, status >= 500, r.canary_max_error_rate, r.canary_min_requests) && !was
+    break
+  }
+  sync.unlock(&proxy.lock)
+  if tripped {
+    console.println("desk ingress: canary '{}' of {}/{} rolled back to 0% (5xx rate above the limit)", pick.target, pick.namespace, pick.workload)
+  }
+  return tripped
 }
 
 struct RemoteIngressProxy {
@@ -224,7 +279,9 @@ fn select_remote_endpoints(
   wl_ns_out: *str,
   wl_name_out: *str,
   matched_out: *bool,
+  pick_out: *CanaryPick,
 ) []RemoteEndpoint {
+  pick_out.* = CanaryPick{}
   clean_host := strip_host_port(req_host)
   sync.lock(&proxy.lock)
   best_idx: usize = proxy.routes.len
@@ -251,6 +308,16 @@ fn select_remote_endpoints(
   pool := rr.endpoints
   if rr.canary_endpoints.len > 0 && canary_select_target(&rr.canary_state, rr.canary_weight) {
     pool = rr.canary_endpoints
+    key := canary_pick_of(rr)
+    pick_out.* = CanaryPick{
+      used: true,
+      namespace: strings.clone(arena, key.namespace),
+      workload: strings.clone(arena, key.workload),
+      host: strings.clone(arena, key.host),
+      path: strings.clone(arena, key.path),
+      target: strings.clone(arena, key.target),
+      weight: key.weight,
+    }
   }
   healthy_eps := array.make_borrowing<RemoteEndpoint>(arena)
   for ep in pool {
@@ -355,7 +422,8 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) {
   wl_ns: str = ""
   wl_name: str = ""
   matched := false
-  eps := select_remote_endpoints(arena, ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched)
+  pick := CanaryPick{}
+  eps := select_remote_endpoints(arena, ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched, &pick)
   if !matched {
     write_http_response(
       arena,
@@ -370,7 +438,8 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) {
   if parsed.is_upgrade {
     socket.receive_timeout(ctx.client.descriptor, 0) catch {}
   }
-  proxy_stream_to_endpoints_pooled(arena, &ctx.client, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
+  status := proxy_stream_to_endpoints_pooled(arena, &ctx.client, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
+  _ = record_canary_response(ctx.proxy, &pick, status)
 }
 
 pub fn serve_remote_ingress_full(
