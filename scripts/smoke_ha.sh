@@ -199,6 +199,16 @@ wait_for 10 get_has "$S2" /api/v1/volumes '"size_bytes":1073741824' || fail "S2 
 [[ "$(http POST "$S2/api/v1/volumes/expand" "$TOKEN" '{"namespace":"default","name":"data","size_bytes":2147483648}')" == 200 ]] || fail "expand through S2: $(cat "$TMP_DIR/body")"
 wait_for 10 get_has "$S1" /api/v1/volumes '"size_bytes":2147483648' || fail "S1 does not see the expansion made through S2: $(cat "$TMP_DIR/body")"
 wait_for 15 out_has 'default/pg-db.*running' "$DESK" status --state "$TMP_DIR/agent.db" || fail "the agent does not run the resource's workload"
+# A volume record written with a timestamp long past (a fence stamped before a slow CSI call) still
+# reaches both replicas: they pull records in the order they were written.
+sql "UPDATE desk_volumes SET attached_node = 'ha-ghost', phase = 'bound', generation = generation + 1, updated_at = 1, seq = nextval('desk_volumes_seq') WHERE name = 'data'" >/dev/null
+for url in "$S1" "$S2"; do
+  wait_for 10 get_has "$url" /api/v1/volumes '"attached_node":"ha-ghost"' || fail "$url missed a volume record stamped in the past: $(cat "$TMP_DIR/body")"
+done
+gen="$(sql "SELECT generation FROM desk_volumes WHERE name = 'data'")"
+[[ "$(http POST "$S1/api/v1/volumes/detach" "$TOKEN" '{"namespace":"default","name":"data"}')" == 200 ]] || fail "detach through S1: $(cat "$TMP_DIR/body")"
+[[ "$(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")" == "$((gen + 1))|" ]] || fail "the detach is not the next generation: $(sql "SELECT generation, attached_node FROM desk_volumes WHERE name = 'data'")"
+wait_for 10 get_has "$S2" /api/v1/volumes '"phase":"available"' || fail "S2 does not see the detach made through S1: $(cat "$TMP_DIR/body")"
 
 echo "==> secrets an operator returned are kept when the apply they came with is refused"
 # The operator's workload asks for more CPU than any node has, so the apply cannot be scheduled.

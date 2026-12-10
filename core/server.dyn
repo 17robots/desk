@@ -322,15 +322,19 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
   return ChangeUnshared
 }
 
-// Under --pg-url, shares the volume records written at or after `since` (see `ha_share_volumes`).
-fn cp_share_volumes_locked(arena: *mem.Arena, cp: *ControlPlane, since: i64) {
-  if !cp.ha.enabled { return }
-  vols := list_persistent_volumes(arena, cp.store) catch []
-  changed := array.make_borrowing<PersistentVolumeRecord>(arena)
-  for v in vols {
-    if v.updated_at >= since { array.push(&changed, v) }
-  }
-  if changed.items.len > 0 { ha_share_volumes(arena, &cp.ha, changed.items) }
+// How this replica changes volume records (see `VolumeLedger`): under --pg-url each change is
+// claimed in Postgres first. `in_change`: inside `store_begin`, so local records are written by
+// `volume_ledger_flush` once the change ended.
+fn cp_volume_ledger(arena: *mem.Arena, cp: *ControlPlane, in_change: bool) VolumeLedger {
+  ctx: rawptr = nil
+  if cp.ha.enabled { ctx = &cp.ha }
+  return volume_ledger(arena, ha_write_volume, ctx, in_change)
+}
+
+// The HTTP status and message for a volume change refused by the shared ledger.
+fn volume_claim_status(outcome: i32) u16 {
+  if outcome == VolumeConflict { return 409 }
+  return 503
 }
 
 // Loads (or makes) this replica's event origin, and how far its events were copied to Postgres.
@@ -681,6 +685,9 @@ fn cp_health_loop(cp: *ControlPlane) {
       cp_share_events_locked(tick_arena, cp)
       cp_share_audit_locked(tick_arena, cp)
       cp_pull_live_metrics(tick_arena, cp)
+      // Volume records whose write to the shared ledger failed are retried (and, the first time,
+      // volumes recorded before the ledger existed are added to it).
+      if tick % 5 == 1 { ha_push_local_volumes(tick_arena, &cp.ha, cp.store) }
       if is_leader && tick % 60 == 0 { ha_prune_shared(tick_arena, &cp.ha, now_unix_secs()) }
     }
     if tick % 60 == 0 {
@@ -691,18 +698,16 @@ fn cp_health_loop(cp: *ControlPlane) {
     }
     if is_leader {
       cp_check_rollout_locked(tick_arena, cp)
-      heal_started := now_unix_secs()
-      healed := heal_failed_nodes_once(tick_arena, cp.store, cp.cloud_cfg.node_ttl_secs)
+      vl := cp_volume_ledger(tick_arena, cp, false)
+      healed := heal_failed_nodes_once(tick_arena, cp.store, &vl, cp.cloud_cfg.node_ttl_secs)
       changed := healed > 0
       if healed == 0 && cp.reheal_pending {
         // The last rescheduling lost to another replica's change: place again on the set reloaded
         // since, unless that set already moved everything off the dead nodes.
         ttl := cp.cloud_cfg.node_ttl_secs
         if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
-        changed = reschedule_active_revision(tick_arena, cp.store, ttl)
+        changed = reschedule_active_revision(tick_arena, cp.store, &vl, ttl)
       }
-      // Volumes fenced or attached while healing are shared whether or not the placements are.
-      if changed { cp_share_volumes_locked(tick_arena, cp, heal_started) }
       cp.reheal_pending = changed && !cp_assignments_changed_locked(tick_arena, cp)
       if tick % 5 == 0 {
         scaled := cp_autoscale_once_locked(tick_arena, cp)

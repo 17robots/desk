@@ -641,19 +641,35 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
   record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
+  // Fence the node's volumes, then attach them where their workloads now run, before the new
+  // placements are published: no agent starts a replica before its volume left the drained node.
+  // What is done on the backend is recorded whatever becomes of the drain (see `VolumeLedger`).
+  vl := cp_volume_ledger(arena, cp, true)
+  _ = csi_detach_node_volumes(arena, cp.store, &vl, node_name)
+  vol_err := ""
+  if vl.outcome == VolumeWritten && expanded.cluster.volumes.len > 0 {
+    vol_err = reconcile_cluster_volumes(arena, cp.store, &vl, &expanded.cluster, sched.placements)
+  }
+  if vl.outcome != VolumeWritten {
+    // Another replica changed a volume first (or the shared records could not be reached): the
+    // drain is planned on a stale copy, so it is not applied.
+    store_rollback(cp.store)
+    volume_ledger_flush(cp.store, &vl)
+    cp_reload_shared_locked(arena, cp)
+    sync.unlock(&cp.lock)
+    msg := HaConflictError
+    if vl.outcome != VolumeConflict { msg = "the shared volume records could not be reached; the node was not drained, retry it" }
+    try send_json(res, volume_claim_status(vl.outcome), json_err(arena, msg))
+    return
+  }
+  if vol_err.len > 0 { console.eprintln("desk server: drain of '{}': {}", node_name, vol_err) }
   change := cp_finish_change_locked(arena, cp, HaRevision{}, 0)
+  volume_ledger_flush(cp.store, &vl)
   if change != ChangeKept {
     sync.unlock(&cp.lock)
     try send_json(res, change_status(change), json_err(arena, change_error(change)))
     return
   }
-  // Fence the node's volumes, then attach them where their workloads now run.
-  vol_since := now_unix_secs()
-  _ = csi_detach_node_volumes(arena, cp.store, node_name)
-  if expanded.cluster.volumes.len > 0 {
-    _ = reconcile_cluster_volumes(arena, cp.store, &expanded.cluster, sched.placements)
-  }
-  cp_share_volumes_locked(arena, cp, vol_since)
   sync.unlock(&cp.lock)
   ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
   console.println("desk server: drained node '{}' ({} placement(s) rescheduled onto remaining nodes)", node_name, sched.placements.len)

@@ -386,25 +386,35 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
 
   rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
   record_audit(cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len)) catch {}
+
+  // Reconcile declared CSI persistent volumes (provision, online expand, RWO fence & attach)
+  // before the placements they follow are published, so no agent starts a replica on a node
+  // before its volume is fenced off the old one. What is done on the backend is recorded
+  // whatever becomes of the change (see `VolumeLedger`); a volume that could not be reconciled
+  // fails the apply.
+  vl := cp_volume_ledger(arena, cp, true)
+  vol_err := ""
+  if expanded.cluster.volumes.len > 0 {
+    vol_err = reconcile_cluster_volumes(arena, cp.store, &vl, &expanded.cluster, sched.placements)
+  }
+  if vol_err.len > 0 {
+    store_rollback(cp.store)
+    volume_ledger_flush(cp.store, &vl)
+    cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+    if vl.outcome != VolumeWritten { cp_reload_shared_locked(arena, cp) }
+    sync.unlock(&cp.lock)
+    status: u16 = 500
+    if vl.outcome != VolumeWritten { status = volume_claim_status(vl.outcome) }
+    try send_json(res, status, json_err(arena, vol_err))
+    return
+  }
   change := cp_finish_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, secrets_since)
+  volume_ledger_flush(cp.store, &vl)
   if change != ChangeKept {
     cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
     sync.unlock(&cp.lock)
     try send_json(res, change_status(change), json_err(arena, change_error(change)))
     return
-  }
-
-  // Reconcile declared CSI persistent volumes (provision, online expand, RWO fence & attach) once
-  // the placements they follow are kept.
-  if expanded.cluster.volumes.len > 0 {
-    vol_since := now_unix_secs()
-    vol_err := reconcile_cluster_volumes(arena, cp.store, &expanded.cluster, sched.placements)
-    cp_share_volumes_locked(arena, cp, vol_since)
-    if vol_err.len > 0 {
-      sync.unlock(&cp.lock)
-      try send_json(res, 500, json_err(arena, vol_err))
-      return
-    }
   }
   if prev_rev.id > 0 && !bytes.equal(prev_rev.cluster_hash, loaded.cluster.cluster_hash) && sched.placements.len > 0 {
     max_to: i64 = 30

@@ -197,3 +197,158 @@ fn test_audit_copy_order_and_chain_check() {
   testing.expect(!bad.ok && bad.broken_id == all[3].id, "an edited record is found")
   testing.expect(!verify_audit_records(arena, all[1..]).ok, "a missing first record breaks the chain")
 }
+
+// A shared volume ledger in memory: one volume, written with the compare-and-set on its
+// generation that `ha_write_volume` does in PostgreSQL, each write taking the next sequence number.
+struct FakeVolumeLedger {
+  have: bool,
+  rec: PersistentVolumeRecord,
+  seq: i64,
+  down: bool,
+}
+
+fn fake_volume_write(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  f := #cast(*FakeVolumeLedger, ctx)
+  if f.down { return VolumeLedgerDown }
+  if expect == 0 && f.have { return VolumeConflict }
+  if expect != 0 && (!f.have || f.rec.generation != expect) { return VolumeConflict }
+  f.rec = next.*
+  f.have = true
+  f.seq += 1
+  return VolumeWritten
+}
+
+fn volume_test_cluster(arena: *mem.Arena, plugin: str, size: str) ClusterSpec {
+  src := strings.format(arena, "name = t\nvolumes {{\n  data {{\n    driver = csi-exec\n    csi_plugin = \"{}\"\n    size = {}\n  }}\n}}\nworkloads = [\n  {{ name = db, runtime = process, cmd = [/bin/sh, \"-c\", \"sleep 1\"], volumes = [\"data:/data:{}\"] }}\n]\n", plugin, size, size)
+  loaded := parse_cluster_source(arena, src, "t.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  return loaded.cluster
+}
+
+fn db_on(node: str) [1]Placement {
+  return [Placement{ instance_id: "db-0", node_name: node, namespace: "default", workload: "db" }]
+}
+
+// Every volume change is claimed in the shared ledger before the CSI backend is asked to make it,
+// with a compare-and-set on the generation. A replica holding a stale copy (it has not pulled
+// another replica's fence yet) is refused before it touches the disk; once it pulled the fence its
+// attach goes through. Every attach is a new generation.
+fn test_volume_changes_are_claimed_before_the_backend() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-claims")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log))
+  a := open_sqlite_store(arena, strings.format(arena, "{}/a.db", dir)) catch {
+    testing.expect(false, "open store a")
+    return
+  }
+  defer close_store(&a)
+  b := open_sqlite_store(arena, strings.format(arena, "{}/b.db", dir)) catch {
+    testing.expect(false, "open store b")
+    return
+  }
+  defer close_store(&b)
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{}
+  la := volume_ledger(arena, fake_volume_write, fake, false)
+  lb := volume_ledger(arena, fake_volume_write, fake, false)
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+
+  on_n1 := db_on("n1")
+  testing.expect(reconcile_cluster_volumes(arena, &a, &la, &cluster, on_n1[..]).len == 0, "replica A provisions and attaches the volume")
+  testing.expect(bytes.equal(read_text(arena, csi_log), "provision\nattach\n"), "the backend provisioned and attached it once")
+  testing.expect(fake.rec.generation == 2 && bytes.equal(fake.rec.attached_node, "n1") && bytes.equal(fake.rec.provider_id, "vol-1"), "the ledger has it attached to n1 in generation 2")
+  testing.expect(apply_shared_volume(arena, &b, &fake.rec), "replica B pulls it")
+
+  // n1 is lost: A fences the volume. B has not pulled that yet.
+  testing.expect(csi_detach_node_volumes(arena, &a, &la, "n1") == 1, "A fences the volume off n1")
+  testing.expect(fake.rec.generation == 3 && fake.rec.attached_node.len == 0, "the fence is generation 3")
+  log_after_fence := read_text(arena, csi_log)
+
+  on_n2 := db_on("n2")
+  err := reconcile_cluster_volumes(arena, &b, &lb, &cluster, on_n2[..])
+  testing.expect(bytes.contains(err, "another control-plane replica"), strings.format(arena, "B's stale attach is refused, got '{}'", err))
+  testing.expect(lb.outcome == VolumeConflict, "as a conflict")
+  testing.expect(bytes.equal(read_text(arena, csi_log), log_after_fence), "and the backend was never asked to attach it")
+  empty := PersistentVolumeRecord{}
+  stale := get_persistent_volume(arena, &b, "default", "data") catch empty
+  testing.expect(stale.generation == 2, "B's copy is unchanged until it pulls")
+  testing.expect(fake.rec.generation == 3 && fake.rec.attached_node.len == 0, "the fence stands")
+
+  testing.expect(apply_shared_volume(arena, &b, &fake.rec), "B pulls the fence")
+  lb2 := volume_ledger(arena, fake_volume_write, fake, false)
+  testing.expect(reconcile_cluster_volumes(arena, &b, &lb2, &cluster, on_n2[..]).len == 0, "then B attaches it to n2")
+  testing.expect(fake.rec.generation == 4 && bytes.equal(fake.rec.attached_node, "n2"), "in generation 4")
+
+  // Without the ledger nothing is changed, on the backend or locally.
+  fake.down = true
+  bigger := volume_test_cluster(arena, plugin, "2GiB")
+  lb3 := volume_ledger(arena, fake_volume_write, fake, false)
+  log_before := read_text(arena, csi_log)
+  err2 := reconcile_cluster_volumes(arena, &b, &lb3, &bigger, on_n2[..])
+  testing.expect(err2.len > 0 && lb3.outcome == VolumeLedgerDown, "an expansion is refused while the ledger is down")
+  testing.expect(bytes.equal(read_text(arena, csi_log), log_before), "and not made")
+}
+
+// Volume records are pulled in the order they were written, whatever their timestamps: a fence
+// stamped before a slow CSI call (or by a replica whose clock is behind) replaces a later-stamped
+// copy of the generation before it. A record this replica claimed but has not written back yet
+// (same generation, written later) is kept until it has.
+fn test_volume_pull_follows_generations_not_clocks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-pull")
+  defer remove_test_dir(arena, dir)
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  local := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "local", attached_node: "n1", phase: "bound", generation: 2, updated_at: 2000 }
+  upsert_persistent_volume(&store, &local) catch {}
+  // Stamped at t=1000, before the slow detach that took until after t=2000.
+  fence := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "local", attached_node: "", phase: "available", generation: 3, updated_at: 1000 }
+  testing.expect(apply_shared_volume(arena, &store, &fence), "an earlier-stamped fence replaces the later copy of generation 2")
+  empty := PersistentVolumeRecord{}
+  got := get_persistent_volume(arena, &store, "default", "data") catch empty
+  testing.expect(got.generation == 3 && got.attached_node.len == 0, "the volume is fenced here")
+
+  pending := got
+  pending.mount_path = "/mnt/data"
+  pending.updated_at = 1005
+  upsert_persistent_volume(&store, &pending) catch {}
+  testing.expect(!apply_shared_volume(arena, &store, &fence), "this replica's own unsent write in generation 3 is kept")
+  testing.expect(!apply_shared_volume(arena, &store, &local), "an older generation never comes back")
+}
+
+// Inside a change (`defer_local`), what a volume reconcile did is written once the change ended,
+// so it is recorded even when the change is rolled back.
+fn test_volume_work_outlives_a_rolled_back_change() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-defer")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, "#!/bin/sh\necho '{\"ok\":true,\"provider_id\":\"vol-9\"}'\n")
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  sync.lock(&cp.lock)
+  defer sync.unlock(&cp.lock)
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  events_before := (list_events(arena, cp.store, 100) catch []).len
+
+  testing.expect(store_begin(cp.store), "the change starts")
+  vl := cp_volume_ledger(arena, cp, true)
+  testing.expect(reconcile_cluster_volumes(arena, cp.store, &vl, &cluster, on_n1[..]).len == 0, "the volume is provisioned and attached")
+  store_rollback(cp.store)
+  volume_ledger_flush(cp.store, &vl)
+
+  empty := PersistentVolumeRecord{}
+  pv := get_persistent_volume(arena, cp.store, "default", "data") catch empty
+  testing.expect(bytes.equal(pv.provider_id, "vol-9") && bytes.equal(pv.attached_node, "n1") && pv.generation == 2, "the volume is recorded although the change was rolled back")
+  testing.expect((list_events(arena, cp.store, 100) catch []).len == events_before + 2, "with its provision and attach events")
+}

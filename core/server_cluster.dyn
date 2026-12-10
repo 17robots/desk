@@ -83,21 +83,41 @@ fn cp_expand_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
   sync.lock(&cp.lock)
+  // Planned on what the other replicas did to the volume, and claimed before the backend is asked
+  // to grow it: a stale copy is refused, never acted on.
+  cp_catch_up_locked(arena, cp)
   pv := get_persistent_volume(arena, cp.store, ns, name) catch {
     sync.unlock(&cp.lock)
     try send_json(res, 404, json_err(arena, strings.format(arena, "volume {}/{} not found", ns, name)))
     return
   }
+  if new_size <= pv.size_bytes {
+    sync.unlock(&cp.lock)
+    try send_json(res, 400, json_err(arena, strings.format(arena, "cannot shrink volume {}/{} ({} -> {} bytes)", ns, name, pv.size_bytes, new_size)))
+    return
+  }
+  vl := cp_volume_ledger(arena, cp, false)
+  next := pv
+  next.size_bytes = new_size
+  next.generation = pv.generation + 1
+  next.updated_at = now_unix_secs()
+  claimed := volume_claim(arena, &vl, &next, pv.generation)
+  if claimed != VolumeWritten {
+    sync.unlock(&cp.lock)
+    try send_json(res, volume_claim_status(claimed), json_err(arena, vol_claim_error(arena, claimed, ns, name)))
+    return
+  }
   er := csi_expand_volume(arena, &pv, new_size)
   if !er.ok {
+    back := pv
+    back.generation = next.generation
+    back.updated_at = now_unix_secs()
+    vol_settle(arena, cp.store, &vl, &back)
     sync.unlock(&cp.lock)
     try send_json(res, 400, json_err(arena, er.error))
     return
   }
-  pv.size_bytes = new_size
-  pv.updated_at = now_unix_secs()
-  upsert_persistent_volume(cp.store, &pv) catch {}
-  if cp.ha.enabled { ha_share_volumes(arena, &cp.ha, [pv]) }
+  upsert_persistent_volume(cp.store, &next) catch {}
   record_audit(cp.store, auth.subject, "volume_expand", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "size_bytes={}", new_size)) catch {}
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"namespace\":{},\"name\":{},\"size_bytes\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), new_size))
@@ -126,26 +146,38 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
   sync.lock(&cp.lock)
+  cp_catch_up_locked(arena, cp)
   pv := get_persistent_volume(arena, cp.store, ns, name) catch {
     sync.unlock(&cp.lock)
     try send_json(res, 404, json_err(arena, strings.format(arena, "volume {}/{} not found", ns, name)))
     return
   }
+  vl := cp_volume_ledger(arena, cp, false)
+  next := pv
+  next.attached_node = ""
+  next.phase = "available"
+  next.generation = pv.generation + 1
+  next.updated_at = now_unix_secs()
+  claimed := volume_claim(arena, &vl, &next, pv.generation)
+  if claimed != VolumeWritten {
+    sync.unlock(&cp.lock)
+    try send_json(res, volume_claim_status(claimed), json_err(arena, vol_claim_error(arena, claimed, ns, name)))
+    return
+  }
   dr := csi_detach_volume(arena, &pv)
   if !dr.ok {
+    back := pv
+    back.generation = next.generation
+    back.updated_at = now_unix_secs()
+    vol_settle(arena, cp.store, &vl, &back)
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, dr.error))
     return
   }
-  pv.attached_node = ""
-  pv.phase = "available"
-  pv.generation += 1
-  pv.updated_at = now_unix_secs()
-  upsert_persistent_volume(cp.store, &pv) catch {}
-  if cp.ha.enabled { ha_share_volumes(arena, &cp.ha, [pv]) }
-  record_audit(cp.store, auth.subject, "volume_detach", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "gen={}", pv.generation)) catch {}
+  upsert_persistent_volume(cp.store, &next) catch {}
+  record_audit(cp.store, auth.subject, "volume_detach", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "gen={}", next.generation)) catch {}
   sync.unlock(&cp.lock)
-  try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"namespace\":{},\"name\":{},\"generation\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), pv.generation))
+  try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"namespace\":{},\"name\":{},\"generation\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), next.generation))
 }
 
 fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
