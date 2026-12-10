@@ -1,12 +1,16 @@
 // What runs without cp.lock: bearer-token and RBAC checks read a snapshot of the revoked tokens and
-// a mirror of the assignments version instead of the state store.
+// a mirror of the assignments version instead of the state store, and volume changes let it go
+// around every claim in the shared ledger and every backend call.
 
 use "core/bytes"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
 use "std/net/http"
 use "std/sync"
 use "std/testing"
+use "std/thread"
+use "std/thread/posix"
 
 fn bearer_request(arena: *mem.Arena, token: str) http.Request {
   raw := strings.format(arena, "GET /api/v1/nodes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n", token)
@@ -69,4 +73,212 @@ fn test_token_checks_read_the_revoked_snapshot_without_cp_lock() {
   testing.expect(cp.revoked == same, "an unchanged count keeps it")
   sync.unlock(&cp.lock)
   testing.expect(!auth_subject(arena, &oreq, cp).ok, "refused after the refresh")
+}
+
+fn store_has_event(arena: *mem.Arena, store: *const StateStore, kind: str) bool {
+  evts := list_events(arena, store, 50) catch []
+  for e in evts {
+    if bytes.equal(e.kind, kind) { return true }
+  }
+  return false
+}
+
+// Takes `lock` (possible only while its holder let go of it) and leaves `flag` behind, which the
+// test's CSI plugin waits for.
+struct LockProbe {
+  lock: *sync.Mutex,
+  flag: str,
+}
+
+fn lock_probe_entry(p: *LockProbe) {
+  sync.lock(p.lock)
+  fs.write_all(p.flag, "taken") catch {}
+  sync.unlock(p.lock)
+}
+
+// The caller's lock is let go while the backend provisions and attaches the volume: the plugin
+// waits (up to 10s) for another thread to take that lock, and fails when it never could.
+fn test_volume_backend_calls_run_without_the_callers_lock() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-unlocked")
+  defer remove_test_dir(arena, dir)
+  flag := strings.format(arena, "{}/taken", dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\ni=0\nwhile [ ! -f {} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\nif [ -f {} ]; then echo '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'; else echo '{{\"ok\":false,\"error\":\"called with the lock held\"}}'; fi\n", flag, flag))
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  lock := sync.mutex()
+  sync.lock(&lock)
+  probe := LockProbe{ lock: &lock, flag: flag }
+  no_t: *posix.Thread = nil
+  th := posix.spawn<LockProbe>(arena, lock_probe_entry, &probe, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  l := volume_ledger_releasing(arena, fake_volume_write, nil, &lock)
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  err := reconcile_cluster_volumes(arena, &store, &l, &cluster, on_n1[..])
+  sync.unlock(&lock)
+  if th != nil { posix.join(th) catch {} }
+  testing.expect(err.len == 0, strings.format(arena, "the volume is provisioned and attached with the lock let go, got '{}'", err))
+  empty := PersistentVolumeRecord{}
+  pv := get_persistent_volume(arena, &store, "default", "data") catch empty
+  testing.expect(bytes.equal(pv.phase, "bound") && bytes.equal(pv.attached_node, "n1") && pv.generation == 4, "and settled locally in generation 4")
+}
+
+// A releasing ledger without a shared one claims the local record itself: a second request for the
+// same volume finds it in progress and is refused before the backend, a settle over a generation
+// that moved is not written, and no write replaces a later generation.
+fn test_two_local_requests_for_one_volume() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-local-claims")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log))
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  lock := sync.mutex()
+  sync.lock(&lock)
+  defer sync.unlock(&lock)
+  now := now_unix_secs()
+  bound := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, attached_node: "n1", phase: "bound", generation: 4, updated_at: now }
+  upsert_persistent_volume(&store, &bound) catch {}
+
+  // Request A claims the volume (to move it to n2) and is out at the backend.
+  la := volume_ledger_releasing(arena, fake_volume_write, nil, &lock)
+  claim := volume_claim_of(&bound, "attaching", "n2", now)
+  testing.expect(volume_claim(arena, &store, &la, &claim, bound.generation) == VolumeWritten, "A claims it")
+  empty := PersistentVolumeRecord{}
+  mid := get_persistent_volume(arena, &store, "default", "data") catch empty
+  testing.expect(bytes.equal(mid.phase, "attaching") && mid.generation == 5, "the claim is the local record")
+
+  // Request B, planned on the same volume, is refused without touching the backend.
+  lb := volume_ledger_releasing(arena, fake_volume_write, nil, &lock)
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n3 := db_on("n3")
+  err := reconcile_cluster_volumes(arena, &store, &lb, &cluster, on_n3[..])
+  testing.expect(bytes.contains(err, "is being changed") && lb.outcome == VolumeConflict, strings.format(arena, "B is refused as busy, got '{}'", err))
+  testing.expect(read_text(arena, csi_log).len == 0, "and the backend was not called")
+  stale := bound
+  stale.phase = "detaching"
+  stale.generation = 5
+  testing.expect(volume_claim(arena, &store, &lb, &stale, bound.generation) == VolumeConflict, "a claim over the generation A replaced is refused")
+
+  // A settles; a write of an earlier generation does not replace it.
+  done := bound
+  done.attached_node = "n2"
+  done.generation = 6
+  vol_settle(arena, &store, &la, &done, claim.generation)
+  after := get_persistent_volume(arena, &store, "default", "data") catch empty
+  testing.expect(after.generation == 6 && bytes.equal(after.attached_node, "n2"), "A's settle is recorded")
+  vol_put(&store, &la, &claim)
+  kept := get_persistent_volume(arena, &store, "default", "data") catch empty
+  testing.expect(kept.generation == 6 && bytes.equal(kept.phase, "bound"), "an earlier generation does not replace it")
+
+  // A settle over a claim that is gone (taken over meanwhile) is not written, and is reported.
+  late := done
+  late.generation = 8
+  vol_settle(arena, &store, &la, &late, 7)
+  still := get_persistent_volume(arena, &store, "default", "data") catch empty
+  testing.expect(still.generation == 6, "a settle over another generation is not written")
+  testing.expect(store_has_event(arena, &store, "volume_settle_lost"), "and is reported")
+}
+
+// A ledger that only plans makes no claim and calls no backend: it notes that work is due.
+fn test_a_planning_ledger_only_finds_work() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-plan")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log))
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{}
+  l := volume_ledger(arena, fake_volume_write, fake, true)
+  l.plan_only = true
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  _ = reconcile_cluster_volumes(arena, &store, &l, &cluster, on_n1[..])
+  testing.expect(l.needs_work, "a missing volume needs work")
+  testing.expect(!fake.have && l.pending.items.len == 0 && read_text(arena, csi_log).len == 0, "nothing was claimed, queued or done")
+
+  // Once it is where the placements want it, nothing is due.
+  real := volume_ledger(arena, fake_volume_write, fake, false)
+  testing.expect(reconcile_cluster_volumes(arena, &store, &real, &cluster, on_n1[..]).len == 0, "reconciled")
+  again := volume_ledger(arena, fake_volume_write, fake, true)
+  again.plan_only = true
+  testing.expect(reconcile_cluster_volumes(arena, &store, &again, &cluster, on_n1[..]).len == 0 && !again.needs_work, "then the plan finds nothing to do")
+}
+
+// Under --pg-url the claim and the settle are written to the shared ledger with the caller's lock
+// let go, and the claim is mirrored to the local record in between.
+struct UnlockedWrites {
+  lock: *sync.Mutex,
+  store: *StateStore,
+  fake: *FakeVolumeLedger,
+  locked_writes: i64,
+  settles_seeing_claim: i64,
+}
+
+fn unlocked_volume_write(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  u := #cast(*UnlockedWrites, ctx)
+  if sync.try_lock(u.lock) {
+    sync.unlock(u.lock)
+  } else {
+    u.locked_writes += 1
+  }
+  if !volume_in_progress(next) {
+    empty := PersistentVolumeRecord{}
+    cur := get_persistent_volume(arena, u.store, next.namespace, next.name) catch empty
+    if volume_in_progress(&cur) && cur.generation == expect { u.settles_seeing_claim += 1 }
+  }
+  return fake_volume_write(u.fake, arena, next, expect)
+}
+
+fn test_shared_volume_claims_run_without_the_callers_lock() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-shared-unlocked")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, "#!/bin/sh\necho '{\"ok\":true,\"provider_id\":\"vol-1\"}'\n")
+  // The lock and the store live in the arena, like the record that points at them.
+  store := mem.push<StateStore>(arena)
+  store.* = open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(store)
+  lock := mem.push<sync.Mutex>(arena)
+  lock.* = sync.mutex()
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{}
+  u := mem.push<UnlockedWrites>(arena)
+  u.* = UnlockedWrites{ lock: lock, store: store, fake: fake }
+  sync.lock(lock)
+  l := volume_ledger_releasing(arena, unlocked_volume_write, u, lock)
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  err := reconcile_cluster_volumes(arena, store, &l, &cluster, on_n1[..])
+  testing.expect(sync.try_lock(lock) == false, "the caller holds its lock again after")
+  sync.unlock(lock)
+  testing.expect(err.len == 0, err)
+  testing.expect(fake.seq == 4 && u.locked_writes == 0, "two claims and two settles, none with the lock held")
+  testing.expect(u.settles_seeing_claim == 2, "each claim was mirrored locally before its settle")
+  empty := PersistentVolumeRecord{}
+  pv := get_persistent_volume(arena, store, "default", "data") catch empty
+  testing.expect(pv.generation == 4 && bytes.equal(pv.phase, "bound"), "and the settle is the local record")
 }

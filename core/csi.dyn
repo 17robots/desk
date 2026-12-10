@@ -20,6 +20,7 @@ use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/time"
 
 pub struct CsiOpResult {
@@ -444,6 +445,8 @@ pub const VolumeLedgerDown: i32 = 2
 // have landed. The backend is not touched, and the claim is released (rolled back to where the
 // volume was, in a new generation, if the claim is still there) once Postgres answers.
 pub const VolumeUnknown: i32 = 3
+// A ledger that only plans (`VolumeLedger.plan_only`) stopped at the first claim it would make.
+pub const VolumePlanned: i32 = 4
 
 // Writes volume record `next` to the shared ledger, but only while the ledger's record still has
 // generation `expect` (0: only when there is none), and returns a Volume* outcome.
@@ -466,14 +469,26 @@ pub struct VolumeEvent {
 // `defer_local`: the change runs inside a state store transaction that may be rolled back, so the
 // local volume records and events are queued and written by `volume_ledger_flush` once it ended:
 // what was done on the backend stays recorded whatever becomes of the change.
+//
+// `release`: the lock the caller holds over the state store (cp.lock), with no transaction open.
+// It is let go around every call to the backend and to the shared ledger, and taken again before
+// the local records are read or written: a slow disk or Postgres never holds up other requests.
+// A claim is then also written to the local record (only over the generation it claimed, without
+// a shared ledger), so a local request for the same volume finds it in progress, and every local
+// write keeps a later generation another thread wrote meanwhile.
 pub struct VolumeLedger {
   write: VolumeWriteFn,
   ctx: rawptr,
   defer_local: bool,
+  release: *sync.Mutex,
+  // Nothing is claimed or done: the first claim due sets `needs_work` and is refused
+  // (VolumePlanned), so the caller can do the work outside its change (see `cp_apply`).
+  plan_only: bool,
+  needs_work: bool,
   pending: array.Array<PersistentVolumeRecord>,
   events: array.Array<VolumeEvent>,
-  // VolumeWritten, or the first claim that failed (VolumeConflict, VolumeLedgerDown or
-  // VolumeUnknown).
+  // VolumeWritten, or the first claim that failed (VolumeConflict, VolumeLedgerDown,
+  // VolumeUnknown or VolumePlanned).
   outcome: i32,
 }
 
@@ -482,15 +497,65 @@ pub fn volume_ledger(arena: *mem.Arena, write: VolumeWriteFn, ctx: rawptr, defer
     write: write,
     ctx: ctx,
     defer_local: defer_local,
+    release: nil,
     pending: array.make_borrowing<PersistentVolumeRecord>(arena),
     events: array.make_borrowing<VolumeEvent>(arena),
     outcome: VolumeWritten,
   }
 }
 
-// Writes the local records and events queued while `defer_local` was set.
+// A ledger that lets go of `lock` (held by the caller, no transaction open) around the backend and
+// the shared ledger (see `VolumeLedger.release`).
+pub fn volume_ledger_releasing(arena: *mem.Arena, write: VolumeWriteFn, ctx: rawptr, lock: *sync.Mutex) VolumeLedger {
+  return VolumeLedger{
+    write: write,
+    ctx: ctx,
+    defer_local: false,
+    release: lock,
+    pending: array.make_borrowing<PersistentVolumeRecord>(arena),
+    events: array.make_borrowing<VolumeEvent>(arena),
+    outcome: VolumeWritten,
+  }
+}
+
+// Lets go of the caller's lock before a call to the backend or the shared ledger (releasing
+// ledgers only), and takes it again after.
+fn vol_unlock(l: *VolumeLedger) {
+  if l != nil && l.release != nil { sync.unlock(l.release) }
+}
+
+fn vol_relock(l: *VolumeLedger) {
+  if l != nil && l.release != nil { sync.lock(l.release) }
+}
+
+// Writes the local record `pv` unless the local one is a later generation (written meanwhile by
+// another thread, or pulled from the shared ledger).
+fn vol_store_newer(store: *const StateStore, pv: *const PersistentVolumeRecord) {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  empty := PersistentVolumeRecord{}
+  cur := get_persistent_volume(a, store, pv.namespace, pv.name) catch empty
+  if cur.name.len > 0 && cur.generation > pv.generation { return }
+  upsert_persistent_volume(store, pv) catch {}
+}
+
+// Without a shared ledger, writes `next` to the local record only while it has generation `expect`
+// (0: there is none): how a releasing ledger claims a volume.
+fn vol_store_claim(store: *const StateStore, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  empty := PersistentVolumeRecord{}
+  cur := get_persistent_volume(a, store, next.namespace, next.name) catch empty
+  if cur.name.len > 0 && cur.generation != expect { return VolumeConflict }
+  if cur.name.len == 0 && expect != 0 { return VolumeConflict }
+  upsert_persistent_volume(store, next) catch { return VolumeLedgerDown }
+  return VolumeWritten
+}
+
+// Writes the local records and events queued while `defer_local` was set (a record only over an
+// earlier generation).
 pub fn volume_ledger_flush(store: *const StateStore, l: *VolumeLedger) {
-  for pv in l.pending.items { upsert_persistent_volume(store, &pv) catch {} }
+  for pv in l.pending.items { vol_store_newer(store, &pv) }
   for e in l.events.items { record_event(store, e.namespace, e.name, e.kind, e.message) catch {} }
   array.clear(&l.pending)
   array.clear(&l.events)
@@ -515,6 +580,10 @@ fn vol_put(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolu
     array.push(&l.pending, pv.*)
     return
   }
+  if l != nil && l.release != nil {
+    vol_store_newer(store, pv)
+    return
+  }
   upsert_persistent_volume(store, pv) catch {}
 }
 
@@ -527,10 +596,23 @@ fn vol_event(store: *const StateStore, l: *VolumeLedger, ns: str, name: str, kin
 }
 
 // Writes `next` to the shared ledger if the ledger's record has generation `expect` (see
-// `VolumeWriteFn`); always VolumeWritten without one. A failed claim is kept in `l.outcome`.
-pub fn volume_claim(arena: *mem.Arena, l: *VolumeLedger, next: *const PersistentVolumeRecord, expect: i64) i32 {
-  if l == nil || l.ctx == nil { return VolumeWritten }
-  r := l.write(l.ctx, arena, next, expect)
+// `VolumeWriteFn`); always VolumeWritten without one, unless the ledger releases the caller's lock
+// (the local record is then claimed the same way). A failed claim is kept in `l.outcome`.
+pub fn volume_claim(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  if l == nil { return VolumeWritten }
+  r := VolumeWritten
+  if l.plan_only {
+    l.needs_work = true
+    r = VolumePlanned
+  } else if l.ctx != nil {
+    vol_unlock(l)
+    r = l.write(l.ctx, arena, next, expect)
+    vol_relock(l)
+    // Mirrored, so a local request for the volume finds it in progress.
+    if r == VolumeWritten && l.release != nil { vol_store_newer(store, next) }
+  } else if l.release != nil {
+    r = vol_store_claim(store, next, expect)
+  }
   if r != VolumeWritten && l.outcome == VolumeWritten { l.outcome = r }
   return r
 }
@@ -576,12 +658,19 @@ fn volume_claim_of(pv: *const PersistentVolumeRecord, phase: str, intent: str, n
 // local record is ahead and is written later (see `ha_push_volumes`). When another replica took
 // the claim over meanwhile (it was stale), its record stands and the local one is not written.
 fn vol_settle(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, claimed: i64) {
+  r := VolumeWritten
   if l != nil && l.ctx != nil {
-    r := l.write(l.ctx, arena, pv, claimed)
-    if r == VolumeConflict {
-      vol_event(store, l, pv.namespace, pv.name, "volume_settle_lost", strings.format(arena, "the claim in generation {} was taken over by another control-plane replica before this one settled it as '{}' (attached to '{}'); check the backend", claimed, pv.phase, pv.attached_node))
-      return
-    }
+    vol_unlock(l)
+    r = l.write(l.ctx, arena, pv, claimed)
+    vol_relock(l)
+  } else if l != nil && l.release != nil {
+    // The claim is the local record: settled only over it.
+    r = vol_store_claim(store, pv, claimed)
+    if r == VolumeWritten { return }
+  }
+  if r == VolumeConflict {
+    vol_event(store, l, pv.namespace, pv.name, "volume_settle_lost", strings.format(arena, "the claim in generation {} was taken over by another control-plane replica or request before this one settled it as '{}' (attached to '{}'); check the backend", claimed, pv.phase, pv.attached_node))
+    return
   }
   vol_put(store, l, pv)
 }
@@ -589,6 +678,7 @@ fn vol_settle(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv:
 fn vol_claim_error(arena: *mem.Arena, r: i32, ns: str, name: str) str {
   if r == VolumeConflict { return strings.format(arena, "volume {}/{} was changed by another control-plane replica first; retry", ns, name) }
   if r == VolumeUnknown { return strings.format(arena, "volume {}/{}: the shared volume records did not confirm the claim; nothing was done on the backend and the claim is released once they can be reached; retry", ns, name) }
+  if r == VolumePlanned { return strings.format(arena, "volume {}/{} needs a change on the backend", ns, name) }
   return strings.format(arena, "volume {}/{}: the shared volume records could not be reached", ns, name)
 }
 
@@ -644,7 +734,7 @@ pub fn stale_claim_message(arena: *mem.Arena, pv: *const PersistentVolumeRecord,
 // refused (see `l.outcome`).
 fn vol_take_over(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, now: i64) PersistentVolumeRecord {
   back := volume_rolled_back(pv, now)
-  if volume_claim(arena, l, &back, pv.generation) != VolumeWritten { return PersistentVolumeRecord{} }
+  if volume_claim(arena, store, l, &back, pv.generation) != VolumeWritten { return PersistentVolumeRecord{} }
   vol_put(store, l, &back)
   msg := stale_claim_message(arena, pv, now)
   console.eprintln("desk server: volume {}/{}: {}", pv.namespace, pv.name, msg)
@@ -697,7 +787,7 @@ pub fn reconcile_cluster_volumes(
         generation: expect + 1,
         updated_at: now,
       }
-      r := volume_claim(arena, l, &next, expect)
+      r := volume_claim(arena, store, l, &next, expect)
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
       if found && bytes.equal(pv.phase, "provisioning") {
         // A provision claimed this long ago never finished: the replica that ran it likely died
@@ -707,7 +797,9 @@ pub fn reconcile_cluster_volumes(
         console.eprintln("desk server: volume {}/{}: {}", claim.namespace, claim.name, orphan)
         vol_event(store, l, claim.namespace, claim.name, "volume_orphan", orphan)
       }
+      vol_unlock(l)
       pr := csi_provision_volume(arena, store.state_dir, &claim)
+      vol_relock(l)
       done := next
       done.generation = next.generation + 1
       done.updated_at = now_unix_secs()
@@ -724,9 +816,11 @@ pub fn reconcile_cluster_volumes(
       pv = done
     } else if #cast(i64, claim.size_bytes) > pv.size_bytes {
       c := volume_claim_of(&pv, "expanding", strings.format(arena, "{}", claim.size_bytes), now)
-      r := volume_claim(arena, l, &c, pv.generation)
+      r := volume_claim(arena, store, l, &c, pv.generation)
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
+      vol_unlock(l)
       er := csi_expand_volume(arena, &pv, #cast(i64, claim.size_bytes))
+      vol_relock(l)
       done := pv
       done.generation = c.generation + 1
       done.updated_at = now_unix_secs()
@@ -766,9 +860,11 @@ pub fn reconcile_cluster_volumes(
       // takes it for attached to the target before the backend did it.
       prev_node := pv.attached_node
       c := volume_claim_of(&pv, "attaching", target_node, now)
-      r := volume_claim(arena, l, &c, pv.generation)
+      r := volume_claim(arena, store, l, &c, pv.generation)
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
+      vol_unlock(l)
       ar := csi_attach_volume(arena, &pv, target_node)
+      vol_relock(l)
       done := pv
       done.generation = c.generation + 1
       done.updated_at = now_unix_secs()
@@ -816,9 +912,11 @@ pub fn csi_detach_node_volumes(arena: *mem.Arena, store: *const StateStore, l: *
     }
     if !bytes.equal(v.attached_node, node_name) { continue }
     c := volume_claim_of(&v, "detaching", "", now)
-    if volume_claim(arena, l, &c, v.generation) != VolumeWritten { continue }
+    if volume_claim(arena, store, l, &c, v.generation) != VolumeWritten { continue }
     // A fence stands even when the backend did not confirm the detach: the node is gone or going.
+    vol_unlock(l)
     _ = csi_detach_volume(arena, &v)
+    vol_relock(l)
     upd := v
     upd.attached_node = ""
     upd.phase = "available"
