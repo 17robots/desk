@@ -553,6 +553,9 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       return
     }
   }
+  // Cordoning, the new placements, the event and the audit entry are one change: kept together,
+  // or rolled back when it is refused.
+  store_begin(cp.store)
   set_node_status(cp.store, node_name, "cordoned") catch {}
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
   nodes := list_nodes(arena, cp.store) catch []
@@ -561,13 +564,12 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
   if !sched.ok {
+    store_rollback(cp.store)
     sync.unlock(&cp.lock)
     try send_json(res, 409, json_err(arena, strings.format(arena, "cannot drain '{}': {}", node_name, sched.error)))
     return
   }
 
-  _ = csi_detach_node_volumes(arena, cp.store, node_name)
-  store_begin(cp.store)
   delete_all_assignments(cp.store) catch {}
   for p in sched.placements {
     a := AssignmentRecord{
@@ -593,14 +595,15 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
   record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
-  store_commit(cp.store)
-  if expanded.cluster.volumes.len > 0 {
-    _ = reconcile_cluster_volumes(arena, cp.store, &expanded.cluster, sched.placements)
-  }
-  if !cp_assignments_changed_locked(arena, cp) {
+  if !cp_finish_change_locked(arena, cp, HaRevision{}, 0) {
     sync.unlock(&cp.lock)
     try send_json(res, 409, json_err(arena, HaConflictError))
     return
+  }
+  // Fence the node's volumes, then attach them where their workloads now run.
+  _ = csi_detach_node_volumes(arena, cp.store, node_name)
+  if expanded.cluster.volumes.len > 0 {
+    _ = reconcile_cluster_volumes(arena, cp.store, &expanded.cluster, sched.placements)
   }
   sync.unlock(&cp.lock)
   ha_set_node_status(arena, &cp.ha, node_name, "cordoned")

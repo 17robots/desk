@@ -142,25 +142,40 @@ wait_for 15 agent_replicas 2 || fail "the agent did not start the second replica
 cli "$S1" scale app 1 >/dev/null || fail "scale down through the standby"
 wait_for 15 agent_replicas 1 || fail "the agent did not stop the removed replica: $("$DESK" status --state "$TMP_DIR/agent.db")"
 
-echo "==> concurrent scales through both replicas: each is applied whole or refused with a retry"
+echo "==> concurrent scales through both replicas: each is applied whole or refused, leaving no trace"
 shared_app() { sql "SELECT count(*) FROM desk_assignments WHERE namespace = 'default' AND workload = 'app'"; }
 shared_rev_replicas() { sql "SELECT coalesce(substring(v from 'replicas *= *([0-9]+)'), '1') FROM desk_ha_kv WHERE k = 'active_revision'"; }
 replica_app() { [[ "$(cli "$1" status | grep -c 'default/app')" == "$2" ]]; }
-applied=0
-for i in 1 2 3 4 5 6; do
-  cli "$S1" scale app 3 >"$TMP_DIR/race1.$i" 2>&1 & r1=$!
-  cli "$S2" scale app 2 >"$TMP_DIR/race2.$i" 2>&1 & r2=$!
-  wait "$r1" && applied=$((applied + 1)) || grep -q 'retry' "$TMP_DIR/race1.$i" || fail "scale through S1: $(cat "$TMP_DIR/race1.$i")"
-  wait "$r2" && applied=$((applied + 1)) || grep -q 'retry' "$TMP_DIR/race2.$i" || fail "scale through S2: $(cat "$TMP_DIR/race2.$i")"
+# notes URL NOTE: how many revisions in a replica's own history carry NOTE.
+notes() {
+  [[ "$(http GET "$1/api/v1/history" "$TOKEN")" == 200 ]] || fail "history of $1: $(cat "$TMP_DIR/body")"
+  python3 -I -c 'import json,sys; print(sum(r["note"] == sys.argv[2] for r in json.load(open(sys.argv[1]))["revisions"]))' "$TMP_DIR/body" "$2"
+}
+# S1 always scales to 3 and S2 to 2, values neither used before: each replica's history must hold
+# exactly one such revision per scale it applied, and none for one it was refused.
+[[ "$(notes "$S1" 'scale default/app -> 3')" == 0 && "$(notes "$S2" 'scale default/app -> 2')" == 0 ]] || fail "race notes already in use"
+shared_revs_before="$(sql 'SELECT count(*) FROM desk_revisions')"
+won1=0; won2=0; refused=0; rounds=0
+while (( rounds < 6 || (refused == 0 && rounds < 10) )); do
+  rounds=$((rounds + 1))
+  cli "$S1" scale app 3 >"$TMP_DIR/race1.$rounds" 2>&1 & r1=$!
+  cli "$S2" scale app 2 >"$TMP_DIR/race2.$rounds" 2>&1 & r2=$!
+  if wait "$r1"; then won1=$((won1 + 1)); else grep -q 'retry' "$TMP_DIR/race1.$rounds" || fail "scale through S1: $(cat "$TMP_DIR/race1.$rounds")"; refused=$((refused + 1)); fi
+  if wait "$r2"; then won2=$((won2 + 1)); else grep -q 'retry' "$TMP_DIR/race2.$rounds" || fail "scale through S2: $(cat "$TMP_DIR/race2.$rounds")"; refused=$((refused + 1)); fi
   want="$(shared_rev_replicas)"
-  [[ "$(shared_app)" == "$want" ]] || fail "round $i: $(shared_app) shared assignments for a revision of $want replicas"
+  [[ "$(shared_app)" == "$want" ]] || fail "round $rounds: $(shared_app) shared assignments for a revision of $want replicas"
 done
+applied=$((won1 + won2))
 [[ "$applied" -gt 0 ]] || fail "no concurrent scale was applied"
+[[ "$refused" -gt 0 ]] || fail "no scale was refused in $rounds rounds, so the refusal path went unchecked"
+[[ "$(notes "$S1" 'scale default/app -> 3')" == "$won1" ]] || fail "S1 applied $won1 scales but its history holds $(notes "$S1" 'scale default/app -> 3')"
+[[ "$(notes "$S2" 'scale default/app -> 2')" == "$won2" ]] || fail "S2 applied $won2 scales but its history holds $(notes "$S2" 'scale default/app -> 2')"
+[[ "$(sql 'SELECT count(*) FROM desk_revisions')" == $((shared_revs_before + applied)) ]] || fail "$applied scales applied, but $(( $(sql 'SELECT count(*) FROM desk_revisions') - shared_revs_before )) shared revisions"
 want="$(shared_rev_replicas)"
 wait_for 10 replica_app "$S1" "$want" || fail "S1 shows $(cli "$S1" status | grep -c 'default/app') replicas, not $want"
 wait_for 10 replica_app "$S2" "$want" || fail "S2 shows $(cli "$S2" status | grep -c 'default/app') replicas, not $want"
 wait_for 15 agent_replicas "$want" || fail "the agent runs $("$DESK" status --state "$TMP_DIR/agent.db" | grep -c 'default/app.*running') replicas, not $want"
-echo "    $applied of 12 scales applied, the others refused; both replicas and the agent agree on $want"
+echo "    $applied of $((rounds * 2)) scales applied, $refused refused without a trace; both replicas and the agent agree on $want"
 cli "$S2" scale app 1 >/dev/null || fail "scale back down"
 wait_for 15 agent_replicas 1 || fail "the agent did not go back to one replica"
 

@@ -206,38 +206,55 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
   sync.unlock(&cp.metrics_lock)
 }
 
-// Notes that this replica changed the assignments or DNS records: its agents fetch them again,
-// and under --pg-url the shared set in Postgres is replaced with this replica's, so every other
-// replica (and the agents that heartbeat to it) gets the change too, removals included. Returns
-// false when the change could not be shared because another replica changed the set first (or
-// Postgres failed): this replica then drops it, reloads the shared set and active revision, and
-// the caller reports the conflict (or tries again on a later pass).
+// Notes that the leader rescheduled replicas off dead nodes (written and committed outside a
+// change, see `heal_failed_nodes_once`): its agents fetch them again, and under --pg-url the
+// shared set in Postgres is replaced with this replica's. Returns false when that could not be
+// shared because another replica changed the set first (or Postgres failed): this replica then
+// reloads the shared set, and the leader plans again on its next pass.
 fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
-  return cp_cluster_changed_locked(arena, cp, HaRevision{})
-}
-
-// As `cp_assignments_changed_locked`, for a change that also made `rev` the active revision; under
-// --pg-url both are shared in one transaction, or neither is.
-fn cp_cluster_changed_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision) bool {
   cp.assignments_version += 1
   if !cp.ha.enabled { return true }
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
-  if ha_publish_placements(arena, &cp.ha, assigns, dns, rev) { return true }
+  if ha_publish_placements(arena, &cp.ha, assigns, dns, HaRevision{}, []) { return true }
+  cp_reload_shared_locked(arena, cp)
+  return false
+}
+
+// Drops what this replica knows of the shared state and loads it again.
+fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
   ha_force_resync(&cp.ha)
   _ = ha_sync_from_postgres(arena, &cp.ha, cp.store)
   cp.assignments_version += 1
+}
+
+// Ends a change written inside `store_begin`: its assignments, DNS records, revision `rev` (when
+// named), events, audit entries and the secrets written at or after `secrets_since` (0: none).
+// Under --pg-url it is shared first, and committed only when that worked. A change that lost to
+// another replica's (or that Postgres refused) is rolled back, so it leaves no trace here (no
+// revision in the history, no event), and the shared state is reloaded. Returns whether the
+// change was kept.
+fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, secrets_since: i64) bool {
+  if !cp.ha.enabled {
+    store_commit(cp.store)
+    cp.assignments_version += 1
+    return true
+  }
+  assigns := list_assignments(arena, cp.store) catch []
+  dns := list_dns_records(arena, cp.store) catch []
+  secrets := list_secrets_changed_since(arena, cp.store, secrets_since)
+  if ha_publish_placements(arena, &cp.ha, assigns, dns, rev, secrets) {
+    store_commit(cp.store)
+    cp.assignments_version += 1
+    return true
+  }
+  store_rollback(cp.store)
+  cp_reload_shared_locked(arena, cp)
   return false
 }
 
 // The error a request gets when its change lost a race with another replica's (see above).
 const HaConflictError: str = "another control-plane replica changed the cluster at the same time; this change was not applied, retry it"
-
-struct RotatedSecret {
-  namespace: str,
-  workload: str,
-  prev: str,
-}
 
 fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
   empty_rev := RevisionRecord{}
@@ -249,8 +266,10 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
   if !expanded.ok { return 0 }
   assigns := list_assignments(arena, cp.store) catch []
   rolled: usize = 0
-  restore := array.make_borrowing<RotatedSecret>(arena)
   now := now_unix_secs()
+  // The fingerprints, restarts, events and audit entries are one change: rolled back when another
+  // replica's change wins, so the next pass rolls again.
+  store_begin(cp.store)
   for i in 0..expanded.cluster.workloads.len {
     w := &expanded.cluster.workloads[i]
     fp := compute_workload_dial_secret_fingerprint(arena, w)
@@ -262,7 +281,6 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     }
     if bytes.equal(prev, fp) { continue }
     put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
-    array.push(&restore, RotatedSecret{ namespace: w.namespace, workload: w.name, prev: prev })
     for j in 0..assigns.len {
       a := assigns[j]
       if !bytes.equal(a.namespace, w.namespace) || !bytes.equal(a.workload, w.name) { continue }
@@ -279,11 +297,11 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     record_audit(cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
     rolled += 1
   }
-  if rolled > 0 && !cp_assignments_changed_locked(arena, cp) {
-    // Lost to another replica's change: restore the old fingerprints so the next pass rolls again.
-    for r in restore.items { put_secret_version_fp(cp.store, r.namespace, r.workload, r.prev) catch {} }
+  if rolled == 0 {
+    store_commit(cp.store)
     return 0
   }
+  if !cp_finish_change_locked(arena, cp, HaRevision{}, 0) { return 0 }
   return rolled
 }
 
