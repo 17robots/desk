@@ -19,8 +19,8 @@ trap 'exit 143' TERM
 RUN_ID="$$_${RANDOM}${RANDOM}"
 DB="desk_ha_$RUN_ID"
 TOKEN="desk_smoke_token_ha_$RUN_ID"
-free_ports 3
-read -r PG_PORT S1_PORT S2_PORT <<<"$FREE_PORTS"
+free_ports 4
+read -r PG_PORT S1_PORT S2_PORT PROXY_PORT <<<"$FREE_PORTS"
 S1="http://127.0.0.1:$S1_PORT"
 S2="http://127.0.0.1:$S2_PORT"
 PG_CONTAINER=""
@@ -68,8 +68,51 @@ echo "==> two desk servers on it (the first is the leader) and an agent on the s
 # Replicas share the master key, so each can decrypt secrets and check node credentials.
 export DESK_MASTER_KEY
 DESK_MASTER_KEY="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')"
+# S1 reaches Postgres through a TCP proxy this script can stop, to cut S1 off from it.
+cat > "$TMP_DIR/pg_proxy.py" <<'PY'
+import socket, sys, threading
+listen_port, host, port = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    for s in (src, dst):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", listen_port))
+srv.listen(64)
+while True:
+    client, _ = srv.accept()
+    try:
+        upstream = socket.create_connection((host, port))
+    except OSError:
+        client.close()
+        continue
+    threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+PY
+read -r PG_HOST PG_HOST_PORT S1_DB_URL < <(python3 -I -c 'import sys, urllib.parse as u; p = u.urlsplit(sys.argv[1]); print(p.hostname, p.port or 5432, u.urlunsplit(p._replace(netloc=p.netloc.rsplit("@", 1)[0] + "@127.0.0.1:" + sys.argv[2] if "@" in p.netloc else "127.0.0.1:" + sys.argv[2])))' "$DB_URL" "$PROXY_PORT")
+PROXY_PID=""
+start_proxy() {
+  python3 -I "$TMP_DIR/pg_proxy.py" "$PROXY_PORT" "$PG_HOST" "$PG_HOST_PORT" &
+  PROXY_PID=$!
+  PIDS="$PIDS $PROXY_PID"
+  wait_for 5 python3 -I -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1]))).close()' "$PROXY_PORT" || fail "the Postgres proxy did not start"
+}
+stop_proxy() { kill "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; }
+start_proxy
+
 start_s1() {
-  start_server "$S1_PORT" "$TMP_DIR/s1.log" --token "$TOKEN" --node-ttl 60 --state "$TMP_DIR/s1.db" --pg-url "$DB_URL"
+  start_server "$S1_PORT" "$TMP_DIR/s1.log" --token "$TOKEN" --node-ttl 60 --state "$TMP_DIR/s1.db" --pg-url "$S1_DB_URL"
   S1_PID=$LAST_PID
 }
 role_of() { curl -sf "$1/api/v1/health" | grep -o '"ha_role":"[a-z]*"' | cut -d'"' -f4; }
@@ -309,6 +352,21 @@ copied_marker() { [[ "$(sql "SELECT count(*) FROM desk_audit_log WHERE action = 
 wait_for 10 copied_marker || fail "the restarted S1 does not copy its audit entries: $(sql 'SELECT origin, nonce, seen_at, holder FROM desk_replicas')"
 [[ "$(sql 'SELECT count(*) FROM desk_replicas')" == "$replicas_before" ]] || fail "the restarted S1 took a new origin: $(sql 'SELECT origin, holder FROM desk_replicas')"
 get_has "$S1" /api/v1/audit/verify '"ok":true' || fail "the shared audit chain does not verify after the restart: $(cat "$TMP_DIR/body")"
+
+echo "==> a token revoked while S1 cannot reach Postgres is queued, then refused by S2"
+T3="$(mint ha-revoke-3)"
+[[ "$(status_of "$S2" "$T3")" != 401 ]] || fail "S2 refuses a fresh token"
+stop_proxy
+c="$(http POST "$S1/api/v1/tokens/revoke" "$TOKEN" "{\"jti\":\"$(cut -d. -f4 <<<"$T3")\",\"reason\":\"pg-down\"}")"
+if [[ "$c" != 202 ]] || ! grep -F '"shared":false' "$TMP_DIR/body" >/dev/null; then
+  fail "a revocation S1 could not share answered HTTP $c: $(cat "$TMP_DIR/body")"
+fi
+refused "$S1" "$T3" || fail "S1 does not refuse the token it revoked"
+outbox_depth() { curl -sf "$S1/metrics" | grep -E "^desk_ha_outbox_depth $1\$" >/dev/null; }
+outbox_depth 1 || fail "S1 does not report the queued revocation: $(curl -sf "$S1/metrics" | grep outbox)"
+start_proxy
+wait_for 30 refused "$S2" "$T3" || fail "S2 never received the revocation S1 queued (HTTP $(status_of "$S2" "$T3"))"
+wait_for 5 outbox_depth 0 || fail "S1 still reports queued writes: $(curl -sf "$S1/metrics" | grep outbox)"
 
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"

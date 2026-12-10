@@ -1,0 +1,113 @@
+// The HA outbox: shared writes (token revocations, secrets set or deleted outside a change) that
+// this replica made locally and still has to write to Postgres. Each is queued in the state store
+// in the same local transaction as the write itself, so it survives a failed Postgres call or a
+// restart, and is sent in order until Postgres confirms it (see `outbox_flush`).
+
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use sq "vendor/sqlite"
+use "std/sync"
+
+// A token revocation: `a` the jti, `b` who revoked it, `c` the reason.
+pub const OutboxRevoke: str = "revoke"
+// A secret stored: `a` its namespace, `b` its name, `c` its ciphertext.
+pub const OutboxSecretPut: str = "secret_put"
+// A secret deleted: `a` its namespace, `b` its name.
+pub const OutboxSecretDelete: str = "secret_delete"
+
+pub struct OutboxEntry {
+  id: i64,
+  kind: str,
+  a: str,
+  b: str,
+  c: str,
+}
+
+// Sends one entry to the shared store; true once it is committed there. Sending an entry again
+// is harmless (an upsert, or a delete).
+pub type OutboxSendFn = fn(rawptr, *mem.Arena, *const OutboxEntry) bool
+
+// Queues a shared write; returns its id. Call it inside the local transaction that makes the write.
+pub fn outbox_add(store: *const StateStore, kind: str, a: str, b: str, c: str) i64!io.IoErr {
+  prep := try sq.prepare(store.db, "INSERT INTO ha_outbox (kind, a, b, c, created_at) VALUES (?, ?, ?, ?, ?)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, kind)
+  try sq.bind_text(&prep.statement, 2, a)
+  try sq.bind_text(&prep.statement, 3, b)
+  try sq.bind_text(&prep.statement, 4, c)
+  try sq.bind_i64(&prep.statement, 5, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+  return sq.last_insert_rowid(store.db)
+}
+
+// The oldest `limit` queued entries, in the order they were queued.
+pub fn outbox_list(arena: *mem.Arena, store: *const StateStore, limit: i64) []OutboxEntry {
+  prep := sq.prepare(store.db, "SELECT id, kind, a, b, c FROM ha_outbox ORDER BY id LIMIT ?") catch { return [] }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, limit) catch { return [] }
+  rows := array.make_borrowing<OutboxEntry>(arena)
+  for sq.next(&prep.statement) catch false {
+    array.push(&rows, OutboxEntry{
+      id: sq.integer(&prep.statement, 0),
+      kind: sq.text(arena, &prep.statement, 1),
+      a: sq.text(arena, &prep.statement, 2),
+      b: sq.text(arena, &prep.statement, 3),
+      c: sq.text(arena, &prep.statement, 4),
+    })
+  }
+  return rows.items
+}
+
+fn outbox_remove(store: *const StateStore, id: i64) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM ha_outbox WHERE id = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, id)
+  _ = try sq.step(&prep.statement)
+}
+
+// How many entries are queued.
+pub fn outbox_depth(store: *const StateStore) i64 {
+  prep := sq.prepare(store.db, "SELECT COUNT(*) FROM ha_outbox") catch { return 0 }
+  defer sq.finalize(&prep.statement)
+  if sq.next(&prep.statement) catch false { return sq.integer(&prep.statement, 0) }
+  return 0
+}
+
+// Whether entry `id` is still queued.
+pub fn outbox_pending(store: *const StateStore, id: i64) bool {
+  prep := sq.prepare(store.db, "SELECT 1 FROM ha_outbox WHERE id = ?") catch { return true }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, id) catch { return true }
+  return sq.next(&prep.statement) catch true
+}
+
+// Sends the queued entries in order, each removed only once `send` confirmed it, and stops at the
+// first that fails (the later ones wait, so a secret set and then deleted is never sent the other
+// way round). `guard` (cp.lock) is held only while the state store is read or written, never
+// while `send` runs. One flush at a time: the caller serializes them. Returns how many entries are
+// left queued.
+pub fn outbox_flush(arena: *mem.Arena, store: *const StateStore, guard: *sync.Mutex, send: OutboxSendFn, ctx: rawptr) i64 {
+  for {
+    sync.lock(guard)
+    batch := outbox_list(arena, store, 100)
+    sync.unlock(guard)
+    if batch.len == 0 { return 0 }
+    sent := array.make_borrowing<i64>(arena)
+    failed := false
+    for e in batch {
+      if !send(ctx, arena, &e) {
+        failed = true
+        break
+      }
+      array.push(&sent, e.id)
+    }
+    sync.lock(guard)
+    for id in sent.items { outbox_remove(store, id) catch {} }
+    left := outbox_depth(store)
+    sync.unlock(guard)
+    if failed || batch.len < 100 { return left }
+  }
+  return 0
+}

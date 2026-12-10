@@ -98,16 +98,29 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
   }
   actor := auth.subject
   if actor.len == 0 { actor = "admin" }
+  // The revocation, its audit entry and (under --pg-url) the queued write that shares it are one
+  // local transaction: a revocation this replica answered for always reaches the others.
   sync.lock(&cp.lock)
-  revoke_token(cp.store, jti, actor, reason) catch {
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
+  queued: i64 = 0
+  stored := true
+  revoke_token(cp.store, jti, actor, reason) catch { stored = false }
+  record_audit(cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
+  if stored && cp.ha.enabled { queued = outbox_add(cp.store, OutboxRevoke, jti, actor, reason) catch -1 }
+  if !stored || queued < 0 || !store_commit(cp.store) {
+    if !stored || queued < 0 { store_rollback(cp.store) }
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, "failed to revoke token"))
     return
   }
-  record_audit(cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
   sync.unlock(&cp.lock)
-  if cp.ha.enabled {
-    ha_revoke_token(arena, &cp.ha, jti, actor, reason)
+  if !cp_share_queued(arena, cp, queued) {
+    try send_json(res, 202, strings.format(arena, "{{\"status\":\"revoked\",\"jti\":{},\"shared\":false,\"message\":{}}}", json.write_string(arena, jti), json.write_string(arena, strings.format(arena, "token revoked on this server, but {}", NotYetSharedNote))))
+    return
   }
   try send_json(res, 200, strings.format(arena, "{{\"status\":\"revoked\",\"jti\":{}}}", json.write_string(arena, jti)))
 }

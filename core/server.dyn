@@ -92,6 +92,9 @@ struct ControlPlane {
   // Tests only: when `publish_ctx` is set, `publish` stands in for `ha_publish_placements`.
   publish: PlacementPublishFn,
   publish_ctx: rawptr,
+  // Serializes flushes of the HA outbox (see `cp_flush_outbox`), so queued writes reach Postgres
+  // in order.
+  outbox_lock: sync.Mutex,
   lock: sync.Mutex,
 }
 
@@ -270,6 +273,29 @@ fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
   _ = ha_sync_from_postgres(arena, &cp.ha, cp.store)
   cp.assignments_version += 1
 }
+
+// Sends the shared writes queued in the HA outbox to Postgres, in order (see `outbox_flush`); called
+// without cp.lock. Returns how many are left queued.
+fn cp_flush_outbox(arena: *mem.Arena, cp: *ControlPlane) i64 {
+  if !cp.ha.enabled { return 0 }
+  sync.lock(&cp.outbox_lock)
+  defer sync.unlock(&cp.outbox_lock)
+  return outbox_flush(arena, cp.store, &cp.lock, ha_send_outbox_entry, &cp.ha)
+}
+
+// Tries to send outbox entry `id` (0: none) now; whether it reached Postgres. Called without
+// cp.lock. When it did not, it is sent by a later tick.
+fn cp_share_queued(arena: *mem.Arena, cp: *ControlPlane, id: i64) bool {
+  if !cp.ha.enabled || id <= 0 { return true }
+  _ = cp_flush_outbox(arena, cp)
+  sync.lock(&cp.lock)
+  pending := outbox_pending(cp.store, id)
+  sync.unlock(&cp.lock)
+  return !pending
+}
+
+// Part of the answer to a write made here that the other replicas do not have yet.
+const NotYetSharedNote: str = "it is not yet shared with the other control-plane replicas (PostgreSQL did not take it); this replica keeps retrying until it does"
 
 // What became of a change (`cp_finish_change_locked`).
 const ChangeKept: i32 = 0
@@ -857,6 +883,7 @@ fn cp_health_loop(cp: *ControlPlane) {
       // Volume claims that may have landed although their COMMIT got no answer are released.
       _ = ha_release_volume_claims(tick_arena, &cp.ha)
       if vols.len > 0 { ha_push_volumes(tick_arena, &cp.ha, vols) }
+      _ = cp_flush_outbox(tick_arena, cp)
       if is_leader && tick % 60 == 0 { ha_prune_shared(tick_arena, &cp.ha, now_unix_secs()) }
       sync.lock(&cp.lock)
       cp_copy_done_locked(tick_arena, cp, &batch, copied)
@@ -1072,6 +1099,7 @@ pub fn serve_control_plane_opts(
     metrics: array.make_borrowing<LiveMetric>(metrics_arena),
     metrics_lock: sync.mutex(),
     rbac_lock: sync.mutex(),
+    outbox_lock: sync.mutex(),
     lock: sync.mutex(),
   }
   defer oidc_verifier_release(&cp.oidc)

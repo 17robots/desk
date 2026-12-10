@@ -638,3 +638,55 @@ fn test_a_change_shares_only_the_secrets_it_wrote() {
   testing.expect(fake.secrets.len == 1 && bytes.equal(fake.secrets[0].name, "db-pass"), "only the secret the change stored is shared with it")
   for sc in fake.secrets { testing.expect(!bytes.equal(sc.name, "api-key"), "the pulled secret is not published again") }
 }
+
+struct FakeOutboxSink {
+  // How many more sends succeed (then every one fails).
+  accept: i64,
+  sent: str,
+}
+
+fn fake_outbox_send(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) bool {
+  f := #cast(*FakeOutboxSink, ctx)
+  if f.accept <= 0 { return false }
+  f.accept -= 1
+  f.sent = strings.format(arena, "{}{}:{};", f.sent, e.kind, e.b)
+  return true
+}
+
+// Shared writes are queued with the local write and sent in order; an entry leaves the queue only
+// once the shared store took it, and the first failure holds back the ones after it, so a secret
+// set and then deleted never arrives the other way round.
+fn test_outbox_sends_in_order_until_confirmed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "outbox")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+
+  testing.expect(store_begin(cp.store), "a write starts")
+  revoke_token(cp.store, "jti-1", "admin", "leaked") catch {}
+  first := outbox_add(cp.store, OutboxRevoke, "jti-1", "admin", "leaked") catch 0
+  store_rollback(cp.store)
+  testing.expect(outbox_depth(cp.store) == 0 && !is_token_revoked(cp.store, "jti-1"), "a rolled-back write leaves nothing queued")
+  testing.expect(first > 0, "the entry got an id")
+
+  testing.expect(store_begin(cp.store), "a write starts")
+  _ = outbox_add(cp.store, OutboxRevoke, "jti-2", "admin", "leaked") catch 0
+  put := outbox_add(cp.store, OutboxSecretPut, "default", "api-key", "v2:x") catch 0
+  del := outbox_add(cp.store, OutboxSecretDelete, "default", "api-key", "") catch 0
+  testing.expect(store_commit(cp.store), "and is committed with its queued writes")
+  testing.expect(outbox_depth(cp.store) == 3, "three writes are queued")
+
+  sink := mem.push<FakeOutboxSink>(arena)
+  sink.* = FakeOutboxSink{ accept: 1 }
+  guard := sync.mutex()
+  left := outbox_flush(arena, cp.store, &guard, fake_outbox_send, sink)
+  testing.expect(left == 2 && bytes.equal(sink.sent, "revoke:admin;"), strings.format(arena, "the first is sent, the rest wait for the failed one: left {}, sent '{}'", left, sink.sent))
+  testing.expect(outbox_pending(cp.store, put) && outbox_pending(cp.store, del), "the put and the delete stay queued")
+
+  sink.accept = 100
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_outbox_send, sink) == 0, "a later flush sends the rest")
+  testing.expect(bytes.equal(sink.sent, "revoke:admin;secret_put:api-key;secret_delete:api-key;"), strings.format(arena, "in the order they were queued, got '{}'", sink.sent))
+  testing.expect(!outbox_pending(cp.store, del) && outbox_depth(cp.store) == 0, "and nothing is left")
+}

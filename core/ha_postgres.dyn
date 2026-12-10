@@ -1255,16 +1255,17 @@ fn pg_seq_write(arena: *mem.Arena, ha: *HaPostgres, lock_id: i64, sql: str, para
 const PgSecretUpsertSql: str = "INSERT INTO desk_secrets (namespace, name, ciphertext, updated_at, deleted, seq) VALUES ($1, $2, $3, $4::bigint, false, nextval('desk_secrets_seq')) ON CONFLICT (namespace, name) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at, deleted = false, seq = EXCLUDED.seq"
 
 // Row-level encrypted secret upsert/delete in PostgreSQL `desk_secrets` via the connection pool.
-pub fn ha_put_secret_ciphertext(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str, ciphertext: str) {
+// Returns whether Postgres committed it.
+pub fn ha_put_secret_ciphertext(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str, ciphertext: str) bool {
   params: [4][]const u8 = [ns, name, ciphertext, strings.format(arena, "{}", now_unix_secs())]
-  _ = pg_seq_write(arena, ha, DeskSecretsLockId, PgSecretUpsertSql, params[..])
+  return pg_seq_write(arena, ha, DeskSecretsLockId, PgSecretUpsertSql, params[..])
 }
 
 // A deleted secret stays as a tombstone (no ciphertext), so the other replicas pull the deletion
 // and drop their copies.
-pub fn ha_delete_secret(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) {
+pub fn ha_delete_secret(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) bool {
   params: [3][]const u8 = [ns, name, strings.format(arena, "{}", now_unix_secs())]
-  _ = pg_seq_write(arena, ha, DeskSecretsLockId, "UPDATE desk_secrets SET ciphertext = '', deleted = true, updated_at = $3::bigint, seq = nextval('desk_secrets_seq') WHERE namespace = $1 AND name = $2", params[..])
+  return pg_seq_write(arena, ha, DeskSecretsLockId, "UPDATE desk_secrets SET ciphertext = '', deleted = true, updated_at = $3::bigint, seq = nextval('desk_secrets_seq') WHERE namespace = $1 AND name = $2", params[..])
 }
 
 // Claims a cron schedule run in `desk_schedule_runs`, shared by every replica, so a leader change
@@ -1334,9 +1335,20 @@ pub fn ha_close_schedule_run(arena: *mem.Arena, ha: *HaPostgres, id: i64, node: 
 }
 
 // Row-level token revocation shared immediately across all stateless control-plane replicas.
-pub fn ha_revoke_token(arena: *mem.Arena, ha: *HaPostgres, jti: str, actor: str, reason: str) {
+pub fn ha_revoke_token(arena: *mem.Arena, ha: *HaPostgres, jti: str, actor: str, reason: str) bool {
   params: [4][]const u8 = [jti, actor, reason, strings.format(arena, "{}", now_unix_secs())]
-  _ = pg_seq_write(arena, ha, DeskRevokedLockId, "INSERT INTO desk_revoked_tokens (jti, revoked_by, reason, revoked_at, seq) VALUES ($1, $2, $3, $4::bigint, nextval('desk_revoked_tokens_seq')) ON CONFLICT (jti) DO UPDATE SET revoked_by = EXCLUDED.revoked_by, reason = EXCLUDED.reason, revoked_at = EXCLUDED.revoked_at, seq = EXCLUDED.seq", params[..])
+  return pg_seq_write(arena, ha, DeskRevokedLockId, "INSERT INTO desk_revoked_tokens (jti, revoked_by, reason, revoked_at, seq) VALUES ($1, $2, $3, $4::bigint, nextval('desk_revoked_tokens_seq')) ON CONFLICT (jti) DO UPDATE SET revoked_by = EXCLUDED.revoked_by, reason = EXCLUDED.reason, revoked_at = EXCLUDED.revoked_at, seq = EXCLUDED.seq", params[..])
+}
+
+// Sends a queued shared write (see core/ha_outbox.dyn) to Postgres; true once it is committed.
+pub fn ha_send_outbox_entry(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) bool {
+  ha := #cast(*HaPostgres, ctx)
+  if bytes.equal(e.kind, OutboxRevoke) { return ha_revoke_token(arena, ha, e.a, e.b, e.c) }
+  if bytes.equal(e.kind, OutboxSecretPut) { return ha_put_secret_ciphertext(arena, ha, e.a, e.b, e.c) }
+  if bytes.equal(e.kind, OutboxSecretDelete) { return ha_delete_secret(arena, ha, e.a, e.b) }
+  // Unknown (written by a newer release): dropped rather than blocking the queue.
+  console.eprintln("desk ha: dropping a queued shared write of unknown kind '{}'", e.kind)
+  return true
 }
 
 pub fn ha_is_token_revoked(arena: *mem.Arena, ha: *HaPostgres, jti: str) bool {

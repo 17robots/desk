@@ -66,7 +66,21 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
   sync.lock(&cp.lock)
   cp_catch_up_locked(arena, cp)
-  put_secret(arena, cp.store, ns, name, val) catch {
+  // The secret and (under --pg-url) the queued write that shares it are one local transaction.
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
+  queued: i64 = 0
+  put_secret(arena, cp.store, ns, name, val) catch { queued = -1 }
+  if queued == 0 && cp.ha.enabled {
+    cipher := get_secret_ciphertext(arena, cp.store, ns, name) catch ""
+    queued = -1
+    if cipher.len > 0 { queued = outbox_add(cp.store, OutboxSecretPut, ns, name, cipher) catch -1 }
+  }
+  if queued < 0 || !store_commit(cp.store) {
+    if queued < 0 { store_rollback(cp.store) }
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, "failed to store encrypted secret"))
     return
@@ -112,21 +126,19 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     }
   }
   record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
-  cipher_for_ha: str = ""
-  if cp.ha.enabled {
-    cipher_for_ha = get_secret_ciphertext(arena, cp.store, ns, name) catch ""
-  }
   if rotated == 0 { cp.assignments_version += 1 }
   sync.unlock(&cp.lock)
-  if cp.ha.enabled && cipher_for_ha.len > 0 {
-    ha_put_secret_ciphertext(arena, &cp.ha, ns, name, cipher_for_ha)
-  }
+  shared := cp_share_queued(arena, cp, queued)
   if roll_change == ChangeRefused {
     try send_json(res, 409, json_err(arena, strings.format(arena, "secret {}/{} was stored, but restarting the replicas that use it lost to a change on another control-plane replica; run `desk restart` for them", ns, name)))
     return
   }
   if roll_change != ChangeKept {
     try send_json(res, change_status(roll_change), json_err(arena, strings.format(arena, "secret {}/{} was stored, but restarting the replicas that use it failed: {}", ns, name, change_error(roll_change))))
+    return
+  }
+  if !shared {
+    try send_json(res, 202, strings.format(arena, "{{\"stored\":true,\"shared\":false,\"namespace\":{},\"name\":{},\"reloaded\":{},\"message\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated, json.write_string(arena, strings.format(arena, "secret stored on this server, but {}", NotYetSharedNote))))
     return
   }
   try send_json(res, 200, strings.format(arena, "{{\"stored\":true,\"namespace\":{},\"name\":{},\"reloaded\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated))
@@ -151,12 +163,26 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
   sync.lock(&cp.lock)
-  delete_secret(cp.store, ns, name) catch {}
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
+  queued: i64 = 0
+  delete_secret(cp.store, ns, name) catch { queued = -1 }
   record_audit(cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
+  if queued == 0 && cp.ha.enabled { queued = outbox_add(cp.store, OutboxSecretDelete, ns, name, "") catch -1 }
+  if queued < 0 || !store_commit(cp.store) {
+    if queued < 0 { store_rollback(cp.store) }
+    sync.unlock(&cp.lock)
+    try send_json(res, 500, json_err(arena, "failed to delete secret"))
+    return
+  }
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
-  if cp.ha.enabled {
-    ha_delete_secret(arena, &cp.ha, ns, name)
+  if !cp_share_queued(arena, cp, queued) {
+    try send_json(res, 202, strings.format(arena, "{{\"deleted\":true,\"shared\":false,\"namespace\":{},\"name\":{},\"message\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), json.write_string(arena, strings.format(arena, "secret deleted on this server, but {}", NotYetSharedNote))))
+    return
   }
   try send_json(res, 200, strings.format(arena, "{{\"deleted\":true,\"namespace\":{},\"name\":{}}}", json.write_string(arena, ns), json.write_string(arena, name)))
 }
