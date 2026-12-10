@@ -16,6 +16,7 @@ use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -539,6 +540,24 @@ fn vol_claim_error(arena: *mem.Arena, r: i32, ns: str, name: str) str {
 // A volume another replica began provisioning this recently is left to it.
 const VolumeProvisionClaimSecs: i64 = 600
 
+// What is known of a disk a provision that never finished (`pv`, still "provisioning") may have
+// left on the backend.
+pub fn orphaned_volume_message(arena: *mem.Arena, pv: *const PersistentVolumeRecord, now: i64) str {
+  id := pv.provider_id
+  if id.len == 0 { id = "unknown" }
+  return strings.format(
+    arena,
+    "the provision claimed {}s ago (generation {}) never finished and is started again; the backend may hold an orphaned disk from it (provider id {}, driver {}, zone '{}', class '{}', {} bytes): check the backend and delete it if nothing uses it",
+    now - pv.updated_at,
+    pv.generation,
+    id,
+    pv.driver,
+    pv.zone,
+    pv.storage_class,
+    pv.size_bytes,
+  )
+}
+
 // Reconciles all declared PVCs in `cluster.volumes` against scheduled `placements`:
 // provisions missing volumes, handles online expansion if spec size grew, and fences/attaches
 // volumes to the node hosting the workload that mounts them. Every change is claimed in `l`'s
@@ -579,6 +598,14 @@ pub fn reconcile_cluster_volumes(
       }
       r := volume_claim(arena, l, &next, expect)
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
+      if found && bytes.equal(pv.phase, "provisioning") {
+        // A provision claimed this long ago never finished: the replica that ran it likely died
+        // during the backend call, which may have made a disk nobody records. Taken over (only by
+        // the replica whose claim won), it is reported, so an operator can find and remove it.
+        orphan := orphaned_volume_message(arena, &pv, now)
+        console.eprintln("desk server: volume {}/{}: {}", claim.namespace, claim.name, orphan)
+        vol_event(store, l, claim.namespace, claim.name, "volume_orphan", orphan)
+      }
       pr := csi_provision_volume(arena, store.state_dir, &claim)
       if !pr.ok {
         next.phase = "failed"

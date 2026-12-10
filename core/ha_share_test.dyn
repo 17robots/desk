@@ -534,3 +534,41 @@ fn test_volume_claim_lost_at_commit() {
   testing.expect((list_persistent_volumes(arena, &store) catch []).len == 0, "nothing is recorded locally")
 }
 
+// A provision claimed more than VolumeProvisionClaimSecs ago that never finished is taken over,
+// and the disk it may have left on the backend is reported as an event; a recent one is left to
+// the replica running it.
+fn test_stale_provision_reports_a_possible_orphan() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-orphan")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, "#!/bin/sh\necho '{\"ok\":true,\"provider_id\":\"vol-2\"}'\n")
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  now := now_unix_secs()
+  started := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, size_bytes: 1073741824, phase: "provisioning", generation: 1, updated_at: now - 10 }
+  upsert_persistent_volume(&store, &started) catch {}
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{ have: true, rec: started }
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  l := volume_ledger(arena, fake_volume_write, fake, false)
+  err := reconcile_cluster_volumes(arena, &store, &l, &cluster, on_n1[..])
+  testing.expect(bytes.contains(err, "is being provisioned by another"), strings.format(arena, "a recent provision is left alone, got '{}'", err))
+
+  started.updated_at = now - VolumeProvisionClaimSecs - 100
+  upsert_persistent_volume(&store, &started) catch {}
+  fake.rec = started
+  l2 := volume_ledger(arena, fake_volume_write, fake, false)
+  testing.expect(reconcile_cluster_volumes(arena, &store, &l2, &cluster, on_n1[..]).len == 0, "a stale provision is taken over")
+  testing.expect(bytes.equal(fake.rec.provider_id, "vol-2") && fake.rec.generation == 3, "and provisioned again, then attached")
+  orphan := false
+  for e in list_events(arena, &store, 100) catch [] {
+    if bytes.equal(e.kind, "volume_orphan") && bytes.contains(e.message, "provider id unknown") { orphan = true }
+  }
+  testing.expect(orphan, "the disk the first provision may have left is reported")
+}
