@@ -27,6 +27,9 @@ pub struct CsiOpResult {
   provider_id: str,
   mount_path: str,
   error: str,
+  // An attach: the volume was detached from the node it was attached to first (an RWO fence),
+  // whether or not the attach then succeeded.
+  fenced: bool,
 }
 
 fn csi_env(arena: *mem.Arena, key: str, fallback: str) str {
@@ -314,12 +317,21 @@ pub fn csi_attach_volume(arena: *mem.Arena, pv: *const PersistentVolumeRecord, t
   if bytes.equal(pv.attached_node, target_node) && bytes.equal(pv.phase, "bound") {
     return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
   }
+  fenced := false
   if bytes.equal(pv.access_mode, "ReadWriteOnce") && pv.attached_node.len > 0 && !bytes.equal(pv.attached_node, target_node) {
     dr := csi_detach_volume(arena, pv)
     if !dr.ok {
       return CsiOpResult{ ok: false, error: strings.format(arena, "RWO fence detach from '{}' failed: {}", pv.attached_node, dr.error) }
     }
+    fenced = true
   }
+  r := csi_attach_only(arena, pv, target_node)
+  r.fenced = fenced
+  return r
+}
+
+// The backend's attach of `pv` to `target_node`, nothing else.
+fn csi_attach_only(arena: *mem.Arena, pv: *const PersistentVolumeRecord, target_node: str) CsiOpResult {
   if bytes.equal(pv.driver, "local") || bytes.equal(pv.driver, "nfs") {
     return CsiOpResult{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
   }
@@ -761,7 +773,17 @@ pub fn reconcile_cluster_volumes(
       done.generation = c.generation + 1
       done.updated_at = now_unix_secs()
       if !ar.ok {
+        if ar.fenced {
+          // Detached from where it was, then not attached: recorded as attached nowhere, so no
+          // one takes the old node for its holder.
+          done.attached_node = ""
+          done.mount_path = ""
+          done.phase = "available"
+        }
         vol_settle(arena, store, l, &done, c.generation)
+        if ar.fenced {
+          vol_event(store, l, claim.namespace, claim.name, "volume_detach", strings.format(arena, "detached {} from node '{}' (fenced gen={}); the attach to '{}' then failed", done.provider_id, prev_node, done.generation, target_node))
+        }
         return strings.format(arena, "volume {}/{} attach to '{}' failed: {}", claim.namespace, claim.name, target_node, ar.error)
       }
       done.attached_node = target_node

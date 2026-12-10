@@ -786,9 +786,9 @@ fn test_a_settle_is_a_new_generation() {
   dir := new_test_dir(arena, "volume-settle")
   defer remove_test_dir(arena, dir)
   plugin := strings.format(arena, "{}/csi.sh", dir)
-  fail_flag := strings.format(arena, "{}/fail-attach", dir)
+  fail_flag := strings.format(arena, "{}/fail-detach", dir)
   csi_log := strings.format(arena, "{}/csi.log", dir)
-  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\nif [ \"$1\" = attach ] && [ -f {} ]; then echo '{{\"ok\":false,\"error\":\"no capacity\"}}'; exit 0; fi\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log, fail_flag))
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\nif [ \"$1\" = detach ] && [ -f {} ]; then echo '{{\"ok\":false,\"error\":\"node unreachable\"}}'; exit 0; fi\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log, fail_flag))
   a := open_sqlite_store(arena, strings.format(arena, "{}/a.db", dir)) catch {
     testing.expect(false, "open store a")
     return
@@ -808,12 +808,14 @@ fn test_a_settle_is_a_new_generation() {
   testing.expect(reconcile_cluster_volumes(arena, &a, &la, &cluster, on_n1[..]).len == 0, "A attaches the volume to n1")
   bound := fake.rec
 
-  // A's attach to n2 is claimed, C pulls the claim, and the backend refuses the attach.
+  // A's attach to n2 is claimed, C pulls the claim, and the backend cannot fence n1, so the
+  // attach fails with the volume still on n1.
   write_script(arena, fail_flag, "x")
   la2 := volume_ledger(arena, fake_volume_write, fake, false)
   err := reconcile_cluster_volumes(arena, &a, &la2, &cluster, on_n2[..])
   testing.expect(bytes.contains(err, "attach to 'n2' failed"), strings.format(arena, "the attach fails, got '{}'", err))
   testing.expect(fake.rec.generation == bound.generation + 2 && bytes.equal(fake.rec.attached_node, "n1") && bytes.equal(fake.rec.phase, "bound"), "settled back on n1 in a new generation")
+  testing.expect(bytes.ends_with(read_text(arena, csi_log), "detach\n"), "the fence failed, so the backend was not asked to attach")
 
   // C pulled A's claim before the settle and holds it still.
   claim := bound
@@ -831,4 +833,55 @@ fn test_a_settle_is_a_new_generation() {
   lc2 := volume_ledger(arena, fake_volume_write, fake, false)
   testing.expect(csi_detach_node_volumes(arena, &c, &lc2, "n2") == 0, "C does not fence a volume it only knows as claimed")
   testing.expect(bytes.equal(fake.rec.attached_node, "n1") && bytes.equal(fake.rec.phase, "bound"), "the volume stays recorded on n1, where it is")
+}
+
+// An attach that fenced the volume off its old node (RWO) and then failed leaves it attached
+// nowhere: it is recorded as detached and available in the next generation, never as still on the
+// old node, and the next attach does not fence again.
+fn test_a_failed_attach_after_a_fence_is_recorded_detached() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "volume-fenced")
+  defer remove_test_dir(arena, dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  fail_flag := strings.format(arena, "{}/fail-attach", dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\nif [ \"$1\" = attach ] && [ -f {} ]; then echo '{{\"ok\":false,\"error\":\"no capacity\"}}'; exit 0; fi\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log, fail_flag))
+  a := open_sqlite_store(arena, strings.format(arena, "{}/a.db", dir)) catch {
+    testing.expect(false, "open store a")
+    return
+  }
+  defer close_store(&a)
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{}
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  on_n1 := db_on("n1")
+  on_n2 := db_on("n2")
+  la := volume_ledger(arena, fake_volume_write, fake, false)
+  testing.expect(reconcile_cluster_volumes(arena, &a, &la, &cluster, on_n1[..]).len == 0, "the volume is attached to n1")
+  bound := fake.rec
+  testing.expect(bytes.equal(bound.access_mode, "ReadWriteOnce"), "an RWO volume")
+
+  write_script(arena, fail_flag, "x")
+  before := read_text(arena, csi_log)
+  la2 := volume_ledger(arena, fake_volume_write, fake, false)
+  err := reconcile_cluster_volumes(arena, &a, &la2, &cluster, on_n2[..])
+  testing.expect(bytes.contains(err, "attach to 'n2' failed"), strings.format(arena, "the attach fails, got '{}'", err))
+  testing.expect(bytes.equal(read_text(arena, csi_log)[before.len..], "detach\nattach\n"), "fenced off n1, then the attach failed")
+  testing.expect(fake.rec.attached_node.len == 0 && bytes.equal(fake.rec.phase, "available") && fake.rec.generation == bound.generation + 2, strings.format(arena, "recorded attached nowhere in the next generation, got '{}' '{}' gen {}", fake.rec.attached_node, fake.rec.phase, fake.rec.generation))
+  no_pv := PersistentVolumeRecord{}
+  local := get_persistent_volume(arena, &a, "default", "data") catch no_pv
+  testing.expect(local.attached_node.len == 0 && bytes.equal(local.phase, "available"), "locally too")
+  reported := false
+  for e in list_events(arena, &a, 100) catch [] {
+    if bytes.equal(e.kind, "volume_detach") && bytes.contains(e.message, "from node 'n1'") && bytes.contains(e.message, "the attach to 'n2' then failed") { reported = true }
+  }
+  testing.expect(reported, "the fence is reported")
+
+  fs.remove(fail_flag) catch {}
+  before2 := read_text(arena, csi_log)
+  la3 := volume_ledger(arena, fake_volume_write, fake, false)
+  testing.expect(reconcile_cluster_volumes(arena, &a, &la3, &cluster, on_n2[..]).len == 0, "the next pass attaches it to n2")
+  testing.expect(bytes.equal(read_text(arena, csi_log)[before2.len..], "attach\n"), "without fencing anything again")
+  testing.expect(bytes.equal(fake.rec.attached_node, "n2") && bytes.equal(fake.rec.phase, "bound"), "bound to n2")
 }
