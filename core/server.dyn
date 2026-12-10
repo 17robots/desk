@@ -11,8 +11,10 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
 use "std/net/http"
 use "std/net/http/evented"
+use "std/process"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
@@ -71,11 +73,14 @@ struct ControlPlane {
   // last event copied there, and the time up to which live metrics were pulled.
   event_origin: str,
   // HA: the origin this process claims (or holds), the random nonce that tells this process from
-  // another started from a copy of the same state store, when another process holding the origin
-  // was last seen renewing it, and the arena these live in.
+  // another started from a copy of the same state store, the host and state store it runs on
+  // (`origin_holder_name`), whether it holds the state store's origin lock (no other process on
+  // this host runs on it), that lock, and the arena these live in.
   origin_candidate: str,
   origin_nonce: str,
-  origin_holder_seen: i64,
+  origin_holder: str,
+  origin_restarted: bool,
+  origin_lock: fs.File,
   origin_arena: *mem.Arena,
   events_shared_upto: i64,
   // HA: the id of this replica's last audit record appended to the shared chain.
@@ -353,6 +358,15 @@ fn cp_init_event_sharing(arena: *mem.Arena, cp: *ControlPlane) {
   raw: [12]u8
   random.fill(raw[..]) catch {}
   cp.origin_nonce = hex_encode(arena, raw[..])
+  // Held while this process runs, released by the OS when it exits however it exits: holding it
+  // proves no other process on this host runs on this state store, so a claim on the origin
+  // recorded with the same holder is a previous process's that is gone.
+  lk := take_origin_lock(origin_lock_path(arena, cp.store.db_path))
+  cp.origin_lock = lk.file
+  cp.origin_restarted = lk.held
+  no_cwd: []u8
+  cwd: str = process.current_directory(arena) catch no_cwd
+  cp.origin_holder = origin_holder_name(arena, host_name(arena), cp.store.db_path, cwd)
   origin := local_meta_get(arena, cp.store, "ha_event_origin")
   if origin.len == 0 {
     cp_mint_origin_locked(arena, cp, false)
@@ -382,7 +396,6 @@ fn cp_mint_origin_locked(arena: *mem.Arena, cp: *ControlPlane, skip_existing: bo
   local_meta_set(cp.store, "ha_event_origin", origin)
   cp.origin_candidate = origin
   cp.event_origin = ""
-  cp.origin_holder_seen = 0
   if skip_existing {
     cp.events_shared_upto = max_event_id(cp.store)
     cp.audit_shared_upto = max_audit_id(cp.store)
@@ -409,15 +422,14 @@ fn cp_keep_origin_locked(arena: *mem.Arena, cp: *ControlPlane, tick: u64) {
     }
     return
   }
-  claim := ha_claim_origin(arena, &cp.ha, cp.origin_candidate, cp.origin_nonce, now)
+  claim := ha_claim_origin(arena, &cp.ha, cp.origin_candidate, cp.origin_nonce, cp.origin_holder, cp.origin_restarted, now)
   if !claim.ok { return }
   if !claim.claimed {
-    if cp.origin_holder_seen > 0 && claim.holder_seen_at > cp.origin_holder_seen {
-      console.eprintln("desk ha: another live replica copies records under origin '{}' (its state store was copied from this one's); using a new origin", cp.origin_candidate)
-      cp_mint_origin_locked(arena, cp, true)
-      return
-    }
-    if cp.origin_holder_seen == 0 { cp.origin_holder_seen = claim.holder_seen_at }
+    // Renewed in the last OriginClaimSecs by a process that is not provably gone: one started
+    // from a copy of this state store elsewhere (or another process on this one). Copying goes
+    // on at once under a new origin, without the records that one already copied.
+    console.eprintln("desk ha: another live process holds origin '{}' (one started from a copy of this state store); using a new origin", cp.origin_candidate)
+    cp_mint_origin_locked(arena, cp, true)
     return
   }
   ids := ha_origin_ids(arena, &cp.ha, cp.origin_candidate)
@@ -428,6 +440,41 @@ fn cp_keep_origin_locked(arena: *mem.Arena, cp: *ControlPlane, tick: u64) {
     return
   }
   cp.event_origin = cp.origin_candidate
+}
+
+pub struct OriginLock {
+  file: fs.File,
+  held: bool,
+}
+
+// The origin lock of the state store at `db_path` (one per state file: replicas may share a
+// directory).
+pub fn origin_lock_path(arena: *mem.Arena, db_path: str) str {
+  return strings.format(arena, "{}.ha-origin.lock", db_path)
+}
+
+// Takes the exclusive lock on `path` without waiting; `held` false when another process holds it
+// (or it could not be opened). The lock lasts as long as `file` is open.
+pub fn take_origin_lock(path: str) OriginLock {
+  if !fs.exists(path) {
+    f := fs.create(path) catch { return OriginLock{} }
+    fs.close(&f)
+  }
+  file := fs.open(path) catch { return OriginLock{} }
+  fs.lock(&file, fs.LockExclusive | fs.LockNonBlocking) catch {
+    fs.close(&file)
+    return OriginLock{}
+  }
+  return OriginLock{ file: file, held: true }
+}
+
+// Names the host and state store a process runs on, as recorded with its origin claim: the
+// state file's absolute path (`db_path`, relative to `cwd`) on `host`.
+pub fn origin_holder_name(arena: *mem.Arena, host: str, db_path: str, cwd: str) str {
+  if host.len == 0 { return "" }
+  if db_path.len > 0 && db_path[0] == '/' { return strings.format(arena, "{}:{}", host, db_path) }
+  if cwd.len == 0 { return "" }
+  return strings.format(arena, "{}:{}/{}", host, cwd, db_path)
 }
 
 // How many events, and how many audit records, one pass copies to Postgres: a backlog (after

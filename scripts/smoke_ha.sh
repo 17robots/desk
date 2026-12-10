@@ -299,6 +299,17 @@ for url in "$S1" "$S2"; do
   for t in "$T1" "$T2"; do refused "$url" "$t" || fail "$url did not pull a revocation (HTTP $(status_of "$url" "$t"))"; done
 done
 
+echo "==> a replica restarted at once takes its origin back and copies at once"
+replicas_before="$(sql 'SELECT count(*) FROM desk_replicas')"
+kill -KILL "$S1_PID"
+wait "$S1_PID" 2>/dev/null || true
+start_s1
+cli "$S1" token revoke fast-restart-marker --reason fast-restart >/dev/null || fail "revoke through the restarted S1"
+copied_marker() { [[ "$(sql "SELECT count(*) FROM desk_audit_log WHERE action = 'token_revoke' AND target = 'fast-restart-marker'")" == 1 ]]; }
+wait_for 10 copied_marker || fail "the restarted S1 does not copy its audit entries: $(sql 'SELECT origin, nonce, seen_at, holder FROM desk_replicas')"
+[[ "$(sql 'SELECT count(*) FROM desk_replicas')" == "$replicas_before" ]] || fail "the restarted S1 took a new origin: $(sql 'SELECT origin, holder FROM desk_replicas')"
+get_has "$S1" /api/v1/audit/verify '"ok":true' || fail "the shared audit chain does not verify after the restart: $(cat "$TMP_DIR/body")"
+
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3
