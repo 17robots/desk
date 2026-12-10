@@ -659,12 +659,12 @@ struct FakeOutboxSink {
   sent: str,
 }
 
-fn fake_outbox_send(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) bool {
+fn fake_outbox_send(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) OutboxResult {
   f := #cast(*FakeOutboxSink, ctx)
-  if f.accept <= 0 { return false }
+  if f.accept <= 0 { return OutboxResult{ state: OutboxFailed } }
   f.accept -= 1
   f.sent = strings.format(arena, "{}{}:{};", f.sent, e.kind, e.b)
-  return true
+  return OutboxResult{ state: OutboxSent }
 }
 
 // Shared writes are queued with the local write and sent in order; an entry leaves the queue only
@@ -695,12 +695,12 @@ fn test_outbox_sends_in_order_until_confirmed() {
   sink := mem.push<FakeOutboxSink>(arena)
   sink.* = FakeOutboxSink{ accept: 1 }
   guard := sync.mutex()
-  left := outbox_flush(arena, cp.store, &guard, fake_outbox_send, sink)
+  left := outbox_flush(arena, cp.store, &guard, fake_outbox_send, sink, nil)
   testing.expect(left == 2 && bytes.equal(sink.sent, "revoke:admin;"), strings.format(arena, "the first is sent, the rest wait for the failed one: left {}, sent '{}'", left, sink.sent))
   testing.expect(outbox_pending(cp.store, put) && outbox_pending(cp.store, del), "the put and the delete stay queued")
 
   sink.accept = 100
-  testing.expect(outbox_flush(arena, cp.store, &guard, fake_outbox_send, sink) == 0, "a later flush sends the rest")
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_outbox_send, sink, nil) == 0, "a later flush sends the rest")
   testing.expect(bytes.equal(sink.sent, "revoke:admin;secret_put:api-key;secret_delete:api-key;"), strings.format(arena, "in the order they were queued, got '{}'", sink.sent))
   testing.expect(!outbox_pending(cp.store, del) && outbox_depth(cp.store) == 0, "and nothing is left")
 }
@@ -884,4 +884,189 @@ fn test_a_failed_attach_after_a_fence_is_recorded_detached() {
   testing.expect(reconcile_cluster_volumes(arena, &a, &la3, &cluster, on_n2[..]).len == 0, "the next pass attaches it to n2")
   testing.expect(bytes.equal(read_text(arena, csi_log)[before2.len..], "attach\n"), "without fencing anything again")
   testing.expect(bytes.equal(fake.rec.attached_node, "n2") && bytes.equal(fake.rec.phase, "bound"), "bound to n2")
+}
+
+// The shared `desk_secrets` row of one secret, taking queued writes as `ha_send_secret_write` does:
+// only while the row has not moved past the version the write was based on.
+struct FakeSecretShare {
+  down: bool,
+  // Takes the next write, then answers as if the connection broke.
+  lose_answer: bool,
+  seq: i64,
+  exists: bool,
+  row_seq: i64,
+  row_cipher: str,
+  row_deleted: bool,
+}
+
+fn fake_secret_send(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) OutboxResult {
+  f := #cast(*FakeSecretShare, ctx)
+  if f.down { return OutboxResult{ state: OutboxFailed } }
+  is_put := bytes.equal(e.kind, OutboxSecretPut)
+  if f.exists && f.row_seq > e.base {
+    if (is_put && !f.row_deleted && bytes.equal(f.row_cipher, e.c)) || (!is_put && f.row_deleted) { return OutboxResult{ state: OutboxSent, seq: f.row_seq } }
+    return OutboxResult{ state: OutboxSuperseded, seq: f.row_seq, deleted: f.row_deleted, ciphertext: f.row_cipher }
+  }
+  if !is_put && !f.exists { return OutboxResult{ state: OutboxSent } }
+  fake_secret_write(f, is_put, strings.clone(arena, e.c))
+  if f.lose_answer {
+    f.lose_answer = false
+    return OutboxResult{ state: OutboxFailed }
+  }
+  return OutboxResult{ state: OutboxSent, seq: f.row_seq }
+}
+
+// Another replica's write (or this one's), as Postgres numbers it.
+fn fake_secret_write(f: *FakeSecretShare, is_put: bool, cipher: str) {
+  f.seq += 1
+  f.exists = true
+  f.row_seq = f.seq
+  f.row_deleted = !is_put
+  f.row_cipher = ""
+  if is_put { f.row_cipher = cipher }
+}
+
+fn superseded_events(arena: *mem.Arena, store: *const StateStore) i64 {
+  n: i64 = 0
+  for e in list_events(arena, store, 200) catch [] {
+    if bytes.equal(e.kind, "secret_write_superseded") { n += 1 }
+  }
+  return n
+}
+
+fn queue_secret_put(arena: *mem.Arena, store: *const StateStore, value: str) str {
+  testing.expect(store_begin(store), "a write starts")
+  put_secret(arena, store, "default", "api-key", value) catch {}
+  cipher := get_secret_ciphertext(arena, store, "default", "api-key") catch ""
+  _ = outbox_add(store, OutboxSecretPut, "default", "api-key", cipher) catch 0
+  testing.expect(store_commit(store), "and is committed with its queued write")
+  return cipher
+}
+
+// A secret write that waited in the outbox is taken only while the shared secret is still at the
+// version it was based on. When another replica changed (or deleted) it since, the queued write is
+// dropped, the newer value taken here, and an event says so: an older value never comes back. A
+// write landing on top of this replica's own earlier one, or sent again after its answer was lost,
+// is not mistaken for that.
+fn test_a_queued_secret_write_never_overwrites_a_newer_one() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "outbox-secret")
+  defer remove_test_dir(arena, dir)
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/state.db", dir))
+  defer close_test_control_plane(cp)
+  guard := sync.mutex()
+  share := mem.push<FakeSecretShare>(arena)
+  share.* = FakeSecretShare{ seq: 4 }
+  fake_secret_write(share, true, "v1-cipher")
+  // R2 pulls v1 (shared version 5).
+  rows: [1]pgdb.Row = [pg_test_row(arena, ["default", "api-key", "v1-cipher", "f", "1", "5"])]
+  _ = apply_secret_rows(cp.store, rows[..], 0)
+  testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 5, "R2 knows version 5")
+
+  // Postgres is out of reach; R2 rotates the secret to v2, queued on top of version 5.
+  share.down = true
+  v2 := queue_secret_put(arena, cp.store, "v2")
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, nil) == 1, "v2 waits")
+  // Meanwhile R3 rotates it to v3 (version 6). A re-pull of version 5 leaves R2's newer v2 alone.
+  fake_secret_write(share, true, "v3-cipher")
+  _ = apply_secret_rows(cp.store, rows[..], 0)
+  testing.expect(bytes.equal(get_secret_ciphertext(arena, cp.store, "default", "api-key") catch "", v2), "a re-pulled older version does not replace a queued write")
+
+  share.down = false
+  superseded := mem.push<array.Array<i64>>(arena)
+  superseded.* = array.make_borrowing<i64>(arena)
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, superseded) == 0, "the queue drains")
+  testing.expect(superseded.items.len == 1, "the write is reported superseded")
+  testing.expect(share.row_seq == 6 && bytes.equal(share.row_cipher, "v3-cipher"), "v2 did not overwrite R3's newer v3")
+  testing.expect(bytes.equal(get_secret_ciphertext(arena, cp.store, "default", "api-key") catch "", "v3-cipher"), "R2 takes v3")
+  testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 6 && superseded_events(arena, cp.store) == 1, "and records it")
+
+  // Two rotations queued one after the other on version 6 both land: the second is based on the first.
+  share.down = true
+  _ = queue_secret_put(arena, cp.store, "v4")
+  v5 := queue_secret_put(arena, cp.store, "v5")
+  share.down = false
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, nil) == 0, "both are sent")
+  testing.expect(share.row_seq == 8 && bytes.equal(share.row_cipher, v5), "the later one is the shared value")
+  testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 8 && superseded_events(arena, cp.store) == 1, "with no false supersede")
+
+  // A deletion queued on version 8 loses to R3's rotation to v6 (version 9): the secret comes back.
+  share.down = true
+  testing.expect(store_begin(cp.store), "a delete starts")
+  delete_secret(cp.store, "default", "api-key") catch {}
+  _ = outbox_add(cp.store, OutboxSecretDelete, "default", "api-key", "") catch 0
+  testing.expect(store_commit(cp.store), "committed with its queued write")
+  fake_secret_write(share, true, "v6-cipher")
+  share.down = false
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, nil) == 0, "the delete is settled")
+  testing.expect(!share.row_deleted && bytes.equal(share.row_cipher, "v6-cipher"), "the shared secret is not deleted")
+  testing.expect(bytes.equal(get_secret_ciphertext(arena, cp.store, "default", "api-key") catch "", "v6-cipher"), "R2 has v6 again")
+  testing.expect(superseded_events(arena, cp.store) == 2, "and records it")
+
+  // A write whose answer was lost is sent again and found already there: not a supersede.
+  v7 := queue_secret_put(arena, cp.store, "v7")
+  share.lose_answer = true
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, nil) == 1, "the lost answer keeps it queued")
+  testing.expect(outbox_flush(arena, cp.store, &guard, fake_secret_send, share, nil) == 0, "the resend settles it")
+  testing.expect(share.row_seq == 10 && bytes.equal(share.row_cipher, v7), "written once")
+  testing.expect(superseded_events(arena, cp.store) == 2 && bytes.equal(get_secret_ciphertext(arena, cp.store, "default", "api-key") catch "", v7), "R2 keeps v7, nothing reported")
+}
+
+fn rollback_test_plane(arena: *mem.Arena, dir: str, name: str, outcome: i32) *ControlPlane {
+  cp := open_test_control_plane(arena, strings.format(arena, "{}/{}.db", dir, name))
+  now := now_unix_secs()
+  upsert_node(cp.store, &NodeRecord{ name: "w1", address: "10.0.0.1", cpu_total: 4000, mem_total: 4294967296, status: "ready", last_heartbeat: now, joined_at: now }) catch {}
+  // Revision 1 has a postgres resource whose password was never stored (or was deleted since).
+  v1 := "name = roll\nresources = [{ kind = postgres, name = db, spec { runtime = process, cmd = [/bin/true] } }]\nworkloads = [{ name = api, runtime = process, replicas = 1, cmd = [/bin/true] }]\n"
+  v2 := "name = roll\nworkloads = [{ name = api, runtime = process, replicas = 1, cmd = [/bin/false] }]\n"
+  r1 := save_revision(cp.store, "roll", "h1", v1, "v1") catch 0
+  r2 := save_revision(cp.store, "roll", "h2", v2, "v2") catch 0
+  upsert_assignment(cp.store, &AssignmentRecord{ instance_id: "api-0", node_name: "w1", namespace: "default", workload: "api", spec_hash: "h2", status: "running", healthy: false, updated_at: now }) catch {}
+  cp.cloud_cfg.node_ttl_secs = 30
+  cp.pending_rollout_rev = r2
+  cp.prev_healthy_rev = r1
+  cp.rollout_started_at = now - 60
+  cp.rollout_timeout_secs = 10
+  cp.last_rollout_state = "progressing"
+  fake := mem.push<FakePublish>(arena)
+  fake.* = FakePublish{ outcome: outcome }
+  cp.ha.enabled = true
+  cp.publish = fake_publish
+  cp.publish_ctx = fake
+  return cp
+}
+
+// A rollback (here the automatic one after a failed rollout) that stores a secret while expanding
+// the revision it goes back to (a generated password) shares it with the change, like an apply:
+// published with the placements when the change is kept, rolled back with it when it is not.
+fn test_a_rollback_shares_the_secrets_it_generates() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "rollback-secrets")
+  defer remove_test_dir(arena, dir)
+
+  kept := rollback_test_plane(arena, dir, "kept", PublishOk)
+  sync.lock(&kept.lock)
+  cp_check_rollout_locked(arena, kept)
+  sync.unlock(&kept.lock)
+  fake := #cast(*FakePublish, kept.publish_ctx)
+  testing.expect(bytes.equal(kept.last_rollout_state, "rolled_back"), strings.format(arena, "rolled back, got '{}'", kept.last_rollout_state))
+  shared := false
+  for sc in fake.secrets {
+    if bytes.equal(sc.name, "pg-db-password") && bytes.equal(sc.namespace, "default") { shared = true }
+  }
+  testing.expect(shared, strings.format(arena, "the regenerated password is published with the rollback ({} secrets)", fake.secrets.len))
+  testing.expect((get_stored_secret(arena, kept.store, "default", "pg-db-password") catch "").len > 0, "and kept here")
+  kept.ha.enabled = false
+  close_test_control_plane(kept)
+
+  refused := rollback_test_plane(arena, dir, "refused", PublishConflict)
+  sync.lock(&refused.lock)
+  cp_check_rollout_locked(arena, refused)
+  sync.unlock(&refused.lock)
+  testing.expect(bytes.equal(refused.last_rollout_state, "failed"), "a refused rollback fails")
+  testing.expect((get_stored_secret(arena, refused.store, "default", "pg-db-password") catch "").len == 0, "and leaves no unshared password behind")
+  refused.ha.enabled = false
+  close_test_control_plane(refused)
 }

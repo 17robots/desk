@@ -994,10 +994,11 @@ pub const PublishUnknown: i32 = 3
 // loaded or published, so a replica never overwrites a change it has not seen. `rev`, when named,
 // becomes the active revision in the same transaction: every revision change also replaces the
 // placements, so the version check covers a revision this replica has not seen too. So are
-// `secrets`, the ones the change wrote. Returns PublishOk, or why nothing was shared
+// `secrets`, the ones the change wrote; the shared version each got is set in `seqs` (as long as
+// `secrets`). Returns PublishOk, or why nothing was shared
 // (PublishConflict, PublishFailed) or whether it was is not known (PublishUnknown); the caller
 // then reloads.
-pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher) i32 {
+pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 {
   if !ha.enabled { return PublishOk }
   sync.lock(&ha.lock)
   have := ha.placements_ver
@@ -1038,11 +1039,22 @@ pub fn ha_publish_placements(arena: *mem.Arena, ha: *HaPostgres, assigns: []cons
             rev_ver = pg_publish_revision(arena, cli, rev, &healthy)
             if rev_ver == 0 { ver = 0 }
           }
-          // Secrets the change wrote (an operator's generated passwords): shared with it or not at all.
-          for s in secrets {
+          // Secrets the change wrote (an operator's generated passwords): shared with it or not at
+          // all. The version each gets is noted in `seqs` (see core/ha_outbox.dyn).
+          for k in 0..secrets.len {
             if ver == 0 { break }
+            s := &secrets[k]
             sp: [4][]const u8 = [s.namespace, s.name, s.ciphertext, strings.format(arena, "{}", now_unix_secs())]
-            if !pg_tx_step(arena, cli, PgSecretUpsertSql, sp[..], &healthy) { ver = 0 }
+            sres := pgdb.query_params(cli, arena, PgSecretUpsertSql, sp[..]) catch {
+              healthy = false
+              break pgdb.QueryResult{ has_error: true }
+            }
+            if sres.has_error || sres.rows.len == 0 || sres.rows[0].fields.len == 0 {
+              if sres.has_error { console.eprintln("desk ha: PostgreSQL statement failed: {}", sres.error_message) }
+              ver = 0
+            } else if k < seqs.len {
+              seqs[k] = pg_i64(sres.rows[0].fields[0].value)
+            }
           }
         }
       }
@@ -1225,20 +1237,79 @@ fn pg_seq_write(arena: *mem.Arena, ha: *HaPostgres, lock_id: i64, sql: str, para
   return ok && healthy
 }
 
-const PgSecretUpsertSql: str = "INSERT INTO desk_secrets (namespace, name, ciphertext, updated_at, deleted, seq) VALUES ($1, $2, $3, $4::bigint, false, nextval('desk_secrets_seq')) ON CONFLICT (namespace, name) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at, deleted = false, seq = EXCLUDED.seq"
+const PgSecretUpsertSql: str = "INSERT INTO desk_secrets (namespace, name, ciphertext, updated_at, deleted, seq) VALUES ($1, $2, $3, $4::bigint, false, nextval('desk_secrets_seq')) ON CONFLICT (namespace, name) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at, deleted = false, seq = EXCLUDED.seq RETURNING seq"
 
-// Row-level encrypted secret upsert/delete in PostgreSQL `desk_secrets` via the connection pool.
-// Returns whether Postgres committed it.
-pub fn ha_put_secret_ciphertext(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str, ciphertext: str) bool {
-  params: [4][]const u8 = [ns, name, ciphertext, strings.format(arena, "{}", now_unix_secs())]
-  return pg_seq_write(arena, ha, DeskSecretsLockId, PgSecretUpsertSql, params[..])
-}
-
+// A queued secret write (see core/ha_outbox.dyn), taken only while the shared secret is still at
+// the version the write was based on ($5 / $4): otherwise no row comes back.
+const PgSecretPutIfSql: str = "INSERT INTO desk_secrets (namespace, name, ciphertext, updated_at, deleted, seq) VALUES ($1, $2, $3, $4::bigint, false, nextval('desk_secrets_seq')) ON CONFLICT (namespace, name) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at, deleted = false, seq = EXCLUDED.seq WHERE desk_secrets.seq <= $5::bigint RETURNING seq"
 // A deleted secret stays as a tombstone (no ciphertext), so the other replicas pull the deletion
 // and drop their copies.
-pub fn ha_delete_secret(arena: *mem.Arena, ha: *HaPostgres, ns: str, name: str) bool {
-  params: [3][]const u8 = [ns, name, strings.format(arena, "{}", now_unix_secs())]
-  return pg_seq_write(arena, ha, DeskSecretsLockId, "UPDATE desk_secrets SET ciphertext = '', deleted = true, updated_at = $3::bigint, seq = nextval('desk_secrets_seq') WHERE namespace = $1 AND name = $2", params[..])
+const PgSecretDeleteIfSql: str = "UPDATE desk_secrets SET ciphertext = '', deleted = true, updated_at = $3::bigint, seq = nextval('desk_secrets_seq') WHERE namespace = $1 AND name = $2 AND seq <= $4::bigint RETURNING seq"
+
+// Sends queued secret write `e` to `desk_secrets` under the secrets lock, unless the shared secret
+// moved past the version it was based on: then the newer row comes back as OutboxSuperseded. A row
+// that already holds what `e` writes (its earlier send landed, the answer was lost) is OutboxSent.
+fn ha_send_secret_write(arena: *mem.Arena, ha: *HaPostgres, e: *const OutboxEntry) OutboxResult {
+  if !ha.enabled { return OutboxResult{ state: OutboxSent } }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return OutboxResult{ state: OutboxFailed } }
+  cli := &ha.pool[idx].client
+  healthy := true
+  none: [0][]const u8
+  out := OutboxResult{ state: OutboxFailed }
+  is_put := bytes.equal(e.kind, OutboxSecretPut)
+  now := strings.format(arena, "{}", now_unix_secs())
+  base := strings.format(arena, "{}", e.base)
+  if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
+    ok := pg_lock(arena, cli, DeskSecretsLockId, &healthy)
+    if ok {
+      put_params: [5][]const u8 = [e.a, e.b, e.c, now, base]
+      del_params: [4][]const u8 = [e.a, e.b, now, base]
+      sql := PgSecretDeleteIfSql
+      params: []const []const u8 = del_params[..]
+      if is_put {
+        sql = PgSecretPutIfSql
+        params = put_params[..]
+      }
+      res := pgdb.query_params(cli, arena, sql, params) catch {
+        healthy = false
+        break pgdb.QueryResult{ has_error: true }
+      }
+      if res.has_error {
+        if healthy { console.eprintln("desk ha: PostgreSQL statement failed: {}", res.error_message) }
+        ok = false
+      } else if res.rows.len > 0 && res.rows[0].fields.len > 0 {
+        out = OutboxResult{ state: OutboxSent, seq: pg_i64(res.rows[0].fields[0].value) }
+      } else {
+        key: [2][]const u8 = [e.a, e.b]
+        cur := pgdb.query_params(cli, arena, "SELECT ciphertext, deleted, seq FROM desk_secrets WHERE namespace = $1 AND name = $2", key[..]) catch {
+          healthy = false
+          break pgdb.QueryResult{ has_error: true }
+        }
+        if cur.has_error {
+          ok = false
+        } else if cur.rows.len == 0 || cur.rows[0].fields.len < 3 {
+          // A delete of a secret that was never shared: nothing to do.
+          out = OutboxResult{ state: OutboxSent }
+        } else {
+          f := cur.rows[0].fields
+          out = OutboxResult{ state: OutboxSuperseded, ciphertext: f[0].value, deleted: pg_bool(f[1].value), seq: pg_i64(f[2].value) }
+          // Already what this write makes it: an earlier send of it landed.
+          if (is_put && !out.deleted && bytes.equal(out.ciphertext, e.c)) || (!is_put && out.deleted) {
+            out = OutboxResult{ state: OutboxSent, seq: out.seq }
+          }
+        }
+      }
+    }
+    if healthy {
+      fin := "COMMIT"
+      if !ok { fin = "ROLLBACK" }
+      if !pg_tx_step(arena, cli, fin, none[..], &healthy) { ok = false }
+    }
+    if !ok || !healthy { out = OutboxResult{ state: OutboxFailed } }
+  }
+  ha_pool_release(ha, idx, healthy)
+  return out
 }
 
 // Claims a cron schedule run in `desk_schedule_runs`, shared by every replica, so a leader change
@@ -1313,15 +1384,17 @@ pub fn ha_revoke_token(arena: *mem.Arena, ha: *HaPostgres, jti: str, actor: str,
   return pg_seq_write(arena, ha, DeskRevokedLockId, "INSERT INTO desk_revoked_tokens (jti, revoked_by, reason, revoked_at, seq) VALUES ($1, $2, $3, $4::bigint, nextval('desk_revoked_tokens_seq')) ON CONFLICT (jti) DO UPDATE SET revoked_by = EXCLUDED.revoked_by, reason = EXCLUDED.reason, revoked_at = EXCLUDED.revoked_at, seq = EXCLUDED.seq", params[..])
 }
 
-// Sends a queued shared write (see core/ha_outbox.dyn) to Postgres; true once it is committed.
-pub fn ha_send_outbox_entry(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) bool {
+// Sends a queued shared write (see core/ha_outbox.dyn) to Postgres.
+pub fn ha_send_outbox_entry(ctx: rawptr, arena: *mem.Arena, e: *const OutboxEntry) OutboxResult {
   ha := #cast(*HaPostgres, ctx)
-  if bytes.equal(e.kind, OutboxRevoke) { return ha_revoke_token(arena, ha, e.a, e.b, e.c) }
-  if bytes.equal(e.kind, OutboxSecretPut) { return ha_put_secret_ciphertext(arena, ha, e.a, e.b, e.c) }
-  if bytes.equal(e.kind, OutboxSecretDelete) { return ha_delete_secret(arena, ha, e.a, e.b) }
+  if bytes.equal(e.kind, OutboxRevoke) {
+    if ha_revoke_token(arena, ha, e.a, e.b, e.c) { return OutboxResult{ state: OutboxSent } }
+    return OutboxResult{ state: OutboxFailed }
+  }
+  if bytes.equal(e.kind, OutboxSecretPut) || bytes.equal(e.kind, OutboxSecretDelete) { return ha_send_secret_write(arena, ha, e) }
   // Unknown (written by a newer release): dropped rather than blocking the queue.
   console.eprintln("desk ha: dropping a queued shared write of unknown kind '{}'", e.kind)
-  return true
+  return OutboxResult{ state: OutboxSent }
 }
 
 pub fn ha_is_token_revoked(arena: *mem.Arena, ha: *HaPostgres, jti: str) bool {
@@ -1583,15 +1656,22 @@ pub fn apply_revoked_rows(store: *const StateStore, rows: []const pgdb.Row, from
 }
 
 // Applies `desk_secrets` rows (namespace, name, ciphertext, deleted, updated_at, seq) pulled from
-// cursor `from`: a tombstone deletes the local copy. Returns the next cursor.
+// cursor `from`: a tombstone deletes the local copy. A row no newer than a write made here that
+// still waits in the outbox is older than the local copy, which is kept. Returns the next cursor.
 pub fn apply_secret_rows(store: *const StateStore, rows: []const pgdb.Row, from: i64) i64 {
   next := from
   for row in rows {
     if row.fields.len < 6 { continue }
-    if pg_bool(row.fields[3].value) {
-      delete_secret(store, row.fields[0].value, row.fields[1].value) catch {}
-    } else {
-      put_secret_ciphertext(store, row.fields[0].value, row.fields[1].value, row.fields[2].value) catch {}
+    ns := row.fields[0].value
+    name := row.fields[1].value
+    seq := pg_i64(row.fields[5].value)
+    if !secret_write_queued_since(store, ns, name, seq) {
+      if pg_bool(row.fields[3].value) {
+        delete_secret(store, ns, name) catch {}
+      } else {
+        put_secret_ciphertext(store, ns, name, row.fields[2].value) catch {}
+      }
+      note_secret_shared_seq(store, ns, name, seq) catch {}
     }
     next = seq_next(next, &row, 5)
   }

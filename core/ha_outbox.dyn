@@ -2,13 +2,22 @@
 // this replica made locally and still has to write to Postgres. Each is queued in the state store
 // in the same local transaction as the write itself, so it survives a failed Postgres call or a
 // restart, and is sent in order until Postgres confirms it (see `outbox_flush`).
+//
+// A secret write carries the shared version (`desk_secrets.seq`) of the secret it was based on:
+// the latest this replica knew when the write was made (`ha_secret_seqs`). Postgres takes it only
+// while the shared secret has not moved past that version. When another replica changed the
+// secret since, the queued write is dropped instead: its newer value is taken here too, and a
+// `secret_write_superseded` event records it. So a write that waited in the queue never brings an
+// older value (or a deleted secret) back. Revocations only ever add, so they carry no version.
 
+use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
-use sq "vendor/sqlite"
+use "std/console"
 use "std/sync"
+use sq "vendor/sqlite"
 
 // A token revocation: `a` the jti, `b` who revoked it, `c` the reason.
 pub const OutboxRevoke: str = "revoke"
@@ -23,28 +32,87 @@ pub struct OutboxEntry {
   a: str,
   b: str,
   c: str,
+  // Secrets: the shared version the write was based on (0: none known).
+  base: i64,
 }
 
-// Sends one entry to the shared store; true once it is committed there. Sending an entry again
-// is harmless (an upsert, or a delete).
-pub type OutboxSendFn = fn(rawptr, *mem.Arena, *const OutboxEntry) bool
+// The shared store took the write.
+pub const OutboxSent: i32 = 0
+// It could not be reached, or failed: the entry is sent again later.
+pub const OutboxFailed: i32 = 1
+// Another replica changed the secret after the version the write was based on: not written.
+pub const OutboxSuperseded: i32 = 2
 
-// Queues a shared write; returns its id. Call it inside the local transaction that makes the write.
+pub struct OutboxResult {
+  state: i32,
+  // Secrets: the shared version after the write (OutboxSent; 0 when there is no shared row), or
+  // that of the newer row that superseded it (OutboxSuperseded), whose value follows.
+  seq: i64,
+  deleted: bool,
+  ciphertext: str,
+}
+
+// Sends one entry to the shared store. Sending an entry again after it landed (its answer was
+// lost) must come back as OutboxSent: the shared row then holds what the entry wrote.
+pub type OutboxSendFn = fn(rawptr, *mem.Arena, *const OutboxEntry) OutboxResult
+
+fn outbox_is_secret(kind: str) bool {
+  return bytes.equal(kind, OutboxSecretPut) || bytes.equal(kind, OutboxSecretDelete)
+}
+
+// Queues a shared write; returns its id. Call it inside the local transaction that makes the
+// write. A secret write is based on the latest shared version of the secret this replica knows.
 pub fn outbox_add(store: *const StateStore, kind: str, a: str, b: str, c: str) i64!io.IoErr {
-  prep := try sq.prepare(store.db, "INSERT INTO ha_outbox (kind, a, b, c, created_at) VALUES (?, ?, ?, ?, ?)")
+  base: i64 = 0
+  if outbox_is_secret(kind) { base = secret_shared_seq(store, a, b) }
+  prep := try sq.prepare(store.db, "INSERT INTO ha_outbox (kind, a, b, c, created_at, base) VALUES (?, ?, ?, ?, ?, ?)")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, kind)
   try sq.bind_text(&prep.statement, 2, a)
   try sq.bind_text(&prep.statement, 3, b)
   try sq.bind_text(&prep.statement, 4, c)
   try sq.bind_i64(&prep.statement, 5, now_unix_secs())
+  try sq.bind_i64(&prep.statement, 6, base)
   _ = try sq.step(&prep.statement)
   return sq.last_insert_rowid(store.db)
 }
 
+// The latest shared version (`desk_secrets.seq`) of secret `ns`/`name` this replica pulled or
+// wrote; 0 when it knows none.
+pub fn secret_shared_seq(store: *const StateStore, ns: str, name: str) i64 {
+  prep := sq.prepare(store.db, "SELECT seq FROM ha_secret_seqs WHERE namespace = ? AND name = ?") catch { return 0 }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, ns) catch { return 0 }
+  sq.bind_text(&prep.statement, 2, name) catch { return 0 }
+  if sq.next(&prep.statement) catch false { return sq.integer(&prep.statement, 0) }
+  return 0
+}
+
+// Notes that this replica holds shared version `seq` of secret `ns`/`name` (or a later one).
+pub fn note_secret_shared_seq(store: *const StateStore, ns: str, name: str, seq: i64) !io.IoErr {
+  if seq <= 0 { return }
+  prep := try sq.prepare(store.db, "INSERT INTO ha_secret_seqs (namespace, name, seq) VALUES (?, ?, ?) ON CONFLICT (namespace, name) DO UPDATE SET seq = max(seq, excluded.seq)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, ns)
+  try sq.bind_text(&prep.statement, 2, name)
+  try sq.bind_i64(&prep.statement, 3, seq)
+  _ = try sq.step(&prep.statement)
+}
+
+// Whether a write to secret `ns`/`name` made here on top of shared version `seq` (or a later one)
+// still waits in the queue: a pulled row of that version is then older than the local copy.
+pub fn secret_write_queued_since(store: *const StateStore, ns: str, name: str, seq: i64) bool {
+  prep := sq.prepare(store.db, "SELECT 1 FROM ha_outbox WHERE kind IN ('secret_put', 'secret_delete') AND a = ? AND b = ? AND base >= ? LIMIT 1") catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, ns) catch { return false }
+  sq.bind_text(&prep.statement, 2, name) catch { return false }
+  sq.bind_i64(&prep.statement, 3, seq) catch { return false }
+  return sq.next(&prep.statement) catch false
+}
+
 // The oldest `limit` queued entries, in the order they were queued.
 pub fn outbox_list(arena: *mem.Arena, store: *const StateStore, limit: i64) []OutboxEntry {
-  prep := sq.prepare(store.db, "SELECT id, kind, a, b, c FROM ha_outbox ORDER BY id LIMIT ?") catch { return [] }
+  prep := sq.prepare(store.db, "SELECT id, kind, a, b, c, base FROM ha_outbox ORDER BY id LIMIT ?") catch { return [] }
   defer sq.finalize(&prep.statement)
   sq.bind_i64(&prep.statement, 1, limit) catch { return [] }
   rows := array.make_borrowing<OutboxEntry>(arena)
@@ -55,9 +123,72 @@ pub fn outbox_list(arena: *mem.Arena, store: *const StateStore, limit: i64) []Ou
       a: sq.text(arena, &prep.statement, 2),
       b: sq.text(arena, &prep.statement, 3),
       c: sq.text(arena, &prep.statement, 4),
+      base: sq.integer(&prep.statement, 5),
     })
   }
   return rows.items
+}
+
+// The writes to the same secret queued after entry `e` and made on the same version were made on
+// top of it: once it landed as version `seq`, they are based on that.
+fn outbox_rebase(store: *const StateStore, e: *const OutboxEntry, seq: i64) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE ha_outbox SET base = ? WHERE kind IN ('secret_put', 'secret_delete') AND a = ? AND b = ? AND id > ? AND base = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, seq)
+  try sq.bind_text(&prep.statement, 2, e.a)
+  try sq.bind_text(&prep.statement, 3, e.b)
+  try sq.bind_i64(&prep.statement, 4, e.id)
+  try sq.bind_i64(&prep.statement, 5, e.base)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn superseded_secret_message(arena: *mem.Arena, e: *const OutboxEntry, r: *const OutboxResult) str {
+  what := "value set"
+  if bytes.equal(e.kind, OutboxSecretDelete) { what = "deletion" }
+  now := "its newer value"
+  if r.deleted { now = "its deletion" }
+  return strings.format(
+    arena,
+    "the {} of secret '{}/{}' made on this replica was not shared: another control-plane replica changed the secret first (shared version {}, this write was based on {}), so {} is kept here too",
+    what,
+    e.a,
+    e.b,
+    r.seq,
+    e.base,
+    now,
+  )
+}
+
+// Records what became of entry `e` and takes it off the queue; false when the state store failed.
+fn outbox_settle(arena: *mem.Arena, store: *const StateStore, e: *const OutboxEntry, r: *const OutboxResult) bool {
+  began := store_begin(store)
+  if outbox_is_secret(e.kind) {
+    if r.state == OutboxSent && r.seq > 0 {
+      note_secret_shared_seq(store, e.a, e.b, r.seq) catch {}
+      outbox_rebase(store, e, r.seq) catch {}
+    } else if r.state == OutboxSuperseded {
+      // The newer shared value replaces the local one, as a pull would.
+      if r.deleted {
+        delete_secret(store, e.a, e.b) catch {}
+      } else {
+        put_secret_ciphertext(store, e.a, e.b, r.ciphertext) catch {}
+      }
+      note_secret_shared_seq(store, e.a, e.b, r.seq) catch {}
+      msg := superseded_secret_message(arena, e, r)
+      console.eprintln("desk ha: {}", msg)
+      record_event(store, e.a, e.b, "secret_write_superseded", msg) catch {}
+    }
+  }
+  removed := true
+  outbox_remove(store, e.id) catch { removed = false }
+  if began {
+    if !removed {
+      store_rollback(store)
+      return false
+    }
+    return store_commit(store)
+  }
+  return removed
 }
 
 fn outbox_remove(store: *const StateStore, id: i64) !io.IoErr {
@@ -83,31 +214,30 @@ pub fn outbox_pending(store: *const StateStore, id: i64) bool {
   return sq.next(&prep.statement) catch true
 }
 
-// Sends the queued entries in order, each removed only once `send` confirmed it, and stops at the
-// first that fails (the later ones wait, so a secret set and then deleted is never sent the other
-// way round). `guard` (cp.lock) is held only while the state store is read or written, never
-// while `send` runs. One flush at a time: the caller serializes them. Returns how many entries are
-// left queued.
-pub fn outbox_flush(arena: *mem.Arena, store: *const StateStore, guard: *sync.Mutex, send: OutboxSendFn, ctx: rawptr) i64 {
+// Sends the queued entries in order, each removed only once `send` settled it (taken, or
+// superseded by a newer shared write), and stops at the first that fails (the later ones wait, so
+// a secret set and then deleted is never sent the other way round). `guard` (cp.lock) is held only
+// while the state store is read or written, never while `send` runs. One flush at a time: the
+// caller serializes them. The ids of the entries superseded are added to `superseded` (unless
+// nil). Returns how many entries are left queued.
+pub fn outbox_flush(arena: *mem.Arena, store: *const StateStore, guard: *sync.Mutex, send: OutboxSendFn, ctx: rawptr, superseded: *array.Array<i64>) i64 {
   for {
     sync.lock(guard)
-    batch := outbox_list(arena, store, 100)
+    // One at a time: settling an entry can rebase the ones after it.
+    next := outbox_list(arena, store, 1)
     sync.unlock(guard)
-    if batch.len == 0 { return 0 }
-    sent := array.make_borrowing<i64>(arena)
-    failed := false
-    for e in batch {
-      if !send(ctx, arena, &e) {
-        failed = true
-        break
-      }
-      array.push(&sent, e.id)
-    }
+    if next.len == 0 { return 0 }
+    e := next[0]
+    r := send(ctx, arena, &e)
     sync.lock(guard)
-    for id in sent.items { outbox_remove(store, id) catch {} }
-    left := outbox_depth(store)
+    settled := r.state != OutboxFailed && outbox_settle(arena, store, &e, &r)
+    if !settled {
+      left := outbox_depth(store)
+      sync.unlock(guard)
+      return left
+    }
     sync.unlock(guard)
-    if failed || batch.len < 100 { return left }
+    if r.state == OutboxSuperseded && superseded != nil { array.push(superseded, e.id) }
   }
   return 0
 }

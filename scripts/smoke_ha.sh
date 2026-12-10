@@ -368,6 +368,18 @@ start_proxy
 wait_for 30 refused "$S2" "$T3" || fail "S2 never received the revocation S1 queued (HTTP $(status_of "$S2" "$T3"))"
 wait_for 5 outbox_depth 0 || fail "S1 still reports queued writes: $(curl -sf "$S1/metrics" | grep outbox)"
 
+echo "==> a secret S1 queued while cut off does not overwrite the newer one S2 set meanwhile"
+stop_proxy
+c="$(http POST "$S1/api/v1/secrets" "$TOKEN" '{"namespace":"default","name":"ha-race","value":"from-s1"}')"
+[[ "$c" == 202 ]] || fail "a secret S1 could not share answered HTTP $c: $(cat "$TMP_DIR/body")"
+c="$(http POST "$S2/api/v1/secrets" "$TOKEN" '{"namespace":"default","name":"ha-race","value":"from-s2"}')"
+[[ "$c" == 200 ]] || fail "S2 could not set the secret: HTTP $c: $(cat "$TMP_DIR/body")"
+newer="$(sql "SELECT seq || '|' || ciphertext FROM desk_secrets WHERE namespace = 'default' AND name = 'ha-race'")"
+start_proxy
+wait_for 30 outbox_depth 0 || fail "S1 never settled its queued secret: $(curl -sf "$S1/metrics" | grep outbox)"
+[[ "$(sql "SELECT seq || '|' || ciphertext FROM desk_secrets WHERE namespace = 'default' AND name = 'ha-race'")" == "$newer" ]] || fail "S1's older queued value overwrote S2's newer one"
+wait_for 10 get_has "$S1" /api/v1/events '"kind":"secret_write_superseded"' || fail "S1 does not report the superseded write: $(cat "$TMP_DIR/body")"
+
 echo "==> the new leader fires the next minute's run too"
 wait_for 75 cron_more_than "$after_failover" || fail "no run after the failover: $(sql 'SELECT * FROM desk_schedule_runs')"
 sleep 3

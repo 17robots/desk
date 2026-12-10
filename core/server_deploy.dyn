@@ -170,6 +170,46 @@ fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
 // for it: an operator may already use them (a database user it created with that password), so
 // they must not be lost with the change. Under --pg-url they are shared too. (Secrets desk
 // generates itself stay part of the change.)
+// The secrets an expansion inside a change stores (see `cp_expand_in_change_locked`).
+struct ChangeSecrets {
+  // All of them, and only those: shared with the change (`cp_finish_change_locked`).
+  written: array.Array<SecretCipher>,
+  // The ones external operators returned: kept even when the change is not.
+  operator: array.Array<SecretCipher>,
+}
+
+fn cp_change_secrets(arena: *mem.Arena) *ChangeSecrets {
+  cs := mem.push<ChangeSecrets>(arena)
+  cs.* = ChangeSecrets{ written: array.make_borrowing<SecretCipher>(arena), operator: array.make_borrowing<SecretCipher>(arena) }
+  return cs
+}
+
+// Expands `cluster`'s resources inside the change the caller began, noting in `cs` the secrets
+// the expansion stores (generated ones, and those operators returned), so they are shared with the
+// change, or rolled back with it.
+fn cp_expand_in_change_locked(arena: *mem.Arena, cp: *ControlPlane, cluster: *const ClusterSpec, cs: *ChangeSecrets) ExpandResult {
+  cp.store.operator_secrets = &cs.operator
+  cp.store.change_secrets = &cs.written
+  expanded := expand_cluster_resources(arena, cp.store, cluster)
+  cp.store.operator_secrets = nil
+  cp.store.change_secrets = nil
+  return expanded
+}
+
+// Rolls back a change that expanded resources: the secrets operators returned for it are kept.
+fn cp_drop_change_locked(arena: *mem.Arena, cp: *ControlPlane, cs: *ChangeSecrets) {
+  store_rollback(cp.store)
+  cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
+}
+
+// Ends a change that expanded resources (`cp_finish_change_locked`), its secrets shared with it;
+// when it is not kept, the secrets operators returned for it are.
+fn cp_finish_expanded_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, cs: *ChangeSecrets) i32 {
+  change := cp_finish_change_locked(arena, cp, rev, cs.written.items)
+  if change != ChangeKept { cp_keep_operator_secrets_locked(arena, cp, cs.operator.items) }
+  return change
+}
+
 fn cp_keep_operator_secrets_locked(arena: *mem.Arena, cp: *ControlPlane, secrets: []const SecretCipher) {
   if secrets.len == 0 { return }
   // Each with the queued write that shares it (sent by the next tick: cp.lock is held here).
@@ -253,19 +293,11 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
     return
   }
-  op_secrets := mem.push<array.Array<SecretCipher>>(arena)
-  op_secrets.* = array.make_borrowing<SecretCipher>(arena)
-  // The secrets this change stores, and only those, are shared with it.
-  written := mem.push<array.Array<SecretCipher>>(arena)
-  written.* = array.make_borrowing<SecretCipher>(arena)
-  cp.store.operator_secrets = op_secrets
-  cp.store.change_secrets = written
-  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
-  cp.store.operator_secrets = nil
-  cp.store.change_secrets = nil
+  cs := cp_change_secrets(arena)
+  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
   if !expanded.ok {
     store_rollback(cp.store)
-    cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+    cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
     sync.unlock(&cp.lock)
     try send_json(res, 400, json_err(arena, expanded.error))
     return
@@ -275,7 +307,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
     if deny.len > 0 {
       store_rollback(cp.store)
-      cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
       record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 403, json_err(arena, deny))
@@ -288,7 +320,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     actor := subj
     if actor.len == 0 { actor = auth.subject }
     store_rollback(cp.store)
-    cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+    cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
     record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_quota", quota_err) catch {}
     sync.unlock(&cp.lock)
     try send_json(res, 422, json_err(arena, quota_err))
@@ -303,7 +335,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       actor := subj
       if actor.len == 0 { actor = auth.subject }
       store_rollback(cp.store)
-      cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
       record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_policy", pol_err) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 422, json_err(arena, strings.format(arena, "policy admission denied: {}", pol_err)))
@@ -319,7 +351,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
   if !sched.ok {
     store_rollback(cp.store)
-    cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+    cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
     // Karpenter-style cloud node autoscaler: if a --node-provider is configured,
     // automatically provision a new cloud VM with `desk agent` cloud-init!
     if cp.cloud_cfg.provider_url.len > 0 {
@@ -408,7 +440,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   if vol_err.len > 0 {
     store_rollback(cp.store)
     volume_ledger_flush(cp.store, &vl)
-    cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+    cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
     if vl.outcome != VolumeWritten { cp_reload_shared_locked(arena, cp) }
     sync.unlock(&cp.lock)
     status: u16 = 500
@@ -416,10 +448,10 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, status, json_err(arena, vol_err))
     return
   }
-  change := cp_finish_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, written.items)
+  change := cp_finish_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs.written.items)
   volume_ledger_flush(cp.store, &vl)
   if change != ChangeKept {
-    cp_keep_operator_secrets_locked(arena, cp, op_secrets.items)
+    cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
     sync.unlock(&cp.lock)
     try send_json(res, change_status(change), json_err(arena, change_error(change)))
     return
@@ -557,8 +589,12 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
     cp.last_rollout_state = "failed"
     return
   }
-  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  // The secrets the expansion stores are part of the rollback, and shared with it.
+  if !store_begin(cp.store) { return }
+  cs := cp_change_secrets(arena)
+  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
   if !expanded.ok {
+    cp_drop_change_locked(arena, cp, cs)
     cp.last_rollout_state = "failed"
     return
   }
@@ -566,10 +602,10 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
   nodes := list_nodes(arena, cp.store) catch []
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, cp.cloud_cfg.node_ttl_secs)
   if !sched.ok {
+    cp_drop_change_locked(arena, cp, cs)
     cp.last_rollout_state = "failed"
     return
   }
-  if !store_begin(cp.store) { return }
   delete_all_assignments(cp.store) catch {}
   for p in sched.placements {
     a := AssignmentRecord{
@@ -596,7 +632,7 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
   note := strings.format(arena, "auto-rollback to rev {} (rev {} failed readiness timeout)", target_rev, failed_rev)
   _ = save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
   record_event(cp.store, "system", "rollout", "auto-rollback", note) catch {}
-  if cp_finish_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, []) != ChangeKept {
+  if cp_finish_expanded_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs) != ChangeKept {
     // Lost to another replica's change (or not stored), which supersedes the failed rollout.
     cp.last_rollout_state = "failed"
     return
@@ -816,14 +852,23 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     try send_json(res, 500, json_err(arena, next_loaded.error))
     return
   }
-  expanded := expand_cluster_resources(arena, cp.store, &next_loaded.cluster)
+  // The secrets the expansion stores are part of the scale, and shared with it.
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
+  cs := cp_change_secrets(arena)
+  expanded := cp_expand_in_change_locked(arena, cp, &next_loaded.cluster, cs)
   if !expanded.ok {
+    cp_drop_change_locked(arena, cp, cs)
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, expanded.error))
     return
   }
   quota_err := check_namespace_quotas(arena, &expanded.cluster)
   if quota_err.len > 0 {
+    cp_drop_change_locked(arena, cp, cs)
     record_audit(cp.store, auth.subject, "scale", strings.format(arena, "{}/{}", ns, wl), "denied_quota", quota_err) catch {}
     sync.unlock(&cp.lock)
     try send_json(res, 422, json_err(arena, quota_err))
@@ -836,13 +881,9 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
   if !sched.ok {
+    cp_drop_change_locked(arena, cp, cs)
     sync.unlock(&cp.lock)
     try send_json(res, 409, json_err(arena, sched.error))
-    return
-  }
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
     return
   }
   delete_all_assignments(cp.store) catch {}
@@ -871,7 +912,7 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   note := strings.format(arena, "scale {}/{} -> {}", ns, wl, replicas)
   rev_id := save_revision(cp.store, next_loaded.cluster.name, next_loaded.cluster.cluster_hash, next_loaded.cluster.canonical_dcf, note) catch 0
   record_event(cp.store, ns, wl, "scale", note) catch {}
-  change := cp_finish_change_locked(arena, cp, HaRevision{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }, [])
+  change := cp_finish_expanded_change_locked(arena, cp, HaRevision{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }, cs)
   if change != ChangeKept {
     sync.unlock(&cp.lock)
     try send_json(res, change_status(change), json_err(arena, change_error(change)))
@@ -1056,8 +1097,16 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     try send_json(res, 403, json_err(arena, refusal))
     return
   }
-  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  // The secrets the expansion stores are part of the rollback, and shared with it.
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
+  cs := cp_change_secrets(arena)
+  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
   if !expanded.ok {
+    cp_drop_change_locked(arena, cp, cs)
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, expanded.error))
     return
@@ -1065,6 +1114,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   if subj.len > 0 {
     deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
     if deny.len > 0 {
+      cp_drop_change_locked(arena, cp, cs)
       record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 403, json_err(arena, deny))
@@ -1078,16 +1128,12 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
   if !sched.ok {
+    cp_drop_change_locked(arena, cp, cs)
     sync.unlock(&cp.lock)
     try send_json(res, 409, json_err(arena, sched.error))
     return
   }
 
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
-    return
-  }
   delete_all_assignments(cp.store) catch {}
   for p in sched.placements {
     a := AssignmentRecord{
@@ -1114,7 +1160,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   note := strings.format(arena, "rollback to rev {}", rev_num)
   new_rev := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
   record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", new_rev, sched.placements.len)) catch {}
-  change := cp_finish_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, [])
+  change := cp_finish_expanded_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs)
   if change != ChangeKept {
     sync.unlock(&cp.lock)
     try send_json(res, change_status(change), json_err(arena, change_error(change)))

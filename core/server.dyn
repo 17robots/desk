@@ -249,14 +249,14 @@ fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
   crs := list_custom_resources(arena, cp.store) catch []
-  if cp_publish_locked(arena, cp, assigns, dns, crs, HaRevision{}, []) == PublishOk { return true }
+  if cp_publish_locked(arena, cp, assigns, dns, crs, HaRevision{}, [], []) == PublishOk { return true }
   cp_reload_shared_locked(arena, cp)
   return false
 }
 
-fn cp_publish_locked(arena: *mem.Arena, cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher) i32 {
+fn cp_publish_locked(arena: *mem.Arena, cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 {
   if cp.publish_ctx != nil { return cp.publish(cp.publish_ctx, secrets) }
-  return ha_publish_placements(arena, &cp.ha, assigns, dns, crs, rev, secrets)
+  return ha_publish_placements(arena, &cp.ha, assigns, dns, crs, rev, secrets, seqs)
 }
 
 // Before a change is planned under --pg-url: takes in what other replicas changed since the last
@@ -275,23 +275,42 @@ fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
 }
 
 // Sends the shared writes queued in the HA outbox to Postgres, in order (see `outbox_flush`); called
-// without cp.lock. Returns how many are left queued.
-fn cp_flush_outbox(arena: *mem.Arena, cp: *ControlPlane) i64 {
+// without cp.lock. The ids of the ones superseded by a newer shared write are added to
+// `superseded` (unless nil). Returns how many are left queued.
+fn cp_flush_outbox(arena: *mem.Arena, cp: *ControlPlane, superseded: *array.Array<i64>) i64 {
   if !cp.ha.enabled { return 0 }
   sync.lock(&cp.outbox_lock)
   defer sync.unlock(&cp.outbox_lock)
-  return outbox_flush(arena, cp.store, &cp.lock, ha_send_outbox_entry, &cp.ha)
+  return outbox_flush(arena, cp.store, &cp.lock, ha_send_outbox_entry, &cp.ha, superseded)
 }
 
-// Tries to send outbox entry `id` (0: none) now; whether it reached Postgres. Called without
-// cp.lock. When it did not, it is sent by a later tick.
-fn cp_share_queued(arena: *mem.Arena, cp: *ControlPlane, id: i64) bool {
-  if !cp.ha.enabled || id <= 0 { return true }
-  _ = cp_flush_outbox(arena, cp)
+// What became of a write queued in the outbox (`cp_share_queued`).
+pub const ShareDone: i32 = 0
+// Still queued: Postgres did not take it yet; a later tick sends it.
+pub const ShareQueued: i32 = 1
+// Another replica changed the secret first: the write was dropped and the newer value taken here.
+pub const ShareSuperseded: i32 = 2
+
+// Tries to send outbox entry `id` (0: none) now, and says what became of it. Called without
+// cp.lock.
+fn cp_share_queued(arena: *mem.Arena, cp: *ControlPlane, id: i64) i32 {
+  if !cp.ha.enabled || id <= 0 { return ShareDone }
+  superseded := mem.push<array.Array<i64>>(arena)
+  superseded.* = array.make_borrowing<i64>(arena)
+  _ = cp_flush_outbox(arena, cp, superseded)
+  for x in superseded.items {
+    if x == id { return ShareSuperseded }
+  }
   sync.lock(&cp.lock)
   pending := outbox_pending(cp.store, id)
   sync.unlock(&cp.lock)
-  return !pending
+  if pending { return ShareQueued }
+  return ShareDone
+}
+
+// The answer to a secret write another replica's newer write superseded.
+fn superseded_secret_error(arena: *mem.Arena, what: str, ns: str, name: str) str {
+  return strings.format(arena, "secret {}/{} was {} on this server, but another control-plane replica changed it first; that newer change is kept and yours was dropped (see the secret_write_superseded event). Retry it to apply it on top", ns, name, what)
 }
 
 // Part of the answer to a write made here that the other replicas do not have yet.
@@ -344,8 +363,12 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
   assigns := list_assignments(arena, cp.store) catch []
   dns := list_dns_records(arena, cp.store) catch []
   crs := list_custom_resources(arena, cp.store) catch []
-  published := cp_publish_locked(arena, cp, assigns, dns, crs, rev, secrets)
+  seqs := mem.push_array<i64>(arena, secrets.len)
+  for k in 0..seqs.len { seqs[k] = 0 }
+  published := cp_publish_locked(arena, cp, assigns, dns, crs, rev, secrets, seqs)
   if published == PublishOk {
+    // The shared version of each secret the change wrote, which later writes here are based on.
+    for k in 0..secrets.len { note_secret_shared_seq(cp.store, secrets[k].namespace, secrets[k].name, seqs[k]) catch {} }
     if store_commit(cp.store) {
       cp.assignments_version += 1
       return ChangeKept
@@ -617,14 +640,18 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
   if rev.canonical_dcf.len == 0 { return 0 }
   loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "secret_watch.dcf")
   if !loaded.ok { return 0 }
-  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
-  if !expanded.ok { return 0 }
+  // The secrets the expansion stores, fingerprints, restarts, events and audit entries are one
+  // change: rolled back when another replica's change wins, so the next pass rolls again.
+  if !store_begin(cp.store) { return 0 }
+  cs := cp_change_secrets(arena)
+  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
+  if !expanded.ok {
+    cp_drop_change_locked(arena, cp, cs)
+    return 0
+  }
   assigns := list_assignments(arena, cp.store) catch []
   rolled: usize = 0
   now := now_unix_secs()
-  // The fingerprints, restarts, events and audit entries are one change: rolled back when another
-  // replica's change wins, so the next pass rolls again.
-  if !store_begin(cp.store) { return 0 }
   for i in 0..expanded.cluster.workloads.len {
     w := &expanded.cluster.workloads[i]
     fp := compute_workload_dial_secret_fingerprint(arena, w)
@@ -652,11 +679,11 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     record_audit(cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
     rolled += 1
   }
-  if rolled == 0 {
+  if rolled == 0 && cs.written.items.len == 0 {
     _ = store_commit(cp.store)
     return 0
   }
-  if cp_finish_change_locked(arena, cp, HaRevision{}, []) != ChangeKept { return 0 }
+  if cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs) != ChangeKept { return 0 }
   return rolled
 }
 
@@ -883,7 +910,7 @@ fn cp_health_loop(cp: *ControlPlane) {
       // Volume claims that may have landed although their COMMIT got no answer are released.
       _ = ha_release_volume_claims(tick_arena, &cp.ha)
       if vols.len > 0 { ha_push_volumes(tick_arena, &cp.ha, vols) }
-      _ = cp_flush_outbox(tick_arena, cp)
+      _ = cp_flush_outbox(tick_arena, cp, nil)
       if is_leader && tick % 60 == 0 { ha_prune_shared(tick_arena, &cp.ha, now_unix_secs()) }
       sync.lock(&cp.lock)
       cp_copy_done_locked(tick_arena, cp, &batch, copied)

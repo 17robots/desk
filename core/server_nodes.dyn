@@ -579,8 +579,17 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 500, json_err(arena, loaded.error))
     return
   }
-  expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
+  // Cordoning, the secrets the expansion stores, the new placements, the event and the audit
+  // entry are one change: kept together, or rolled back when it is refused.
+  if !store_begin(cp.store) {
+    sync.unlock(&cp.lock)
+    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+    return
+  }
+  cs := cp_change_secrets(arena)
+  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
   if !expanded.ok {
+    cp_drop_change_locked(arena, cp, cs)
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, expanded.error))
     return
@@ -589,18 +598,12 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     cur_assigns := list_assignments(arena, cp.store) catch []
     pdb_err := check_disruption_budget(arena, &expanded.cluster, cur_assigns, node_name)
     if pdb_err.len > 0 {
+      cp_drop_change_locked(arena, cp, cs)
       record_audit(cp.store, auth.subject, "drain", node_name, "denied_pdb", pdb_err) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 409, json_err(arena, pdb_err))
       return
     }
-  }
-  // Cordoning, the new placements, the event and the audit entry are one change: kept together,
-  // or rolled back when it is refused.
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
-    return
   }
   set_node_status(cp.store, node_name, "cordoned") catch {}
   fold_secret_hashes(arena, cp.store, &expanded.cluster)
@@ -610,7 +613,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
   sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
   if !sched.ok {
-    store_rollback(cp.store)
+    cp_drop_change_locked(arena, cp, cs)
     sync.unlock(&cp.lock)
     try send_json(res, 409, json_err(arena, strings.format(arena, "cannot drain '{}': {}", node_name, sched.error)))
     return
@@ -653,7 +656,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if vl.outcome != VolumeWritten {
     // Another replica changed a volume first (or the shared records could not be reached): the
     // drain is planned on a stale copy, so it is not applied.
-    store_rollback(cp.store)
+    cp_drop_change_locked(arena, cp, cs)
     volume_ledger_flush(cp.store, &vl)
     cp_reload_shared_locked(arena, cp)
     sync.unlock(&cp.lock)
@@ -663,7 +666,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     return
   }
   if vol_err.len > 0 { console.eprintln("desk server: drain of '{}': {}", node_name, vol_err) }
-  change := cp_finish_change_locked(arena, cp, HaRevision{}, [])
+  change := cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs)
   volume_ledger_flush(cp.store, &vl)
   if change != ChangeKept {
     sync.unlock(&cp.lock)

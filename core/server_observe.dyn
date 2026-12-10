@@ -322,6 +322,7 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
   // audit row, cooldown) is recorded for a scale that does not happen.
   next_loaded := LoadResult{ ok: false }
   sched := ScheduleResult{ ok: false }
+  chosen := cp_change_secrets(arena)
   for w in loaded.cluster.workloads {
     if !w.scale.enabled || bytes.equal(w.mode, "daemon") || bytes.equal(w.mode, "job") { continue }
     cd := w.scale.cooldown_secs
@@ -359,18 +360,26 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
     if cand_dcf.len == 0 { continue }
     cand := parse_stored_cluster_source(arena, cand_dcf, "cp_autoscale_next.dcf")
     if !cand.ok { continue }
-    expanded := expand_cluster_resources(arena, cp.store, &cand.cluster)
-    if !expanded.ok { continue }
+    // The secrets the expansion stores, the event, audit entry and new placements are one change:
+    // kept or refused together.
+    if !store_begin(cp.store) { return 0 }
+    cs := cp_change_secrets(arena)
+    expanded := cp_expand_in_change_locked(arena, cp, &cand.cluster, cs)
     // Never autoscale past a namespace quota: skip this workload and try the next one.
-    if check_namespace_quotas(arena, &expanded.cluster).len > 0 { continue }
+    if !expanded.ok || check_namespace_quotas(arena, &expanded.cluster).len > 0 {
+      cp_drop_change_locked(arena, cp, cs)
+      continue
+    }
     fold_secret_hashes(arena, cp.store, &expanded.cluster)
     nodes := list_nodes(arena, cp.store) catch []
     ttl := cp.cloud_cfg.node_ttl_secs
     if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
     cand_sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
-    if !cand_sched.ok { continue }
-    // The event, audit entry and new placements are one change: kept or refused together.
-    if !store_begin(cp.store) { return 0 }
+    if !cand_sched.ok {
+      cp_drop_change_locked(arena, cp, cs)
+      continue
+    }
+    chosen = cs
     record_event(cp.store, w.namespace, w.name, "autoscale", strings.format(arena, "cluster autoscale avg_cpu={}% avg_mem={}MiB ({} -> {})", avg_cpu, avg_mem, w.replicas, desired)) catch {}
     record_audit(cp.store, "system:hpa", "autoscale", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", strings.format(arena, "{}->{} cpu={}% mem={}MiB", w.replicas, desired, avg_cpu, avg_mem)) catch {}
     cp.last_autoscale_at = now
@@ -405,6 +414,6 @@ fn cp_autoscale_once_locked(arena: *mem.Arena, cp: *ControlPlane) usize {
     upsert_dns_record(cp.store, &d) catch {}
   }
   _ = save_revision(cp.store, next_loaded.cluster.name, next_loaded.cluster.cluster_hash, next_loaded.cluster.canonical_dcf, "cluster autoscale") catch 0
-  if cp_finish_change_locked(arena, cp, HaRevision{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }, []) != ChangeKept { return 0 }
+  if cp_finish_expanded_change_locked(arena, cp, HaRevision{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }, chosen) != ChangeKept { return 0 }
   return changed
 }

@@ -85,6 +85,19 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 500, json_err(arena, "failed to store encrypted secret"))
     return
   }
+  sync.unlock(&cp.lock)
+  // Shared (or queued) before the replicas that use it restart: a value another replica's newer
+  // write superseded is never rolled out.
+  shared := cp_share_queued(arena, cp, queued)
+  if shared == ShareSuperseded {
+    sync.lock(&cp.lock)
+    record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "superseded", "") catch {}
+    cp.assignments_version += 1
+    sync.unlock(&cp.lock)
+    try send_json(res, 409, json_err(arena, superseded_secret_error(arena, "stored", ns, name)))
+    return
+  }
+  sync.lock(&cp.lock)
   // Automatically roll any active assignments referencing the rotated secret!
   rotated: usize = 0
   roll_change := ChangeKept
@@ -93,14 +106,15 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
     loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "secret_rotate.dcf")
     if loaded.ok {
-      expanded := expand_cluster_resources(arena, cp.store, &loaded.cluster)
-      if expanded.ok {
-        fold_secret_hashes(arena, cp.store, &expanded.cluster)
-        cur_asgn := list_assignments(arena, cp.store) catch []
-        now := now_unix_secs()
-        roll_change = ChangeNotStarted
-        if store_begin(cp.store) {
-          roll_change = ChangeKept
+      roll_change = ChangeNotStarted
+      if store_begin(cp.store) {
+        roll_change = ChangeKept
+        cs := cp_change_secrets(arena)
+        expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
+        if expanded.ok {
+          fold_secret_hashes(arena, cp.store, &expanded.cluster)
+          cur_asgn := list_assignments(arena, cp.store) catch []
+          now := now_unix_secs()
           for a in cur_asgn {
             for w in expanded.cluster.workloads {
               if bytes.equal(w.namespace, a.namespace) && bytes.equal(w.name, a.workload) && !bytes.equal(w.spec_hash, a.spec_hash) {
@@ -115,12 +129,15 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
               }
             }
           }
-          if rotated > 0 {
-            record_event(cp.store, ns, name, "secret_rotated", strings.format(arena, "rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
-            roll_change = cp_finish_change_locked(arena, cp, HaRevision{}, [])
-          } else {
-            _ = store_commit(cp.store)
-          }
+        }
+        if rotated > 0 {
+          record_event(cp.store, ns, name, "secret_rotated", strings.format(arena, "rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
+          roll_change = cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs)
+        } else if cs.written.items.len > 0 {
+          // Nothing to restart, but the expansion stored secrets: shared as a change of their own.
+          roll_change = cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs)
+        } else {
+          _ = store_commit(cp.store)
         }
       }
     }
@@ -128,7 +145,6 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
   if rotated == 0 { cp.assignments_version += 1 }
   sync.unlock(&cp.lock)
-  shared := cp_share_queued(arena, cp, queued)
   if roll_change == ChangeRefused {
     try send_json(res, 409, json_err(arena, strings.format(arena, "secret {}/{} was stored, but restarting the replicas that use it lost to a change on another control-plane replica; run `desk restart` for them", ns, name)))
     return
@@ -137,7 +153,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, change_status(roll_change), json_err(arena, strings.format(arena, "secret {}/{} was stored, but restarting the replicas that use it failed: {}", ns, name, change_error(roll_change))))
     return
   }
-  if !shared {
+  if shared == ShareQueued {
     try send_json(res, 202, strings.format(arena, "{{\"stored\":true,\"shared\":false,\"namespace\":{},\"name\":{},\"reloaded\":{},\"message\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), rotated, json.write_string(arena, strings.format(arena, "secret stored on this server, but {}", NotYetSharedNote))))
     return
   }
@@ -163,6 +179,7 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
     return
   }
   sync.lock(&cp.lock)
+  cp_catch_up_locked(arena, cp)
   if !store_begin(cp.store) {
     sync.unlock(&cp.lock)
     try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
@@ -180,7 +197,12 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
   }
   cp.assignments_version += 1
   sync.unlock(&cp.lock)
-  if !cp_share_queued(arena, cp, queued) {
+  shared := cp_share_queued(arena, cp, queued)
+  if shared == ShareSuperseded {
+    try send_json(res, 409, json_err(arena, superseded_secret_error(arena, "deleted", ns, name)))
+    return
+  }
+  if shared == ShareQueued {
     try send_json(res, 202, strings.format(arena, "{{\"deleted\":true,\"shared\":false,\"namespace\":{},\"name\":{},\"message\":{}}}", json.write_string(arena, ns), json.write_string(arena, name), json.write_string(arena, strings.format(arena, "secret deleted on this server, but {}", NotYetSharedNote))))
     return
   }
