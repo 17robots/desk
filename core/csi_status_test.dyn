@@ -1,0 +1,154 @@
+// What the CSI backends report of a disk (`csi_volume_status`), how a stale claim is settled from
+// it, and the provision keys that let a provision started again adopt the disk it made.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+
+fn stale_attach(plugin: str, now: i64) PersistentVolumeRecord {
+  return PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, access_mode: "ReadWriteOnce", attached_node: "n1", phase: "attaching", intent: "n2", generation: 5, updated_at: now - VolumeClaimStaleSecs - 5 }
+}
+
+// A stale claim is settled as the backend reports the disk when its plugin has a `status` op, and
+// rolled back to where the volume was when it has none.
+fn test_a_stale_claim_is_settled_from_the_backends_status() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "csi-status")
+  defer remove_test_dir(arena, dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  // The attach to n2 went through before its replica died.
+  with_status := strings.format(arena, "{}/with-status.sh", dir)
+  write_script(arena, with_status, strings.format(arena, "#!/bin/sh\necho \"$1\" >> {}\nif [ \"$1\" = status ]; then echo '{{\"ok\":true,\"exists\":true,\"provider_id\":\"vol-1\",\"attached_node\":\"n2\",\"size_bytes\":1073741824}}'; exit 0; fi\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log))
+  without := strings.format(arena, "{}/without-status.sh", dir)
+  write_script(arena, without, "#!/bin/sh\necho '{\"ok\":true,\"provider_id\":\"vol-1\"}'\n")
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  now := now_unix_secs()
+
+  pv := stale_attach(with_status, now)
+  st := csi_volume_status(arena, &pv)
+  testing.expect(st.known && st.exists && bytes.equal(st.attached_node, "n2"), "the plugin reports the disk on n2")
+  upsert_persistent_volume(&store, &pv) catch {}
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{ have: true, rec: pv }
+  l := volume_ledger(arena, fake_volume_write, fake, false)
+  cluster := volume_test_cluster(arena, with_status, "1GiB")
+  on_n2 := db_on("n2")
+  err := reconcile_cluster_volumes(arena, &store, &l, &cluster, on_n2[..])
+  testing.expect(err.len == 0, err)
+  testing.expect(fake.rec.generation == 6 && bytes.equal(fake.rec.phase, "bound") && bytes.equal(fake.rec.attached_node, "n2"), "settled bound on n2, as the backend reports, in generation 6")
+  testing.expect(bytes.equal(read_text(arena, csi_log), "status\nstatus\n"), "the takeover asked for the status, and nothing is attached again")
+  evts := list_events(arena, &store, 10) catch []
+  found := false
+  for e in evts {
+    if bytes.equal(e.kind, "volume_stale_claim") && bytes.contains(e.message, "as the backend reports it: bound, attached to 'n2'") { found = true }
+  }
+  testing.expect(found, "the takeover is reported")
+
+  // Without a status op the claim is rolled back to n1, and the attach to n2 is made again.
+  old := stale_attach(without, now)
+  testing.expect(!csi_volume_status(arena, &old).known, "a plugin that answers anything else to `status` has none")
+  store2 := open_sqlite_store(arena, strings.format(arena, "{}/s2.db", dir)) catch {
+    testing.expect(false, "open store2")
+    return
+  }
+  defer close_store(&store2)
+  upsert_persistent_volume(&store2, &old) catch {}
+  fake2 := mem.push<FakeVolumeLedger>(arena)
+  fake2.* = FakeVolumeLedger{ have: true, rec: old }
+  l2 := volume_ledger(arena, fake_volume_write, fake2, false)
+  cluster2 := volume_test_cluster(arena, without, "1GiB")
+  testing.expect(reconcile_cluster_volumes(arena, &store2, &l2, &cluster2, on_n2[..]).len == 0, "reconciled")
+  testing.expect(fake2.rec.generation == 8 && bytes.equal(fake2.rec.attached_node, "n2"), "rolled back (6), then claimed (7) and attached to n2 (8)")
+
+  // A disk the backend no longer has is recorded failed, so it is provisioned again.
+  gone := CsiVolumeStatus{ known: true, exists: false }
+  rec := volume_settled_from_status(&pv, &gone, now)
+  testing.expect(bytes.equal(rec.phase, "failed") && rec.attached_node.len == 0 && rec.generation == 6, "a gone disk is failed")
+}
+
+fn test_cloud_status_answers_are_read() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pv := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "ebs", provider_id: "vol-0abc", size_bytes: 1073741824 }
+  attached := "<DescribeVolumesResponse><volumeSet><item><volumeId>vol-0abc</volumeId><size>20</size><availabilityZone>us-east-1a</availabilityZone><status>in-use</status><attachmentSet><item><volumeId>vol-0abc</volumeId><instanceId>i-123</instanceId><device>/dev/sdf</device><status>attached</status></item></attachmentSet></item></volumeSet></DescribeVolumesResponse>"
+  st := ebs_volume_status(arena, attached, &pv)
+  testing.expect(st.known && st.exists && bytes.equal(st.attached_node, "i-123") && st.size_bytes == 20 * 1073741824, "an attached EBS volume")
+  free := "<DescribeVolumesResponse><volumeSet><item><volumeId>vol-0abc</volumeId><size>1</size><status>available</status><attachmentSet/></item></volumeSet></DescribeVolumesResponse>"
+  st = ebs_volume_status(arena, free, &pv)
+  testing.expect(st.known && st.exists && st.attached_node.len == 0, "an available one")
+  moving := "<DescribeVolumesResponse><volumeSet><item><volumeId>vol-0abc</volumeId><size>1</size><status>in-use</status><attachmentSet><item><instanceId>i-123</instanceId><status>detaching</status></item></attachmentSet></item></volumeSet></DescribeVolumesResponse>"
+  testing.expect(!ebs_volume_status(arena, moving, &pv).known, "one being detached says nothing settled")
+
+  gpv := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "gce-pd", provider_id: "gce://p/z/desk-default-data", size_bytes: 1073741824 }
+  st = gce_disk_status(arena, "{\"name\":\"desk-default-data\",\"sizeGb\":\"30\",\"status\":\"READY\",\"users\":[\"https://compute.googleapis.com/compute/v1/projects/p/zones/z/instances/node-7\"]}", &gpv)
+  testing.expect(st.known && st.exists && bytes.equal(st.attached_node, "node-7") && st.size_bytes == 30 * 1073741824, "an attached GCE disk")
+  st = gce_disk_status(arena, "{\"name\":\"desk-default-data\",\"sizeGb\":\"10\",\"status\":\"READY\"}", &gpv)
+  testing.expect(st.known && st.attached_node.len == 0, "a free one")
+  testing.expect(!gce_disk_status(arena, "{\"status\":\"CREATING\"}", &gpv).known, "one being made says nothing settled")
+}
+
+// A provision is asked for under a key kept in its claim: started again after its replica died,
+// or after it failed asking for the same disk, it uses the same key, so the backend hands back the
+// disk the first attempt made.
+fn test_a_provision_started_again_uses_the_same_key() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "csi-keys")
+  defer remove_test_dir(arena, dir)
+  csi_log := strings.format(arena, "{}/csi.log", dir)
+  fail_flag := strings.format(arena, "{}/fail", dir)
+  plugin := strings.format(arena, "{}/csi.sh", dir)
+  write_script(arena, plugin, strings.format(arena, "#!/bin/sh\nif [ \"$1\" = provision ]; then echo \"$DESK_CSI_REQUEST\" >> {}; fi\nif [ \"$1\" = provision ] && [ -f {} ]; then echo '{{\"ok\":false,\"error\":\"timed out\"}}'; exit 0; fi\necho '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'\n", csi_log, fail_flag))
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  now := now_unix_secs()
+  cluster := volume_test_cluster(arena, plugin, "1GiB")
+  no_places: [0]Placement
+
+  // A stale provision claim under key K.
+  stale := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, size_bytes: 1073741824, access_mode: "ReadWriteOnce", phase: "provisioning", intent: "desk-pv-k1", generation: 1, updated_at: now - VolumeClaimStaleSecs - 5 }
+  upsert_persistent_volume(&store, &stale) catch {}
+  fake := mem.push<FakeVolumeLedger>(arena)
+  fake.* = FakeVolumeLedger{ have: true, rec: stale }
+  l := volume_ledger(arena, fake_volume_write, fake, false)
+  testing.expect(reconcile_cluster_volumes(arena, &store, &l, &cluster, no_places[..]).len == 0, "the stale provision is taken over")
+  testing.expect(bytes.contains(read_text(arena, csi_log), "\"idempotency_key\":\"desk-pv-k1\""), "and started again under its key")
+  testing.expect(bytes.equal(fake.rec.phase, "available") && fake.rec.intent.len == 0, "settled, without the key")
+
+  // A provision that fails keeps its key; asked again for the same disk it uses it again.
+  fs.write_all(fail_flag, "x") catch {}
+  store2 := open_sqlite_store(arena, strings.format(arena, "{}/s2.db", dir)) catch {
+    testing.expect(false, "open store2")
+    return
+  }
+  defer close_store(&store2)
+  fake2 := mem.push<FakeVolumeLedger>(arena)
+  fake2.* = FakeVolumeLedger{}
+  l2 := volume_ledger(arena, fake_volume_write, fake2, false)
+  testing.expect(reconcile_cluster_volumes(arena, &store2, &l2, &cluster, no_places[..]).len > 0, "the provision fails")
+  key := fake2.rec.intent
+  testing.expect(bytes.equal(fake2.rec.phase, "failed") && bytes.starts_with(key, "desk-pv-"), "failed, keeping its key")
+  fs.remove(fail_flag) catch {}
+  l3 := volume_ledger(arena, fake_volume_write, fake2, false)
+  testing.expect(reconcile_cluster_volumes(arena, &store2, &l3, &cluster, no_places[..]).len == 0, "the retry goes through")
+  testing.expect(bytes.contains(read_text(arena, csi_log), strings.format(arena, "\"idempotency_key\":\"{}\"}}\n{{", key)), "under the same key")
+
+  // Asked for another disk (a different size), a failed provision's key is not reused.
+  failed := fake2.rec
+  failed.phase = "failed"
+  failed.intent = "desk-pv-k2"
+  failed.size_bytes = 512
+  testing.expect(!bytes.equal(provision_key_for(arena, &failed, true, &cluster.volumes[0], 9, now), "desk-pv-k2"), "a different disk gets a new key")
+  failed.size_bytes = #cast(i64, cluster.volumes[0].size_bytes)
+  testing.expect(bytes.equal(provision_key_for(arena, &failed, true, &cluster.volumes[0], 9, now), "desk-pv-k2"), "the same disk keeps it")
+}

@@ -12,6 +12,7 @@
 use "core/bytes"
 use "core/crypto/hmac"
 use "core/io"
+use "core/parse"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -31,6 +32,28 @@ pub struct CsiOpResult {
   // An attach: the volume was detached from the node it was attached to first (an RWO fence),
   // whether or not the attach then succeeded.
   fenced: bool,
+}
+
+// What the backend reports of a disk (`csi_volume_status`).
+pub struct CsiVolumeStatus {
+  // The backend answered a status call: the rest can be trusted. False when the driver has no
+  // status call (local, nfs, a csi-exec plugin without the `status` op), the call failed, or the
+  // disk is in the middle of a change on the backend.
+  known: bool,
+  exists: bool,
+  provider_id: str,
+  // The node (instance) it is attached to, "" when none.
+  attached_node: str,
+  size_bytes: i64,
+}
+
+// A new key for a provision claim of `ns`/`name` in generation `generation` (at `now`), kept in
+// the claim's `intent`. The backend gets it as an idempotency key (the EBS ClientToken, the
+// csi-exec `idempotency_key`), so a provision started again under the same key (a stale claim
+// taken over) adopts the disk the first attempt made instead of making another.
+pub fn volume_provision_key(arena: *mem.Arena, ns: str, name: str, generation: i64, now: i64) str {
+  h := sha256_hex(arena, strings.format(arena, "desk-pv\n{}\n{}\n{}\n{}", ns, name, generation, now))
+  return strings.format(arena, "desk-pv-{}", h[..40])
 }
 
 fn csi_env(arena: *mem.Arena, key: str, fallback: str) str {
@@ -135,10 +158,34 @@ fn csi_bytes_to_gib(size_bytes: i64) i64 {
   return gib
 }
 
+// What a `csi-exec` plugin answered (`csi_exec_run`): `reply` is its JSON object, nil when it
+// printed something else (`text`).
+struct CsiExecReply {
+  ok: bool,
+  error: str,
+  reply: *const json.Value,
+  text: str,
+}
+
 // Executes an external `csi-exec` plugin binary with a JSON request in `DESK_CSI_REQUEST` and argument `<op>`.
 fn csi_exec_plugin(arena: *mem.Arena, plugin: str, op: str, payload_json: str) CsiOpResult {
+  r := csi_exec_run(arena, plugin, op, payload_json)
+  if !r.ok { return CsiOpResult{ ok: false, error: r.error } }
+  if r.reply == nil { return CsiOpResult{ ok: true, provider_id: r.text } }
+  ok := json.get<bool>(r.reply, "ok") catch true
+  if !ok {
+    err := json.get<str>(r.reply, "error") catch "CSI plugin returned ok=false"
+    return CsiOpResult{ ok: false, error: err }
+  }
+  pid := json.get<str>(r.reply, "provider_id") catch ""
+  mp := json.get<str>(r.reply, "mount_path") catch ""
+  return CsiOpResult{ ok: true, provider_id: pid, mount_path: mp }
+}
+
+// Runs `plugin <op>` with `payload_json` in `DESK_CSI_REQUEST`.
+fn csi_exec_run(arena: *mem.Arena, plugin: str, op: str, payload_json: str) CsiExecReply {
   if plugin.len == 0 {
-    return CsiOpResult{ ok: false, error: "csi-exec driver requires csi_plugin path" }
+    return CsiExecReply{ ok: false, error: "csi-exec driver requires csi_plugin path" }
   }
   args: [2][]const u8 = [plugin, op]
   env := array.make_in<[]const u8>(arena)
@@ -152,26 +199,22 @@ fn csi_exec_plugin(arena: *mem.Arena, plugin: str, op: str, payload_json: str) C
     process.Options{ environment: env.items, group: true },
     process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
   ) catch {
-    return CsiOpResult{ ok: false, error: strings.format(arena, "failed to invoke CSI plugin '{}' ({})", plugin, op) }
+    return CsiExecReply{ ok: false, error: strings.format(arena, "failed to invoke CSI plugin '{}' ({})", plugin, op) }
   }
   if !cap.exit.finished || cap.exit.code != 0 {
-    return CsiOpResult{ ok: false, error: strings.format(arena, "CSI plugin '{}' {} failed: {}", plugin, op, trim_ascii(cap.errors)) }
+    return CsiExecReply{ ok: false, error: strings.format(arena, "CSI plugin '{}' {} failed: {}", plugin, op, trim_ascii(cap.errors)) }
   }
-  parsed := json.parse(arena, trim_ascii(cap.output)) catch {
-    return CsiOpResult{ ok: true, provider_id: trim_ascii(cap.output) }
-  }
-  ok := json.get<bool>(parsed, "ok") catch true
-  if !ok {
-    err := json.get<str>(parsed, "error") catch "CSI plugin returned ok=false"
-    return CsiOpResult{ ok: false, error: err }
-  }
-  pid := json.get<str>(parsed, "provider_id") catch ""
-  mp := json.get<str>(parsed, "mount_path") catch ""
-  return CsiOpResult{ ok: true, provider_id: pid, mount_path: mp }
+  text := trim_ascii(cap.output)
+  no_reply: *const json.Value = nil
+  parsed := json.parse(arena, text) catch no_reply
+  return CsiExecReply{ ok: true, reply: parsed, text: text }
 }
 
-// Provisions a new volume on its configured CSI / cloud / local backend.
-pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const PersistentVolumeClaimSpec) CsiOpResult {
+// Provisions a new volume on its configured CSI / cloud / local backend. `key` (see
+// `volume_provision_key`) makes it idempotent where the backend allows: EBS takes it as the
+// ClientToken, a csi-exec plugin gets it as `idempotency_key`, and a GCE disk is named after the
+// volume, so an insert that finds the disk there adopts it.
+pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const PersistentVolumeClaimSpec, key: str) CsiOpResult {
   size_i64 := #cast(i64, claim.size_bytes)
   gib := csi_bytes_to_gib(size_i64)
   if bytes.equal(claim.driver, "local") {
@@ -204,6 +247,7 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
     if vtype.len == 0 { vtype = "gp3" }
     reg := csi_region_from_zone(az)
     body := strings.format(arena, "Action=CreateVolume&Version=2016-11-15&AvailabilityZone={}&Size={}&VolumeType={}", az, gib, vtype)
+    if key.len > 0 { body = strings.format(arena, "{}&ClientToken={}", body, key) }
     resp := csi_aws_ec2_call(arena, reg, body) catch {
       return CsiOpResult{ ok: false, error: "EBS CreateVolume HTTP call failed" }
     }
@@ -237,8 +281,17 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
     resp := native_http_do(arena, "POST", url, hdrs.items, payload, true, 30) catch {
       return CsiOpResult{ ok: false, error: "GCE Compute Disk insert call failed" }
     }
-    if !resp.ok {
+    // 409: the disk of that name exists, made by an earlier attempt whose answer was lost. It is
+    // adopted, unless it is smaller than asked for.
+    if !resp.ok && resp.status != 409 {
       return CsiOpResult{ ok: false, error: strings.format(arena, "GCE Disk insert failed (HTTP {})", resp.status) }
+    }
+    if resp.status == 409 {
+      found := PersistentVolumeRecord{ namespace: claim.namespace, name: claim.name, driver: "gce-pd", zone: az, size_bytes: size_i64 }
+      st := csi_volume_status(arena, &found)
+      if st.known && st.exists && st.size_bytes < size_i64 {
+        return CsiOpResult{ ok: false, error: strings.format(arena, "GCE disk {} exists with {} bytes, less than the {} asked for: resize or delete it", disk_name, st.size_bytes, size_i64) }
+      }
     }
     return CsiOpResult{
       ok: true,
@@ -249,16 +302,126 @@ pub fn csi_provision_volume(arena: *mem.Arena, state_dir: str, claim: *const Per
   if bytes.equal(claim.driver, "csi-exec") {
     payload := strings.format(
       arena,
-      "{{\"op\":\"provision\",\"namespace\":{},\"name\":{},\"size_bytes\":{},\"zone\":{},\"storage_class\":{}}}",
+      "{{\"op\":\"provision\",\"namespace\":{},\"name\":{},\"size_bytes\":{},\"zone\":{},\"storage_class\":{},\"idempotency_key\":{}}}",
       json.write_string(arena, claim.namespace),
       json.write_string(arena, claim.name),
       claim.size_bytes,
       json.write_string(arena, claim.zone),
       json.write_string(arena, claim.storage_class),
+      json.write_string(arena, key),
     )
     return csi_exec_plugin(arena, claim.csi_plugin, "provision", payload)
   }
   return CsiOpResult{ ok: false, error: strings.format(arena, "unsupported volume driver '{}'", claim.driver) }
+}
+
+// Asks the backend what became of `pv`'s disk: EBS DescribeVolumes, GCE disks.get, or the
+// optional `status` op of a csi-exec plugin. `known` is false when the driver has no such call,
+// the call failed, or the disk is changing on the backend right now.
+pub fn csi_volume_status(arena: *mem.Arena, pv: *const PersistentVolumeRecord) CsiVolumeStatus {
+  unknown := CsiVolumeStatus{}
+  if bytes.equal(pv.driver, "ebs") {
+    if pv.provider_id.len == 0 { return unknown }
+    reg := csi_region_from_zone(pv.zone)
+    body := strings.format(arena, "Action=DescribeVolumes&Version=2016-11-15&VolumeId.1={}", pv.provider_id)
+    resp := csi_aws_ec2_call(arena, reg, body) catch { return unknown }
+    if resp.status == 400 && bytes.contains(resp.body, "InvalidVolume.NotFound") { return CsiVolumeStatus{ known: true, exists: false } }
+    if !resp.ok { return unknown }
+    return ebs_volume_status(arena, resp.body, pv)
+  }
+  if bytes.equal(pv.driver, "gce-pd") {
+    ep := csi_env(arena, "DESK_GCE_ENDPOINT", "https://compute.googleapis.com")
+    proj := csi_env(arena, "GCP_PROJECT", "desk-project")
+    tok := csi_env(arena, "GCP_ACCESS_TOKEN", "")
+    az := pv.zone
+    if az.len == 0 { az = "us-central1-a" }
+    disk_name := strings.format(arena, "desk-{}-{}", pv.namespace, pv.name)
+    url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, proj, az, disk_name)
+    hdrs := array.make_borrowing<http.Header>(arena)
+    if tok.len > 0 { array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }) }
+    resp := native_http_do(arena, "GET", url, hdrs.items, "", true, 30) catch { return unknown }
+    if resp.status == 404 { return CsiVolumeStatus{ known: true, exists: false } }
+    if !resp.ok { return unknown }
+    return gce_disk_status(arena, resp.body, pv)
+  }
+  if bytes.equal(pv.driver, "csi-exec") {
+    payload := strings.format(
+      arena,
+      "{{\"op\":\"status\",\"namespace\":{},\"name\":{},\"provider_id\":{},\"node\":{},\"generation\":{}}}",
+      json.write_string(arena, pv.namespace),
+      json.write_string(arena, pv.name),
+      json.write_string(arena, pv.provider_id),
+      json.write_string(arena, pv.attached_node),
+      pv.generation,
+    )
+    r := csi_exec_run(arena, pv.csi_plugin, "status", payload)
+    if !r.ok || r.reply == nil { return unknown }
+    return csi_exec_status(r.reply, pv)
+  }
+  return unknown
+}
+
+// The status in a csi-exec plugin's answer to `status`: it must say `exists` (a boolean), so a
+// plugin that does not know the op (and answers anything else) is taken as having no status call.
+pub fn csi_exec_status(reply: *const json.Value, pv: *const PersistentVolumeRecord) CsiVolumeStatus {
+  if !(json.get<bool>(reply, "ok") catch true) { return CsiVolumeStatus{} }
+  ex := json.object_get(reply, "exists")
+  if !json.is_bool(ex) { return CsiVolumeStatus{} }
+  if !ex.boolean { return CsiVolumeStatus{ known: true, exists: false } }
+  return CsiVolumeStatus{
+    known: true,
+    exists: true,
+    provider_id: json.get<str>(reply, "provider_id") catch pv.provider_id,
+    attached_node: json.get<str>(reply, "attached_node") catch "",
+    size_bytes: json.get<i64>(reply, "size_bytes") catch pv.size_bytes,
+  }
+}
+
+// The status in an EBS DescribeVolumes answer for one volume.
+pub fn ebs_volume_status(arena: *mem.Arena, body: []const u8, pv: *const PersistentVolumeRecord) CsiVolumeStatus {
+  vid := csi_extract_xml_tag(body, "<volumeId>", "</volumeId>")
+  if vid.len == 0 { return CsiVolumeStatus{ known: true, exists: false } }
+  // A disk being made, attached or detached right now says nothing settled.
+  state := csi_extract_xml_tag(body, "<status>", "</status>")
+  if bytes.equal(state, "creating") || bytes.equal(state, "deleting") || bytes.equal(state, "error") { return CsiVolumeStatus{} }
+  if bytes.contains(body, "<status>attaching</status>") || bytes.contains(body, "<status>detaching</status>") { return CsiVolumeStatus{} }
+  if bytes.equal(state, "deleted") { return CsiVolumeStatus{ known: true, exists: false } }
+  size := pv.size_bytes
+  gib := parse.value<i64>(csi_extract_xml_tag(body, "<size>", "</size>")) catch 0
+  if gib > 0 { size = gib * 1073741824 }
+  node := ""
+  att := csi_extract_xml_tag(body, "<attachmentSet>", "</attachmentSet>")
+  if bytes.contains(att, "<status>attached</status>") { node = csi_extract_xml_tag(att, "<instanceId>", "</instanceId>") }
+  _ = arena
+  return CsiVolumeStatus{ known: true, exists: true, provider_id: vid, attached_node: node, size_bytes: size }
+}
+
+// The status in a GCE disks.get answer.
+pub fn gce_disk_status(arena: *mem.Arena, body: []const u8, pv: *const PersistentVolumeRecord) CsiVolumeStatus {
+  no_disk: *const json.Value = nil
+  disk := json.parse(arena, body) catch no_disk
+  if disk == nil { return CsiVolumeStatus{} }
+  if !bytes.equal(json.get<str>(disk, "status") catch "", "READY") { return CsiVolumeStatus{} }
+  size := pv.size_bytes
+  gib := parse.value<i64>(json.get<str>(disk, "sizeGb") catch "") catch 0
+  if gib > 0 { size = gib * 1073741824 }
+  node := ""
+  users := json.object_get(disk, "users")
+  if json.is_array(users) && users.first != nil {
+    if users.first.next != nil { return CsiVolumeStatus{} }
+    if json.is_string(users.first) { node = csi_last_path_segment(users.first.text) }
+  }
+  return CsiVolumeStatus{ known: true, exists: true, provider_id: pv.provider_id, attached_node: node, size_bytes: size }
+}
+
+// The last segment of a resource URL (`.../instances/node-1` -> `node-1`).
+fn csi_last_path_segment(s: str) str {
+  i := s.len
+  for i > 0 {
+    i -= 1
+    if s[i] == '/' { return s[i + 1..] }
+  }
+  return s
 }
 
 // Detaches a persistent volume from its currently attached node (fencing step prior to failover attach).
@@ -729,10 +892,59 @@ pub fn stale_claim_message(arena: *mem.Arena, pv: *const PersistentVolumeRecord,
   )
 }
 
-// Takes over a stale claim `pv` (in progress, not a provision): rolls it back in the next
-// generation and reports it. Returns the rolled-back record, or name "" when the takeover was
-// refused (see `l.outcome`).
+// Stale claim `pv` settled as the backend reports its disk (`st`, known), in the next generation:
+// attached where the backend says (bound) or nowhere (available), at the size it reports; a disk
+// that is gone is recorded failed, so the next reconcile provisions it again.
+pub fn volume_settled_from_status(pv: *const PersistentVolumeRecord, st: *const CsiVolumeStatus, now: i64) PersistentVolumeRecord {
+  rec := pv.*
+  rec.intent = ""
+  rec.generation = pv.generation + 1
+  rec.updated_at = now
+  if !st.exists {
+    rec.attached_node = ""
+    rec.phase = "failed"
+    return rec
+  }
+  if st.provider_id.len > 0 { rec.provider_id = st.provider_id }
+  if st.size_bytes > 0 { rec.size_bytes = st.size_bytes }
+  rec.attached_node = st.attached_node
+  rec.phase = "available"
+  if rec.attached_node.len > 0 { rec.phase = "bound" }
+  return rec
+}
+
+// What a stale claim `pv` settled from the backend's status (`rec`) is reported as.
+pub fn stale_claim_settled_message(arena: *mem.Arena, pv: *const PersistentVolumeRecord, rec: *const PersistentVolumeRecord, now: i64) str {
+  what := "the change"
+  if bytes.equal(pv.phase, "attaching") { what = strings.format(arena, "the attach to '{}'", pv.intent) }
+  if bytes.equal(pv.phase, "expanding") { what = strings.format(arena, "the expansion to {} bytes", pv.intent) }
+  if bytes.equal(pv.phase, "detaching") { what = strings.format(arena, "the detach from '{}'", pv.attached_node) }
+  if bytes.equal(rec.phase, "failed") {
+    return strings.format(arena, "{} claimed {}s ago (generation {}) never finished, and the backend no longer has disk {}: the volume is recorded failed and is provisioned again", what, now - pv.updated_at, pv.generation, pv.provider_id)
+  }
+  return strings.format(arena, "{} claimed {}s ago (generation {}) never finished; the volume is recorded as the backend reports it: {}, attached to '{}', {} bytes (provider id {})", what, now - pv.updated_at, pv.generation, rec.phase, rec.attached_node, rec.size_bytes, rec.provider_id)
+}
+
+// Takes over a stale claim `pv` (in progress, not a provision): settles it as the backend reports
+// the disk when it can say (`csi_volume_status`), else rolls it back to where the volume was, in
+// the next generation either way, and reports it. Returns the settled record, or name "" when the
+// takeover was refused (see `l.outcome`).
 fn vol_take_over(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, now: i64) PersistentVolumeRecord {
+  st := CsiVolumeStatus{}
+  if l == nil || !l.plan_only {
+    vol_unlock(l)
+    st = csi_volume_status(arena, pv)
+    vol_relock(l)
+  }
+  if st.known {
+    rec := volume_settled_from_status(pv, &st, now)
+    if volume_claim(arena, store, l, &rec, pv.generation) != VolumeWritten { return PersistentVolumeRecord{} }
+    vol_put(store, l, &rec)
+    msg := stale_claim_settled_message(arena, pv, &rec, now)
+    console.eprintln("desk server: volume {}/{}: {}", pv.namespace, pv.name, msg)
+    vol_event(store, l, pv.namespace, pv.name, "volume_stale_claim", msg)
+    return rec
+  }
   back := volume_rolled_back(pv, now)
   if volume_claim(arena, store, l, &back, pv.generation) != VolumeWritten { return PersistentVolumeRecord{} }
   vol_put(store, l, &back)
@@ -740,6 +952,19 @@ fn vol_take_over(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, 
   console.eprintln("desk server: volume {}/{}: {}", pv.namespace, pv.name, msg)
   vol_event(store, l, pv.namespace, pv.name, "volume_stale_claim", msg)
   return back
+}
+
+// The provision key (see `volume_provision_key`) of a provision claim of `claim` in generation
+// `generation` over the local record `pv` (`found`): the key of a provision that never finished
+// (stale) or failed asking for the same disk, so the disk it may have made is adopted; else a new
+// one.
+fn provision_key_for(arena: *mem.Arena, pv: *const PersistentVolumeRecord, found: bool, claim: *const PersistentVolumeClaimSpec, generation: i64, now: i64) str {
+  if found && pv.intent.len > 0 {
+    if bytes.equal(pv.phase, "provisioning") { return pv.intent }
+    same := pv.size_bytes == #cast(i64, claim.size_bytes) && bytes.equal(pv.zone, claim.zone) && bytes.equal(pv.storage_class, claim.storage_class) && bytes.equal(pv.driver, claim.driver)
+    if bytes.equal(pv.phase, "failed") && same { return pv.intent }
+  }
+  return volume_provision_key(arena, claim.namespace, claim.name, generation, now)
 }
 
 // Reconciles all declared PVCs in `cluster.volumes` against scheduled `placements`:
@@ -784,6 +1009,7 @@ pub fn reconcile_cluster_volumes(
         attached_node: "",
         mount_path: "",
         phase: "provisioning",
+        intent: provision_key_for(arena, &pv, found, &claim, expect + 1, now),
         generation: expect + 1,
         updated_at: now,
       }
@@ -791,14 +1017,21 @@ pub fn reconcile_cluster_volumes(
       if r != VolumeWritten { return vol_claim_error(arena, r, claim.namespace, claim.name) }
       if found && bytes.equal(pv.phase, "provisioning") {
         // A provision claimed this long ago never finished: the replica that ran it likely died
-        // during the backend call, which may have made a disk nobody records. Taken over (only by
-        // the replica whose claim won), it is reported, so an operator can find and remove it.
+        // during the backend call, which may have made a disk. Taken over (only by the replica
+        // whose claim won), it is started again under the same key, so a backend that honors it
+        // hands back that disk; one made under no key (by an older release) is reported, so an
+        // operator can find and remove it.
         orphan := orphaned_volume_message(arena, &pv, now)
+        kind := "volume_orphan"
+        if pv.intent.len > 0 {
+          kind = "volume_stale_claim"
+          orphan = strings.format(arena, "the provision claimed {}s ago (generation {}) never finished; it is started again with the same provision key ({}), so a disk it made is adopted (ebs, gce-pd, and csi-exec plugins that honor idempotency_key)", now - pv.updated_at, pv.generation, pv.intent)
+        }
         console.eprintln("desk server: volume {}/{}: {}", claim.namespace, claim.name, orphan)
-        vol_event(store, l, claim.namespace, claim.name, "volume_orphan", orphan)
+        vol_event(store, l, claim.namespace, claim.name, kind, orphan)
       }
       vol_unlock(l)
-      pr := csi_provision_volume(arena, store.state_dir, &claim)
+      pr := csi_provision_volume(arena, store.state_dir, &claim, next.intent)
       vol_relock(l)
       done := next
       done.generation = next.generation + 1
@@ -811,6 +1044,8 @@ pub fn reconcile_cluster_volumes(
       done.provider_id = pr.provider_id
       done.mount_path = pr.mount_path
       done.phase = "available"
+      // A failed provision keeps its key, so a retry for the same disk adopts what it may have made.
+      done.intent = ""
       vol_settle(arena, store, l, &done, next.generation)
       vol_event(store, l, claim.namespace, claim.name, "volume_provision", strings.format(arena, "provisioned {} ({}, {} bytes)", done.provider_id, done.driver, done.size_bytes))
       pv = done
