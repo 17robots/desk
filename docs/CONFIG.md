@@ -77,7 +77,7 @@ workloads {
 
 Declare workloads as a keyed map (`workloads { api { ... } }`, where the key sets `name`) or an ordered list (`workloads = [...]`), inline or inherited via `extend "./base/api.dcf"`. Every shorthand expands to a full structured table whenever you need finer control:
 
-**Names.** Workload, namespace, resource, volume, quota, cluster network and network-policy names (and the cluster name) must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. A revision desk stored before these rules (e.g. with a workload `Api.v2`) keeps scheduling, routing and scaling; the server logs a warning at start, and the next apply must rename it. Node names (`desk agent --name`) may also use uppercase letters and `.`.
+**Names.** Workload, namespace, resource, volume, quota, cluster network and network-policy names must be 1–63 characters of lowercase `a-z`, `0-9`, `-` or `_`, starting and ending with a letter or digit. The cluster name and resource kinds may be 1–253 characters of letters, digits, `.`, `-` or `_`, not starting with `.` or `-`. Manifests with other names are rejected at load time, so they cannot reach shell commands, file paths or nftables rules. A revision desk stored before these rules (e.g. with a workload `Api.v2`) keeps scheduling, routing and scaling; the server logs a warning at start, and the next apply must rename it. Node names (`desk agent --name`) may also use uppercase letters and `.`.
 
 
 ```dcf
