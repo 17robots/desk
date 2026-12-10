@@ -1,0 +1,107 @@
+// External operator registrations under `desk server --pg-url`: shared through `desk_operators`
+// like the other tables pulled by sequence (see `pg_seq_write`). A registration is written there
+// by the server that took it (`POST /api/v1/operators`), a removal leaves a tombstone, and every
+// replica takes both in order on its next pull. A server without Postgres keeps them in its state
+// file only.
+//
+// On its first start with Postgres a replica uploads the registrations its state file already
+// holds (`ha_seed_operators`) before it pulls anything: a kind Postgres does not have is added, one
+// it has with the same endpoint is kept, one removed through a running replica (a tombstone) stays
+// removed, and one it has with another endpoint is a conflict the replica refuses to start on,
+// naming both, rather than pick one.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use pgdb "std/db/postgres"
+
+// Applies `desk_operators` rows (kind, mode, endpoint, schema_dcf, registered_at, deleted, seq)
+// pulled from cursor `from`: a tombstone removes the local registration. Returns the next cursor.
+pub fn apply_operator_rows(store: *const StateStore, rows: []const pgdb.Row, from: i64) i64 {
+  next := from
+  for row in rows {
+    if row.fields.len < 7 { continue }
+    f := row.fields
+    if pg_bool(f[5].value) {
+      delete_operator(store, f[0].value) catch {}
+    } else {
+      op := OperatorRecord{ kind: f[0].value, mode: f[1].value, endpoint: f[2].value, schema_dcf: f[3].value, registered_at: pg_i64(f[4].value) }
+      upsert_operator(store, &op) catch {}
+    }
+    next = seq_next(next, &row, 6)
+  }
+  return next
+}
+
+fn operator_params(arena: *mem.Arena, op: *const OperatorRecord) [5][]const u8 {
+  return [op.kind, op.mode, op.endpoint, op.schema_dcf, strings.format(arena, "{}", op.registered_at)]
+}
+
+// Shares registration `op` (replacing the kind's registration or tombstone). False when Postgres
+// did not take it.
+pub fn ha_share_operator(arena: *mem.Arena, ha: *HaPostgres, op: *const OperatorRecord) bool {
+  params := operator_params(arena, op)
+  return pg_seq_write(arena, ha, DeskOperatorsLockId, "INSERT INTO desk_operators (kind, mode, endpoint, schema_dcf, registered_at, deleted, seq) VALUES ($1, $2, $3, $4, $5::bigint, false, nextval('desk_operators_seq')) ON CONFLICT (kind) DO UPDATE SET mode = EXCLUDED.mode, endpoint = EXCLUDED.endpoint, schema_dcf = EXCLUDED.schema_dcf, registered_at = EXCLUDED.registered_at, deleted = false, seq = EXCLUDED.seq", params[..])
+}
+
+// Shares the removal of `kind` as a tombstone. False when Postgres did not take it.
+pub fn ha_share_operator_removal(arena: *mem.Arena, ha: *HaPostgres, kind: str) bool {
+  params: [2][]const u8 = [kind, strings.format(arena, "{}", now_unix_secs())]
+  return pg_seq_write(arena, ha, DeskOperatorsLockId, "INSERT INTO desk_operators (kind, mode, endpoint, schema_dcf, registered_at, deleted, seq) VALUES ($1, 'http', '', '', $2::bigint, true, nextval('desk_operators_seq')) ON CONFLICT (kind) DO UPDATE SET endpoint = '', schema_dcf = '', registered_at = EXCLUDED.registered_at, deleted = true, seq = EXCLUDED.seq", params[..])
+}
+
+// A registration as Postgres holds it.
+pub struct SharedOperator {
+  kind: str,
+  mode: str,
+  endpoint: str,
+  deleted: bool,
+}
+
+// The local registrations (`local`) that Postgres (`shared`) holds for another endpoint, as one
+// message naming both ("" when there are none).
+pub fn operator_seed_conflicts(arena: *mem.Arena, local: []const OperatorRecord, shared: []const SharedOperator) str {
+  b := strings.Builder{ arena: arena }
+  n: usize = 0
+  for lo in local {
+    for sh in shared {
+      if !bytes.equal(sh.kind, lo.kind) || sh.deleted { continue }
+      if bytes.equal(sh.endpoint, lo.endpoint) && bytes.equal(sh.mode, lo.mode) { continue }
+      if n > 0 { strings.push(&b, "; ") }
+      strings.push(&b, strings.format(arena, "kind '{}' is registered at {} in this state store and at {} in PostgreSQL", lo.kind, lo.endpoint, sh.endpoint))
+      n += 1
+    }
+  }
+  if n == 0 { return "" }
+  return strings.format(arena, "refusing to start: the operator registrations in this state store conflict with the ones the other replicas share: {}. Keep one: remove the local one (`desk operator rm <kind> --state <this state file>`, with this server stopped) or change the shared one through a running replica (`desk operator register <kind> <url>`), then start this server again.", strings.bytes(&b))
+}
+
+// What became of uploading this replica's registrations (`ha_seed_operators`).
+pub struct OperatorSeed {
+  // Postgres answered: false leaves the upload (and every pull) for later.
+  reached: bool,
+  // Why this replica may not start ("" when it may).
+  conflict: str,
+}
+
+// Uploads the registrations in `store` that Postgres does not hold (a tombstone is kept: the removal
+// was made through a running replica, after this state file was last written), then reads back what it holds for them: one registered there for another endpoint is a conflict.
+pub fn ha_seed_operators(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) OperatorSeed {
+  local := list_operators(arena, store) catch []
+  for op in local {
+    params := operator_params(arena, &op)
+    ok := pg_seq_write(arena, ha, DeskOperatorsLockId, "INSERT INTO desk_operators (kind, mode, endpoint, schema_dcf, registered_at, deleted, seq) VALUES ($1, $2, $3, $4, $5::bigint, false, nextval('desk_operators_seq')) ON CONFLICT (kind) DO NOTHING", params[..])
+    if !ok { return OperatorSeed{} }
+  }
+  none: [0][]const u8
+  res := ha_query(arena, ha, "SELECT kind, mode, endpoint, deleted FROM desk_operators", none[..])
+  if !res.ok { return OperatorSeed{} }
+  shared := array.make_borrowing<SharedOperator>(arena)
+  for row in res.rows {
+    if row.fields.len < 4 { continue }
+    f := row.fields
+    array.push(&shared, SharedOperator{ kind: f[0].value, mode: f[1].value, endpoint: f[2].value, deleted: pg_bool(f[3].value) })
+  }
+  return OperatorSeed{ reached: true, conflict: operator_seed_conflicts(arena, local, shared.items) }
+}

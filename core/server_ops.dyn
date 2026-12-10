@@ -415,3 +415,136 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
   }
   try send_json(res, 200, strings.format(arena, "{{\"ok\":{}}}", found))
 }
+
+// External operator registrations (see core/ha_operators.dyn): cluster-wide admins only. Under
+// --pg-url a change is written to Postgres first and then pulled here with every other replica's
+// changes, in the order they were written; without Postgres it is written to the state file.
+fn operator_admin_status(arena: *mem.Arena, auth: *const AuthSubject, req: *const http.Request, cp: *ControlPlane) u16 {
+  if !auth.ok { return 401 }
+  if !rbac_allows_cluster_verb(arena, cp, auth, req, "admin") { return 403 }
+  return 0
+}
+
+fn operator_auth_error(arena: *mem.Arena, status: u16) str {
+  if status == 401 { return json_err(arena, "unauthorized") }
+  return json_err(arena, "RBAC denied: cluster-wide admin permission required for operator registrations")
+}
+
+fn operator_json(arena: *mem.Arena, op: *const OperatorRecord) str {
+  return strings.format(arena, "{{\"kind\":{},\"mode\":{},\"endpoint\":{},\"schema_len\":{},\"registered_at\":{}}}", json.write_string(arena, op.kind), json.write_string(arena, op.mode), json.write_string(arena, op.endpoint), op.schema_dcf.len, op.registered_at)
+}
+
+fn cp_list_operators(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  denied := operator_admin_status(arena, &auth, req, cp)
+  if denied != 0 {
+    try send_json(res, denied, operator_auth_error(arena, denied))
+    return
+  }
+  sync.lock(&cp.lock)
+  ops := list_operators(arena, cp.store) catch []
+  sync.unlock(&cp.lock)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"operators\":[")
+  for i in 0..ops.len {
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, operator_json(arena, &ops[i]))
+  }
+  strings.push(&b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  denied := operator_admin_status(arena, &auth, req, cp)
+  if denied != 0 {
+    try send_json(res, denied, operator_auth_error(arena, denied))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  endpoint := json.get<str>(parsed, "endpoint") catch ""
+  if kind.len == 0 || endpoint.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing 'kind' or 'endpoint'"))
+    return
+  }
+  if !is_valid_dotted_name(kind) {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "invalid operator kind \"{}\": use letters, digits, '.', '-' or '_'", printable_name(arena, kind))))
+    return
+  }
+  if !bytes.starts_with(endpoint, "http://") && !bytes.starts_with(endpoint, "https://") {
+    try send_json(res, 400, json_err(arena, "the operator endpoint must start with http:// or https://"))
+    return
+  }
+  // Its schema is fetched and checked without cp.lock.
+  rec := fetch_http_operator_record(arena, kind, endpoint) catch {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "failed to fetch or validate the CRD schema from {}/schema", endpoint)))
+    return
+  }
+  if cp.ha.enabled && !ha_share_operator(arena, &cp.ha, &rec) {
+    try send_json(res, 503, json_err(arena, "the operator registration could not be confirmed through PostgreSQL (it may or may not have been taken); retry"))
+    return
+  }
+  sync.lock(&cp.lock)
+  if cp.ha.enabled {
+    cp_catch_up_locked(arena, cp)
+  } else {
+    upsert_operator(cp.store, &rec) catch {
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(arena, "failed to store the operator registration"))
+      return
+    }
+  }
+  record_audit(cp.store, auth.subject, "operator_register", kind, "ok", endpoint) catch {}
+  sync.unlock(&cp.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"registered\":true,\"operator\":{}}}", operator_json(arena, &rec)))
+}
+
+fn cp_delete_operator(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  auth := auth_subject(arena, req, cp)
+  denied := operator_admin_status(arena, &auth, req, cp)
+  if denied != 0 {
+    try send_json(res, denied, operator_auth_error(arena, denied))
+    return
+  }
+  kind := http.param(req, "kind") catch ""
+  if kind.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing operator kind"))
+    return
+  }
+  sync.lock(&cp.lock)
+  cp_catch_up_locked(arena, cp)
+  no_op := OperatorRecord{}
+  known := get_operator(arena, cp.store, kind) catch no_op
+  sync.unlock(&cp.lock)
+  if known.kind.len == 0 {
+    try send_json(res, 404, json_err(arena, strings.format(arena, "no operator is registered for kind '{}'", printable_name(arena, kind))))
+    return
+  }
+  if cp.ha.enabled && !ha_share_operator_removal(arena, &cp.ha, kind) {
+    try send_json(res, 503, json_err(arena, "the operator removal could not be confirmed through PostgreSQL (it may or may not have been taken); retry"))
+    return
+  }
+  sync.lock(&cp.lock)
+  if cp.ha.enabled {
+    cp_catch_up_locked(arena, cp)
+  } else {
+    delete_operator(cp.store, kind) catch {
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(arena, "failed to remove the operator registration"))
+      return
+    }
+  }
+  record_audit(cp.store, auth.subject, "operator_rm", kind, "ok", known.endpoint) catch {}
+  sync.unlock(&cp.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"removed\":true,\"kind\":{}}}", json.write_string(arena, kind)))
+}

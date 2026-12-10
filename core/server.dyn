@@ -105,6 +105,9 @@ struct ControlPlane {
   revoked: *RevokedSnapshot,
   // `assignments_version`, mirrored for readers that do not hold cp.lock (`cp_bump_version_locked`).
   auth_version: u64,
+  // HA: this replica's operator registrations were uploaded to Postgres (see core/ha_operators.dyn);
+  // nothing is pulled before.
+  operators_seeded: bool,
   lock: sync.Mutex,
 }
 
@@ -121,7 +124,7 @@ struct RevokedSnapshot {
 // Stands in for `ha_publish_placements` in tests; returns one of its Publish* outcomes.
 pub type PlacementPublishFn = fn(rawptr, []const SecretCipher) i32
 
-server_routes: [40]http.Route<ControlPlane> = [
+server_routes: [43]http.Route<ControlPlane> = [
   http.get("/ui", cp_web_ui),
   http.get("/ui/", cp_web_ui),
   http.get("/api/v1/health", cp_health),
@@ -151,6 +154,9 @@ server_routes: [40]http.Route<ControlPlane> = [
   http.get("/api/v1/audit/verify", cp_audit_verify),
   http.post("/api/v1/alerts/test", cp_test_alert),
   http.post("/api/v1/tokens/revoke", cp_revoke_token),
+  http.get("/api/v1/operators", cp_list_operators),
+  http.post("/api/v1/operators", cp_register_operator),
+  http.delete("/api/v1/operators/:kind", cp_delete_operator),
   http.post("/api/v1/down", cp_down),
   http.get("/api/v1/secrets", cp_list_secrets),
   http.post("/api/v1/secrets", cp_put_secret),
@@ -297,10 +303,28 @@ fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
 // Pulls what other replicas changed (`ha_sync_from_postgres`), and makes the revocations among it
 // visible to token checks at once. Returns true when anything changed. Caller holds cp.lock.
 fn cp_pull_shared_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
+  if !cp_seed_operators_locked(arena, cp) { return false }
   changed := ha_sync_from_postgres(arena, &cp.ha, cp.store)
   cp_refresh_revoked_locked(cp, false)
   if changed { cp_bump_version_locked(cp) }
   return changed
+}
+
+// On the first start with Postgres, uploads the operator registrations of this replica's state file
+// before anything is pulled (a pull would replace them), and stops the server when one conflicts
+// with a shared one. Returns false while that could not be done (Postgres did not answer).
+fn cp_seed_operators_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
+  if cp.operators_seeded { return true }
+  if bytes.equal(local_meta_get(arena, cp.store, "ha_operators_seeded"), "1") {
+    cp.operators_seeded = true
+    return true
+  }
+  seed := ha_seed_operators(arena, &cp.ha, cp.store)
+  if !seed.reached { return false }
+  cp_stop_if_refused(cp, seed.conflict)
+  local_meta_set(cp.store, "ha_operators_seeded", "1")
+  cp.operators_seeded = true
+  return true
 }
 
 // Bumps `assignments_version` (cached RBAC policies and agents' views are rebuilt) and its mirror
@@ -1257,7 +1281,7 @@ pub fn serve_control_plane_opts(
     // Load the shared state before serving: a change made from a cache that has not seen the
     // shared placement set would only be refused as a conflict.
     sync_arena := mem.arena_alloc(0)
-    _ = ha_sync_from_postgres(sync_arena, &cp.ha, cp.store)
+    _ = cp_pull_shared_locked(sync_arena, &cp)
     mem.arena_release(sync_arena)
     cp_init_event_sharing(tok_arena, &cp)
   }

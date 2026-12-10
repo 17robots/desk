@@ -1,0 +1,56 @@
+// Operator registrations shared through PostgreSQL (core/ha_operators.dyn), checked without a
+// PostgreSQL server: pulled rows and tombstones, and the conflicts the first start refuses.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+use pgdb "std/db/postgres"
+
+fn operator_row(kind: str, endpoint: str, deleted: str, seq: str) [7]pgdb.Field {
+  return [pgdb.Field{ value: kind }, pgdb.Field{ value: "http" }, pgdb.Field{ value: endpoint }, pgdb.Field{ value: "size: u16 = 1\n" }, pgdb.Field{ value: "1700000000" }, pgdb.Field{ value: deleted }, pgdb.Field{ value: seq }]
+}
+
+fn test_shared_operator_registrations_and_tombstones_are_pulled_in_order() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := new_test_dir(arena, "shared-operators")
+  defer remove_test_dir(arena, dir)
+  store := open_sqlite_store(arena, strings.format(arena, "{}/s.db", dir)) catch {
+    testing.expect(false, "open store")
+    return
+  }
+  defer close_store(&store)
+  add := operator_row("vault", "http://10.0.0.5:17920", "f", "4")
+  rows: [1]pgdb.Row = [pgdb.Row{ fields: add[..] }]
+  next := apply_operator_rows(&store, rows[..], 0)
+  testing.expect(next == 5, "the cursor moves past seq 4")
+  none := OperatorRecord{}
+  got := get_operator(arena, &store, "vault") catch none
+  testing.expect(bytes.equal(got.endpoint, "http://10.0.0.5:17920") && bytes.equal(got.mode, "http"), "a shared registration is taken")
+
+  // A re-registration and then a removal, pulled together: the last one counts.
+  moved := operator_row("vault", "http://10.0.0.6:17920", "f", "6")
+  gone := operator_row("vault", "", "t", "9")
+  both: [2]pgdb.Row = [pgdb.Row{ fields: moved[..] }, pgdb.Row{ fields: gone[..] }]
+  testing.expect(apply_operator_rows(&store, both[..], next) == 10, "the cursor moves past the tombstone")
+  after := get_operator(arena, &store, "vault") catch none
+  testing.expect(after.kind.len == 0, "the tombstone removes the registration here too")
+}
+
+fn test_a_first_start_refuses_conflicting_operator_registrations() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  local: [2]OperatorRecord = [
+    OperatorRecord{ kind: "vault", mode: "http", endpoint: "http://10.0.0.5:17920" },
+    OperatorRecord{ kind: "kafka", mode: "http", endpoint: "http://10.0.0.7:17921" },
+  ]
+  same: [1]SharedOperator = [SharedOperator{ kind: "vault", mode: "http", endpoint: "http://10.0.0.5:17920" }]
+  testing.expect(operator_seed_conflicts(arena, local[..], same[..]).len == 0, "the same registration is no conflict")
+  removed: [1]SharedOperator = [SharedOperator{ kind: "vault", mode: "http", endpoint: "", deleted: true }]
+  testing.expect(operator_seed_conflicts(arena, local[..], removed[..]).len == 0, "a tombstone is no conflict (the pull removes the local one)")
+  other: [2]SharedOperator = [SharedOperator{ kind: "vault", mode: "http", endpoint: "http://10.0.0.9:17920" }, SharedOperator{ kind: "redis", mode: "http", endpoint: "http://x" }]
+  msg := operator_seed_conflicts(arena, local[..], other[..])
+  testing.expect(bytes.starts_with(msg, "refusing to start") && bytes.contains(msg, "kind 'vault' is registered at http://10.0.0.5:17920 in this state store and at http://10.0.0.9:17920 in PostgreSQL"), msg)
+  testing.expect(!bytes.contains(msg, "kafka") && !bytes.contains(msg, "redis"), "only the conflicting kind is named")
+}
