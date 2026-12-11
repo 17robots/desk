@@ -25,7 +25,7 @@ Single ~1.3 MB native binary uniting local dev hot-reload, Kubernetes-scale mult
 # Build & install to ~/.local/bin/desk (+ install schemas for dcf lsp)
 just install
 
-# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+# Upgrade later to the newest release (signature and SHA-256 verified; mise installs use `mise upgrade`)
 desk self-update            # or: desk self-update --check, desk self-update 1.2.3
 
 # Scaffold or convert an existing Docker Compose app
@@ -97,6 +97,31 @@ Upgrade the server and its agents together: state databases from earlier release
 - **Configuration & CLI Reference:** [docs/CONFIG.md](docs/CONFIG.md)
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Full-Stack Runnable Demo (`dam` + Podman + `desk`):** [examples/fullstack_demo/demo.sh](examples/fullstack_demo/demo.sh)
+
+## Verifying a release
+
+Releases from v0.27.1 on publish, beside the archives, `SHA256SUMS.txt`, its Ed25519
+signature `SHA256SUMS.txt.minisig`, and GitHub build provenance attestations for every
+archive and `SHA256SUMS.txt`.
+
+- `desk self-update` checks the signature against the 17robots release keys built into the
+  binary before it trusts `SHA256SUMS.txt`, and refuses a release from v0.27.1 on whose
+  signature is missing, does not verify, names another release or comes from an unknown key.
+  `scripts/install.sh` does the same with `minisign` or OpenSSL 3; with neither (a stock
+  Mac has only LibreSSL, which cannot) it refuses such a release: `brew install minisign`. mise (`github:17robots/desk`) checks the attestations on install.
+- By hand, next to the downloaded archive, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`:
+
+  ```sh
+  minisign -Vm SHA256SUMS.txt -P RWRKdZ5kBBYIE4uzvPmLWJJbB97SPP7NxGiTYpUy3BJaouSl7H5vx/ix
+  sha256sum -c --ignore-missing SHA256SUMS.txt
+  gh attestation verify desk-VERSION-linux-x86_64.tar.gz -R 17robots/desk \
+    --signer-workflow 17robots/kit/.github/workflows/release.yml
+  ```
+
+The release key is `13081604649E754A`; [kit](https://github.com/17robots/kit#release-signing) holds
+the trusted keys and describes the format and key rotation. In an emergency (say, a release
+signed by a key this binary does not know yet) `ROBOTS17_INSECURE_SKIP_SIGNATURE=1` skips the
+signature check; the archive is still checked against `SHA256SUMS.txt`.
 
 ## Development
 
