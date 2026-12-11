@@ -13,6 +13,7 @@ schemas:
     {{dcf}} schema schemas/rbac.schema.dcf
     {{dcf}} schema schemas/resource.schema.dcf
     {{dcf}} schema schemas/cluster.schema.dcf
+    {{dcf}} schema schemas/federation.schema.dcf
     {{dcf}} check examples/local.dcf
     {{dcf}} check examples/services/api_base.dcf
     {{dcf}} check examples/services/api_prod.dcf

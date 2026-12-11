@@ -96,6 +96,21 @@ Each replica copies its entries (and its events) under its own origin: a random 
 
 ## 4. Multi-Region Progressive Rollouts & Rolling Node Maintenance
 
+Add `//@schema $desk/federation` at the top of `federation.dcf` for `dcf lsp` completion and validation (`desk schemas` installs it).
+
+```dcf
+//@schema $desk/federation
+name = "global-fleet"
+manifest = "cluster.dcf"
+strategy = progressive
+auto_rollback = true
+
+regions {
+  "us-east" { server = "https://us-east.corp.internal:7443", token_env = "DESK_TOKEN_US", order = 1 }
+  "eu-west" { server = "https://eu-west.corp.internal:7443", token_env = "DESK_TOKEN_EU", order = 2 }
+}
+```
+
 ```bash
 # Check health across global fleet
 desk federation status federation.dcf
