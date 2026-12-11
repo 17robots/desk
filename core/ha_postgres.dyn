@@ -15,10 +15,13 @@ use "heap/strings"
 use "std/console"
 use "std/crypto/random"
 use pgdb "std/db/postgres"
+use "std/fs"
 use "std/net"
 use "std/net/socket"
+use "std/process"
 use "std/sync"
 use "std/time"
+use kitpg "../deps/kit/pg"
 
 // Advisory locks. The leader holds 7357001 for its session; the others are transaction locks.
 //
@@ -56,6 +59,7 @@ pub struct PgUrl {
   database: str,
   sslmode: str,
   ok: bool,
+  why: str,
 }
 
 struct PgPoolSlot {
@@ -63,7 +67,7 @@ struct PgPoolSlot {
   in_use: bool,
   conn: net.Connection,
   client: pgdb.Client,
-  tls_sess: *PgTlsSession,
+  tls_sess: *kitpg.TlsSession,
 }
 
 pub struct HaPostgres {
@@ -72,7 +76,7 @@ pub struct HaPostgres {
   pg_url: str,
   conn: net.Connection,
   client: pgdb.Client,
-  tls_sess: *PgTlsSession,
+  tls_sess: *kitpg.TlsSession,
   connected: bool,
   schema_ready: bool,
   last_synced_ver: i64,
@@ -111,120 +115,73 @@ pub struct HaPostgres {
   self_holder: str,
 }
 
-fn pg_query_param(query: str, key: str) str {
-  pos: usize = 0
-  for pos < query.len {
-    amp := pos
-    for amp < query.len && query[amp] != '&' { amp += 1 }
-    pair := query[pos..amp]
-    eq := pair.len
-    for i in 0..pair.len {
-      if pair[i] == '=' {
-        eq = i
-        break
-      }
-    }
-    if eq < pair.len && bytes.equal(pair[..eq], key) { return pair[eq + 1..] }
-    pos = amp + 1
-  }
-  return ""
-}
-
-fn pg_wants_tls(sslmode: str) bool {
-  return bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full") || bytes.equal(sslmode, "prefer")
-}
-
-fn pg_verify_tls_cert(sslmode: str) bool {
-  return bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
-}
-
-pub fn parse_pg_url(url: str) PgUrl {
-  rest: str = ""
-  if bytes.starts_with(url, "postgres://") {
-    rest = url[11..]
-  } else if bytes.starts_with(url, "postgresql://") {
-    rest = url[13..]
-  } else {
-    return PgUrl{ ok: false }
-  }
-
-  q := rest.len
-  for i in 0..rest.len {
-    if rest[i] == '?' {
-      q = i
-      break
-    }
-  }
-  sslmode: str = ""
-  if q + 1 < rest.len {
-    sslmode = pg_query_param(rest[q + 1..], "sslmode")
-  }
-  rest = rest[..q]
-
-  at := rest.len
-  for i in 0..rest.len {
-    if rest[i] == '@' {
-      at = i
-      break
-    }
-  }
-  user: str = "postgres"
-  pass: str = ""
-  host_part := rest
-  if at < rest.len {
-    userinfo := rest[..at]
-    host_part = rest[at + 1..]
-    colon := userinfo.len
-    for i in 0..userinfo.len {
-      if userinfo[i] == ':' {
-        colon = i
-        break
-      }
-    }
-    user = userinfo[..colon]
-    if colon + 1 <= userinfo.len {
-      pass = userinfo[colon + 1..]
-    }
-  }
-
-  slash := host_part.len
-  for i in 0..host_part.len {
-    if host_part[i] == '/' {
-      slash = i
-      break
-    }
-  }
-  authority := host_part[..slash]
-  db: str = "postgres"
-  if slash + 1 < host_part.len {
-    db = host_part[slash + 1..]
-  }
-
-  colon := authority.len
-  for i in 0..authority.len {
-    if authority[i] == ':' {
-      colon = i
-      break
-    }
-  }
-  sni_host := authority[..colon]
-  host := sni_host
-  if host.len == 0 || bytes.equal(host, "localhost") { host = "127.0.0.1" }
-  if sni_host.len == 0 { sni_host = "localhost" }
-  port: u16 = 5432
-  if colon + 1 < authority.len {
-    port = parse.value<u16>(authority[colon + 1..]) catch 5432
-  }
+pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
+  p := kitpg.parse_url(arena, url)
   return PgUrl{
-    user: user,
-    password: pass,
-    host: host,
-    sni_host: sni_host,
-    port: port,
-    database: db,
-    sslmode: sslmode,
-    ok: true,
+    user: p.user,
+    password: p.password,
+    host: p.host,
+    sni_host: p.sni_host,
+    port: p.port,
+    database: p.database,
+    sslmode: p.sslmode,
+    ok: p.ok,
+    why: p.why,
   }
+}
+
+fn pg_env_or(arena: *mem.Arena, name: str) str {
+  empty: []u8
+  return process.environment(arena, name) catch empty
+}
+
+// Dials TCP and negotiates TLS per libpq sslmode/PGSSLMODE/PGSSLROOTCERT/~/.postgresql/root.crt.
+fn pg_connect_transport(
+  arena: *mem.Arena,
+  parsed: *const PgUrl,
+  out_conn: *net.Connection,
+  out_tls: **kitpg.TlsSession,
+  out_cli: *pgdb.Client,
+) bool {
+  mode: str = ""
+  mode_err := kitpg.effective_sslmode(parsed.sslmode, pg_env_or(arena, "PGSSLMODE"), &mode)
+  if mode_err.len > 0 {
+    console.eprintln("desk ha: {}", mode_err)
+    return false
+  }
+  home := pg_env_or(arena, "HOME")
+  def_ca := kitpg.default_root_cert(arena, home)
+  ca := kitpg.root_cert(pg_env_or(arena, "PGSSLROOTCERT"), def_ca, def_ca.len > 0 && fs.exists(def_ca))
+  verify: kitpg.TlsVerify = .None
+  if kitpg.wants_tls(mode) {
+    verr := kitpg.tls_verify_mode(mode, ca, &verify)
+    if verr.len > 0 {
+      console.eprintln("desk ha: {}", verr)
+      return false
+    }
+  }
+  conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
+  out_conn.* = conn
+  out_tls.* = nil
+  if kitpg.wants_tls(mode) {
+    sess := kitpg.tls_connect(out_conn, parsed.sni_host, verify, ca) catch err {
+      if err == .Unsupported && bytes.equal(mode, "prefer") {
+        // Server declined TLS under sslmode=prefer: reconnect cleanly in plaintext.
+        net.connection_close(out_conn)
+        plain := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
+        out_conn.* = plain
+        out_cli.* = pgdb.client(net.connection_reader(out_conn), net.connection_writer(out_conn))
+        return true
+      }
+      net.connection_close(out_conn)
+      return false
+    }
+    out_tls.* = sess
+    out_cli.* = pgdb.client(kitpg.tls_reader(sess), kitpg.tls_writer(sess))
+  } else {
+    out_cli.* = pgdb.client(net.connection_reader(out_conn), net.connection_writer(out_conn))
+  }
+  return true
 }
 
 /// Deterministic 64-bit PostgreSQL advisory lock key scoped to a tenant namespace.
@@ -311,7 +268,7 @@ fn pg_close_slot_conn(slot: *PgPoolSlot) {
     pgdb.terminate(&slot.client) catch {}
   }
   if slot.tls_sess != nil {
-    pg_tls_close(slot.tls_sess)
+    kitpg.tls_close(slot.tls_sess)
     slot.tls_sess = nil
   }
   if slot.connected {
@@ -321,24 +278,12 @@ fn pg_close_slot_conn(slot: *PgPoolSlot) {
 }
 
 fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
-  parsed := parse_pg_url(pg_url)
+  parsed := parse_pg_url(arena, pg_url)
   if !parsed.ok { return false }
-  conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
-  slot.conn = conn
-  slot.tls_sess = nil
-  if pg_wants_tls(parsed.sslmode) {
-    sess := pg_tls_connect(&slot.conn, parsed.sni_host, pg_verify_tls_cert(parsed.sslmode)) catch {
-      net.connection_close(&slot.conn)
-      return false
-    }
-    slot.tls_sess = sess
-    slot.client = pgdb.client(pg_tls_reader(sess), pg_tls_writer(sess))
-  } else {
-    slot.client = pgdb.client(net.connection_reader(&slot.conn), net.connection_writer(&slot.conn))
-  }
+  if !pg_connect_transport(arena, &parsed, &slot.conn, &slot.tls_sess, &slot.client) { return false }
   pgdb.startup(&slot.client, arena, parsed.user, pg_startup_database(arena, parsed.database), parsed.password) catch {
     if slot.tls_sess != nil {
-      pg_tls_close(slot.tls_sess)
+      kitpg.tls_close(slot.tls_sess)
       slot.tls_sess = nil
     }
     net.connection_close(&slot.conn)
@@ -346,7 +291,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
   }
   if !pg_session_setup(arena, &slot.conn, &slot.client) {
     if slot.tls_sess != nil {
-      pg_tls_close(slot.tls_sess)
+      kitpg.tls_close(slot.tls_sess)
       slot.tls_sess = nil
     }
     net.connection_close(&slot.conn)
@@ -355,7 +300,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
   if init_schema {
     res := pgdb.query(&slot.client, arena, PgInitSchemaSql) catch {
       if slot.tls_sess != nil {
-        pg_tls_close(slot.tls_sess)
+        kitpg.tls_close(slot.tls_sess)
         slot.tls_sess = nil
       }
       net.connection_close(&slot.conn)
@@ -363,7 +308,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
     }
     if res.has_error {
       if slot.tls_sess != nil {
-        pg_tls_close(slot.tls_sess)
+        kitpg.tls_close(slot.tls_sess)
         slot.tls_sess = nil
       }
       net.connection_close(&slot.conn)
@@ -474,7 +419,7 @@ fn ha_disconnect_locked(ha: *HaPostgres) {
   if ha.connected {
     pgdb.terminate(&ha.client) catch {}
     if ha.tls_sess != nil {
-      pg_tls_close(ha.tls_sess)
+      kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
     }
     net.connection_close(&ha.conn)
@@ -486,27 +431,15 @@ fn ha_disconnect_locked(ha: *HaPostgres) {
 fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   if !ha.enabled { return false }
   if ha.connected { return true }
-  parsed := parse_pg_url(ha.pg_url)
+  parsed := parse_pg_url(arena, ha.pg_url)
   if !parsed.ok {
-    console.eprintln("desk ha: invalid --pg-url '{}'", ha.pg_url)
+    console.eprintln("desk ha: invalid --pg-url: {}", parsed.why)
     return false
   }
-  conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
-  ha.conn = conn
-  ha.tls_sess = nil
-  if pg_wants_tls(parsed.sslmode) {
-    sess := pg_tls_connect(&ha.conn, parsed.sni_host, pg_verify_tls_cert(parsed.sslmode)) catch {
-      net.connection_close(&ha.conn)
-      return false
-    }
-    ha.tls_sess = sess
-    ha.client = pgdb.client(pg_tls_reader(sess), pg_tls_writer(sess))
-  } else {
-    ha.client = pgdb.client(net.connection_reader(&ha.conn), net.connection_writer(&ha.conn))
-  }
+  if !pg_connect_transport(arena, &parsed, &ha.conn, &ha.tls_sess, &ha.client) { return false }
   pgdb.startup(&ha.client, arena, parsed.user, pg_startup_database(arena, parsed.database), parsed.password) catch {
     if ha.tls_sess != nil {
-      pg_tls_close(ha.tls_sess)
+      kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
     }
     net.connection_close(&ha.conn)
@@ -514,7 +447,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   }
   if !pg_session_setup(arena, &ha.conn, &ha.client) {
     if ha.tls_sess != nil {
-      pg_tls_close(ha.tls_sess)
+      kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
     }
     net.connection_close(&ha.conn)
@@ -522,7 +455,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   }
   res := pgdb.query(&ha.client, arena, PgInitSchemaSql) catch {
     if ha.tls_sess != nil {
-      pg_tls_close(ha.tls_sess)
+      kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
     }
     net.connection_close(&ha.conn)
@@ -530,7 +463,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   }
   if res.has_error {
     if ha.tls_sess != nil {
-      pg_tls_close(ha.tls_sess)
+      kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
     }
     net.connection_close(&ha.conn)
@@ -556,7 +489,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
       }
       pgdb.terminate(&ha.client) catch {}
       if ha.tls_sess != nil {
-        pg_tls_close(ha.tls_sess)
+        kitpg.tls_close(ha.tls_sess)
         ha.tls_sess = nil
       }
       net.connection_close(&ha.conn)

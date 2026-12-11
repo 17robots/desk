@@ -118,6 +118,11 @@ desk federation status federation.dcf
 # Progressive wave rollout (us-east -> eu-west -> ap-south) with automatic rollback on failure
 desk federation rollout federation.dcf cluster.dcf
 
+# Override workload images at deploy time without editing cluster.dcf (repeatable; also works on `desk apply` / `desk diff`)
+desk federation rollout federation.dcf cluster.dcf \
+  --set-image app/api=ghcr.io/org/app@sha256:... \
+  --set-image workers/workflow-worker=ghcr.io/org/app@sha256:...
+
 # Zero-downtime PDB-safe rolling maintenance across worker nodes
 desk upgrade --server https://us-east.corp.internal:7443 --token "$DESK_TOKEN"
 ```
