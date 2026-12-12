@@ -1195,6 +1195,50 @@ fn warn_invalid_stored_names(arena: *mem.Arena, store: *const StateStore) {
   console.eprintln("desk server: warning: active revision {} has names that are no longer valid ({}). It keeps running, but the next apply must rename them.", rev.id, strings.bytes(&b))
 }
 
+// Parameters for the embedded local worker node auto-started by `desk server --dev`.
+// Runs on its own isolated SQLite state store and communicates over HTTP like any remote agent.
+struct DevAgentParams {
+  arena: *mem.Arena,
+  server_url: str,
+  token: str,
+  db_path: str,
+  node_name: str,
+  address: str,
+  ready_lock: sync.Mutex,
+}
+
+fn cp_dev_agent_loop(p: *DevAgentParams) {
+  sync.lock(&p.ready_lock)
+  sync.unlock(&p.ready_lock)
+  arena := p.arena
+  mem.arena_transfer(arena)
+  defer mem.arena_release(arena)
+  // Give the HTTP listener a brief moment to bind so first registration succeeds cleanly.
+  time.sleep(250 * time.Millisecond)
+  agent_store := open_sqlite_store(arena, p.db_path) catch {
+    console.eprintln("desk dev-agent: cannot open state store '{}'", p.db_path)
+    return
+  }
+  defer close_store(&agent_store)
+  cfg := AgentConfig{
+    server_url: p.server_url,
+    token: p.token,
+    node_name: p.node_name,
+    address: p.address,
+    labels_dcf: "role = dev\n",
+    cpu_total: 4000,
+    mem_total: 4294967296,
+    gpu_total: 0,
+    gpu_model: "",
+    interval_ms: 500,
+    dns_port: 0,
+    wg_key_path: "",
+    mesh_conf_path: "",
+    enforce_netpol: false,
+  }
+  run_agent(&agent_store, &cfg) catch {}
+}
+
 pub fn serve_control_plane_opts(
   store: *StateStore,
   port: u16,
@@ -1322,6 +1366,54 @@ pub fn serve_control_plane_opts(
   no_t: *posix.Thread = nil
   _ = posix.spawn<ControlPlane>(tok_arena, cp_health_loop, &cp, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
   _ = posix.spawn<ControlPlane>(tok_arena, cp_cron_loop, &cp, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+
+  if cloud_cfg.dev_mode {
+    scheme := "http"
+    if tls_cert.len > 0 && tls_key.len > 0 { scheme = "https" }
+    display_host := cloud_cfg.bind_addr
+    if display_host.len == 0 || bytes.equal(display_host, "0.0.0.0") { display_host = "127.0.0.1" }
+    base_url := strings.format(tok_arena, "{}://{}:{}", scheme, display_host, port)
+    console.println("")
+    console.println("WARNING: --dev mode is for local development only (do not use in production)")
+    console.println("desk server --dev ready:")
+    console.println("  Web UI:       {}/ui", base_url)
+    if token.len > 0 {
+      console.println("  Bearer token: {}", token)
+      console.println("  State DB:     {}", store.db_path)
+      console.println("  Local worker: local (auto-joining)")
+      console.println("  Quick start:  desk apply cluster.dcf --server {} --token {}", base_url, token)
+    } else {
+      console.println("  State DB:     {}", store.db_path)
+      console.println("  Quick start:  desk apply cluster.dcf --server {} --token <OIDC token>", base_url)
+    }
+    console.println("")
+    if token.len > 0 {
+      dev_arena := mem.arena_alloc(0)
+      dev_params := mem.push<DevAgentParams>(dev_arena)
+      agent_db: str = ":memory:"
+      if !bytes.equal(store.db_path, ":memory:") {
+        agent_db = strings.format(dev_arena, "{}.agent/state.db", store.db_path)
+      }
+      dev_params.* = DevAgentParams{
+        arena: dev_arena,
+        server_url: strings.clone(dev_arena, base_url),
+        token: strings.clone(dev_arena, token),
+        db_path: agent_db,
+        node_name: strings.clone(dev_arena, "local"),
+        address: strings.clone(dev_arena, display_host),
+        ready_lock: sync.mutex(),
+      }
+      sync.lock(&dev_params.ready_lock)
+      dev_th := posix.spawn<DevAgentParams>(tok_arena, cp_dev_agent_loop, dev_params, thread.SpawnOptions{ stack_size: 1024 * mem.KiB }) catch no_t
+      if dev_th != nil {
+        detach_posix_thread(dev_th)
+        sync.unlock(&dev_params.ready_lock)
+      } else {
+        sync.unlock(&dev_params.ready_lock)
+        mem.arena_release(dev_arena)
+      }
+    }
+  }
 
   spawner := posix.spawner()
   router := http.router(server_routes[..], &cp)
