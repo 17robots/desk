@@ -1,0 +1,303 @@
+// Shared PostgreSQL observability & replica identity:
+// hash-chained audit log, replica origin claims, cluster events, live metrics, and pruning.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use pgdb "std/db/postgres"
+
+// The segment of `desk_audit_log` the replicas of this version chain their records in. Rows of
+// segment 0 were appended by v0.24 replicas, each from its own view of the log: they are verified
+// as a chain of their own and reported apart (see `cp_audit_verify`).
+pub const AuditSegment: i64 = 1
+pub const AuditLegacySegment: i64 = 0
+
+// Appends this replica's audit records (oldest first) to the shared hash chain in `desk_audit_log`
+// (segment AuditSegment), keyed by (`origin`, local id) so a record copied twice is kept once.
+// Appends are serialized by an advisory lock, so the chain links every replica's records in the
+// order they were copied. The records not copied before are written with one statement. Returns
+// false when Postgres failed (they are copied again later).
+pub fn ha_share_audit(arena: *mem.Arena, ha: *HaPostgres, origin: str, recs: []const AuditRecord) bool {
+  if !ha.enabled || recs.len == 0 { return true }
+  idx := ha_pool_acquire(arena, ha)
+  if idx >= PgPoolSize { return false }
+  cli := &ha.pool[idx].client
+  healthy := true
+  none: [0][]const u8
+  ok := false
+  if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
+    ok = pg_tx_step(arena, cli, strings.format(arena, "SELECT pg_advisory_xact_lock({})", DeskAuditLockId), none[..], &healthy)
+    prev_hash: str = "genesis"
+    if ok {
+      q := pgdb.query_params(cli, arena, "SELECT entry_hash FROM desk_audit_log WHERE segment = 1 ORDER BY id DESC LIMIT 1", none[..]) catch {
+        healthy = false
+        break pgdb.QueryResult{ has_error: true }
+      }
+      if q.has_error { ok = false }
+      if ok && q.rows.len > 0 && q.rows[0].fields.len > 0 && q.rows[0].fields[0].value.len > 0 { prev_hash = q.rows[0].fields[0].value }
+    }
+    // Records copied before (the copy was retried after its COMMIT got no answer) keep their place.
+    done := array.make_borrowing<i64>(arena)
+    if ok {
+      span: [3][]const u8 = [origin, strings.format(arena, "{}", recs[0].id), strings.format(arena, "{}", recs[recs.len - 1].id)]
+      q := pgdb.query_params(cli, arena, "SELECT origin_id FROM desk_audit_log WHERE origin = $1 AND origin_id BETWEEN $2::bigint AND $3::bigint", span[..]) catch {
+        healthy = false
+        break pgdb.QueryResult{ has_error: true }
+      }
+      if q.has_error { ok = false }
+      for row in q.rows {
+        if row.fields.len > 0 { array.push(&done, pg_i64(row.fields[0].value)) }
+      }
+    }
+    params := array.make_borrowing<[]const u8>(arena)
+    sql := strings.Builder{ arena: arena }
+    strings.push(&sql, "INSERT INTO desk_audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, origin, origin_id, segment) VALUES ")
+    n: usize = 0
+    for r in recs {
+      if !ok { break }
+      copied := false
+      for d in done.items {
+        if d == r.id {
+          copied = true
+          break
+        }
+      }
+      if copied { continue }
+      entry_hash := compute_audit_hash(arena, prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
+      base := n * 10
+      if n > 0 { strings.push(&sql, ", ") }
+      strings.push(&sql, strings.format(arena, "(${}, ${}, ${}, ${}, ${}, ${}::bigint, ${}, ${}, ${}, ${}::bigint, 1)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10))
+      array.push(&params, r.subject)
+      array.push(&params, r.action)
+      array.push(&params, r.target)
+      array.push(&params, r.outcome)
+      array.push(&params, r.detail)
+      array.push(&params, strings.format(arena, "{}", r.created_at))
+      array.push(&params, prev_hash)
+      array.push(&params, entry_hash)
+      array.push(&params, origin)
+      array.push(&params, strings.format(arena, "{}", r.id))
+      prev_hash = entry_hash
+      n += 1
+    }
+    if ok && n > 0 { ok = pg_tx_step(arena, cli, strings.bytes(&sql), params.items, &healthy) }
+    if healthy {
+      fin := "COMMIT"
+      if !ok { fin = "ROLLBACK" }
+      if !pg_tx_step(arena, cli, fin, none[..], &healthy) { ok = false }
+    }
+  }
+  ha_pool_release(ha, idx, healthy)
+  return ok && healthy
+}
+
+// Verifies segment `segment` of the shared audit chain, reading it a page at a time so neither the
+// memory used nor any one statement grows with the log.
+pub fn ha_verify_audit(arena: *mem.Arena, ha: *HaPostgres, segment: i64) AuditVerifyResult {
+  page_arena := mem.arena_alloc(0)
+  defer mem.arena_release(page_arena)
+  c := audit_check_start()
+  after: i64 = 0
+  for {
+    mem.arena_reset(page_arena)
+    params: [3][]const u8 = [strings.format(page_arena, "{}", segment), strings.format(page_arena, "{}", after), strings.format(page_arena, "{}", AuditVerifyPage)]
+    res := ha_query(page_arena, ha, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM desk_audit_log WHERE segment = $1::bigint AND id > $2::bigint ORDER BY id LIMIT $3::bigint", params[..])
+    if !res.ok { return AuditVerifyResult{ ok: false, checked: c.checked, error: "cannot read the shared audit log from PostgreSQL" } }
+    for row in res.rows {
+      if row.fields.len < 9 { continue }
+      f := row.fields
+      r := AuditRecord{ id: pg_i64(f[0].value), subject: f[1].value, action: f[2].value, target: f[3].value, outcome: f[4].value, detail: f[5].value, created_at: pg_i64(f[6].value), prev_hash: f[7].value, entry_hash: f[8].value }
+      if !audit_check_record(page_arena, &c, &r) { return audit_check_result(arena, &c) }
+      after = r.id
+    }
+    if #cast(i64, res.rows.len) < AuditVerifyPage { break }
+  }
+  return audit_check_result(arena, &c)
+}
+
+const AuditVerifyPage: i64 = 1000
+
+pub struct HaAudit {
+  ok: bool,
+  records: []AuditRecord,
+}
+
+// The newest `limit` shared audit records, newest first.
+pub fn ha_list_audit(arena: *mem.Arena, ha: *HaPostgres, limit: i64) HaAudit {
+  none: [0][]const u8
+  sql := strings.format(arena, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM desk_audit_log ORDER BY id DESC LIMIT {}", limit)
+  res := ha_query(arena, ha, sql, none[..])
+  if !res.ok { return HaAudit{} }
+  rows := array.make_borrowing<AuditRecord>(arena)
+  for row in res.rows {
+    if row.fields.len < 9 { continue }
+    f := row.fields
+    array.push(&rows, AuditRecord{ id: pg_i64(f[0].value), subject: f[1].value, action: f[2].value, target: f[3].value, outcome: f[4].value, detail: f[5].value, created_at: pg_i64(f[6].value), prev_hash: f[7].value, entry_hash: f[8].value })
+  }
+  return HaAudit{ ok: true, records: rows.items }
+}
+
+// How long a replica's claim on its origin lasts without being renewed.
+pub const OriginClaimSecs: i64 = 30
+
+pub struct HaOriginClaim {
+  // Postgres answered.
+  ok: bool,
+  claimed: bool,
+}
+
+// Claims `origin` (the name a replica copies its events and audit records under) for this process
+// (`nonce`) in `desk_replicas`, recording `holder` (the host and state store it runs on). It is
+// taken when no other process renewed it in the last OriginClaimSecs, so two replicas started from
+// copies of one state store never write under one origin; or at once, with `restarted`, when the
+// process holding it ran on the same `holder` and is gone (this process holds the state store's
+// origin lock that one held, see `cp_init_event_sharing`).
+pub fn ha_claim_origin(arena: *mem.Arena, ha: *HaPostgres, origin: str, nonce: str, holder: str, restarted: bool, now: i64) HaOriginClaim {
+  r: str = "false"
+  if restarted && holder.len > 0 { r = "true" }
+  params: [6][]const u8 = [origin, nonce, strings.format(arena, "{}", now), strings.format(arena, "{}", now - OriginClaimSecs), holder, r]
+  res := ha_query(arena, ha, "INSERT INTO desk_replicas (origin, nonce, seen_at, holder) VALUES ($1, $2, $3::bigint, $5) ON CONFLICT (origin) DO UPDATE SET nonce = EXCLUDED.nonce, seen_at = EXCLUDED.seen_at, holder = EXCLUDED.holder WHERE desk_replicas.nonce = EXCLUDED.nonce OR desk_replicas.seen_at < $4::bigint OR ($6::boolean AND desk_replicas.holder = EXCLUDED.holder) RETURNING origin", params[..])
+  if !res.ok { return HaOriginClaim{} }
+  return HaOriginClaim{ ok: true, claimed: res.rows.len == 1 }
+}
+
+// Renews this process's claim on `origin`: 1 when it still holds it, 0 when another process took
+// it, -1 when Postgres did not answer.
+pub fn ha_renew_origin(arena: *mem.Arena, ha: *HaPostgres, origin: str, nonce: str, now: i64) i32 {
+  params: [3][]const u8 = [origin, nonce, strings.format(arena, "{}", now)]
+  res := ha_query(arena, ha, "UPDATE desk_replicas SET seen_at = $3::bigint WHERE origin = $1 AND nonce = $2 RETURNING origin", params[..])
+  if !res.ok { return -1 }
+  if res.rows.len == 1 { return 1 }
+  return 0
+}
+
+// The highest local ids already copied to Postgres under `origin`, of audit records and events.
+pub struct HaOriginIds {
+  ok: bool,
+  audit: i64,
+  events: i64,
+}
+
+pub fn ha_origin_ids(arena: *mem.Arena, ha: *HaPostgres, origin: str) HaOriginIds {
+  params: [1][]const u8 = [origin]
+  res := ha_query(arena, ha, "SELECT (SELECT coalesce(max(origin_id), 0) FROM desk_audit_log WHERE origin = $1), (SELECT coalesce(max(origin_id), 0) FROM desk_events WHERE origin = $1)", params[..])
+  if !res.ok || res.rows.len == 0 || res.rows[0].fields.len < 2 { return HaOriginIds{} }
+  return HaOriginIds{ ok: true, audit: pg_i64(res.rows[0].fields[0].value), events: pg_i64(res.rows[0].fields[1].value) }
+}
+
+// ---- Events, live metrics and log tails: written by the replica that has them, read by all ----
+
+// Copies this replica's events (named by `origin` and their local ids) to `desk_events` in one
+// statement; an event copied before is kept once. Returns false when Postgres failed (they are
+// copied again later).
+pub fn ha_share_events(arena: *mem.Arena, ha: *HaPostgres, origin: str, evs: []const EventRecord) bool {
+  if !ha.enabled || evs.len == 0 { return true }
+  params := array.make_borrowing<[]const u8>(arena)
+  sql := strings.Builder{ arena: arena }
+  strings.push(&sql, "INSERT INTO desk_events (origin, origin_id, namespace, workload, kind, message, created_at) VALUES ")
+  for k in 0..evs.len {
+    e := &evs[k]
+    base := k * 7
+    if k > 0 { strings.push(&sql, ", ") }
+    strings.push(&sql, strings.format(arena, "(${}, ${}::bigint, ${}, ${}, ${}, ${}, ${}::bigint)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7))
+    array.push(&params, origin)
+    array.push(&params, strings.format(arena, "{}", e.id))
+    array.push(&params, e.namespace)
+    array.push(&params, e.workload)
+    array.push(&params, e.kind)
+    array.push(&params, e.message)
+    array.push(&params, strings.format(arena, "{}", e.created_at))
+  }
+  strings.push(&sql, " ON CONFLICT (origin, origin_id) DO NOTHING")
+  return ha_query(arena, ha, strings.bytes(&sql), params.items).ok
+}
+
+pub struct HaEvents {
+  ok: bool,
+  events: []EventRecord,
+}
+
+// The newest `limit` events of every replica, newest first.
+pub fn ha_list_events(arena: *mem.Arena, ha: *HaPostgres, limit: i64) HaEvents {
+  params: [1][]const u8 = [strings.format(arena, "{}", limit)]
+  res := ha_query(arena, ha, "SELECT id, namespace, workload, kind, message, created_at FROM desk_events ORDER BY created_at DESC, id DESC LIMIT $1::bigint", params[..])
+  if !res.ok { return HaEvents{} }
+  rows := array.make_borrowing<EventRecord>(arena)
+  for row in res.rows {
+    if row.fields.len < 6 { continue }
+    f := row.fields
+    array.push(&rows, EventRecord{ id: pg_i64(f[0].value), namespace: f[1].value, workload: f[2].value, kind: f[3].value, message: f[4].value, created_at: pg_i64(f[5].value) })
+  }
+  return HaEvents{ ok: true, events: rows.items }
+}
+
+// Writes the live metrics and log tails an agent reported to this replica. Returns false when a
+// write failed.
+pub fn ha_share_live_metrics(arena: *mem.Arena, ha: *HaPostgres, rows: []const LiveMetric) bool {
+  if !ha.enabled { return true }
+  all_ok := true
+  for m in rows {
+    // An empty log tail keeps the one stored (the agent sends it only when it has one).
+    params: [8][]const u8 = [
+      m.instance_id,
+      m.node_name,
+      m.namespace,
+      m.workload,
+      strings.format(arena, "{}", m.cpu_pct),
+      strings.format(arena, "{}", m.mem_mib),
+      m.log_tail,
+      strings.format(arena, "{}", m.updated_at),
+    ]
+    res := ha_query(
+      arena,
+      ha,
+      "INSERT INTO desk_live_metrics (instance_id, node_name, namespace, workload, cpu_pct, mem_mib, log_tail, updated_at) VALUES ($1, $2, $3, $4, $5::bigint, $6::bigint, $7, $8::bigint) ON CONFLICT (instance_id) DO UPDATE SET node_name = EXCLUDED.node_name, namespace = EXCLUDED.namespace, workload = EXCLUDED.workload, cpu_pct = EXCLUDED.cpu_pct, mem_mib = EXCLUDED.mem_mib, log_tail = CASE WHEN EXCLUDED.log_tail = '' THEN desk_live_metrics.log_tail ELSE EXCLUDED.log_tail END, updated_at = EXCLUDED.updated_at WHERE EXCLUDED.updated_at >= desk_live_metrics.updated_at",
+      params[..],
+    )
+    if !res.ok { all_ok = false }
+  }
+  return all_ok
+}
+
+pub struct HaLiveMetrics {
+  ok: bool,
+  rows: []LiveMetric,
+}
+
+// The live metrics and log tails any replica wrote at or after `since`.
+pub fn ha_pull_live_metrics(arena: *mem.Arena, ha: *HaPostgres, since: i64) HaLiveMetrics {
+  params: [1][]const u8 = [strings.format(arena, "{}", since)]
+  res := ha_query(arena, ha, "SELECT instance_id, node_name, namespace, workload, cpu_pct, mem_mib, log_tail, updated_at FROM desk_live_metrics WHERE updated_at >= $1::bigint", params[..])
+  if !res.ok { return HaLiveMetrics{} }
+  rows := array.make_borrowing<LiveMetric>(arena)
+  for row in res.rows {
+    if row.fields.len < 8 { continue }
+    f := row.fields
+    array.push(&rows, LiveMetric{
+      instance_id: f[0].value,
+      node_name: f[1].value,
+      namespace: f[2].value,
+      workload: f[3].value,
+      cpu_pct: #cast(u32, pg_i64(f[4].value)),
+      mem_mib: #cast(u64, pg_i64(f[5].value)),
+      log_tail: f[6].value,
+      updated_at: pg_i64(f[7].value),
+    })
+  }
+  return HaLiveMetrics{ ok: true, rows: rows.items }
+}
+
+// How long a replica's live metrics and log tail are kept after its last report.
+const LiveMetricKeepSecs: i64 = 3600
+
+// Bounds what the replicas keep in Postgres: the newest EventKeepCount events, and live metrics
+// reported within the last hour. Run by the leader.
+pub fn ha_prune_shared(arena: *mem.Arena, ha: *HaPostgres, now: i64) {
+  if !ha.enabled { return }
+  ev: [1][]const u8 = [strings.format(arena, "{}", EventKeepCount)]
+  _ = ha_query(arena, ha, "DELETE FROM desk_events WHERE id <= (SELECT max(id) FROM desk_events) - $1::bigint", ev[..])
+  old: [1][]const u8 = [strings.format(arena, "{}", now - LiveMetricKeepSecs)]
+  _ = ha_query(arena, ha, "DELETE FROM desk_live_metrics WHERE updated_at < $1::bigint", old[..])
+}
