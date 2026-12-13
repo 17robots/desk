@@ -17,6 +17,21 @@ On first run (and automatically after every upgrade), Desk installs its DCF sche
 
 ## Quickstart
 
+### Bare-Minimum Quickstart (4 lines)
+
+Start a single-command local control plane with an auto-joined worker and the embedded Web Console:
+
+```bash
+desk server --dev
+desk init cluster.dcf
+desk apply cluster.dcf --server http://127.0.0.1:7443 --token desk-dev-token
+open http://127.0.0.1:7443/ui
+```
+
+The `/ui` console starts in **Simple** mode (Workloads, real-time SSE Live Logs, Deploy Manifest) and toggles to **Full** mode for Nodes, Web Terminal, Storage/Secrets/Networking, Federation, and Audit.
+
+### Standalone Local Manifest
+
 Scaffold a starter cluster manifest:
 
 ```bash

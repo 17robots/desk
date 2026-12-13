@@ -12,6 +12,7 @@ use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
+use "std/net/http"
 use "std/process"
 use "std/time"
 use dcf "../deps/dcf"
@@ -297,6 +298,162 @@ pub fn format_federation_status_json(arena: *mem.Arena, spec: *const FederationS
     )
   }
   strings.push(&b, "]}\n")
+  return strings.bytes(&b)
+}
+
+fn fed_trim_slash(u: str) str {
+  end := u.len
+  for end > 0 && u[end - 1] == '/' { end -= 1 }
+  return u[..end]
+}
+
+fn fed_tls_verify_for(arena: *mem.Arena, server_url: str) bool {
+  empty_e: []u8
+  insec := process.environment(arena, "DESK_TLS_INSECURE") catch empty_e
+  if bytes.equal(insec, "1") { return false }
+  ep := parse_server_url(server_url)
+  if ep.ok && (bytes.equal(ep.host, "127.0.0.1") || bytes.equal(ep.host, "localhost") || bytes.equal(ep.host, "::1")) {
+    return false
+  }
+  return true
+}
+
+fn fed_count_workloads(arena: *mem.Arena, assigns_arr: *const json.Value) usize {
+  seen := array.make_borrowing<str>(arena)
+  a := assigns_arr.first
+  for a != nil {
+    ns := json.get<str>(a, "namespace") catch "default"
+    wl := json.get<str>(a, "workload") catch ""
+    if wl.len > 0 {
+      key := strings.format(arena, "{}/{}", ns, wl)
+      dup := false
+      for s in seen.items {
+        if bytes.equal(s, key) {
+          dup = true
+          break
+        }
+      }
+      if !dup { array.push(&seen, key) }
+    }
+    a = a.next
+  }
+  return seen.items.len
+}
+
+// Probes every peer cell in a configured federation with a short timeout (2s)
+// and formats the `/api/v1/federation` JSON payload for the Web UI and API.
+pub fn probe_federation_json(arena: *mem.Arena, spec: *const FederationSpec, fallback_token: str) str {
+  b := strings.Builder{ arena: arena }
+  ar_s: str = "false"
+  if spec.auto_rollback { ar_s = "true" }
+  strings.push(
+    &b,
+    strings.format(
+    arena,
+    "{{\"configured\":true,\"name\":{},\"strategy\":{},\"auto_rollback\":{},\"health_timeout_secs\":{},\"clusters\":[",
+    json.write_string(arena, spec.name),
+    json.write_string(arena, spec.strategy),
+    ar_s,
+    spec.health_timeout_secs,
+  ),
+  )
+
+  for i in 0..spec.regions.len {
+    if i > 0 { strings.push(&b, ",") }
+    r := &spec.regions[i]
+    base := fed_trim_slash(r.server)
+    verify_tls := fed_tls_verify_for(arena, base)
+    health_url := strings.format(arena, "{}/api/v1/health", base)
+    empty_hdrs: [0]http.Header
+
+    cell_name: str = r.name
+    status_str: str = "unreachable"
+    revision: i64 = 0
+    nodes_n: usize = 0
+    workloads_n: usize = 0
+    inst_total: usize = 0
+    inst_healthy: usize = 0
+    ha_role: str = ""
+    version_str: str = ""
+    err_str: str = ""
+
+    empty_resp := NativeHttpResp{ ok: false }
+    hresp := native_http_do(arena, "GET", health_url, empty_hdrs[..], "", verify_tls, 2) catch empty_resp
+    if !hresp.ok {
+      if hresp.status > 0 {
+        err_str = strings.format(arena, "HTTP {}", hresp.status)
+      } else {
+        err_str = "unreachable (timeout or connection refused)"
+      }
+    } else {
+      status_str = "healthy"
+      hparsed := json.parse(arena, hresp.body) catch nil
+      if hparsed != nil {
+        cl := json.get<str>(hparsed, "cluster") catch ""
+        if cl.len > 0 { cell_name = cl }
+        revision = json.get<i64>(hparsed, "revision") catch 0
+        nodes_i := json.get<i64>(hparsed, "nodes") catch 0
+        if nodes_i > 0 { nodes_n = #cast(usize, nodes_i) }
+        ha_role = json.get<str>(hparsed, "ha_role") catch ""
+        version_str = json.get<str>(hparsed, "version") catch ""
+      }
+
+      tok := fed_resolve_region_token(arena, r)
+      if tok.len == 0 { tok = fallback_token }
+      if tok.len > 0 {
+        shdrs: [1]http.Header = [http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) }]
+        status_url := strings.format(arena, "{}/api/v1/status", base)
+        sresp := native_http_do(arena, "GET", status_url, shdrs[..], "", verify_tls, 2) catch empty_resp
+        if sresp.ok {
+          sparsed := json.parse(arena, sresp.body) catch nil
+          if sparsed != nil {
+            srev := json.get<i64>(sparsed, "revision") catch 0
+            if srev > 0 { revision = srev }
+            scl := json.get<str>(sparsed, "cluster") catch ""
+            if scl.len > 0 { cell_name = scl }
+            assigns_arr := json.object_get(sparsed, "assignments")
+            if json.is_array(assigns_arr) {
+              workloads_n = fed_count_workloads(arena, assigns_arr)
+              a := assigns_arr.first
+              for a != nil {
+                inst_total += 1
+                hl := json.get<bool>(a, "healthy") catch false
+                if hl { inst_healthy += 1 }
+                a = a.next
+              }
+            }
+            if inst_total > 0 && inst_healthy < inst_total {
+              status_str = "degraded"
+            }
+          }
+        }
+      }
+    }
+
+    strings.push(
+      &b,
+      strings.format(
+      arena,
+      "{{\"name\":{},\"region\":{},\"addr\":{},\"wave\":{},\"weight\":{},\"status\":{},\"revision\":{},\"workloads\":{},\"nodes\":{},\"instances_healthy\":{},\"instances_total\":{},\"ha_role\":{},\"version\":{},\"error\":{}}}",
+      json.write_string(arena, cell_name),
+      json.write_string(arena, r.name),
+      json.write_string(arena, r.server),
+      r.order,
+      r.weight,
+      json.write_string(arena, status_str),
+      revision,
+      workloads_n,
+      nodes_n,
+      inst_healthy,
+      inst_total,
+      json.write_string(arena, ha_role),
+      json.write_string(arena, version_str),
+      json.write_string(arena, err_str),
+    ),
+    )
+  }
+
+  strings.push(&b, "]}")
   return strings.bytes(&b)
 }
 

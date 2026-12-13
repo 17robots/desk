@@ -48,7 +48,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 
 | Command | Description |
 | --- | --- |
-| `desk server [--bind 127.0.0.1] [--port 7443] [--ui] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console, `dial://` secret rotation watch, and cron schedules with failure webhook alerts. It listens on `127.0.0.1` unless `--bind` names another address. |
+| `desk server [--dev] [--bind 127.0.0.1] [--port 7443] [--ui] [--federation F] [--alert-webhook URL] [--pg-url URL]` | Run the control plane API server, Web Console (`Simple \| Full` mode + SSE logs + Federation view), `dial://` secret rotation watch, and cron schedules. `--dev` enables `--ui`, sets a dev token, and auto-joins a local worker. Listens on `127.0.0.1` unless `--bind` names another address. |
 | `desk agent --server URL --token TOK --name NODE [--dns-port P] [--mesh-conf F]` | Join cluster as a worker node with X25519 WireGuard mesh & optional live UDP DNS. |
 | `desk ingress --server URL [--acme-domain D]` | Run edge load balancer (HTTP/1.1, WebSocket, SSE, failover retry, optional ACME v2 TLS). |
 | `desk nodes` / `desk dns` / `desk mesh` / `desk netpol` | Inspect nodes, DNS records, X25519 WireGuard mesh, and L3/L4 network policies (`--nft`). |

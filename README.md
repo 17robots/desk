@@ -21,6 +21,19 @@ Single ~1.3 MB native binary uniting local dev hot-reload, Kubernetes-scale mult
 
 ## Quickstart
 
+### Bare-Minimum Quickstart (4 lines)
+
+```bash
+desk server --dev                                           # local control plane + auto-joined worker + /ui
+desk init cluster.dcf                                       # scaffold a starter cluster.dcf
+desk apply cluster.dcf --server http://127.0.0.1:7443 --token desk-dev-token
+open http://127.0.0.1:7443/ui                               # Simple | Full mode, live SSE logs & manifest studio
+```
+
+The embedded Web Console at `/ui` defaults to **Simple** mode (Workloads, real-time SSE Live Logs, Deploy Manifest) and switches in one click to **Full** mode (Nodes, Web Terminal, Storage/Secrets/Net, **Federation**, and Audit). Set `DIAL_UI_URL`, `DOOR_UI_URL`, or `DECK_UI_URL` on `desk server` to show the live 17robots **Suite Switcher** in the sidebar.
+
+### Local Dev Loop
+
 ```bash
 # Build & install to ~/.local/bin/desk (+ install schemas for dcf lsp)
 just install
@@ -75,8 +88,8 @@ desk drain worker-1
 - **Kubernetes YAML & Helm Importer**: `desk import k8s.yaml` and `desk import --helm ./chart -f values.yaml`.
 - **External KMS (`DESK_KMS_KEY`) + `desk secret rewrap`**: Vault Transit, AWS KMS, and GCP Cloud KMS.
 - **Tamper-Evident SHA-256 Audit Chain + SIEM & OTLP**: `desk audit --verify`, `--audit-webhook`, and `--otlp-endpoint`.
-- **Multi-Region Federation, IPv6 Dual-Stack & Rolling Upgrades**: `desk federation rollout`, `desk ingress --bind ::`, and PDB-safe `desk upgrade`.
-- **Embedded Enterprise Web Console**: `desk server --ui` serves a zero-dependency management console at `/ui`.
+- **Multi-Region Federation, IPv6 Dual-Stack & Rolling Upgrades**: `desk federation rollout`, `desk server --federation federation.dcf --ui` (live Federation Fleet tab in Full mode), `desk ingress --bind ::`, and PDB-safe `desk upgrade`.
+- **Embedded Enterprise Web Console**: `desk server --ui` (or `desk server --dev`) serves a zero-dependency management console at `/ui` with `Simple | Full` progressive mode, real-time SSE streaming logs, Federation cell topology, and shared 17robots Suite Switcher (`DIAL_UI_URL`, `DOOR_UI_URL`, `DECK_UI_URL`).
 - **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/desk/main/scripts/install.sh | bash`
 
 ## Upgrading

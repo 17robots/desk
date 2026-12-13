@@ -29,6 +29,7 @@ struct LiveMetric {
   cpu_pct: u32,
   mem_mib: u64,
   log_tail: str,
+  log_offset: u64,
   updated_at: i64,
   // HA: the log tail changed since it was last written to Postgres.
   log_dirty: bool,
@@ -51,6 +52,16 @@ struct ControlPlane {
   server_policy: PolicySpec,
   otlp_endpoint: str,
   enable_ui: bool,
+  workers: []evented.Worker,
+  log_streams_opened: bool,
+  stream_lock: sync.Mutex,
+  has_federation: bool,
+  federation: FederationSpec,
+  federation_file: str,
+  fed_lock: sync.Mutex,
+  fed_cache_arena: *mem.Arena,
+  fed_cache_json: str,
+  fed_cache_at: i64,
   metrics_arena: *mem.Arena,
   metrics: array.Array<LiveMetric>,
   metrics_lock: sync.Mutex,
@@ -125,11 +136,12 @@ struct RevokedSnapshot {
 // Stands in for `ha_publish_placements` in tests; returns one of its Publish* outcomes.
 pub type PlacementPublishFn = fn(rawptr, []const SecretCipher) i32
 
-server_routes: [44]http.Route<ControlPlane> = [
+server_routes: [45]http.Route<ControlPlane> = [
   http.get("/ui", cp_web_ui),
   http.get("/ui/", cp_web_ui),
   http.get("/ui/style.css", cp_web_ui_css),
   http.get("/api/v1/health", cp_health),
+  http.get("/api/v1/federation", cp_federation),
   http.get("/metrics", cp_metrics),
   http.get("/api/v1/nodes", cp_list_nodes),
   http.post("/api/v1/nodes/register", cp_register_node),
@@ -229,6 +241,8 @@ fn cp_web_ui_css(res: *http.Response, _req: *const http.Request, cp: *ControlPla
 
 fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := evented.arena(res)
+  suite := kit.suite_links_from_env(arena)
+  suite_json := kit.suite_links_json(arena, &suite)
   sync.lock(&cp.lock)
   defer sync.unlock(&cp.lock)
   nodes := list_nodes(arena, cp.store) catch []
@@ -244,12 +258,13 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
   }
   body := strings.format(
     arena,
-    "{{\"status\":\"ok\",\"version\":{},\"ha_role\":{},\"nodes\":{},\"revision\":{},\"cluster\":{}}}",
+    "{{\"status\":\"ok\",\"version\":{},\"ha_role\":{},\"nodes\":{},\"revision\":{},\"cluster\":{},\"suite\":{}}}",
     json.write_string(arena, desk_version()),
     json.write_string(arena, ha_role),
     nodes.len,
     rev.id,
     json.write_string(arena, rev.cluster_name),
+    suite_json,
   )
   try send_json(res, 200, body)
 }
@@ -273,6 +288,7 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
         cpu_pct: m.cpu_pct,
         mem_mib: m.mem_mib,
         log_tail: lt,
+        log_offset: m.log_offset,
         updated_at: m.updated_at,
         log_dirty: m.log_dirty,
       })
@@ -728,6 +744,16 @@ fn cp_copy_now_locked(arena: *mem.Arena, cp: *ControlPlane) {
   cp_copy_done_locked(arena, cp, &b, r)
 }
 
+struct PendingLogPush {
+  ns: str,
+  wl: str,
+  iid: str,
+  node: str,
+  delta: str,
+  reset: bool,
+  offset: u64,
+}
+
 // Takes the live metrics and log tails other replicas received into this one's view.
 fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
   if !cp.ha.enabled { return }
@@ -735,6 +761,7 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
   started := now_unix_secs()
   pulled := ha_pull_live_metrics(arena, &cp.ha, since)
   if !pulled.ok { return }
+  pushes := array.make_borrowing<PendingLogPush>(arena)
   sync.lock(&cp.metrics_lock)
   for r in pulled.rows {
     found := false
@@ -748,7 +775,22 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
       m.workload = strings.clone(cp.metrics_arena, r.workload)
       m.cpu_pct = r.cpu_pct
       m.mem_mib = r.mem_mib
-      if r.log_tail.len > 0 && !bytes.equal(m.log_tail, r.log_tail) { m.log_tail = strings.clone(cp.metrics_arena, r.log_tail) }
+      if r.log_tail.len > 0 && !bytes.equal(m.log_tail, r.log_tail) {
+        d := compute_log_delta(m.log_tail, r.log_tail)
+        m.log_tail = strings.clone(cp.metrics_arena, r.log_tail)
+        m.log_offset += d.delta.len
+        if d.delta.len > 0 {
+          array.push(&pushes, PendingLogPush{
+            ns: r.namespace,
+            wl: r.workload,
+            iid: r.instance_id,
+            node: r.node_name,
+            delta: strings.clone(arena, d.delta),
+            reset: d.reset,
+            offset: m.log_offset,
+          })
+        }
+      }
       m.updated_at = r.updated_at
       m.log_dirty = false
       break
@@ -756,6 +798,7 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
     if found { continue }
     lt: str = ""
     if r.log_tail.len > 0 { lt = strings.clone(cp.metrics_arena, r.log_tail) }
+    off := #cast(u64, lt.len)
     array.push(&cp.metrics, LiveMetric{
       instance_id: strings.clone(cp.metrics_arena, r.instance_id),
       node_name: strings.clone(cp.metrics_arena, r.node_name),
@@ -764,10 +807,25 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
       cpu_pct: r.cpu_pct,
       mem_mib: r.mem_mib,
       log_tail: lt,
+      log_offset: off,
       updated_at: r.updated_at,
     })
+    if lt.len > 0 {
+      array.push(&pushes, PendingLogPush{
+        ns: r.namespace,
+        wl: r.workload,
+        iid: r.instance_id,
+        node: r.node_name,
+        delta: strings.clone(arena, r.log_tail),
+        reset: true,
+        offset: off,
+      })
+    }
   }
   sync.unlock(&cp.metrics_lock)
+  for p in pushes.items {
+    cp_publish_log_delta(cp, p.ns, p.wl, p.iid, p.node, p.delta, p.reset, p.offset)
+  }
   // Reports land with the reporting replica's clock: look back a little each time.
   cp.metrics_synced_ts = started - 5
 }
@@ -1117,6 +1175,9 @@ fn cp_health_loop(cp: *ControlPlane) {
       }
     }
     sync.unlock(&cp.lock)
+    if cp.has_federation && (tick == 1 || tick % 5 == 0) {
+      _ = cp_refresh_federation_cache(tick_arena, cp)
+    }
     mem.arena_release(tick_arena)
   }
 }
@@ -1278,6 +1339,20 @@ pub fn serve_control_plane_opts(
     console.println("desk server: Policy-as-Code admission guardrails active (file='{}')", pol_path)
   }
 
+  fed_path := cloud_cfg.federation_file
+  has_fed := false
+  fed_spec := FederationSpec{}
+  if fed_path.len > 0 {
+    fl := load_federation_file(tok_arena, fed_path)
+    if !fl.ok {
+      console.eprintln("desk server: failed to load federation file '{}': {}", fed_path, fl.error)
+      fail .InvalidInput
+    }
+    has_fed = true
+    fed_spec = fl.spec
+    console.println("desk server: Federation visibility active (file='{}', fleet='{}', {} region(s))", fed_path, fl.spec.name, fl.spec.regions.len)
+  }
+
   // The CLI fills the webhooks from --audit-webhook/--alert-webhook or DESK_AUDIT_WEBHOOK/DESK_ALERT_WEBHOOK.
   wh_url := cloud_cfg.audit_webhook
   if wh_url.len > 0 {
@@ -1325,6 +1400,11 @@ pub fn serve_control_plane_opts(
     server_policy: srv_pol,
     otlp_endpoint: otlp_ep,
     enable_ui: ui_on,
+    stream_lock: sync.mutex(),
+    has_federation: has_fed,
+    federation: fed_spec,
+    federation_file: fed_path,
+    fed_lock: sync.mutex(),
     metrics_arena: metrics_arena,
     metrics: array.make_borrowing<LiveMetric>(metrics_arena),
     metrics_lock: sync.mutex(),
@@ -1337,6 +1417,7 @@ pub fn serve_control_plane_opts(
   defer {
     if cp.rbac_cache_arena != nil { mem.arena_release(cp.rbac_cache_arena) }
     if cp.revoked != nil { mem.arena_release(cp.revoked.arena) }
+    if cp.fed_cache_arena != nil { mem.arena_release(cp.fed_cache_arena) }
   }
   if cp.oidc.enabled {
     console.println("desk server: OIDC/JWKS auth enabled (issuer='{}', jwks='{}', claim='{}')", cp.oidc.cfg.issuer, cp.oidc.cfg.jwks_url, cp.oidc.cfg.subject_claim)

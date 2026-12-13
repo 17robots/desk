@@ -112,6 +112,9 @@ regions {
 ```
 
 ```bash
+# Attach live Federation visibility to the Enterprise Web Console (/ui -> Full -> Federation)
+desk server --federation federation.dcf --ui --port 7443 --token "$DESK_TOKEN"
+
 # Check health across global fleet
 desk federation status federation.dcf
 

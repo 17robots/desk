@@ -2,12 +2,15 @@
 // (node_jobs.dyn) and delivered to the owning node's agent, which posts the result back.
 
 use "core/bytes"
+use "core/crypto/sha256"
 use "core/io"
+use "core/parse"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/net/http"
+use "std/net/http/evented"
 use "std/sync"
 
 fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -226,6 +229,143 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
   try send_json(res, 200, strings.format(arena, "{{\"deleted\":true,\"namespace\":{},\"name\":{}}}", json.write_string(arena, ns), json.write_string(arena, name)))
 }
 
+struct LogDelta {
+  delta: str,
+  reset: bool,
+}
+
+struct LogSnapshotItem {
+  instance_id: str,
+  node: str,
+  text: str,
+  offset: u64,
+}
+
+fn log_stream_topic(ns: str, wl: str) u64 {
+  st := sha256.make()
+  sha256.update(&st, ns)
+  sep: [1]u8 = [0]
+  sha256.update(&st, sep[..])
+  sha256.update(&st, wl)
+  dig: [32]u8
+  _ = sha256.finish(&st, dig[..])
+  h: u64 = 0
+  for i in 0..8 {
+    h = (h << 8) | dig[i]
+  }
+  return h | 1
+}
+
+fn compute_log_delta(old_tail: str, new_tail: str) LogDelta {
+  if new_tail.len == 0 { return LogDelta{ delta: "", reset: false } }
+  if old_tail.len == 0 { return LogDelta{ delta: new_tail, reset: false } }
+  if bytes.equal(old_tail, new_tail) { return LogDelta{ delta: "", reset: false } }
+  if new_tail.len >= old_tail.len && bytes.equal(new_tail[..old_tail.len], old_tail) {
+    return LogDelta{ delta: new_tail[old_tail.len..], reset: false }
+  }
+  // Sliding-window overlap: check line boundaries in old_tail matching a prefix of new_tail.
+  for k in 1..old_tail.len {
+    if old_tail[k - 1] != '\n' { continue }
+    overlap := old_tail.len - k
+    if overlap == 0 || overlap > new_tail.len { continue }
+    if old_tail[k] != new_tail[0] || old_tail[old_tail.len - 1] != new_tail[overlap - 1] { continue }
+    if bytes.equal(old_tail[k..], new_tail[..overlap]) {
+      return LogDelta{ delta: new_tail[overlap..], reset: false }
+    }
+  }
+  return LogDelta{ delta: new_tail, reset: true }
+}
+
+fn parse_query_param(target: str, key: str) str {
+  q_idx: usize = target.len
+  for i in 0..target.len {
+    if target[i] == '?' {
+      q_idx = i + 1
+      break
+    }
+  }
+  if q_idx >= target.len { return "" }
+  qs := target[q_idx..]
+  pos: usize = 0
+  for pos < qs.len {
+    end := pos
+    for end < qs.len && qs[end] != '&' { end += 1 }
+    seg := qs[pos..end]
+    eq: usize = seg.len
+    for j in 0..seg.len {
+      if seg[j] == '=' {
+        eq = j
+        break
+      }
+    }
+    if eq < seg.len && bytes.equal(seg[..eq], key) {
+      return seg[eq + 1..]
+    }
+    pos = end + 1
+  }
+  return ""
+}
+
+fn has_query_param(target: str, key: str) bool {
+  q_idx: usize = target.len
+  for i in 0..target.len {
+    if target[i] == '?' {
+      q_idx = i + 1
+      break
+    }
+  }
+  if q_idx >= target.len { return false }
+  qs := target[q_idx..]
+  pos: usize = 0
+  for pos < qs.len {
+    end := pos
+    for end < qs.len && qs[end] != '&' { end += 1 }
+    seg := qs[pos..end]
+    eq: usize = seg.len
+    for j in 0..seg.len {
+      if seg[j] == '=' {
+        eq = j
+        break
+      }
+    }
+    if eq < seg.len && bytes.equal(seg[..eq], key) { return true }
+    pos = end + 1
+  }
+  return false
+}
+
+fn format_log_sse_event(arena: *mem.Arena, iid: str, node: str, delta: str, reset: bool, offset: u64) str {
+  rs: str = "false"
+  if reset { rs = "true" }
+  return strings.format(
+    arena,
+    "event: log\ndata: {{\"instance_id\":{},\"node\":{},\"delta\":{},\"reset\":{},\"offset\":{}}}\n\n",
+    json.write_string(arena, iid),
+    json.write_string(arena, node),
+    json.write_string(arena, delta),
+    rs,
+    offset,
+  )
+}
+
+fn cp_publish_log_delta(cp: *ControlPlane, ns: str, wl: str, iid: str, node: str, delta: str, reset: bool, offset: u64) {
+  if delta.len == 0 { return }
+  sync.lock(&cp.stream_lock)
+  active := cp.log_streams_opened && cp.workers.len > 0
+  sync.unlock(&cp.stream_lock)
+  if !active { return }
+
+  ev_arena := mem.arena_alloc(0)
+  defer mem.arena_release(ev_arena)
+  payload := format_log_sse_event(ev_arena, iid, node, delta, reset, offset)
+  topic := log_stream_topic(ns, wl)
+  sync.lock(&cp.stream_lock)
+  if cp.log_streams_opened && cp.workers.len > 0 {
+    evented.publish(cp.workers, topic, payload, false) catch {}
+  }
+  sync.unlock(&cp.stream_lock)
+}
+
 fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -238,6 +378,107 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   wl := http.param(req, "workload") catch ""
   if !rbac_permits(arena, cp, &auth, req, ns, "read") {
     try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: read permission required in namespace '{}'", ns)))
+    return
+  }
+
+  stream_param := parse_query_param(req.target, "stream")
+  accept_hdr := http.request_header(req, "Accept") catch ""
+  wants_stream := bytes.equal(stream_param, "1") || bytes.equal(stream_param, "true") || bytes.contains(accept_hdr, "text/event-stream")
+  if wants_stream {
+    sync.lock(&cp.stream_lock)
+    can_stream := cp.workers.len > 0
+    sync.unlock(&cp.stream_lock)
+    if can_stream {
+      topic := log_stream_topic(ns, wl)
+      hdrs: [2]http.Header = [
+        http.Header{ name: "Cache-Control", value: "no-cache" },
+        http.Header{ name: "X-Accel-Buffering", value: "no" },
+      ]
+      peer := try evented.open_stream(res, http.ResponseOptions{
+        status: 200,
+        content_type: "text/event-stream",
+        headers: hdrs[..],
+      }, topic)
+
+      snaps := array.make_borrowing<LogSnapshotItem>(arena)
+      sync.lock(&cp.metrics_lock)
+      for m in cp.metrics.items {
+        if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
+        array.push(&snaps, LogSnapshotItem{
+          instance_id: strings.clone(arena, m.instance_id),
+          node: strings.clone(arena, m.node_name),
+          text: strings.clone(arena, m.log_tail),
+          offset: m.log_offset,
+        })
+      }
+      sync.unlock(&cp.metrics_lock)
+
+      open_ev := strings.format(
+        arena,
+        "event: open\ndata: {{\"namespace\":{},\"workload\":{},\"instances\":{}}}\n\n",
+        json.write_string(arena, ns),
+        json.write_string(arena, wl),
+        snaps.items.len,
+      )
+      sync.lock(&cp.stream_lock)
+      cp.log_streams_opened = true
+      if cp.workers.len > 0 {
+        evented.send(cp.workers, peer, open_ev, false) catch {}
+        for item in snaps.items {
+          ev := format_log_sse_event(arena, item.instance_id, item.node, item.text, true, item.offset)
+          evented.send(cp.workers, peer, ev, false) catch {}
+        }
+      }
+      sync.unlock(&cp.stream_lock)
+      return
+    }
+  }
+
+  if has_query_param(req.target, "since") {
+    since_val := parse.value<u64>(parse_query_param(req.target, "since")) catch 0
+    sync.lock(&cp.metrics_lock)
+    b := strings.Builder{ arena: arena }
+    strings.push(&b, "{\"logs\":[")
+    cnt: usize = 0
+    max_off: u64 = since_val
+    for m in cp.metrics.items {
+      if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
+      if cnt > 0 { strings.push(&b, ",") }
+      delta_txt: str = m.log_tail
+      is_reset := false
+      if since_val > 0 {
+        if since_val >= m.log_offset {
+          delta_txt = ""
+        } else {
+          avail := m.log_offset - since_val
+          if avail <= m.log_tail.len {
+            delta_txt = m.log_tail[m.log_tail.len - #cast(usize, avail)..]
+          } else {
+            delta_txt = m.log_tail
+            is_reset = true
+          }
+        }
+      }
+      if m.log_offset > max_off { max_off = m.log_offset }
+      rs: str = "false"
+      if is_reset { rs = "true" }
+      strings.push(
+        &b,
+        strings.format(
+        arena,
+        "{{\"instance_id\":{},\"node\":{},\"text\":{},\"offset\":{},\"reset\":{}}}",
+        json.write_string(arena, m.instance_id),
+        json.write_string(arena, m.node_name),
+        json.write_string(arena, delta_txt),
+        m.log_offset,
+        rs,
+      ),
+      )
+      cnt += 1
+    }
+    sync.unlock(&cp.metrics_lock)
+    strings.push(&b, strings.format(arena, "],\"offset\":{}}}", max_off))
+    try send_json(res, 200, strings.bytes(&b))
     return
   }
 
