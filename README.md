@@ -4,7 +4,9 @@
 
 Single ~1.3 MB native binary uniting local dev hot-reload, Kubernetes-scale multi-node scheduling (`O(N + R log N)`), AEAD-encrypted secrets, CRD operators, built-in k9s-style TUI, WireGuard mesh, RBAC, GitOps, multi-node edge ingress, and PostgreSQL HA control-plane leader election — with zero YAML/Helm sprawl and full `dcf lsp` autocomplete.
 
-> Works **100% standalone** on a laptop, bare-metal servers, or any cloud VMs — and pairs seamlessly with [`dam`](../dam) when you want DCF-native IaC too.
+> Works **100% standalone** on a laptop, bare-metal servers, or any cloud VMs — and pairs seamlessly with [`dam`](https://github.com/17robots/dam) when you want DCF-native IaC too. See [`starter-stack`](https://github.com/17robots/starter-stack) for a 7-stage progressive walkthrough.
+
+![Desk Web Console](https://17robots.github.io/screenshots/desk.png)
 
 ---
 
@@ -18,6 +20,19 @@ Single ~1.3 MB native binary uniting local dev hot-reload, Kubernetes-scale mult
 - **Operators / CRDs & Declarative Bindings:** Built-in `postgres` & `redis` CRDs + external HTTP operators (including `dam-operator-bridge` for AWS/GCP/Cloudflare) + one-line `bind = ["postgres.main"]` auto-wiring.
 
 ---
+
+## Install
+
+```bash
+# Homebrew (macOS Apple Silicon & Linux)
+brew tap 17robots/tap && brew install desk
+
+# Or mise (pinned & SLSA-attested)
+mise use -g github:17robots/desk@latest
+
+# Or verified one-shot installer (no brew or mise required)
+curl -fsSL https://17robots.github.io/install.sh | sh -s -- desk
+```
 
 ## Quickstart
 
@@ -35,10 +50,10 @@ The embedded Web Console at `/ui` defaults to **Simple** mode (Workloads, real-t
 ### Local Dev Loop
 
 ```bash
-# Build & install to ~/.local/bin/desk (+ install schemas for dcf lsp)
-just install
+# Register $desk schemas for dcf lsp autocomplete
+desk schemas
 
-# Upgrade later to the newest release (signature and SHA-256 verified; mise installs use `mise upgrade`)
+# Upgrade later to the newest release (signature and SHA-256 verified; mise/brew use their managers)
 desk self-update            # or: desk self-update --check, desk self-update 1.2.3
 
 # Scaffold or convert an existing Docker Compose app
