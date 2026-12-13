@@ -42,7 +42,8 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk operator list\|register\|rm\|init ...` | List operators, register HTTP CRDs, or scaffold a new Dyn operator (`desk operator init <kind>`). |
 | `desk context list\|set\|use\|current` | Manage cluster contexts in `~/.desk/config.dcf`. |
 | `desk pkg add\|install\|list` | Lock and install reusable DCF packages (`desk.lock` with SHA-256 verification). `install` fetches into a staging directory, checks the digest (which covers relative file paths and contents), and only then replaces the installed copy. A lock entry without `sha256` is an error. Git sources are locked to the full commit SHA and checked out at exactly that commit. Package names may only use `A-Z a-z 0-9 - _`. |
-| `desk schemas` | Reinstall `~/.desk/schemas` and register `$desk` in `~/.config/dcf/prefixes.dcf`. |
+| `desk schemas [DIR]` | Reinstall `~/.desk/schemas` (or `DIR`) and register `$desk` in `~/.config/dcf/prefixes.dcf`. |
+| `desk completions <bash\|zsh\|fish>` | Print a shell tab-completion script (`eval "$(desk completions bash)"`). |
 
 ## Multi-Node Operations
 
@@ -63,7 +64,7 @@ Every Desk workflow lives inside one static binary. Remote commands automaticall
 | `desk federation status\|apply\|rollout <fed.dcf> [cluster]` | Multi-region progressive rollout and failover. |
 | `desk policy check <cluster.dcf> [--policy p.dcf] [--json]` | Evaluate Policy-as-Code admission rules against a manifest. |
 | `desk secret rewrap --kms-key URI [--old-kms-key URI]` | Re-wrap the cluster master key with a KMS key (`vault://`, `aws-kms://`, `gcp-kms://`). |
-| `desk self-update [VERSION] [--check] [--force]` / `desk version` | Upgrade this binary to the latest (or a given) release; print the version. |
+| `desk self-update [VERSION] [--check] [--force]` / `desk version` (`--version`, `-V`) | Upgrade this binary to the latest (or a given) release; print the version. |
 
 Secrets can come from the environment instead of flags, so they don't show in `ps` or `/proc/<pid>/cmdline`. A flag wins when both are set.
 
@@ -74,5 +75,6 @@ Secrets can come from the environment instead of flags, so they don't show in `p
 | `DESK_BOOTSTRAP_SUBJECT` | `--bootstrap-subject` | `desk server` (OIDC-only clusters, see [multinode.md](multinode.md#oidc-only-clusters)) |
 | `DESK_ALERT_WEBHOOK` | `--alert-webhook` | `desk server`, and `desk dev` for cron failure alerts |
 | `DESK_AUDIT_WEBHOOK` | `--audit-webhook` | `desk server` |
+| `DIAL_UI_URL`, `DOOR_UI_URL`, `DECK_UI_URL` | — | `desk server` (enables live **17robots suite** switcher links in the `/ui` sidebar) |
 
 Client commands pick the token in this order: `--token`, then the token of the active context when the server comes from that context, then `DESK_TOKEN`. So `DESK_TOKEN` is used with an explicit `--server`, or when the active context has no token, and never replaces a saved context's token: a token exported for one cluster is not sent to another cluster's server.

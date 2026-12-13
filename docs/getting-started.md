@@ -28,7 +28,7 @@ desk apply cluster.dcf --server http://127.0.0.1:7443 --token desk-dev-token
 open http://127.0.0.1:7443/ui
 ```
 
-The `/ui` console starts in **Simple** mode (Workloads, real-time SSE Live Logs, Deploy Manifest) and toggles to **Full** mode for Nodes, Web Terminal, Storage/Secrets/Networking, Federation, and Audit.
+The `/ui` console starts in **Simple** mode (Workloads, real-time SSE Live Logs, Deploy Manifest) and toggles to **Full** mode for Nodes, Web Terminal, Storage/Secrets/Networking, Federation, and Audit. Set `DIAL_UI_URL`, `DOOR_UI_URL`, or `DECK_UI_URL` when starting `desk server` to show the **17robots suite** switcher in the sidebar footer.
 
 ### Standalone Local Manifest
 
