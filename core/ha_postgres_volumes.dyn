@@ -1,7 +1,6 @@
 // Shared PostgreSQL persistent volume ledger (`desk_volumes`):
 // fencing claims, readback on ambiguous COMMIT, deferred claim release, and sync.
 
-use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -18,11 +17,11 @@ pub fn volume_not_older(a: *const PersistentVolumeRecord, b: *const PersistentVo
 }
 
 fn volume_differs(a: *const PersistentVolumeRecord, b: *const PersistentVolumeRecord) bool {
-  return a.generation != b.generation || a.updated_at != b.updated_at || a.size_bytes != b.size_bytes || !bytes.equal(a.attached_node, b.attached_node) || !bytes.equal(a.phase, b.phase) || !bytes.equal(a.mount_path, b.mount_path) || !bytes.equal(a.provider_id, b.provider_id) || !bytes.equal(a.intent, b.intent)
+  return a.generation != b.generation || a.updated_at != b.updated_at || a.size_bytes != b.size_bytes || a.attached_node != b.attached_node || a.phase != b.phase || a.mount_path != b.mount_path || a.provider_id != b.provider_id || a.intent != b.intent
 }
 
 fn pg_volume(f: []const pgdb.Field) PersistentVolumeRecord {
-  return PersistentVolumeRecord{
+  return .{
     namespace: f[0].value,
     name: f[1].value,
     driver: f[2].value,
@@ -41,7 +40,7 @@ fn pg_volume(f: []const pgdb.Field) PersistentVolumeRecord {
   }
 }
 
-fn pg_volume_params(arena: *mem.Arena, v: *const PersistentVolumeRecord) [15][]const u8 {
+fn pg_volume_params(arena: *mem.Arena, v: *const PersistentVolumeRecord) [15]str {
   return [
     v.namespace,
     v.name,
@@ -83,7 +82,7 @@ pub struct VolumeRelease {
 // COMMIT got no answer: `found` whether the volume has a record, with `gen` and `claim` (the
 // nonce of the claim that wrote it).
 pub fn volume_claim_outcome(found: bool, gen: i64, claim: str, nonce: str, claim_gen: i64, expect: i64) i32 {
-  if found && gen == claim_gen && bytes.equal(claim, nonce) { return VolumeWritten }
+  if found && gen == claim_gen && claim == nonce { return VolumeWritten }
   // Untouched: the claim did not land.
   if (!found && expect == 0) || (found && gen == expect) { return VolumeLedgerDown }
   // Another replica changed the volume (over this claim, if it landed: its record is gone).
@@ -103,21 +102,18 @@ pub fn ha_write_volume(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVo
   ha := #cast(*HaPostgres, ctx)
   if !ha.enabled { return VolumeWritten }
   is_claim := volume_in_progress(next)
-  nonce: str = ""
-  if is_claim {
-    nonce = kit.random_hex(arena, 12) catch "000000000000000000000000"
-  }
+  nonce: str = if is_claim { kit.random_hex(arena, 12) catch "000000000000000000000000" } else { "" }
   idx := ha_pool_acquire(arena, ha)
   if idx >= PgPoolSize { return VolumeLedgerDown }
   cli := &ha.pool[idx].client
   healthy := true
-  none: [0][]const u8
+  none: [0]str
   outcome := VolumeLedgerDown
   commit_lost := false
   if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
     if pg_lock(arena, cli, DeskVolumesLockId, &healthy) {
       vp := pg_volume_params(arena, next)
-      params := array.make_borrowing<[]const u8>(arena)
+      params := array.make_borrowing<str>(arena)
       for p in vp { array.push(&params, p) }
       array.push(&params, nonce)
       res := pgdb.QueryResult{ has_error: true }
@@ -130,7 +126,7 @@ pub fn ha_write_volume(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVo
       }
       res = pgdb.query_params(cli, arena, sql, params.items) catch {
         healthy = false
-        break pgdb.QueryResult{ has_error: true }
+        break .{ has_error: true }
       }
       if !res.has_error {
         outcome = VolumeConflict
@@ -140,8 +136,7 @@ pub fn ha_write_volume(ctx: rawptr, arena: *mem.Arena, next: *const PersistentVo
       }
     }
     if healthy {
-      fin := "COMMIT"
-      if outcome != VolumeWritten { fin = "ROLLBACK" }
+      fin := if outcome != VolumeWritten { "ROLLBACK" } else { "COMMIT" }
       if !pg_tx_step(arena, cli, fin, none[..], &healthy) && outcome == VolumeWritten {
         outcome = VolumeLedgerDown
         commit_lost = true
@@ -169,14 +164,13 @@ fn ha_volume_claim_readback(arena: *mem.Arena, ha: *HaPostgres, next: *const Per
   if idx >= PgPoolSize { return VolumeUnknown }
   cli := &ha.pool[idx].client
   healthy := true
-  none: [0][]const u8
+  none: [0]str
   outcome := VolumeUnknown
   if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
     if pg_lock(arena, cli, DeskVolumesLockId, &healthy) {
-      key: [2][]const u8 = [next.namespace, next.name]
-      cur := pgdb.query_params(cli, arena, "SELECT generation, claim FROM desk_volumes WHERE namespace = $1 AND name = $2", key[..]) catch {
+      cur := pgdb.query_params(cli, arena, "SELECT generation, claim FROM desk_volumes WHERE namespace = $1 AND name = $2", [next.namespace, next.name]) catch {
         healthy = false
-        break pgdb.QueryResult{ has_error: true }
+        break .{ has_error: true }
       }
       if !cur.has_error {
         found := cur.rows.len > 0 && cur.rows[0].fields.len >= 2
@@ -203,7 +197,7 @@ fn ha_queue_volume_release(ha: *HaPostgres, claim: *const PersistentVolumeRecord
     ha.releases = array.make_borrowing<VolumeRelease>(ha.release_arena)
   }
   a := ha.release_arena
-  array.push(&ha.releases, VolumeRelease{ namespace: strings.clone(a, claim.namespace), name: strings.clone(a, claim.name), generation: claim.generation, nonce: strings.clone(a, nonce) })
+  array.push(&ha.releases, .{ namespace: strings.clone(a, claim.namespace), name: strings.clone(a, claim.name), generation: claim.generation, nonce: strings.clone(a, nonce) })
 }
 
 // Releases the volume claims queued by `ha_write_volume`: each rolls the volume back to the state
@@ -224,9 +218,8 @@ pub fn ha_release_volume_claims(arena: *mem.Arena, ha: *HaPostgres) usize {
   if todo.items.len == 0 { return 0 }
   done: usize = 0
   for r in todo.items {
-    params: [5][]const u8 = [r.namespace, r.name, strings.format(arena, "{}", r.generation), r.nonce, strings.format(arena, "{}", now_unix_secs())]
     sql := strings.format(arena, "UPDATE desk_volumes SET {}, claim = '', generation = generation + 1, updated_at = GREATEST($5::bigint, updated_at + 1), seq = nextval('desk_volumes_seq') WHERE namespace = $1 AND name = $2 AND generation = $3::bigint AND claim = $4 AND {}", PgVolumeRollback, PgVolumeInProgress)
-    if !pg_seq_write(arena, ha, DeskVolumesLockId, sql, params[..]) { break }
+    if !pg_seq_write(arena, ha, DeskVolumesLockId, sql, [r.namespace, r.name, strings.format(arena, "{}", r.generation), r.nonce, strings.format(arena, "{}", now_unix_secs())]) { break }
     done += 1
   }
   sync.lock(&ha.lock)
@@ -252,7 +245,7 @@ pub fn ha_push_volumes(arena: *mem.Arena, ha: *HaPostgres, vols: []const Persist
   if idx >= PgPoolSize { return }
   cli := &ha.pool[idx].client
   healthy := true
-  none: [0][]const u8
+  none: [0]str
   ok := false
   if pg_tx_step(arena, cli, "BEGIN", none[..], &healthy) {
     ok = pg_lock(arena, cli, DeskVolumesLockId, &healthy)
@@ -265,8 +258,7 @@ pub fn ha_push_volumes(arena: *mem.Arena, ha: *HaPostgres, vols: []const Persist
       ok = pg_tx_step(arena, cli, sql, vp[..], &healthy)
     }
     if healthy {
-      fin := "COMMIT"
-      if !ok { fin = "ROLLBACK" }
+      fin := if !ok { "ROLLBACK" } else { "COMMIT" }
       _ = pg_tx_step(arena, cli, fin, none[..], &healthy)
     }
   }

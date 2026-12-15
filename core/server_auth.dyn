@@ -1,7 +1,6 @@
 // Control-plane request authentication: bearer/OIDC/node identity, RBAC checks,
 // and which manifest changes and secret references a caller may make.
 
-use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use json "heap/encoding/json"
@@ -12,19 +11,18 @@ use "std/net/http/evented"
 use "std/sync"
 
 fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) AuthSubject {
-  if cp.token.len == 0 && !cp.oidc.enabled { return AuthSubject{ ok: true, is_admin: true, subject: "admin" } }
+  if cp.token.len == 0 && !cp.oidc.enabled { return .{ ok: true, is_admin: true, subject: "admin" } }
   hdr := http.header(req.raw, "Authorization") catch ""
-  if !bytes.starts_with(hdr, "Bearer ") { return AuthSubject{ ok: false } }
+  if !strings.starts_with(hdr, "Bearer ") { return .{ ok: false } }
   presented := hdr[7..]
-  if bytes.starts_with(presented, "dskn.") {
+  if strings.starts_with(presented, "dskn.") {
     node := verify_node_credential(arena, cp.node_key, presented)
-    if node.len == 0 { return AuthSubject{ ok: false } }
-    return AuthSubject{ ok: true, is_admin: false, subject: strings.format(arena, "node:{}", node), node: node }
+    if node.len == 0 { return .{ ok: false } }
+    return .{ ok: true, is_admin: false, subject: strings.format(arena, "node:{}", node), node: node }
   }
   // With no cluster token configured only OIDC can authenticate (an empty master secret must never
   // turn an arbitrary bearer value into the admin).
-  res := AuthSubject{ ok: false }
-  if cp.token.len > 0 { res = verify_bearer_token(arena, cp.token, presented) }
+  res := if cp.token.len > 0 { verify_bearer_token(arena, cp.token, presented) } else { AuthSubject{ ok: false } }
   if !res.ok && res.expires_at == 0 && cp.oidc.enabled {
     res = oidc_verify_jwt(arena, &cp.oidc, presented)
   }
@@ -46,7 +44,7 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
       sync.lock(&cp.lock)
       record_audit(arena, cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
       sync.unlock(&cp.lock)
-      return AuthSubject{ ok: false, subject: res.subject, jti: res.jti }
+      return .{ ok: false, subject: res.subject, jti: res.jti }
     }
   }
   return res
@@ -58,7 +56,7 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
 fn node_auth_ok(auth: *const AuthSubject, cp: *const ControlPlane, node_name: str) bool {
   if !auth.ok { return false }
   if cp.token.len == 0 && !cp.oidc.enabled { return true }
-  return auth.node.len > 0 && bytes.equal(auth.node, node_name)
+  return auth.node.len > 0 && auth.node == node_name
 }
 
 // True for the master cluster token used without `X-Desk-Subject` impersonation.
@@ -87,7 +85,7 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
     try send_json(res, 403, json_err(arena, "RBAC denied: admin permission required to revoke tokens"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -162,7 +160,7 @@ fn rbac_refresh_locked(arena: *mem.Arena, cp: *ControlPlane) {
       for w in loaded.cluster.workloads { array.push(&ns_list, w.namespace) }
       for role in pol.roles {
         for ns in role.namespaces {
-          if !bytes.equal(ns, "*") { array.push(&ns_list, ns) }
+          if ns != "*" { array.push(&ns_list, ns) }
         }
       }
     }
@@ -217,15 +215,15 @@ fn ns_filter_any(f: *const NsFilter) bool {
 fn ns_filter_has(f: *const NsFilter, ns: str) bool {
   if f.all { return true }
   for n in f.namespaces {
-    if bytes.equal(n, ns) { return true }
+    if n == ns { return true }
   }
   return false
 }
 
 fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Request, verb: str) NsFilter {
-  if auth.node.len > 0 { return NsFilter{} }
+  if auth.node.len > 0 { return .{} }
   subj := effective_rbac_subject(auth, req)
-  if subj.len == 0 { return NsFilter{ all: auth.is_admin } }
+  if subj.len == 0 { return .{ all: auth.is_admin } }
   out := array.make_borrowing<str>(arena)
   defer array.release(&out)
   all := false
@@ -239,7 +237,7 @@ fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject
         if !rbac_allows(&cp.rbac_cache_policy, subj, ns, verb) { continue }
         dup := false
         for e in out.items {
-          if bytes.equal(e, ns) {
+          if e == ns {
             dup = true
             break
           }
@@ -287,7 +285,7 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
     return strings.format(arena, "RBAC denied: subject '{}' has no role (the active revision defines no RBAC policy)", subj)
   }
   is_cluster_admin := rbac_allows(pol, subj, "*", "admin")
-  if !bytes.equal(prev.cluster.scope_dcf, next.scope_dcf) && !is_cluster_admin {
+  if prev.cluster.scope_dcf != next.scope_dcf && !is_cluster_admin {
     return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to change cluster-scoped settings (rbac, policies, quotas, namespaces, ...)", subj)
   }
   changed := changed_namespaces(arena, &prev.cluster, next)
@@ -299,20 +297,20 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
   for w in next_refs.workloads {
     in_changed := false
     for ns in changed {
-      if bytes.equal(ns, w.namespace) {
+      if ns == w.namespace {
         in_changed = true
         break
       }
     }
     if !in_changed { continue }
     for sec in workload_secret_refs(arena, &w) {
-      if bytes.starts_with(sec.value, "env://") || bytes.starts_with(sec.value, "file://") || bytes.equal(sec.value, "dial://") || (bytes.starts_with(sec.value, "dial://") && dial_ref_namespace(sec.value).len == 0) {
+      if strings.starts_with(sec.value, "env://") || strings.starts_with(sec.value, "file://") || sec.value == "dial://" || (strings.starts_with(sec.value, "dial://") && dial_ref_namespace(sec.value).len == 0) {
         if !is_cluster_admin && !workload_had_secret_ref(&prev.cluster, w.namespace, w.name, sec.value) {
           return strings.format(arena, "RBAC denied: subject '{}' needs cluster-wide admin to add the secret reference '{}' to {}/{} (env://, file:// and dial:// without a namespace read the server's own environment and files)", subj, sec.value, w.namespace, w.name)
         }
         continue
       }
-      if bytes.starts_with(sec.value, "dial://") {
+      if strings.starts_with(sec.value, "dial://") {
         dns := dial_ref_namespace(sec.value)
         if !rbac_allows(pol, subj, dns, "apply") {
           return strings.format(arena, "RBAC denied: subject '{}' cannot reference dial secret '{}' of namespace '{}' from {}/{}", subj, sec.value, dns, w.namespace, w.name)
@@ -326,7 +324,7 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
     }
     for b in w.bind {
       bns := bind_ref_namespace(b)
-      if bns.len > 0 && !bytes.equal(bns, w.namespace) && !rbac_allows(pol, subj, bns, "apply") {
+      if bns.len > 0 && bns != w.namespace && !rbac_allows(pol, subj, bns, "apply") {
         return strings.format(arena, "RBAC denied: subject '{}' cannot bind {}/{} to '{}' in namespace '{}'", subj, w.namespace, w.name, b, bns)
       }
     }
@@ -336,7 +334,7 @@ fn manifest_change_denial(arena: *mem.Arena, subj: str, active: *const RevisionR
 
 // Namespace segment of `dial://<ns>/<path>` ("" for `dial://<path>`).
 fn dial_ref_namespace(v: str) str {
-  if !bytes.starts_with(v, "dial://") { return "" }
+  if !strings.starts_with(v, "dial://") { return "" }
   rest := v[7..]
   for i in 0..rest.len {
     if rest[i] == '/' {
@@ -360,12 +358,12 @@ fn bind_ref_namespace(b: str) str {
 
 fn workload_had_secret_ref(prev: *const ClusterSpec, ns: str, name: str, value: str) bool {
   for w in prev.workloads {
-    if !bytes.equal(w.namespace, ns) || !bytes.equal(w.name, name) { continue }
+    if w.namespace != ns || w.name != name { continue }
     for sec in w.secrets {
-      if bytes.equal(sec.value, value) { return true }
+      if sec.value == value { return true }
     }
     for f in w.files {
-      if bytes.equal(f.source, FileSourceSecret) && bytes.equal(f.secret, value) { return true }
+      if f.source == FileSourceSecret && f.secret == value { return true }
     }
   }
   return false

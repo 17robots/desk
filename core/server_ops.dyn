@@ -1,7 +1,6 @@
 // Control-plane secret, log and exec endpoints. Exec jobs are queued in the shared store
 // (node_jobs.dyn) and delivered to the owning node's agent, which posts the result back.
 
-use "core/bytes"
 use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
@@ -42,7 +41,7 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
     strings.push_format(&b, "{{\"namespace\":{},\"name\":{},\"updated_at\":{}}}", json.write_string(arena, s.namespace), json.write_string(arena, s.name), s.updated_at)
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 // Under --pg-url, for a secret this replica never loaded (it knows no shared version of it, say
@@ -69,7 +68,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -138,7 +137,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           now := now_unix_secs()
           for a in cur_asgn {
             for w in expanded.cluster.workloads {
-              if bytes.equal(w.namespace, a.namespace) && bytes.equal(w.name, a.workload) && !bytes.equal(w.spec_hash, a.spec_hash) {
+              if w.namespace == a.namespace && w.name == a.workload && w.spec_hash != a.spec_hash {
                 updated := a
                 updated.spec_hash = w.spec_hash
                 updated.status = "scheduled"
@@ -153,10 +152,10 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
         }
         if rotated > 0 {
           record_event(cp.store, ns, name, "secret_rotated", strings.format(arena, "rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
-          roll_change = cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs)
+          roll_change = cp_finish_expanded_change_locked(arena, cp, .{}, cs)
         } else if cs.written.items.len > 0 {
           // Nothing to restart, but the expansion stored secrets: shared as a change of their own.
-          roll_change = cp_finish_expanded_change_locked(arena, cp, HaRevision{}, cs)
+          roll_change = cp_finish_expanded_change_locked(arena, cp, .{}, cs)
         } else {
           _ = store_commit(cp.store)
         }
@@ -247,8 +246,7 @@ struct LogSnapshotItem {
 fn log_stream_topic(ns: str, wl: str) u64 {
   st := sha256.make()
   sha256.update(&st, ns)
-  sep: [1]u8 = [0]
-  sha256.update(&st, sep[..])
+  sha256.update(&st, [0])
   sha256.update(&st, wl)
   dig: [32]u8
   _ = sha256.finish(&st, dig[..])
@@ -260,11 +258,11 @@ fn log_stream_topic(ns: str, wl: str) u64 {
 }
 
 fn compute_log_delta(old_tail: str, new_tail: str) LogDelta {
-  if new_tail.len == 0 { return LogDelta{ delta: "", reset: false } }
-  if old_tail.len == 0 { return LogDelta{ delta: new_tail, reset: false } }
-  if bytes.equal(old_tail, new_tail) { return LogDelta{ delta: "", reset: false } }
-  if new_tail.len >= old_tail.len && bytes.equal(new_tail[..old_tail.len], old_tail) {
-    return LogDelta{ delta: new_tail[old_tail.len..], reset: false }
+  if new_tail.len == 0 { return .{ delta: "", reset: false } }
+  if old_tail.len == 0 { return .{ delta: new_tail, reset: false } }
+  if old_tail == new_tail { return .{ delta: "", reset: false } }
+  if new_tail.len >= old_tail.len && new_tail[..old_tail.len] == old_tail {
+    return .{ delta: new_tail[old_tail.len..], reset: false }
   }
   // Sliding-window overlap: check line boundaries in old_tail matching a prefix of new_tail.
   for k in 1..old_tail.len {
@@ -272,11 +270,9 @@ fn compute_log_delta(old_tail: str, new_tail: str) LogDelta {
     overlap := old_tail.len - k
     if overlap == 0 || overlap > new_tail.len { continue }
     if old_tail[k] != new_tail[0] || old_tail[old_tail.len - 1] != new_tail[overlap - 1] { continue }
-    if bytes.equal(old_tail[k..], new_tail[..overlap]) {
-      return LogDelta{ delta: new_tail[overlap..], reset: false }
-    }
+    if old_tail[k..] == new_tail[..overlap] { return .{ delta: new_tail[overlap..], reset: false } }
   }
-  return LogDelta{ delta: new_tail, reset: true }
+  return .{ delta: new_tail, reset: true }
 }
 
 fn parse_query_param(target: str, key: str) str {
@@ -301,7 +297,7 @@ fn parse_query_param(target: str, key: str) str {
         break
       }
     }
-    if eq < seg.len && bytes.equal(seg[..eq], key) { return seg[eq + 1..] }
+    if eq < seg.len && seg[..eq] == key { return seg[eq + 1..] }
     pos = end + 1
   }
   return ""
@@ -329,15 +325,14 @@ fn has_query_param(target: str, key: str) bool {
         break
       }
     }
-    if eq < seg.len && bytes.equal(seg[..eq], key) { return true }
+    if eq < seg.len && seg[..eq] == key { return true }
     pos = end + 1
   }
   return false
 }
 
 fn format_log_sse_event(arena: *mem.Arena, iid: str, node: str, delta: str, reset: bool, offset: u64) str {
-  rs: str = "false"
-  if reset { rs = "true" }
+  rs := if reset { "true" } else { "false" }
   return strings.format(
     arena,
     "event: log\ndata: {{\"instance_id\":{},\"node\":{},\"delta\":{},\"reset\":{},\"offset\":{}}}\n\n",
@@ -399,7 +394,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
 
   stream_param := parse_query_param(req.target, "stream")
   accept_hdr := http.request_header(req, "Accept") catch ""
-  wants_stream := bytes.equal(stream_param, "1") || bytes.equal(stream_param, "true") || bytes.contains(accept_hdr, "text/event-stream")
+  wants_stream := stream_param == "1" || stream_param == "true" || strings.contains(accept_hdr, "text/event-stream")
   if wants_stream {
     sync.lock(&cp.stream_lock)
     can_stream := cp.workers.len > 0
@@ -407,10 +402,10 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     if can_stream {
       topic := log_stream_topic(ns, wl)
       hdrs: [2]http.Header = [
-        http.Header{ name: "Cache-Control", value: "no-cache" },
-        http.Header{ name: "X-Accel-Buffering", value: "no" },
+        .{ name: "Cache-Control", value: "no-cache" },
+        .{ name: "X-Accel-Buffering", value: "no" },
       ]
-      peer := try evented.open_stream(res, http.ResponseOptions{
+      peer := try evented.open_stream(res, .{
         status: 200,
         content_type: "text/event-stream",
         headers: hdrs[..],
@@ -420,8 +415,8 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
       defer array.release(&snaps)
       sync.lock(&cp.metrics_lock)
       for m in cp.metrics.items {
-        if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
-        array.push(&snaps, LogSnapshotItem{
+        if m.namespace != ns || m.workload != wl { continue }
+        array.push(&snaps, .{
           instance_id: strings.clone(arena, m.instance_id),
           node: strings.clone(arena, m.node_name),
           text: strings.clone(arena, m.log_tail),
@@ -459,7 +454,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     cnt: usize = 0
     max_off: u64 = since_val
     for m in cp.metrics.items {
-      if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
+      if m.namespace != ns || m.workload != wl { continue }
       if cnt > 0 { strings.push(&b, ",") }
       delta_txt: str = m.log_tail
       is_reset := false
@@ -477,8 +472,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
         }
       }
       if m.log_offset > max_off { max_off = m.log_offset }
-      rs: str = "false"
-      if is_reset { rs = "true" }
+      rs := if is_reset { "true" } else { "false" }
       strings.push_format(
         &b,
         "{{\"instance_id\":{},\"node\":{},\"text\":{},\"offset\":{},\"reset\":{}}}",
@@ -492,7 +486,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     }
     sync.unlock(&cp.metrics_lock)
     strings.push_format(&b, "],\"offset\":{}}}", max_off)
-    try send_json(res, 200, strings.bytes(&b))
+    try send_json(res, 200, strings.text(&b))
     return
   }
 
@@ -501,7 +495,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   strings.push(&b, "{\"logs\":[")
   cnt: usize = 0
   for m in cp.metrics.items {
-    if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
+    if m.namespace != ns || m.workload != wl { continue }
     if cnt > 0 { strings.push(&b, ",") }
     strings.push_format(
       &b,
@@ -514,7 +508,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   }
   sync.unlock(&cp.metrics_lock)
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 // Remote `desk exec`: enqueues command for the target workload's worker node and awaits agent result.
@@ -533,7 +527,7 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
     try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: exec permission required in namespace '{}'", ns)))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -550,12 +544,12 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
   target_node: str = ""
   target_iid: str = ""
   for a in asgns {
-    if !bytes.equal(a.namespace, ns) || !bytes.equal(a.workload, wl) { continue }
-    if req_iid.len > 0 && !bytes.equal(a.instance_id, req_iid) { continue }
-    if bytes.equal(a.status, "running") || target_iid.len == 0 {
+    if a.namespace != ns || a.workload != wl { continue }
+    if req_iid.len > 0 && a.instance_id != req_iid { continue }
+    if a.status == "running" || target_iid.len == 0 {
       target_node = a.node_name
       target_iid = a.instance_id
-      if bytes.equal(a.status, "running") { break }
+      if a.status == "running" { break }
     }
   }
   if target_iid.len == 0 || target_node.len == 0 {
@@ -629,12 +623,11 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   cp_jobs_unlock(cp)
   // Exec output belongs to whoever ran the command, a cron run's to the cluster: other subjects
   // see the same 404 as for unknown jobs.
-  if j.req_id.len == 0 || (!is_master && (j.cron_run > 0 || !bytes.equal(j.creator, ident))) {
+  if j.req_id.len == 0 || (!is_master && (j.cron_run > 0 || j.creator != ident)) {
     try send_json(res, 404, json_err(arena, "exec job not found"))
     return
   }
-  done_s: str = "false"
-  if bytes.equal(j.state, "done") { done_s = "true" }
+  done_s := if j.state == "done" { "true" } else { "false" }
   try send_json(
     res,
     200,
@@ -665,7 +658,7 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
     try send_json(res, 403, json_err(arena, strings.format(arena, "only node '{}' may report exec results for its jobs", node_name)))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -727,7 +720,7 @@ fn cp_list_operators(res: *http.Response, req: *const http.Request, cp: *Control
     strings.push(&b, operator_json(arena, &ops[i]))
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -740,7 +733,7 @@ fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *Cont
     try send_json(res, denied, operator_auth_error(arena, denied))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -754,7 +747,7 @@ fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *Cont
     try send_json(res, 400, json_err(arena, strings.format(arena, "invalid operator kind \"{}\": use letters, digits, '.', '-' or '_'", printable_name(arena, kind))))
     return
   }
-  if !bytes.starts_with(endpoint, "http://") && !bytes.starts_with(endpoint, "https://") {
+  if !strings.starts_with(endpoint, "http://") && !strings.starts_with(endpoint, "https://") {
     try send_json(res, 400, json_err(arena, "the operator endpoint must start with http:// or https://"))
     return
   }
