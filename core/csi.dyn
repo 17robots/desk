@@ -14,6 +14,7 @@ use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
 use "heap/container/array"
+use "heap/container/map"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -904,6 +905,7 @@ pub struct VolumeEvent {
 // a shared ledger), so a local request for the same volume finds it in progress, and every local
 // write keeps a later generation another thread wrote meanwhile.
 pub struct VolumeLedger {
+  arena: *mem.Arena,
   write: VolumeWriteFn,
   ctx: rawptr,
   defer_local: bool,
@@ -927,6 +929,7 @@ pub struct VolumeLedger {
 
 pub fn volume_ledger(arena: *mem.Arena, write: VolumeWriteFn, ctx: rawptr, defer_local: bool) VolumeLedger {
   return VolumeLedger{
+    arena: arena,
     write: write,
     ctx: ctx,
     defer_local: defer_local,
@@ -941,6 +944,7 @@ pub fn volume_ledger(arena: *mem.Arena, write: VolumeWriteFn, ctx: rawptr, defer
 // the shared ledger (see `VolumeLedger.release`).
 pub fn volume_ledger_releasing(arena: *mem.Arena, write: VolumeWriteFn, ctx: rawptr, lock: *sync.Mutex) VolumeLedger {
   return VolumeLedger{
+    arena: arena,
     write: write,
     ctx: ctx,
     defer_local: false,
@@ -963,9 +967,23 @@ fn vol_relock(l: *VolumeLedger) {
 
 // Writes the local record `pv` unless the local one is a later generation (written meanwhile by
 // another thread, or pulled from the shared ledger).
-fn vol_store_newer(store: *const StateStore, pv: *const PersistentVolumeRecord) {
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+fn vol_store_newer(arena: *mem.Arena, store: *const StateStore, pv: *const PersistentVolumeRecord) {
+  a := arena
+  owned := false
+  mark: usize = 0
+  if a == nil {
+    a = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(a)
+  }
+  defer {
+    if owned {
+      mem.arena_release(a)
+    } else {
+      mem.arena_rewind(a, mark)
+    }
+  }
   empty := PersistentVolumeRecord{}
   cur := get_persistent_volume(a, store, pv.namespace, pv.name) catch empty
   if cur.name.len > 0 && cur.generation > pv.generation { return }
@@ -974,9 +992,23 @@ fn vol_store_newer(store: *const StateStore, pv: *const PersistentVolumeRecord) 
 
 // Without a shared ledger, writes `next` to the local record only while it has generation `expect`
 // (0: there is none): how a releasing ledger claims a volume.
-fn vol_store_claim(store: *const StateStore, next: *const PersistentVolumeRecord, expect: i64) i32 {
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+fn vol_store_claim(arena: *mem.Arena, store: *const StateStore, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  a := arena
+  owned := false
+  mark: usize = 0
+  if a == nil {
+    a = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(a)
+  }
+  defer {
+    if owned {
+      mem.arena_release(a)
+    } else {
+      mem.arena_rewind(a, mark)
+    }
+  }
   empty := PersistentVolumeRecord{}
   cur := get_persistent_volume(a, store, next.namespace, next.name) catch empty
   if cur.name.len > 0 && cur.generation != expect { return VolumeConflict }
@@ -988,7 +1020,7 @@ fn vol_store_claim(store: *const StateStore, next: *const PersistentVolumeRecord
 // Writes the local records and events queued while `defer_local` was set (a record only over an
 // earlier generation).
 pub fn volume_ledger_flush(store: *const StateStore, l: *VolumeLedger) {
-  for pv in l.pending.items { vol_store_newer(store, &pv) }
+  for pv in l.pending.items { vol_store_newer(l.arena, store, &pv) }
   for e in l.events.items {
     record_event(store, e.namespace, e.name, e.kind, e.message) catch {}
   }
@@ -1016,7 +1048,7 @@ fn vol_put(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolu
     return
   }
   if l != nil && l.release != nil {
-    vol_store_newer(store, pv)
+    vol_store_newer(l.arena, store, pv)
     return
   }
   upsert_persistent_volume(store, pv) catch {}
@@ -1044,9 +1076,9 @@ pub fn volume_claim(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedge
     r = l.write(l.ctx, arena, next, expect)
     vol_relock(l)
     // Mirrored, so a local request for the volume finds it in progress.
-    if r == VolumeWritten && l.release != nil { vol_store_newer(store, next) }
+    if r == VolumeWritten && l.release != nil { vol_store_newer(arena, store, next) }
   } else if l.release != nil {
-    r = vol_store_claim(store, next, expect)
+    r = vol_store_claim(arena, store, next, expect)
   }
   if r != VolumeWritten && l.outcome == VolumeWritten { l.outcome = r }
   return r
@@ -1100,7 +1132,7 @@ fn vol_settle(arena: *mem.Arena, store: *const StateStore, l: *VolumeLedger, pv:
     vol_relock(l)
   } else if l != nil && l.release != nil {
     // The claim is the local record: settled only over it.
-    r = vol_store_claim(store, pv, claimed)
+    r = vol_store_claim(arena, store, pv, claimed)
     if r == VolumeWritten { return }
   }
   if r == VolumeConflict {
@@ -1391,8 +1423,45 @@ pub fn volume_wait_reason(arena: *mem.Arena, pv: *const PersistentVolumeRecord, 
 // (`volume_ready_on`). A placement written before its volume was attached, or while the volume is
 // being moved off the node, is held back until the volume settles. A named volume desk does not
 // manage (no record) does not hold it back.
+// Builds a `"ns\0name"` lookup key in `stack_buf` when it fits, or in `arena` otherwise.
+fn ns_name_key(arena: *mem.Arena, stack_buf: []u8, ns: str, name: str) str {
+  need := ns.len + 1 + name.len
+  if need <= stack_buf.len {
+    for i in 0..ns.len { stack_buf[i] = ns[i] }
+    stack_buf[ns.len] = 0
+    for i in 0..name.len { stack_buf[ns.len + 1 + i] = name[i] }
+    return stack_buf[..need]
+  }
+  out := mem.push_bytes(arena, need)
+  for i in 0..ns.len { out[i] = ns[i] }
+  out[ns.len] = 0
+  for i in 0..name.len { out[ns.len + 1 + i] = name[i] }
+  return out
+}
+
+pub fn placement_volume_wait_indexed(
+  arena: *mem.Arena,
+  pvs: []const PersistentVolumeRecord,
+  pv_index: *const map.Map<str, usize>,
+  ns: str,
+  vol_names: []const str,
+  node: str,
+) str {
+  if pvs.len == 0 || vol_names.len == 0 { return "" }
+  key_buf: [256]u8
+  for vname in vol_names {
+    k := ns_name_key(arena, key_buf[..], ns, vname)
+    idx := map.get(pv_index, k) catch pvs.len
+    if idx < pvs.len {
+      why := volume_wait_reason(arena, &pvs[idx], node)
+      if why.len > 0 { return why }
+    }
+  }
+  return ""
+}
+
 pub fn placement_volume_wait(arena: *mem.Arena, pvs: []const PersistentVolumeRecord, a: *const AssignmentRecord, node: str) str {
-  if pvs.len == 0 { return "" }
+  if pvs.len == 0 || !bytes.contains(a.workload_dcf, "volumes") { return "" }
   pw := parse_workload_source(arena, a.workload_dcf)
   if !pw.ok { return "" }
   for vm in pw.workload.volumes {

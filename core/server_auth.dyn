@@ -31,7 +31,7 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
   if !res.ok {
     if res.expires_at > 0 && res.subject.len > 0 {
       sync.lock(&cp.lock)
-      record_audit(cp.store, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti)) catch {}
+      record_audit(arena, cp.store, res.subject, "auth", req.target, "expired_token", strings.format(arena, "jti={} expired", res.jti)) catch {}
       sync.unlock(&cp.lock)
     }
     return res
@@ -44,7 +44,7 @@ fn auth_subject(arena: *mem.Arena, req: *const http.Request, cp: *ControlPlane) 
     }
     if revoked {
       sync.lock(&cp.lock)
-      record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
+      record_audit(arena, cp.store, res.subject, "auth", req.target, "revoked_token", strings.format(arena, "jti={} revoked", res.jti)) catch {}
       sync.unlock(&cp.lock)
       return AuthSubject{ ok: false, subject: res.subject, jti: res.jti }
     }
@@ -75,7 +75,9 @@ fn exec_identity(arena: *mem.Arena, auth: *const AuthSubject, req: *const http.R
 }
 
 fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := evented.arena(res)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -108,7 +110,7 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
   queued: i64 = 0
   stored := true
   revoke_token(cp.store, jti, actor, reason) catch { stored = false }
-  record_audit(cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
+  record_audit(arena, cp.store, actor, "token_revoke", jti, "ok", reason) catch {}
   if stored && cp.ha.enabled { queued = outbox_add(cp.store, OutboxRevoke, jti, actor, reason) catch -1 }
   if !stored || queued < 0 || !store_commit(cp.store) {
     if !stored || queued < 0 { store_rollback(cp.store) }
@@ -149,7 +151,8 @@ fn rbac_refresh_locked(arena: *mem.Arena, cp: *ControlPlane) {
   next_a := mem.arena_alloc(0)
   has_pol := false
   pol := RbacPolicy{}
-  ns_list := array.make_in<str>(next_a)
+  ns_list := array.make_borrowing<str>(arena)
+  defer array.release(&ns_list)
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
     loaded := parse_stored_cluster_source(next_a, rev.canonical_dcf, "rbac.dcf")
     if loaded.ok && loaded.cluster.rbac.roles.len > 0 {
@@ -164,10 +167,12 @@ fn rbac_refresh_locked(arena: *mem.Arena, cp: *ControlPlane) {
       }
     }
   }
+  ns_copy := mem.push_array<str>(next_a, ns_list.items.len)
+  for i in 0..ns_list.items.len { ns_copy[i] = ns_list.items[i] }
   old_a := cp.rbac_cache_arena
   cp.rbac_cache_arena = next_a
   cp.rbac_cache_policy = pol
-  cp.rbac_cache_namespaces = ns_list.items
+  cp.rbac_cache_namespaces = ns_copy
   cp.rbac_cache_has_policy = has_pol
   cp.rbac_cache_ver = cur_ver
   if old_a != nil { mem.arena_release(old_a) }
@@ -189,7 +194,7 @@ fn rbac_permits(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject, 
   detail: str = strings.format(arena, "missing permission '{}' in namespace '{}'", verb, ns)
   if !has_pol { detail = "no cluster RBAC policy" }
   sync.lock(&cp.lock)
-  record_audit(cp.store, subj, verb, req.target, "denied_rbac", detail) catch {}
+  record_audit(arena, cp.store, subj, verb, req.target, "denied_rbac", detail) catch {}
   sync.unlock(&cp.lock)
   return false
 }
@@ -221,7 +226,8 @@ fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject
   if auth.node.len > 0 { return NsFilter{} }
   subj := effective_rbac_subject(auth, req)
   if subj.len == 0 { return NsFilter{ all: auth.is_admin } }
-  out := array.make_in<str>(arena)
+  out := array.make_borrowing<str>(arena)
+  defer array.release(&out)
   all := false
   sync.lock(&cp.rbac_lock)
   rbac_refresh_locked(arena, cp)
@@ -243,10 +249,12 @@ fn rbac_ns_filter(arena: *mem.Arena, cp: *ControlPlane, auth: *const AuthSubject
     }
   }
   sync.unlock(&cp.rbac_lock)
-  f := NsFilter{ all: all, namespaces: out.items }
+  ns_slice := mem.push_array<str>(arena, out.items.len)
+  for i in 0..out.items.len { ns_slice[i] = out.items[i] }
+  f := NsFilter{ all: all, namespaces: ns_slice }
   if !ns_filter_any(&f) {
     sync.lock(&cp.lock)
-    record_audit(cp.store, subj, verb, req.target, "denied_rbac", strings.format(arena, "missing permission '{}' in every namespace", verb)) catch {}
+    record_audit(arena, cp.store, subj, verb, req.target, "denied_rbac", strings.format(arena, "missing permission '{}' in every namespace", verb)) catch {}
     sync.unlock(&cp.lock)
   }
   return f

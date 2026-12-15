@@ -2,6 +2,7 @@
 
 use "core/bytes"
 use "heap/container/array"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 
@@ -64,16 +65,21 @@ fn resolve_dep_ref(arena: *mem.Arena, default_ns: str, dep: str, out_ns: *str, o
   out_name.* = rest
 }
 
-fn find_wl_index(workloads: []const WorkloadSpec, ns: str, name: str, explicit_ns: bool) isize {
-  for i in 0..workloads.len {
-    if bytes.equal(workloads[i].namespace, ns) && bytes.equal(workloads[i].name, name) {
-      return #cast(isize, i)
-    }
-  }
+fn find_wl_index_indexed(
+  arena: *mem.Arena,
+  by_key: *const map.Map<str, usize>,
+  by_name: *const map.Map<str, usize>,
+  ns: str,
+  name: str,
+  explicit_ns: bool,
+) isize {
+  key_buf: [256]u8
+  k := ns_name_key(arena, key_buf[..], ns, name)
+  found := map.get(by_key, k) catch #max(usize)
+  if found != #max(usize) { return #cast(isize, found) }
   if !explicit_ns {
-    for i in 0..workloads.len {
-      if bytes.equal(workloads[i].name, name) { return #cast(isize, i) }
-    }
+    by_n := map.get(by_name, name) catch #max(usize)
+    if by_n != #max(usize) { return #cast(isize, by_n) }
   }
   return -1
 }
@@ -87,6 +93,15 @@ fn order_workloads_by_deps(arena: *mem.Arena, workloads: []const WorkloadSpec) [
     for i in 0..n { order[i] = i }
     return order
   }
+  by_key := map.make_borrowing<str, usize>(arena)
+  defer map.release(&by_key)
+  by_name := map.make_borrowing<str, usize>(arena)
+  defer map.release(&by_name)
+  for i in 0..n {
+    k := strings.format(arena, "{}\x00{}", workloads[i].namespace, workloads[i].name)
+    if !map.contains(&by_key, k) { map.insert(&by_key, k, i) }
+    if !map.contains(&by_name, workloads[i].name) { map.insert(&by_name, workloads[i].name, i) }
+  }
   // adj[dep * n + target] = true means `dep` must start before `target`
   adj := mem.push_array<bool>(arena, n * n)
   indeg := mem.push_array<usize>(arena, n)
@@ -97,7 +112,7 @@ fn order_workloads_by_deps(arena: *mem.Arena, workloads: []const WorkloadSpec) [
       dname: str = ""
       exp_ns := false
       resolve_dep_ref(arena, w.namespace, dep, &dns, &dname, &exp_ns)
-      di := find_wl_index(workloads, dns, dname, exp_ns)
+      di := find_wl_index_indexed(arena, &by_key, &by_name, dns, dname, exp_ns)
       if di >= 0 && #cast(usize, di) != i {
         u := #cast(usize, di)
         if !adj[u * n + i] {
@@ -111,7 +126,7 @@ fn order_workloads_by_deps(arena: *mem.Arena, workloads: []const WorkloadSpec) [
       dname: str = ""
       exp_ns := false
       resolve_dep_ref(arena, w.namespace, b, &dns, &dname, &exp_ns)
-      di := find_wl_index(workloads, dns, dname, exp_ns)
+      di := find_wl_index_indexed(arena, &by_key, &by_name, dns, dname, exp_ns)
       if di >= 0 && #cast(usize, di) != i {
         u := #cast(usize, di)
         if !adj[u * n + i] {
@@ -160,26 +175,57 @@ pub fn build_plan(arena: *mem.Arena, cluster: *const ClusterSpec, current: []con
   deletes: usize = 0
   unchanged: usize = 0
 
+  // Index current instances by `ns\0workload` while preserving slice order.
+  next_inst := mem.push_array<isize>(arena, current.len)
+  inst_head := map.make_borrowing<str, usize>(arena)
+  defer map.release(&inst_head)
+  inst_tail := map.make_borrowing<str, usize>(arena)
+  defer map.release(&inst_tail)
+  for i in 0..current.len {
+    next_inst[i] = -1
+    k := strings.format(arena, "{}\x00{}", current[i].namespace, current[i].workload)
+    prev_tail := map.get(&inst_tail, k) catch current.len
+    if prev_tail < current.len {
+      next_inst[prev_tail] = #cast(isize, i)
+      map.insert(&inst_tail, k, i)
+    } else {
+      map.insert(&inst_head, k, i)
+      map.insert(&inst_tail, k, i)
+    }
+  }
+
+  desired_keys := map.make_borrowing<str, bool>(arena)
+  defer map.release(&desired_keys)
+  for w in cluster.workloads {
+    k := strings.format(arena, "{}\x00{}", w.namespace, w.name)
+    map.insert(&desired_keys, k, true)
+  }
+
   // 1. Evaluate every desired workload in topological dependency order (`depends_on` + `bind`).
   wl_order := order_workloads_by_deps(arena, cluster.workloads)
+  key_buf: [256]u8
   for wi in wl_order {
     w := cluster.workloads[wi]
     running_count: u32 = 0
     matching_hash_count: u32 = 0
     old_hash: str = ""
-    for inst in current {
-      if bytes.equal(inst.namespace, w.namespace) && bytes.equal(inst.workload, w.name) {
-        // A finished job (completed, or failed with this spec) counts as present: it is not re-run
-        // until its spec changes.
-        is_active := bytes.equal(inst.status, "running") || (bytes.equal(w.mode, "job") && (bytes.equal(inst.status, "completed") || (bytes.equal(inst.status, "failed") && bytes.equal(inst.spec_hash, w.spec_hash))))
-        if is_active {
-          running_count += 1
-          if old_hash.len == 0 { old_hash = inst.spec_hash }
-          if bytes.equal(inst.spec_hash, w.spec_hash) {
-            matching_hash_count += 1
-          }
+    wk := ns_name_key(arena, key_buf[..], w.namespace, w.name)
+    cur_idx := map.get(&inst_head, wk) catch current.len
+    for cur_idx < current.len {
+      inst := &current[cur_idx]
+      // A finished job (completed, or failed with this spec) counts as present: it is not re-run
+      // until its spec changes.
+      is_active := bytes.equal(inst.status, "running") || (bytes.equal(w.mode, "job") && (bytes.equal(inst.status, "completed") || (bytes.equal(inst.status, "failed") && bytes.equal(inst.spec_hash, w.spec_hash))))
+      if is_active {
+        running_count += 1
+        if old_hash.len == 0 { old_hash = inst.spec_hash }
+        if bytes.equal(inst.spec_hash, w.spec_hash) {
+          matching_hash_count += 1
         }
       }
+      nxt := next_inst[cur_idx]
+      if nxt < 0 { break }
+      cur_idx = #cast(usize, nxt)
     }
 
     if running_count == 0 && w.replicas > 0 {
@@ -238,33 +284,22 @@ pub fn build_plan(arena: *mem.Arena, cluster: *const ClusterSpec, current: []con
   }
 
   // 2. Find managed workloads present in state that are no longer in the manifest.
-  seen_deleted := array.make_in<str>(arena)
+  seen_deleted := map.make_borrowing<str, bool>(arena)
+  defer map.release(&seen_deleted)
   for inst in current {
-    found_desired := false
-    for w in cluster.workloads {
-      if bytes.equal(inst.namespace, w.namespace) && bytes.equal(inst.workload, w.name) {
-        found_desired = true
-        break
-      }
-    }
-    if found_desired { continue }
-
-    key := workload_key(arena, inst.namespace, inst.workload)
-    already := false
-    for k in seen_deleted.items {
-      if bytes.equal(k, key) {
-        already = true
-        break
-      }
-    }
-    if already { continue }
-    array.push(&seen_deleted, key)
+    k := ns_name_key(arena, key_buf[..], inst.namespace, inst.workload)
+    if map.contains(&desired_keys, k) { continue }
+    if map.contains(&seen_deleted, k) { continue }
+    owned_k := strings.format(arena, "{}\x00{}", inst.namespace, inst.workload)
+    map.insert(&seen_deleted, owned_k, true)
 
     count: u32 = 0
-    for other in current {
-      if bytes.equal(other.namespace, inst.namespace) && bytes.equal(other.workload, inst.workload) {
-        count += 1
-      }
+    ci := map.get(&inst_head, owned_k) catch current.len
+    for ci < current.len {
+      count += 1
+      nxt := next_inst[ci]
+      if nxt < 0 { break }
+      ci = #cast(usize, nxt)
     }
     deletes += 1
     array.push(&actions, WorkloadAction{
@@ -312,14 +347,14 @@ pub fn format_plan(arena: *mem.Arena, cluster_name: str, plan: *const Plan) str 
   strings.push(
     &b,
     strings.format(
-    arena,
-    "Plan: {} create, {} update, {} scale, {} delete, {} unchanged\n",
-    plan.creates,
-    plan.updates,
-    plan.scales,
-    plan.deletes,
-    plan.unchanged,
-  ),
+      arena,
+      "Plan: {} create, {} update, {} scale, {} delete, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.scales,
+      plan.deletes,
+      plan.unchanged,
+    ),
   )
   return strings.bytes(&b)
 }

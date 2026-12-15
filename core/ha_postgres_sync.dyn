@@ -2,6 +2,7 @@
 // control-plane replica's local SQLite state store.
 
 use "core/bytes"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use pgdb "std/db/postgres"
@@ -19,53 +20,6 @@ pub fn ha_force_resync(ha: *HaPostgres) {
   ha.secrets_next_seq = 0
   ha.operators_next_seq = 0
   sync.unlock(&ha.lock)
-}
-
-// Loads the whole shared placement set when another replica published a newer one. Returns true
-// when it did.
-fn ha_load_placements(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
-  sync.lock(&ha.lock)
-  have := ha.placements_ver
-  sync.unlock(&ha.lock)
-  none: [0][]const u8
-  vres := ha_query(arena, ha, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..])
-  if !vres.ok { return false }
-  // No set published yet: version 0, the shared assignments are whatever rows exist.
-  ver: i64 = 0
-  if vres.rows.len > 0 && vres.rows[0].fields.len > 0 { ver = pg_i64(vres.rows[0].fields[0].value) }
-  if ver <= have { return false }
-  ares := ha_query(arena, ha, "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments", none[..])
-  if !ares.ok { return false }
-  dres := ha_query(arena, ha, "SELECT fqdn, address, port, namespace, workload, updated_at FROM desk_dns_records", none[..])
-  if !dres.ok { return false }
-  cres := ha_query(arena, ha, "SELECT namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at FROM desk_custom_resources", none[..])
-  if !cres.ok { return false }
-  if !store_begin(store) { return false }
-  delete_all_assignments(store) catch {}
-  for row in ares.rows {
-    if row.fields.len < 12 { continue }
-    ar := pg_assignment(row.fields)
-    upsert_assignment(store, &ar) catch {}
-  }
-  clear_dns_records(store) catch {}
-  for row in dres.rows {
-    if row.fields.len < 6 { continue }
-    f := row.fields
-    d := DnsRecord{ fqdn: f[0].value, address: f[1].value, port: pg_i64(f[2].value), namespace: f[3].value, workload: f[4].value, updated_at: pg_i64(f[5].value) }
-    upsert_dns_record(store, &d) catch {}
-  }
-  clear_custom_resources(store) catch {}
-  for row in cres.rows {
-    if row.fields.len < 8 { continue }
-    f := row.fields
-    c := CustomResourceRecord{ namespace: f[0].value, kind: f[1].value, name: f[2].value, spec_dcf: f[3].value, phase: f[4].value, message: f[5].value, children_dcf: f[6].value, updated_at: pg_i64(f[7].value) }
-    upsert_custom_resource(store, &c) catch {}
-  }
-  if !store_commit(store) { return false }
-  sync.lock(&ha.lock)
-  ha.placements_ver = ver
-  sync.unlock(&ha.lock)
-  return true
 }
 
 fn pg_assignment(f: []const pgdb.Field) AssignmentRecord {
@@ -92,21 +46,6 @@ fn pg_assignment(f: []const pgdb.Field) AssignmentRecord {
 
 // ---- Pulls ordered by `seq` (see `pg_seq_write`) ----
 
-fn seq_cursor(ha: *HaPostgres, cursor: *i64) i64 {
-  sync.lock(&ha.lock)
-  v := cursor.*
-  sync.unlock(&ha.lock)
-  return v
-}
-
-// Moves a pull cursor on to `next`, unless a forced resync reset it while the pull ran (that pull
-// starts over).
-fn seq_advance(ha: *HaPostgres, cursor: *i64, from: i64, next: i64) {
-  sync.lock(&ha.lock)
-  if cursor.* == from { cursor.* = next }
-  sync.unlock(&ha.lock)
-}
-
 fn seq_params(arena: *mem.Arena, from: i64) [1][]const u8 {
   return [strings.format(arena, "{}", from)]
 }
@@ -126,15 +65,21 @@ pub struct SeqPull {
 // `from`. `changed` is set when one moves a replica or changes what it runs.
 pub fn apply_assignment_rows(arena: *mem.Arena, store: *const StateStore, rows: []const pgdb.Row, from: i64) SeqPull {
   out := SeqPull{ next: from }
+  if rows.len == 0 { return out }
   local_assigns := list_assignments(arena, store) catch []
+  local_map := map.make_borrowing<str, usize>(arena)
+  defer map.release(&local_map)
+  for i in 0..local_assigns.len {
+    map.insert(&local_map, local_assigns[i].instance_id, i)
+  }
   for row in rows {
     if row.fields.len < 13 { continue }
     ar := pg_assignment(row.fields)
     same := false
-    for la in local_assigns {
-      if !bytes.equal(la.instance_id, ar.instance_id) { continue }
+    li := map.get(&local_map, ar.instance_id) catch local_assigns.len
+    if li < local_assigns.len {
+      la := &local_assigns[li]
       same = bytes.equal(la.node_name, ar.node_name) && bytes.equal(la.spec_hash, ar.spec_hash) && bytes.equal(la.workload_dcf, ar.workload_dcf) && la.port == ar.port
-      break
     }
     if !same { out.changed = true }
     upsert_assignment(store, &ar) catch {}
@@ -178,23 +123,67 @@ pub fn apply_secret_rows(store: *const StateStore, rows: []const pgdb.Row, from:
   return next
 }
 
-// Pulls incremental row-level updates (revisions, nodes, assignments, secrets, revoked tokens)
-// from PostgreSQL into the local StateStore cache, on the leader as on standbys: nodes may join
-// and heartbeat through any replica. Returns true when what agents are sent changed (a new
-// revision, a node joined or moved, an assignment placed or changed), so the caller bumps the
-// assignments version.
-pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
-  if !ha.enabled { return false }
+// Snapshot of incremental and full state fetched from PostgreSQL without holding `cp.lock`,
+// ready to be mirrored into local SQLite inside a single transaction (`ha_apply_sync_batch_locked`).
+struct HaSyncBatch {
+  ok: bool,
+  // Revision
+  has_rev: bool,
+  rev_ver: i64,
+  rev_cname: str,
+  rev_hash: str,
+  rev_dcf: str,
+  // Volumes (pulled before placements so no placement is judged on stale volume records)
+  has_vols: bool,
+  vol_from: i64,
+  vres: HaQueryResult,
+  // Whole placement set reload
+  has_placements: bool,
+  placements_ver: i64,
+  p_ares: HaQueryResult,
+  p_dres: HaQueryResult,
+  p_cres: HaQueryResult,
+  // Nodes
+  has_nodes: bool,
+  nres: HaQueryResult,
+  // Incremental seq pulls
+  has_assigns: bool,
+  as_from: i64,
+  ares: HaQueryResult,
+  has_revoked: bool,
+  rv_from: i64,
+  rres: HaQueryResult,
+  has_secrets: bool,
+  sc_from: i64,
+  sres: HaQueryResult,
+  has_ops: bool,
+  op_from: i64,
+  ores: HaQueryResult,
+  // All sections up to the end succeeded: safe to advance `last_synced_ts`.
+  completed: bool,
+  next_ts: i64,
+}
+
+// Reads pending changes from PostgreSQL into `arena`. Touches no SQLite state store and needs no
+// `cp.lock` (only `ha.lock` briefly to read cursors and `ha.pool_lock` for PG queries).
+fn ha_fetch_sync_batch(arena: *mem.Arena, ha: *HaPostgres) HaSyncBatch {
+  batch := HaSyncBatch{}
+  if !ha.enabled { return batch }
   sync.lock(&ha.lock)
   cur_synced_ver := ha.last_synced_ver
   cur_synced_ts := ha.last_synced_ts
+  vol_from := ha.volumes_next_seq
+  have_placements := ha.placements_ver
+  as_from := ha.assignments_next_seq
+  rv_from := ha.revoked_next_seq
+  sc_from := ha.secrets_next_seq
+  op_from := ha.operators_next_seq
   sync.unlock(&ha.lock)
 
-  changed := false
   none: [0][]const u8
   res := ha_query(arena, ha, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'", none[..])
-  if !res.ok { return false }
-  next_ver := cur_synced_ver
+  if !res.ok { return batch }
+  batch.ok = true
   if res.rows.len > 0 && res.rows[0].fields.len >= 2 {
     ver := pg_i64(res.rows[0].fields[1].value)
     if ver > cur_synced_ver {
@@ -211,23 +200,18 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
         dcf_text := payload[nl + 1..]
         loaded := parse_stored_cluster_source(arena, dcf_text, "ha_sync.dcf")
         if loaded.ok {
-          _ = save_revision(store, cname, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, "ha-postgres-sync") catch 0
-          next_ver = ver
-          changed = true
+          batch.has_rev = true
+          batch.rev_ver = ver
+          batch.rev_cname = cname
+          batch.rev_hash = loaded.cluster.cluster_hash
+          batch.rev_dcf = loaded.cluster.canonical_dcf
         }
       }
     }
   }
 
-  // Volume records before any placement, in the order they were written (`seq`), not by their
-  // timestamps: a fence stamped before a slow CSI call is not missed when it commits after the
-  // pull passed that time. A node is sent a placement only once its volume is ready on it
-  // (`placement_volume_wait`), judged on the local records: read first, a volume is never older
-  // than the placements pulled with it, and when they cannot be read nothing else is pulled, so
-  // no new placement is judged on volume records from before it.
-  sync.lock(&ha.lock)
-  vol_from := ha.volumes_next_seq
-  sync.unlock(&ha.lock)
+  // Volume records before any placement, in the order they were written (`seq`). When they cannot
+  // be read nothing else is pulled, so no new placement is judged on volume records from before it.
   seq_param: [1][]const u8 = [strings.format(arena, "{}", vol_from)]
   vres := ha_query(
     arena,
@@ -235,25 +219,35 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     "SELECT namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at, intent, seq FROM desk_volumes WHERE seq >= $1::bigint ORDER BY seq",
     seq_param[..],
   )
-  if !vres.ok { return changed }
-  vol_next := vol_from
-  for row in vres.rows {
-    if row.fields.len < 16 { continue }
-    sv := pg_volume(row.fields)
-    if apply_shared_volume(arena, store, &sv) { changed = true }
-    seq := pg_i64(row.fields[15].value)
-    if seq + 1 > vol_next { vol_next = seq + 1 }
+  if !vres.ok { return batch }
+  batch.has_vols = true
+  batch.vol_from = vol_from
+  batch.vres = vres
+
+  // Whole placement set check.
+  pvres := ha_query(arena, ha, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..])
+  if pvres.ok {
+    pver: i64 = 0
+    if pvres.rows.len > 0 && pvres.rows[0].fields.len > 0 { pver = pg_i64(pvres.rows[0].fields[0].value) }
+    if pver > have_placements {
+      p_ares := ha_query(arena, ha, "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments", none[..])
+      if p_ares.ok {
+        p_dres := ha_query(arena, ha, "SELECT fqdn, address, port, namespace, workload, updated_at FROM desk_dns_records", none[..])
+        if p_dres.ok {
+          p_cres := ha_query(arena, ha, "SELECT namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at FROM desk_custom_resources", none[..])
+          if p_cres.ok {
+            batch.has_placements = true
+            batch.placements_ver = pver
+            batch.p_ares = p_ares
+            batch.p_dres = p_dres
+            batch.p_cres = p_cres
+          }
+        }
+      }
+    }
   }
-  sync.lock(&ha.lock)
-  // A forced resync since this pull began starts over.
-  if ha.volumes_next_seq == vol_from { ha.volumes_next_seq = vol_next }
-  sync.unlock(&ha.lock)
 
-  // A whole new placement set first: the incremental pulls below then only add newer changes.
-  if ha_load_placements(arena, ha, store) { changed = true }
-
-  // Nodes alone are pulled by time (the heartbeat, less a margin): a live node heartbeats again
-  // within seconds, so a row a skewed clock hid from one pull is pulled with the next heartbeat.
+  // Nodes pulled by heartbeat time.
   ts_param: [1][]const u8 = [strings.format(arena, "{}", cur_synced_ts)]
   nres := ha_query(
     arena,
@@ -261,79 +255,212 @@ pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const S
     "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
     ts_param[..],
   )
-  if !nres.ok { return changed }
-  local_nodes := list_nodes(arena, store) catch []
-  for row in nres.rows {
-    if row.fields.len < 15 { continue }
-    f := row.fields
-    nr := NodeRecord{
-      name: f[0].value,
-      address: f[1].value,
-      labels_dcf: f[2].value,
-      cpu_total: pg_i64(f[3].value),
-      mem_total: pg_i64(f[4].value),
-      cpu_used: pg_i64(f[5].value),
-      mem_used: pg_i64(f[6].value),
-      status: f[7].value,
-      last_heartbeat: pg_i64(f[8].value),
-      joined_at: pg_i64(f[9].value),
-      wg_pubkey: f[10].value,
-      overlay_ip: f[11].value,
-      gpu_total: pg_i64(f[12].value),
-      gpu_used: pg_i64(f[13].value),
-      gpu_model: f[14].value,
-    }
-    known := false
-    for ln in local_nodes {
-      if !bytes.equal(ln.name, nr.name) { continue }
-      known = true
-      // A heartbeat this replica received itself may be newer than the shared one.
-      if ln.last_heartbeat > nr.last_heartbeat { nr.last_heartbeat = ln.last_heartbeat }
-      if !bytes.equal(ln.address, nr.address) || (nr.wg_pubkey.len > 0 && !bytes.equal(ln.wg_pubkey, nr.wg_pubkey)) || (nr.overlay_ip.len > 0 && !bytes.equal(ln.overlay_ip, nr.overlay_ip)) {
-        changed = true
-      }
-      break
-    }
-    if !known { changed = true }
-    upsert_node(store, &nr) catch {}
-  }
+  if !nres.ok { return batch }
+  batch.has_nodes = true
+  batch.nres = nres
 
-  // Assignments, volumes, revoked tokens and secrets are pulled in the order they were written
-  // (`seq`, see `pg_seq_write`), never by the writer's clock: a row stamped on a replica whose clock
-  // is behind, or committed long after it was stamped, is not missed. Status updates do not bump
-  // the placements version, so the whole-set reload above does not see them; this pull does.
-  as_from := seq_cursor(ha, &ha.assignments_next_seq)
   ares := ha_query(
     arena,
     ha,
     "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices, seq FROM desk_assignments WHERE seq >= $1::bigint ORDER BY seq",
     seq_params(arena, as_from)[..],
   )
-  if !ares.ok { return changed }
-  as_pull := apply_assignment_rows(arena, store, ares.rows, as_from)
-  if as_pull.changed { changed = true }
-  seq_advance(ha, &ha.assignments_next_seq, as_from, as_pull.next)
+  if !ares.ok { return batch }
+  batch.has_assigns = true
+  batch.as_from = as_from
+  batch.ares = ares
 
-  rv_from := seq_cursor(ha, &ha.revoked_next_seq)
   rres := ha_query(arena, ha, "SELECT jti, revoked_by, reason, revoked_at, seq FROM desk_revoked_tokens WHERE seq >= $1::bigint ORDER BY seq", seq_params(arena, rv_from)[..])
-  if !rres.ok { return changed }
-  seq_advance(ha, &ha.revoked_next_seq, rv_from, apply_revoked_rows(store, rres.rows, rv_from))
+  if !rres.ok { return batch }
+  batch.has_revoked = true
+  batch.rv_from = rv_from
+  batch.rres = rres
 
-  sc_from := seq_cursor(ha, &ha.secrets_next_seq)
   sres := ha_query(arena, ha, "SELECT namespace, name, ciphertext, deleted, updated_at, seq FROM desk_secrets WHERE seq >= $1::bigint ORDER BY seq", seq_params(arena, sc_from)[..])
-  if !sres.ok { return changed }
-  seq_advance(ha, &ha.secrets_next_seq, sc_from, apply_secret_rows(store, sres.rows, sc_from))
+  if !sres.ok { return batch }
+  batch.has_secrets = true
+  batch.sc_from = sc_from
+  batch.sres = sres
 
-  op_from := seq_cursor(ha, &ha.operators_next_seq)
   ores := ha_query(arena, ha, "SELECT kind, mode, endpoint, schema_dcf, registered_at, deleted, seq FROM desk_operators WHERE seq >= $1::bigint ORDER BY seq", seq_params(arena, op_from)[..])
-  if !ores.ok { return changed }
-  seq_advance(ha, &ha.operators_next_seq, op_from, apply_operator_rows(store, ores.rows, op_from))
+  if !ores.ok { return batch }
+  batch.has_ops = true
+  batch.op_from = op_from
+  batch.ores = ores
 
   next_ts := now_unix_secs() - 2
   if next_ts < 0 { next_ts = 0 }
+  batch.completed = true
+  batch.next_ts = next_ts
+  return batch
+}
+
+// Applies a fetched `HaSyncBatch` into the local SQLite mirror inside a SINGLE `BEGIN IMMEDIATE ...
+// COMMIT` transaction. Caller holds `cp.lock` (or exclusive access to `store`). Checks cursor
+// freshness so a batch fetched outside `cp.lock` never overwrites a newer local change or pull.
+fn ha_apply_sync_batch_locked(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore, batch: *const HaSyncBatch) bool {
+  if !batch.ok { return false }
+
   sync.lock(&ha.lock)
+  cur_rev_ver := ha.last_synced_ver
+  cur_vol_seq := ha.volumes_next_seq
+  cur_pl_ver := ha.placements_ver
+  cur_as_seq := ha.assignments_next_seq
+  cur_rv_seq := ha.revoked_next_seq
+  cur_sc_seq := ha.secrets_next_seq
+  cur_op_seq := ha.operators_next_seq
+  sync.unlock(&ha.lock)
+
+  do_rev := batch.has_rev && batch.rev_ver > cur_rev_ver
+  do_vols := batch.has_vols && cur_vol_seq == batch.vol_from && batch.vres.rows.len > 0
+  do_placements := batch.has_placements && batch.placements_ver > cur_pl_ver
+  do_nodes := batch.has_nodes && batch.nres.rows.len > 0
+  do_assigns := batch.has_assigns && cur_as_seq == batch.as_from && batch.ares.rows.len > 0
+  do_revoked := batch.has_revoked && cur_rv_seq == batch.rv_from && batch.rres.rows.len > 0
+  do_secrets := batch.has_secrets && cur_sc_seq == batch.sc_from && batch.sres.rows.len > 0
+  do_ops := batch.has_ops && cur_op_seq == batch.op_from && batch.ores.rows.len > 0
+
+  has_writes := do_rev || do_vols || do_placements || do_nodes || do_assigns || do_revoked || do_secrets || do_ops
+  if !has_writes {
+    if batch.completed {
+      sync.lock(&ha.lock)
+      if batch.next_ts > ha.last_synced_ts { ha.last_synced_ts = batch.next_ts }
+      sync.unlock(&ha.lock)
+    }
+    return false
+  }
+
+  if !store_begin(store) { return false }
+
+  changed := false
+  next_ver := cur_rev_ver
+  if do_rev {
+    _ = save_revision(store, batch.rev_cname, batch.rev_hash, batch.rev_dcf, "ha-postgres-sync") catch 0
+    next_ver = batch.rev_ver
+    changed = true
+  }
+
+  vol_next := batch.vol_from
+  if do_vols {
+    for row in batch.vres.rows {
+      if row.fields.len < 16 { continue }
+      sv := pg_volume(row.fields)
+      if apply_shared_volume(arena, store, &sv) { changed = true }
+      seq := pg_i64(row.fields[15].value)
+      if seq + 1 > vol_next { vol_next = seq + 1 }
+    }
+  }
+
+  if do_placements {
+    delete_all_assignments(store) catch {}
+    for row in batch.p_ares.rows {
+      if row.fields.len < 12 { continue }
+      ar := pg_assignment(row.fields)
+      upsert_assignment(store, &ar) catch {}
+    }
+    clear_dns_records(store) catch {}
+    for row in batch.p_dres.rows {
+      if row.fields.len < 6 { continue }
+      f := row.fields
+      d := DnsRecord{ fqdn: f[0].value, address: f[1].value, port: pg_i64(f[2].value), namespace: f[3].value, workload: f[4].value, updated_at: pg_i64(f[5].value) }
+      upsert_dns_record(store, &d) catch {}
+    }
+    clear_custom_resources(store) catch {}
+    for row in batch.p_cres.rows {
+      if row.fields.len < 8 { continue }
+      f := row.fields
+      c := CustomResourceRecord{ namespace: f[0].value, kind: f[1].value, name: f[2].value, spec_dcf: f[3].value, phase: f[4].value, message: f[5].value, children_dcf: f[6].value, updated_at: pg_i64(f[7].value) }
+      upsert_custom_resource(store, &c) catch {}
+    }
+    changed = true
+  }
+
+  if do_nodes {
+    local_nodes := list_nodes(arena, store) catch []
+    node_map := map.make_borrowing<str, usize>(arena)
+    defer map.release(&node_map)
+    for i in 0..local_nodes.len {
+      map.insert(&node_map, local_nodes[i].name, i)
+    }
+    for row in batch.nres.rows {
+      if row.fields.len < 15 { continue }
+      f := row.fields
+      nr := NodeRecord{
+        name: f[0].value,
+        address: f[1].value,
+        labels_dcf: f[2].value,
+        cpu_total: pg_i64(f[3].value),
+        mem_total: pg_i64(f[4].value),
+        cpu_used: pg_i64(f[5].value),
+        mem_used: pg_i64(f[6].value),
+        status: f[7].value,
+        last_heartbeat: pg_i64(f[8].value),
+        joined_at: pg_i64(f[9].value),
+        wg_pubkey: f[10].value,
+        overlay_ip: f[11].value,
+        gpu_total: pg_i64(f[12].value),
+        gpu_used: pg_i64(f[13].value),
+        gpu_model: f[14].value,
+      }
+      ni := map.get(&node_map, nr.name) catch local_nodes.len
+      if ni < local_nodes.len {
+        ln := &local_nodes[ni]
+        // A heartbeat this replica received itself may be newer than the shared one.
+        if ln.last_heartbeat > nr.last_heartbeat { nr.last_heartbeat = ln.last_heartbeat }
+        if !bytes.equal(ln.address, nr.address) || (nr.wg_pubkey.len > 0 && !bytes.equal(ln.wg_pubkey, nr.wg_pubkey)) || (nr.overlay_ip.len > 0 && !bytes.equal(ln.overlay_ip, nr.overlay_ip)) {
+          changed = true
+        }
+      } else {
+        changed = true
+      }
+      upsert_node(store, &nr) catch {}
+    }
+  }
+
+  as_next := batch.as_from
+  if do_assigns {
+    as_pull := apply_assignment_rows(arena, store, batch.ares.rows, batch.as_from)
+    if as_pull.changed { changed = true }
+    as_next = as_pull.next
+  }
+
+  rv_next := batch.rv_from
+  if do_revoked {
+    rv_next = apply_revoked_rows(store, batch.rres.rows, batch.rv_from)
+  }
+
+  sc_next := batch.sc_from
+  if do_secrets {
+    sc_next = apply_secret_rows(store, batch.sres.rows, batch.sc_from)
+  }
+
+  op_next := batch.op_from
+  if do_ops {
+    op_next = apply_operator_rows(store, batch.ores.rows, batch.op_from)
+  }
+
+  if !store_commit(store) { return false }
+
+  sync.lock(&ha.lock)
+  if do_vols && ha.volumes_next_seq == batch.vol_from { ha.volumes_next_seq = vol_next }
+  if do_placements && batch.placements_ver > ha.placements_ver { ha.placements_ver = batch.placements_ver }
+  if do_assigns && ha.assignments_next_seq == batch.as_from { ha.assignments_next_seq = as_next }
+  if do_revoked && ha.revoked_next_seq == batch.rv_from { ha.revoked_next_seq = rv_next }
+  if do_secrets && ha.secrets_next_seq == batch.sc_from { ha.secrets_next_seq = sc_next }
+  if do_ops && ha.operators_next_seq == batch.op_from { ha.operators_next_seq = op_next }
   if next_ver > ha.last_synced_ver { ha.last_synced_ver = next_ver }
-  ha.last_synced_ts = next_ts
+  if batch.completed && batch.next_ts > ha.last_synced_ts { ha.last_synced_ts = batch.next_ts }
   sync.unlock(&ha.lock)
   return changed
+}
+
+// Pulls incremental row-level updates (revisions, nodes, assignments, secrets, revoked tokens)
+// from PostgreSQL into the local StateStore cache, on the leader as on standbys: nodes may join
+// and heartbeat through any replica. Returns true when what agents are sent changed (a new
+// revision, a node joined or moved, an assignment placed or changed), so the caller bumps the
+// assignments version.
+pub fn ha_sync_from_postgres(arena: *mem.Arena, ha: *HaPostgres, store: *const StateStore) bool {
+  if !ha.enabled { return false }
+  batch := ha_fetch_sync_batch(arena, ha)
+  return ha_apply_sync_batch_locked(arena, ha, store, &batch)
 }

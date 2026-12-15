@@ -14,8 +14,9 @@ use "std/net/http/evented"
 use "std/sync"
 
 fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -38,7 +39,7 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
     if !ns_filter_has(&nsf, s.namespace) { continue }
     if n_out > 0 { strings.push(&b, ",") }
     n_out += 1
-    strings.push(&b, strings.format(arena, "{{\"namespace\":{},\"name\":{},\"updated_at\":{}}}", json.write_string(arena, s.namespace), json.write_string(arena, s.name), s.updated_at))
+    strings.push_format(&b, "{{\"namespace\":{},\"name\":{},\"updated_at\":{}}}", json.write_string(arena, s.namespace), json.write_string(arena, s.name), s.updated_at)
   }
   strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
@@ -60,8 +61,9 @@ fn cp_unloaded_secret_seq(arena: *mem.Arena, cp: *ControlPlane, ns: str, name: s
 }
 
 fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -110,7 +112,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   shared := cp_share_queued(arena, cp, queued)
   if shared == ShareSuperseded {
     sync.lock(&cp.lock)
-    record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "superseded", "") catch {}
+    record_audit(arena, cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "superseded", "") catch {}
     cp_bump_version_locked(cp)
     sync.unlock(&cp.lock)
     try send_json(res, 409, json_err(arena, superseded_secret_error(arena, "stored", ns, name)))
@@ -161,7 +163,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       }
     }
   }
-  record_audit(cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
+  record_audit(arena, cp.store, auth.subject, "secret_set", strings.format(arena, "{}/{}", ns, name), "ok", strings.format(arena, "reloaded={}", rotated)) catch {}
   if rotated == 0 { cp_bump_version_locked(cp) }
   sync.unlock(&cp.lock)
   if roll_change == ChangeRefused {
@@ -180,8 +182,9 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
 }
 
 fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -207,7 +210,7 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
   }
   queued: i64 = 0
   delete_secret(cp.store, ns, name) catch { queued = -1 }
-  record_audit(cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
+  record_audit(arena, cp.store, auth.subject, "secret_rm", strings.format(arena, "{}/{}", ns, name), "ok", "") catch {}
   if queued == 0 && cp.ha.enabled { queued = outbox_add_based(cp.store, OutboxSecretDelete, ns, name, "", shared_seq) catch -1 }
   if queued < 0 || !store_commit(cp.store) {
     if queued < 0 { store_rollback(cp.store) }
@@ -298,9 +301,7 @@ fn parse_query_param(target: str, key: str) str {
         break
       }
     }
-    if eq < seg.len && bytes.equal(seg[..eq], key) {
-      return seg[eq + 1..]
-    }
+    if eq < seg.len && bytes.equal(seg[..eq], key) { return seg[eq + 1..] }
     pos = end + 1
   }
   return ""
@@ -348,15 +349,29 @@ fn format_log_sse_event(arena: *mem.Arena, iid: str, node: str, delta: str, rese
   )
 }
 
-fn cp_publish_log_delta(cp: *ControlPlane, ns: str, wl: str, iid: str, node: str, delta: str, reset: bool, offset: u64) {
+fn cp_publish_log_delta(arena: *mem.Arena, cp: *ControlPlane, ns: str, wl: str, iid: str, node: str, delta: str, reset: bool, offset: u64) {
   if delta.len == 0 { return }
   sync.lock(&cp.stream_lock)
   active := cp.log_streams_opened && cp.workers.len > 0
   sync.unlock(&cp.stream_lock)
   if !active { return }
 
-  ev_arena := mem.arena_alloc(0)
-  defer mem.arena_release(ev_arena)
+  ev_arena := arena
+  owned := false
+  mark: usize = 0
+  if ev_arena == nil {
+    ev_arena = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(ev_arena)
+  }
+  defer {
+    if owned {
+      mem.arena_release(ev_arena)
+    } else {
+      mem.arena_rewind(ev_arena, mark)
+    }
+  }
   payload := format_log_sse_event(ev_arena, iid, node, delta, reset, offset)
   topic := log_stream_topic(ns, wl)
   sync.lock(&cp.stream_lock)
@@ -367,8 +382,9 @@ fn cp_publish_log_delta(cp: *ControlPlane, ns: str, wl: str, iid: str, node: str
 }
 
 fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -401,6 +417,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
       }, topic)
 
       snaps := array.make_borrowing<LogSnapshotItem>(arena)
+      defer array.release(&snaps)
       sync.lock(&cp.metrics_lock)
       for m in cp.metrics.items {
         if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
@@ -462,22 +479,19 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
       if m.log_offset > max_off { max_off = m.log_offset }
       rs: str = "false"
       if is_reset { rs = "true" }
-      strings.push(
+      strings.push_format(
         &b,
-        strings.format(
-        arena,
         "{{\"instance_id\":{},\"node\":{},\"text\":{},\"offset\":{},\"reset\":{}}}",
         json.write_string(arena, m.instance_id),
         json.write_string(arena, m.node_name),
         json.write_string(arena, delta_txt),
         m.log_offset,
         rs,
-      ),
       )
       cnt += 1
     }
     sync.unlock(&cp.metrics_lock)
-    strings.push(&b, strings.format(arena, "],\"offset\":{}}}", max_off))
+    strings.push_format(&b, "],\"offset\":{}}}", max_off)
     try send_json(res, 200, strings.bytes(&b))
     return
   }
@@ -489,15 +503,12 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   for m in cp.metrics.items {
     if !bytes.equal(m.namespace, ns) || !bytes.equal(m.workload, wl) { continue }
     if cnt > 0 { strings.push(&b, ",") }
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"instance_id\":{},\"node\":{},\"text\":{}}}",
       json.write_string(arena, m.instance_id),
       json.write_string(arena, m.node_name),
       json.write_string(arena, m.log_tail),
-    ),
     )
     cnt += 1
   }
@@ -508,8 +519,9 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
 
 // Remote `desk exec`: enqueues command for the target workload's worker node and awaits agent result.
 fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -554,7 +566,8 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
 
   sync.unlock(&cp.lock)
 
-  cmd_list := array.make_in<str>(arena)
+  cmd_list := array.make_borrowing<str>(arena)
+  defer array.release(&cmd_list)
   ci := cmd_arr.first
   for ci != nil {
     if json.is_string(ci) { array.push(&cmd_list, ci.text) }
@@ -582,18 +595,19 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
     res,
     200,
     strings.format(
-    arena,
-    "{{\"req_id\":{},\"node\":{},\"instance_id\":{},\"done\":false}}",
-    json.write_string(arena, req_id_out),
-    json.write_string(arena, target_node),
-    json.write_string(arena, target_iid),
-  ),
+      arena,
+      "{{\"req_id\":{},\"node\":{},\"instance_id\":{},\"done\":false}}",
+      json.write_string(arena, req_id_out),
+      json.write_string(arena, target_node),
+      json.write_string(arena, target_iid),
+    ),
   )
 }
 
 fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -625,21 +639,22 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     res,
     200,
     strings.format(
-    arena,
-    "{{\"req_id\":{},\"done\":{},\"node\":{},\"instance_id\":{},\"exit_code\":{},\"output\":{}}}",
-    json.write_string(arena, req_id),
-    done_s,
-    json.write_string(arena, j.node_name),
-    json.write_string(arena, j.instance_id),
-    j.exit_code,
-    json.write_string(arena, j.output),
-  ),
+      arena,
+      "{{\"req_id\":{},\"done\":{},\"node\":{},\"instance_id\":{},\"exit_code\":{},\"output\":{}}}",
+      json.write_string(arena, req_id),
+      done_s,
+      json.write_string(arena, j.node_name),
+      json.write_string(arena, j.instance_id),
+      j.exit_code,
+      json.write_string(arena, j.output),
+    ),
   )
 }
 
 fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   node_name := http.param(req, "name") catch ""
   if !auth.ok {
@@ -693,8 +708,9 @@ fn operator_json(arena: *mem.Arena, op: *const OperatorRecord) str {
 }
 
 fn cp_list_operators(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   denied := operator_admin_status(arena, &auth, req, cp)
   if denied != 0 {
@@ -715,8 +731,9 @@ fn cp_list_operators(res: *http.Response, req: *const http.Request, cp: *Control
 }
 
 fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   denied := operator_admin_status(arena, &auth, req, cp)
   if denied != 0 {
@@ -760,14 +777,15 @@ fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *Cont
       return
     }
   }
-  record_audit(cp.store, auth.subject, "operator_register", kind, "ok", endpoint) catch {}
+  record_audit(arena, cp.store, auth.subject, "operator_register", kind, "ok", endpoint) catch {}
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"registered\":true,\"operator\":{}}}", operator_json(arena, &rec)))
 }
 
 fn cp_delete_operator(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   denied := operator_admin_status(arena, &auth, req, cp)
   if denied != 0 {
@@ -802,7 +820,7 @@ fn cp_delete_operator(res: *http.Response, req: *const http.Request, cp: *Contro
       return
     }
   }
-  record_audit(cp.store, auth.subject, "operator_rm", kind, "ok", known.endpoint) catch {}
+  record_audit(arena, cp.store, auth.subject, "operator_rm", kind, "ok", known.endpoint) catch {}
   sync.unlock(&cp.lock)
   try send_json(res, 200, strings.format(arena, "{{\"removed\":true,\"kind\":{}}}", json.write_string(arena, kind)))
 }

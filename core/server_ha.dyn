@@ -5,6 +5,7 @@
 use "core/bytes"
 use "core/parse"
 use "heap/container/array"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
@@ -423,23 +424,21 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
   pulled := ha_pull_live_metrics(arena, &cp.ha, since)
   if !pulled.ok { return }
   pushes := array.make_borrowing<PendingLogPush>(arena)
+  defer array.release(&pushes)
   sync.lock(&cp.metrics_lock)
+  metrics_prepare_locked(cp)
   for r in pulled.rows {
-    found := false
-    for i in 0..cp.metrics.items.len {
-      m := &cp.metrics.items[i]
-      if !bytes.equal(m.instance_id, r.instance_id) { continue }
-      found = true
-      if m.updated_at >= r.updated_at { break }
-      m.node_name = strings.clone(cp.metrics_arena, r.node_name)
-      m.namespace = strings.clone(cp.metrics_arena, r.namespace)
-      m.workload = strings.clone(cp.metrics_arena, r.workload)
+    idx := map.get(&cp.metrics_index, r.instance_id) catch cp.metrics.items.len
+    if idx < cp.metrics.items.len {
+      m := &cp.metrics.items[idx]
+      if m.updated_at >= r.updated_at { continue }
+      if !bytes.equal(m.node_name, r.node_name) { m.node_name = strings.clone(cp.metrics_arena, r.node_name) }
+      if !bytes.equal(m.namespace, r.namespace) { m.namespace = strings.clone(cp.metrics_arena, r.namespace) }
+      if !bytes.equal(m.workload, r.workload) { m.workload = strings.clone(cp.metrics_arena, r.workload) }
       m.cpu_pct = r.cpu_pct
       m.mem_mib = r.mem_mib
       if r.log_tail.len > 0 && !bytes.equal(m.log_tail, r.log_tail) {
         d := compute_log_delta(m.log_tail, r.log_tail)
-        m.log_tail = strings.clone(cp.metrics_arena, r.log_tail)
-        m.log_offset += d.delta.len
         if d.delta.len > 0 {
           array.push(&pushes, PendingLogPush{
             ns: r.namespace,
@@ -448,30 +447,31 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
             node: r.node_name,
             delta: strings.clone(arena, d.delta),
             reset: d.reset,
-            offset: m.log_offset,
+            offset: m.log_offset + d.delta.len,
           })
         }
+        live_metric_set_log(cp.metrics_arena, m, r.log_tail)
+        m.log_offset += d.delta.len
       }
       m.updated_at = r.updated_at
       m.log_dirty = false
-      break
+      continue
     }
-    if found { continue }
-    lt: str = ""
-    if r.log_tail.len > 0 { lt = strings.clone(cp.metrics_arena, r.log_tail) }
-    off := #cast(u64, lt.len)
-    array.push(&cp.metrics, LiveMetric{
+    lm := LiveMetric{
       instance_id: strings.clone(cp.metrics_arena, r.instance_id),
       node_name: strings.clone(cp.metrics_arena, r.node_name),
       namespace: strings.clone(cp.metrics_arena, r.namespace),
       workload: strings.clone(cp.metrics_arena, r.workload),
       cpu_pct: r.cpu_pct,
       mem_mib: r.mem_mib,
-      log_tail: lt,
-      log_offset: off,
+      log_offset: r.log_tail.len,
       updated_at: r.updated_at,
-    })
-    if lt.len > 0 {
+    }
+    live_metric_set_log(cp.metrics_arena, &lm, r.log_tail)
+    new_i := cp.metrics.items.len
+    array.push(&cp.metrics, lm)
+    map.insert(&cp.metrics_index, cp.metrics.items[new_i].instance_id, new_i)
+    if r.log_tail.len > 0 {
       array.push(&pushes, PendingLogPush{
         ns: r.namespace,
         wl: r.workload,
@@ -479,13 +479,13 @@ fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
         node: r.node_name,
         delta: strings.clone(arena, r.log_tail),
         reset: true,
-        offset: off,
+        offset: lm.log_offset,
       })
     }
   }
   sync.unlock(&cp.metrics_lock)
   for p in pushes.items {
-    cp_publish_log_delta(cp, p.ns, p.wl, p.iid, p.node, p.delta, p.reset, p.offset)
+    cp_publish_log_delta(arena, cp, p.ns, p.wl, p.iid, p.node, p.delta, p.reset, p.offset)
   }
   // Reports land with the reporting replica's clock: look back a little each time.
   cp.metrics_synced_ts = started - 5

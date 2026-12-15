@@ -5,7 +5,9 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
+use slice_ops "core/slice"
 use "heap/container/array"
+use "heap/container/map"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -109,6 +111,78 @@ fn parse_server_url(url: str) ParsedUrl {
   return ParsedUrl{ host: host, port: port, prefix: prefix, tls: is_tls, ok: true }
 }
 
+g_tls_roots_lock: sync.Mutex
+g_sys_roots_loaded: bool
+g_sys_roots_arena: *mem.Arena
+g_sys_roots: []const []const u8
+g_ca_roots_loaded: bool
+g_ca_roots_arena: *mem.Arena
+g_ca_roots_path_buf: [512]u8
+g_ca_roots_path_len: usize
+g_ca_roots: []const []const u8
+
+fn get_cached_system_roots() []const []const u8 {
+  sync.lock(&g_tls_roots_lock)
+  defer sync.unlock(&g_tls_roots_lock)
+  if !g_sys_roots_loaded {
+    g_sys_roots_loaded = true
+    a := mem.arena_alloc(0)
+    mem.arena_label(a, "cached_tls_system_roots")
+    roots := tls13.load_system_roots(a) catch []
+    if roots.len > 0 {
+      mem.arena_lives_for_program(a)
+      g_sys_roots_arena = a
+      g_sys_roots = roots
+    } else {
+      mem.arena_release(a)
+    }
+  }
+  return g_sys_roots
+}
+
+// Loads CA roots from `ca_path`, caching the first path permanently in a program-lived arena.
+// Sets `cached_out.* = true` when the returned slice lives for the whole program (safe to keep in ClientPool).
+fn get_cached_ca_roots(arena: *mem.Arena, ca_path: str, cached_out: *bool) []const []const u8 {
+  cached_out.* = false
+  if ca_path.len == 0 { return [] }
+  sync.lock(&g_tls_roots_lock)
+  if g_ca_roots_loaded && ca_path.len == g_ca_roots_path_len && bytes.equal(g_ca_roots_path_buf[..g_ca_roots_path_len], ca_path) {
+    r := g_ca_roots
+    sync.unlock(&g_tls_roots_lock)
+    cached_out.* = true
+    return r
+  }
+  if !g_ca_roots_loaded && ca_path.len <= g_ca_roots_path_buf.len {
+    a := mem.arena_alloc(0)
+    mem.arena_label(a, "cached_tls_ca_roots")
+    empty_b: []u8
+    ca_pem := fs.read_all(a, ca_path, 2 * mem.MiB) catch empty_b
+    roots: []const []const u8
+    if ca_pem.len > 0 {
+      roots = tls13.load_pem_roots(a, ca_pem) catch []
+    }
+    if roots.len > 0 {
+      mem.arena_lives_for_program(a)
+      g_ca_roots_arena = a
+      g_ca_roots = roots
+      _ = slice_ops.copy(g_ca_roots_path_buf[..ca_path.len], ca_path)
+      g_ca_roots_path_len = ca_path.len
+      g_ca_roots_loaded = true
+      sync.unlock(&g_tls_roots_lock)
+      cached_out.* = true
+      return roots
+    }
+    mem.arena_release(a)
+    sync.unlock(&g_tls_roots_lock)
+    return []
+  }
+  sync.unlock(&g_tls_roots_lock)
+  empty_b: []u8
+  ca_pem := fs.read_all(arena, ca_path, 2 * mem.MiB) catch empty_b
+  if ca_pem.len == 0 { return [] }
+  return tls13.load_pem_roots(arena, ca_pem) catch []
+}
+
 // Performs an authenticated HTTP or HTTPS (TLS 1.3) JSON request against `desk server`.
 pub fn cp_request(
   arena: *mem.Arena,
@@ -118,7 +192,7 @@ pub fn cp_request(
   path: str,
   body: str,
 ) RemoteResponse {
-  return cp_request_as(arena, server_url, token, "", method, path, body)
+  return cp_request_pooled(arena, nil, server_url, token, "", method, path, body)
 }
 
 // Performs an authenticated HTTP or HTTPS (TLS 1.3) JSON request with optional `X-Desk-Subject` impersonation.
@@ -131,74 +205,129 @@ pub fn cp_request_as(
   path: str,
   body: str,
 ) RemoteResponse {
+  return cp_request_pooled(arena, nil, server_url, token, subject, method, path, body)
+}
+
+// Performs an authenticated HTTP or HTTPS JSON request, reusing a keep-alive connection from `pool` when non-nil.
+fn cp_request_pooled(
+  arena: *mem.Arena,
+  pool: *http.ClientPool,
+  server_url: str,
+  token: str,
+  subject: str,
+  method: str,
+  path: str,
+  body: str,
+) RemoteResponse {
   ep := parse_server_url(server_url)
   if !ep.ok {
     return RemoteResponse{ ok: false, error: strings.format(arena, "invalid server URL '{}' (expected http(s)://host:port)", server_url) }
   }
-  addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
-  conn := connect_tcp_host_ipv4(arena, ep.host, ep.port) catch {
-    return RemoteResponse{ ok: false, error: strings.format(arena, "failed to connect to desk server at {}", server_url) }
-  }
-  defer net.connection_close(&conn)
-
-  hdrs := array.make_borrowing<http.Header>(arena)
+  hdr_buf: [3]http.Header
+  hdr_n: usize = 0
   if token.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
+    hdr_buf[hdr_n] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
+    hdr_n += 1
   }
-  array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+  hdr_buf[hdr_n] = http.Header{ name: "Content-Type", value: "application/json" }
+  hdr_n += 1
   if subject.len > 0 {
-    array.push(&hdrs, http.Header{ name: "X-Desk-Subject", value: subject })
+    hdr_buf[hdr_n] = http.Header{ name: "X-Desk-Subject", value: subject }
+    hdr_n += 1
   }
+  hdrs := hdr_buf[..hdr_n]
   target := strings.format(arena, "{}{}", ep.prefix, path)
-  req := http.ClientRequest{
-    method: method,
-    target: target,
-    host: addr_str,
-    headers: hdrs.items,
-    body: body,
-    keep_alive: false,
+
+  empty_env: []u8
+  cli_cert: []const u8 = ""
+  cli_key: []const u8 = ""
+  cli_ca: []const u8 = ""
+  if ep.tls {
+    cli_cert = process.environment(arena, "DESK_TLS_CERT") catch empty_env
+    cli_key = process.environment(arena, "DESK_TLS_KEY") catch empty_env
+    cli_ca = process.environment(arena, "DESK_TLS_CA") catch empty_env
   }
+  use_mtls := ep.tls && cli_cert.len > 0 && cli_key.len > 0
 
   resp := http.ClientResponse{}
-  if ep.tls {
-    empty_env: []u8
-    cli_cert := process.environment(arena, "DESK_TLS_CERT") catch empty_env
-    cli_key := process.environment(arena, "DESK_TLS_KEY") catch empty_env
-    cli_ca := process.environment(arena, "DESK_TLS_CA") catch empty_env
-    if cli_cert.len > 0 && cli_key.len > 0 {
-      resp = tls_mtls_http_do(arena, &conn, ep.host, cli_cert, cli_key, cli_ca, req) catch {
-        return RemoteResponse{ ok: false, error: strings.format(arena, "mTLS HTTPS {} {} failed", method, target) }
-      }
-    } else {
+  if pool != nil && !use_mtls {
+    if pool.timeout_ns <= 0 { pool.timeout_ns = 30 * time.Second }
+    clear_anchors := false
+    if ep.tls {
       insec_env := process.environment(arena, "DESK_TLS_INSECURE") catch empty_env
       skip_verify := bytes.equal(insec_env, "1") || bytes.equal(ep.host, "127.0.0.1") || bytes.equal(ep.host, "localhost")
       roots: []const []const u8
       if cli_ca.len > 0 {
-        ca_pem := fs.read_all(arena, cli_ca, 2 * mem.MiB) catch empty_env
-        if ca_pem.len > 0 {
-          roots = tls13.load_pem_roots(arena, ca_pem) catch []
+        ca_cached := false
+        roots = get_cached_ca_roots(arena, cli_ca, &ca_cached)
+        if roots.len > 0 {
           skip_verify = false
+          if !ca_cached { clear_anchors = true }
         }
       } else if !skip_verify {
-        roots = tls13.load_system_roots(arena) catch []
+        roots = get_cached_system_roots()
       }
-      tls_cfg := tls13.ClientConfig{
-        hostname: ep.host,
-        anchors: roots,
-        now_unix: now_unix_secs(),
-        insecure_skip_verify: skip_verify,
-      }
-      sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
-        return RemoteResponse{ ok: false, error: strings.format(arena, "TLS handshake failed with {}", server_url) }
-      }
-      resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch {
-        return RemoteResponse{ ok: false, error: strings.format(arena, "HTTPS {} {} failed", method, target) }
-      }
-      tls13.close_notify(sess) catch {}
+      pool.tls_insecure_skip_verify = skip_verify
+      pool.tls_anchors = roots
     }
+    scheme := "http"
+    if ep.tls { scheme = "https" }
+    host_part := ep.host
+    if bytes.contains(ep.host, ":") { host_part = strings.format(arena, "[{}]", ep.host) }
+    full_url := strings.format(arena, "{}://{}:{}{}", scheme, host_part, ep.port, target)
+    resp = http.client_fetch(arena, pool, full_url, method, hdrs, body, 0) catch {
+      if clear_anchors { pool.tls_anchors = [] }
+      return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed ({})", method, target, server_url) }
+    }
+    if clear_anchors { pool.tls_anchors = [] }
   } else {
-    resp = http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
-      return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed", method, target) }
+    addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
+    conn := connect_tcp_host_ipv4(arena, ep.host, ep.port) catch {
+      return RemoteResponse{ ok: false, error: strings.format(arena, "failed to connect to desk server at {}", server_url) }
+    }
+    defer net.connection_close(&conn)
+    req := http.ClientRequest{
+      method: method,
+      target: target,
+      host: addr_str,
+      headers: hdrs,
+      body: body,
+      keep_alive: false,
+    }
+    if ep.tls {
+      if use_mtls {
+        resp = tls_mtls_http_do(arena, &conn, ep.host, cli_cert, cli_key, cli_ca, req) catch {
+          return RemoteResponse{ ok: false, error: strings.format(arena, "mTLS HTTPS {} {} failed", method, target) }
+        }
+      } else {
+        insec_env := process.environment(arena, "DESK_TLS_INSECURE") catch empty_env
+        skip_verify := bytes.equal(insec_env, "1") || bytes.equal(ep.host, "127.0.0.1") || bytes.equal(ep.host, "localhost")
+        roots: []const []const u8
+        if cli_ca.len > 0 {
+          ca_cached := false
+          roots = get_cached_ca_roots(arena, cli_ca, &ca_cached)
+          if roots.len > 0 { skip_verify = false }
+        } else if !skip_verify {
+          roots = get_cached_system_roots()
+        }
+        tls_cfg := tls13.ClientConfig{
+          hostname: ep.host,
+          anchors: roots,
+          now_unix: now_unix_secs(),
+          insecure_skip_verify: skip_verify,
+        }
+        sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
+          return RemoteResponse{ ok: false, error: strings.format(arena, "TLS handshake failed with {}", server_url) }
+        }
+        resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch {
+          return RemoteResponse{ ok: false, error: strings.format(arena, "HTTPS {} {} failed", method, target) }
+        }
+        tls13.close_notify(sess) catch {}
+      }
+    } else {
+      resp = http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
+        return RemoteResponse{ ok: false, error: strings.format(arena, "HTTP {} {} failed", method, target) }
+      }
     }
   }
   if resp.status < 200 || resp.status >= 300 {
@@ -226,6 +355,11 @@ struct DesiredAssignment {
   resolved_files: []KvPair,
   // Set by the server when a referenced secret cannot be resolved: the replica must not start.
   secret_error: str,
+  // Cached parsed workload spec in `AgentCache.arena` so unchanged ticks never re-parse DCF.
+  parsed_attempted: bool,
+  parsed_ok: bool,
+  parsed_err: str,
+  workload_spec: WorkloadSpec,
 }
 
 fn find_local_inst(list: []const InstanceRecord, id: str) *const InstanceRecord {
@@ -242,6 +376,18 @@ fn has_desired(list: []const DesiredAssignment, id: str) bool {
   return false
 }
 
+struct AgentLogState {
+  status_buf: [24]u8,
+  status_len: usize,
+  hash_buf: [16]u8,
+  hash_len: usize,
+  file_size: u64,
+  mtime_sec: i64,
+  mtime_nsec: u32,
+  last_poll_tick: u64,
+  has_sent: bool,
+}
+
 struct AgentCache {
   version: u64,
   arena: *mem.Arena,
@@ -253,8 +399,88 @@ struct AgentCache {
   dns_srv: *DnsServer,
   netpol_hash_buf: [64]u8,
   netpol_hash_len: usize,
+  netpol_synced_ver: u64,
+  http_pool: http.ClientPool,
+  log_state_arena: *mem.Arena,
+  log_states: map.Map<str, AgentLogState>,
   // Set when the server rejected a heartbeat's credential (401/403): `run_agent` registers again.
   reregister: bool,
+}
+
+fn agent_reset_log_states(cache: *AgentCache) {
+  if cache.log_state_arena != nil {
+    mem.arena_reset(cache.log_state_arena)
+    cache.log_states = map.make_borrowing<str, AgentLogState>(cache.log_state_arena)
+  }
+}
+
+fn agent_poll_instance_log_tail(arena: *mem.Arena, cache: *AgentCache, inst: *const InstanceRecord) str {
+  if cache.log_state_arena == nil {
+    cache.log_state_arena = mem.arena_alloc(0)
+    cache.log_states = map.make_borrowing<str, AgentLogState>(cache.log_state_arena)
+  }
+  empty_st := AgentLogState{}
+  existed := map.contains(&cache.log_states, inst.id)
+  st := map.get(&cache.log_states, inst.id) catch empty_st
+  prev_status := st.status_buf[..st.status_len]
+  status_changed := !st.has_sent || !bytes.equal(prev_status, inst.status)
+  is_process := bytes.equal(inst.runtime, "process")
+
+  file_size: u64 = st.file_size
+  mtime_sec: i64 = st.mtime_sec
+  mtime_nsec: u32 = st.mtime_nsec
+
+  if is_process {
+    if inst.log_path.len == 0 { return "" }
+    empty_meta := fs.Metadata{}
+    meta := fs.metadata(inst.log_path) catch empty_meta
+    if st.has_sent && !status_changed && meta.size == st.file_size && meta.modified_seconds == st.mtime_sec && meta.modified_nanoseconds == st.mtime_nsec {
+      return ""
+    }
+    file_size = meta.size
+    mtime_sec = meta.modified_seconds
+    mtime_nsec = meta.modified_nanoseconds
+  } else {
+    // Container runtimes spawn a CLI (`podman logs`, etc.): only poll on first observation,
+    // on status transitions (e.g. crash/stop), or every 3 ticks while running.
+    if st.has_sent && !status_changed {
+      if !bytes.equal(inst.status, "running") { return "" }
+      if cache.tick_count > st.last_poll_tick && (cache.tick_count - st.last_poll_tick) < 3 {
+        return ""
+      }
+    }
+  }
+
+  lt := runtime_logs(arena, inst, 120) catch ""
+  if lt.len > 16384 { lt = lt[lt.len - 16384..] }
+  h := short_hash(arena, lt)
+  changed := !st.has_sent || !bytes.equal(st.hash_buf[..st.hash_len], h)
+
+  next_st := AgentLogState{
+    file_size: file_size,
+    mtime_sec: mtime_sec,
+    mtime_nsec: mtime_nsec,
+    last_poll_tick: cache.tick_count,
+    has_sent: true,
+  }
+  sn := inst.status.len
+  if sn > next_st.status_buf.len { sn = next_st.status_buf.len }
+  _ = slice_ops.copy(next_st.status_buf[..sn], inst.status[..sn])
+  next_st.status_len = sn
+  hn := h.len
+  if hn > next_st.hash_buf.len { hn = next_st.hash_buf.len }
+  _ = slice_ops.copy(next_st.hash_buf[..hn], h[..hn])
+  next_st.hash_len = hn
+
+  if existed {
+    ref := map.get_ref(&cache.log_states, inst.id) catch nil
+    if ref != nil { ref.* = next_st }
+  } else {
+    id_copy := strings.clone(cache.log_state_arena, inst.id)
+    map.insert(&cache.log_states, id_copy, next_st)
+  }
+  if !changed { return "" }
+  return lt
 }
 
 // The environment a replica of `w` runs with on this node: the workload's env, its resolved
@@ -334,12 +560,20 @@ fn start_agent_cron_job(arena: *mem.Arena, store: *const StateStore, cfg: *const
     report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, strings.format(arena, "replica '{}' is not assigned to node '{}'", iid, cfg.node_name))
     return
   }
-  loaded := parse_workload_source(arena, d.workload_dcf)
-  if !loaded.ok {
-    report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, loaded.error)
+  w_ptr: *const WorkloadSpec = &d.workload_spec
+  fallback_loaded := WorkloadLoadResult{}
+  if !d.parsed_attempted {
+    fallback_loaded = parse_workload_source(arena, d.workload_dcf)
+    if !fallback_loaded.ok {
+      report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, fallback_loaded.error)
+      return
+    }
+    w_ptr = &fallback_loaded.workload
+  } else if !d.parsed_ok {
+    report_exec_result(arena, cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, d.parsed_err)
     return
   }
-  env := assignment_env(arena, store, &loaded.workload, d)
+  env := assignment_env(arena, store, w_ptr, d)
   ja := mem.arena_alloc(0)
   job := mem.push<AgentCronJob>(ja)
   cmd_copy := mem.push_array<str>(ja, cmd.len)
@@ -354,7 +588,7 @@ fn start_agent_cron_job(arena: *mem.Arena, store: *const StateStore, cfg: *const
     req_id: strings.clone(ja, req_id),
     cmd: cmd_copy,
     env: env_copy,
-    workdir: strings.clone(ja, loaded.workload.workdir),
+    workdir: strings.clone(ja, w_ptr.workdir),
     ready_lock: sync.mutex(),
   }
   sync.lock(&job.ready_lock)
@@ -384,7 +618,8 @@ fn execute_pending_execs(
     if json.is_object(item) {
       req_id := json.get<str>(item, "req_id") catch ""
       iid := json.get<str>(item, "instance_id") catch ""
-      cmd_arr := array.make_in<str>(arena)
+      cmd_arr := array.make_borrowing<str>(arena)
+      defer array.release(&cmd_arr)
       cv := json.object_get(item, "cmd")
       if json.is_array(cv) {
         ci := cv.first
@@ -436,7 +671,8 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   // 1. Inspect local running instances & sample live metrics periodically (every 3 ticks)
   local_insts := refresh_instances(arena, store) catch []
   sample_metrics := (cache.tick_count % 3) == 1
-  oci_cids := array.make_in<str>(arena)
+  oci_cids := array.make_borrowing<str>(arena)
+  defer array.release(&oci_cids)
   if sample_metrics {
     for inst in local_insts {
       if bytes.equal(inst.status, "running") && bytes.equal(inst.runtime, "oci") {
@@ -446,15 +682,17 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   }
   oci_metrics := collect_oci_metrics_batch(arena, oci_cids.items)
 
+  // Periodically prune accumulated log state entries for removed instances.
+  if cache.log_state_arena != nil && map.len(&cache.log_states) > local_insts.len * 2 + 16 {
+    agent_reset_log_states(cache)
+  }
+
   hb := strings.Builder{ arena: arena }
-  strings.push(
+  strings.push_format(
     &hb,
-    strings.format(
-    arena,
     "{{\"version\":{},\"wg_pubkey\":{},\"cpu_used\":0,\"mem_used\":0,\"statuses\":[",
     cache.version,
     json.write_string(arena, cache.wg_pubkey),
-  ),
   )
   oci_idx: usize = 0
   for i in 0..local_insts.len {
@@ -479,14 +717,9 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
         }
       }
     }
-    log_tail: str = ""
-    lt := runtime_logs(arena, inst, 120) catch ""
-    if lt.len > 16384 { lt = lt[lt.len - 16384..] }
-    log_tail = lt
-    strings.push(
+    log_tail := agent_poll_instance_log_tail(arena, cache, inst)
+    strings.push_format(
       &hb,
-      strings.format(
-      arena,
       "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"status\":{},\"healthy\":{},\"cpu_pct\":{},\"mem_mib\":{},\"log_tail\":{}}}",
       json.write_string(arena, inst.id),
       json.write_string(arena, inst.namespace),
@@ -496,16 +729,16 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       cpu_pct,
       mem_mib,
       json.write_string(arena, log_tail),
-    ),
     )
   }
   strings.push(&hb, "]}")
 
   hb_path := strings.format(arena, "/api/v1/nodes/{}/heartbeat", cfg.node_name)
-  resp := cp_request(arena, cfg.server_url, cfg.node_token, "POST", hb_path, strings.bytes(&hb))
+  resp := cp_request_pooled(arena, &cache.http_pool, cfg.server_url, cfg.node_token, "", "POST", hb_path, strings.bytes(&hb))
   if !resp.ok {
     console.eprintln("desk agent [{}]: heartbeat failed: {}", cfg.node_name, resp.error)
     if resp.status == 401 || resp.status == 403 { cache.reregister = true }
+    agent_reset_log_states(cache)
     return
   }
 
@@ -520,13 +753,14 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   dns_hosts_slice: []KvPair = cache.dns_hosts
   if !unchanged || cache.arena == nil {
     next_arena := mem.arena_alloc(0)
-    next_desired := array.make_borrowing<DesiredAssignment>(next_arena)
+    next_desired := array.make_borrowing<DesiredAssignment>(arena)
+    defer array.release(&next_desired)
     arr := json.object_get(parsed, "assignments")
     if json.is_array(arr) {
       item := arr.first
       for item != nil {
         if json.is_object(item) {
-          rsecs := array.make_borrowing<KvPair>(next_arena)
+          rsecs := array.make_borrowing<KvPair>(arena)
           rs_obj := json.object_get(item, "resolved_secrets")
           if json.is_object(rs_obj) {
             sc := rs_obj.first
@@ -540,7 +774,11 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
               sc = sc.next
             }
           }
-          rfiles := array.make_borrowing<KvPair>(next_arena)
+          rsecs_copy := mem.push_array<KvPair>(next_arena, rsecs.items.len)
+          for k in 0..rsecs.items.len { rsecs_copy[k] = rsecs.items[k] }
+          array.release(&rsecs)
+
+          rfiles := array.make_borrowing<KvPair>(arena)
           rf_obj := json.object_get(item, "resolved_files")
           if json.is_object(rf_obj) {
             fc := rf_obj.first
@@ -554,25 +792,40 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
               fc = fc.next
             }
           }
+          rfiles_copy := mem.push_array<KvPair>(next_arena, rfiles.items.len)
+          for k in 0..rfiles.items.len { rfiles_copy[k] = rfiles.items[k] }
+          array.release(&rfiles)
+
+          w_dcf := strings.clone(next_arena, json.get<str>(item, "workload_dcf") catch "")
+          loaded_w := parse_workload_source(next_arena, w_dcf)
           array.push(&next_desired, DesiredAssignment{
-            instance_id: strings.format(next_arena, "{}", json.get<str>(item, "instance_id") catch ""),
-            namespace: strings.format(next_arena, "{}", json.get<str>(item, "namespace") catch "default"),
-            workload: strings.format(next_arena, "{}", json.get<str>(item, "workload") catch ""),
+            instance_id: strings.clone(next_arena, json.get<str>(item, "instance_id") catch ""),
+            namespace: strings.clone(next_arena, json.get<str>(item, "namespace") catch "default"),
+            workload: strings.clone(next_arena, json.get<str>(item, "workload") catch ""),
             replica_index: json.get<i64>(item, "replica_index") catch 0,
-            spec_hash: strings.format(next_arena, "{}", json.get<str>(item, "spec_hash") catch ""),
-            workload_dcf: strings.format(next_arena, "{}", json.get<str>(item, "workload_dcf") catch ""),
+            spec_hash: strings.clone(next_arena, json.get<str>(item, "spec_hash") catch ""),
+            workload_dcf: w_dcf,
             port: json.get<i64>(item, "port") catch 0,
-            gpu_indices: strings.format(next_arena, "{}", json.get<str>(item, "gpu_indices") catch ""),
-            resolved_secrets: rsecs.items,
-            resolved_files: rfiles.items,
-            secret_error: strings.format(next_arena, "{}", json.get<str>(item, "secret_error") catch ""),
+            gpu_indices: strings.clone(next_arena, json.get<str>(item, "gpu_indices") catch ""),
+            resolved_secrets: rsecs_copy,
+            resolved_files: rfiles_copy,
+            secret_error: strings.clone(next_arena, json.get<str>(item, "secret_error") catch ""),
+            parsed_attempted: true,
+            parsed_ok: loaded_w.ok,
+            parsed_err: loaded_w.error,
+            workload_spec: loaded_w.workload,
           })
         }
         item = item.next
       }
     }
-    next_dns := array.make_borrowing<KvPair>(next_arena)
+    desired_copy := mem.push_array<DesiredAssignment>(next_arena, next_desired.items.len)
+    for k in 0..next_desired.items.len { desired_copy[k] = next_desired.items[k] }
+
+    next_dns := array.make_borrowing<KvPair>(arena)
+    defer array.release(&next_dns)
     dns_recs := array.make_borrowing<DnsRecord>(arena)
+    defer array.release(&dns_recs)
     dns_arr := json.object_get(parsed, "dns")
     if json.is_array(dns_arr) {
       di := dns_arr.first
@@ -610,6 +863,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       peers_arr := json.object_get(parsed, "mesh_peers")
       if json.is_array(peers_arr) {
         peers := array.make_borrowing<MeshPeer>(arena)
+        defer array.release(&peers)
         pi := peers_arr.first
         for pi != nil {
           if json.is_object(pi) {
@@ -632,20 +886,24 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
       }
     }
 
+    dns_copy := mem.push_array<KvPair>(next_arena, next_dns.items.len)
+    for k in 0..next_dns.items.len { dns_copy[k] = next_dns.items[k] }
+
     if cache.arena != nil { mem.arena_release(cache.arena) }
     cache.arena = next_arena
-    cache.desired = next_desired.items
-    cache.dns_hosts = next_dns.items
+    cache.desired = desired_copy
+    cache.dns_hosts = dns_copy
     cache.version = srv_ver
     desired_slice = cache.desired
     dns_hosts_slice = cache.dns_hosts
   }
   execute_pending_execs(arena, store, cfg, parsed, local_insts, desired_slice)
 
-  // Reconcile cluster L3/L4 nftables network policies automatically when --enforce-netpol is set
-  if cfg.enforce_netpol {
-    np_resp := cp_request(arena, cfg.server_url, cfg.node_token, "GET", "/api/v1/netpol", "")
+  // Reconcile cluster L3/L4 nftables network policies only when cluster version changed.
+  if cfg.enforce_netpol && (!unchanged || cache.netpol_synced_ver == 0 || cache.netpol_synced_ver != cache.version) {
+    np_resp := cp_request_pooled(arena, &cache.http_pool, cfg.server_url, cfg.node_token, "", "GET", "/api/v1/netpol", "")
     if np_resp.ok {
+      np_ok := true
       np_json := json.parse(arena, np_resp.body) catch nil
       if np_json != nil {
         nft_script := json.get<str>(np_json, "nftables") catch ""
@@ -661,16 +919,19 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
               cache.netpol_hash_len = copy_n
               console.println("desk agent [{}]: reconciled desk_netpol nftables (hash={})", cfg.node_name, h)
             } else {
+              np_ok = false
               console.eprintln("desk agent [{}]: netpol enforce failed: {}", cfg.node_name, ar.error)
             }
           }
         }
       }
+      if np_ok { cache.netpol_synced_ver = cache.version }
     }
   }
 
   // 3. Stop local instances that are no longer assigned to this node (in parallel!)
   to_stop := array.make_borrowing<InstanceRecord>(arena)
+  defer array.release(&to_stop)
   for inst in local_insts {
     if !has_desired(desired_slice, inst.id) {
       console.println("desk agent [{}]: stopping unassigned instance {}", cfg.node_name, inst.id)
@@ -693,12 +954,19 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
   // 4. Start or restart desired assignments that are missing or stopped
   for d in desired_slice {
     existing := find_local_inst(local_insts, d.instance_id)
-    loaded := parse_workload_source(arena, d.workload_dcf)
-    if !loaded.ok {
-      console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, loaded.error)
+    w: *const WorkloadSpec = &d.workload_spec
+    fallback_w := WorkloadLoadResult{}
+    if !d.parsed_attempted {
+      fallback_w = parse_workload_source(arena, d.workload_dcf)
+      if !fallback_w.ok {
+        console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, fallback_w.error)
+        continue
+      }
+      w = &fallback_w.workload
+    } else if !d.parsed_ok {
+      console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, d.parsed_err)
       continue
     }
-    w := &loaded.workload
 
     // One-shot Job (`mode = job`): once finished it is never restarted; exit code 0 -> completed,
     // anything else -> failed (reported to the control plane, which keeps the rollout unready).
@@ -795,6 +1063,7 @@ fn agent_tick_cached(arena: *mem.Arena, store: *const StateStore, cfg: *const Ag
     file_mounts: []FileMount
     if w.files.len > 0 {
       keep := array.make_borrowing<str>(arena)
+      defer array.release(&keep)
       for li in local_insts {
         if bytes.equal(li.namespace, w.namespace) && bytes.equal(li.workload, w.name) { array.push(&keep, li.spec_hash) }
       }
@@ -947,16 +1216,21 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     dns_srv: dns_srv,
   }
   defer {
+    http.pool_close(&cache.http_pool)
+    if cache.log_state_arena != nil { mem.arena_release(cache.log_state_arena) }
     if cache.arena != nil { mem.arena_release(cache.arena) }
   }
+  tick_arena := mem.arena_alloc(0)
+  defer mem.arena_release(tick_arena)
   for {
-    tick_arena := mem.arena_alloc(0)
+    mem.arena_reset(tick_arena)
     agent_tick_cached(tick_arena, store, &acfg, &cache) catch {}
-    mem.arena_release(tick_arena)
     if cache.reregister {
       // The server rejected this node's credential (e.g. it was restarted with a new token or a
       // fresh state): join again and continue with the new credential.
       cache.reregister = false
+      agent_reset_log_states(&cache)
+      http.pool_close(&cache.http_pool)
       console.eprintln("desk agent [{}]: heartbeat was rejected; registering again", cfg.node_name)
       rr := agent_register_until_ok(key_arena, cfg, reg_body)
       acfg.node_token = rr.node_token

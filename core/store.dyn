@@ -84,6 +84,8 @@ pub struct StateStore {
   master_key: [32]u8,
   audit_webhook_url: str,
   alert_webhook_url: str,
+  // Cached prepared SQLite statements for hot paths (closed before db in close_store).
+  stmts: *sq.Cache,
   open: bool,
   // Set while a change calls external operators (see `cp_apply`): the secrets they return are noted
   // here too, so they are kept even when the change they came with is rolled back.
@@ -196,13 +198,19 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
   m22 := "CREATE TABLE IF NOT EXISTS ha_secret_seqs (namespace TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (namespace, name));"
   m22_buf := mem.push_bytes(arena, m22.len + 1)
   sq.execute(db, m22, m22_buf) catch {}
+  m23 := "CREATE INDEX IF NOT EXISTS idx_assignments_node ON assignments(node_name);"
+  m23_buf := mem.push_bytes(arena, m23.len + 1)
+  sq.execute(db, m23, m23_buf) catch {}
   key := try ensure_master_key(arena, state_dir)
+  stmts := mem.push<sq.Cache>(arena)
+  stmts.* = sq.cache(db)
   return StateStore{
     db: db,
     db_path: strings.clone(arena, db_path),
     state_dir: strings.clone(arena, state_dir),
     protected_file: "",
     master_key: key,
+    stmts: stmts,
     open: true,
   }
 }
@@ -242,59 +250,64 @@ pub struct SecretCipher {
 
 pub fn close_store(store: *StateStore) {
   if store.open {
+    if store.stmts != nil { sq.cache_close(store.stmts) }
     sq.close(store.db)
     store.open = false
   }
 }
 
 pub fn save_revision(store: *const StateStore, cluster_name: str, cluster_hash: str, canonical_dcf: str, note: str) i64!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES (?, ?, ?, ?, ?)",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, cluster_name)
-  try sq.bind_text(&prep.statement, 2, cluster_hash)
-  try sq.bind_text(&prep.statement, 3, canonical_dcf)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  try sq.bind_text(&prep.statement, 5, note)
-  _ = try sq.step(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, cluster_name)
+  try sq.bind_text(stmt, 2, cluster_hash)
+  try sq.bind_text(stmt, 3, canonical_dcf)
+  try sq.bind_i64(stmt, 4, now_unix_secs())
+  try sq.bind_text(stmt, 5, note)
+  _ = try sq.step(stmt)
   return sq.last_insert_rowid(store.db)
 }
 
 pub fn latest_revision(arena: *mem.Arena, store: *const StateStore) RevisionRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, cluster_name, cluster_hash, canonical_dcf, created_at, note FROM revisions ORDER BY id DESC LIMIT 1",
   )
-  defer sq.finalize(&prep.statement)
-  has := try sq.next(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  has := try sq.next(stmt)
   if !has { fail .NotFound }
-  return scan_revision(arena, &prep.statement)
+  return scan_revision(arena, stmt)
 }
 
 pub fn get_revision(arena: *mem.Arena, store: *const StateStore, rev_id: i64) RevisionRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, cluster_name, cluster_hash, canonical_dcf, created_at, note FROM revisions WHERE id = ?",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_i64(&prep.statement, 1, rev_id)
-  has := try sq.next(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, rev_id)
+  has := try sq.next(stmt)
   if !has { fail .NotFound }
-  return scan_revision(arena, &prep.statement)
+  return scan_revision(arena, stmt)
 }
 
 pub fn list_revisions(arena: *mem.Arena, store: *const StateStore, limit: i64) []RevisionRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, cluster_name, cluster_hash, canonical_dcf, created_at, note FROM revisions ORDER BY id DESC LIMIT ?",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_i64(&prep.statement, 1, limit)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, limit)
   rows := array.make_borrowing<RevisionRecord>(arena)
-  for try sq.next(&prep.statement) {
-    array.push(&rows, scan_revision(arena, &prep.statement))
+  for try sq.next(stmt) {
+    array.push(&rows, scan_revision(arena, stmt))
   }
   return rows.items
 }
@@ -311,95 +324,101 @@ fn scan_revision(arena: *mem.Arena, stmt: *const sq.Statement) RevisionRecord {
 }
 
 pub fn upsert_instance(store: *const StateStore, inst: *const InstanceRecord) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO instances (id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at, pid_start, exit_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET replica_index=excluded.replica_index, runtime=excluded.runtime, container_id=excluded.container_id, pid=excluded.pid, spec_hash=excluded.spec_hash, status=excluded.status, healthy=excluded.healthy, port=excluded.port, log_path=excluded.log_path, updated_at=excluded.updated_at, pid_start=excluded.pid_start, exit_code=excluded.exit_code",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   healthy_i: i64 = 0
   if inst.healthy { healthy_i = 1 }
-  try sq.bind_text(&prep.statement, 1, inst.id)
-  try sq.bind_text(&prep.statement, 2, inst.namespace)
-  try sq.bind_text(&prep.statement, 3, inst.workload)
-  try sq.bind_i64(&prep.statement, 4, inst.replica_index)
-  try sq.bind_text(&prep.statement, 5, inst.runtime)
-  try sq.bind_text(&prep.statement, 6, inst.container_id)
-  try sq.bind_i64(&prep.statement, 7, inst.pid)
-  try sq.bind_text(&prep.statement, 8, inst.spec_hash)
-  try sq.bind_text(&prep.statement, 9, inst.status)
-  try sq.bind_i64(&prep.statement, 10, healthy_i)
-  try sq.bind_i64(&prep.statement, 11, inst.port)
-  try sq.bind_text(&prep.statement, 12, inst.log_path)
-  try sq.bind_i64(&prep.statement, 13, inst.started_at)
-  try sq.bind_i64(&prep.statement, 14, inst.updated_at)
-  try sq.bind_i64(&prep.statement, 15, inst.pid_start)
-  try sq.bind_i64(&prep.statement, 16, inst.exit_code)
-  _ = try sq.step(&prep.statement)
+  try sq.bind_text(stmt, 1, inst.id)
+  try sq.bind_text(stmt, 2, inst.namespace)
+  try sq.bind_text(stmt, 3, inst.workload)
+  try sq.bind_i64(stmt, 4, inst.replica_index)
+  try sq.bind_text(stmt, 5, inst.runtime)
+  try sq.bind_text(stmt, 6, inst.container_id)
+  try sq.bind_i64(stmt, 7, inst.pid)
+  try sq.bind_text(stmt, 8, inst.spec_hash)
+  try sq.bind_text(stmt, 9, inst.status)
+  try sq.bind_i64(stmt, 10, healthy_i)
+  try sq.bind_i64(stmt, 11, inst.port)
+  try sq.bind_text(stmt, 12, inst.log_path)
+  try sq.bind_i64(stmt, 13, inst.started_at)
+  try sq.bind_i64(stmt, 14, inst.updated_at)
+  try sq.bind_i64(stmt, 15, inst.pid_start)
+  try sq.bind_i64(stmt, 16, inst.exit_code)
+  _ = try sq.step(stmt)
 }
 
 // Marks a stopped instance with its final status (e.g. "completed" / "failed") and exit code.
 pub fn update_instance_exit(store: *const StateStore, id: str, status: str, healthy: bool, exit_code: i64) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "UPDATE instances SET status = ?, healthy = ?, exit_code = ?, updated_at = ? WHERE id = ?",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   healthy_i: i64 = 0
   if healthy { healthy_i = 1 }
-  try sq.bind_text(&prep.statement, 1, status)
-  try sq.bind_i64(&prep.statement, 2, healthy_i)
-  try sq.bind_i64(&prep.statement, 3, exit_code)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  try sq.bind_text(&prep.statement, 5, id)
-  _ = try sq.step(&prep.statement)
+  try sq.bind_text(stmt, 1, status)
+  try sq.bind_i64(stmt, 2, healthy_i)
+  try sq.bind_i64(stmt, 3, exit_code)
+  try sq.bind_i64(stmt, 4, now_unix_secs())
+  try sq.bind_text(stmt, 5, id)
+  _ = try sq.step(stmt)
 }
 
 pub fn update_instance_health(store: *const StateStore, id: str, status: str, healthy: bool) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "UPDATE instances SET status = ?, healthy = ?, updated_at = ? WHERE id = ?",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   healthy_i: i64 = 0
   if healthy { healthy_i = 1 }
-  try sq.bind_text(&prep.statement, 1, status)
-  try sq.bind_i64(&prep.statement, 2, healthy_i)
-  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
-  try sq.bind_text(&prep.statement, 4, id)
-  _ = try sq.step(&prep.statement)
+  try sq.bind_text(stmt, 1, status)
+  try sq.bind_i64(stmt, 2, healthy_i)
+  try sq.bind_i64(stmt, 3, now_unix_secs())
+  try sq.bind_text(stmt, 4, id)
+  _ = try sq.step(stmt)
 }
 
 pub fn delete_instance(store: *const StateStore, id: str) !io.IoErr {
-  prep := try sq.prepare(store.db, "DELETE FROM instances WHERE id = ?")
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, id)
-  _ = try sq.step(&prep.statement)
+  stmt := try sq.cached(store.stmts, "DELETE FROM instances WHERE id = ?")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, id)
+  _ = try sq.step(stmt)
 }
 
 pub fn list_instances(arena: *mem.Arena, store: *const StateStore) []InstanceRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at, pid_start, exit_code FROM instances ORDER BY namespace, workload, replica_index, id",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   rows := array.make_borrowing<InstanceRecord>(arena)
-  for try sq.next(&prep.statement) {
-    array.push(&rows, scan_instance(arena, &prep.statement))
+  for try sq.next(stmt) {
+    array.push(&rows, scan_instance(arena, stmt))
   }
   return rows.items
 }
 
 pub fn list_workload_instances(arena: *mem.Arena, store: *const StateStore, namespace: str, workload: str) []InstanceRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, namespace, workload, replica_index, runtime, container_id, pid, spec_hash, status, healthy, port, log_path, started_at, updated_at, pid_start, exit_code FROM instances WHERE namespace = ? AND workload = ? ORDER BY replica_index, id",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, namespace)
-  try sq.bind_text(&prep.statement, 2, workload)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, namespace)
+  try sq.bind_text(stmt, 2, workload)
   rows := array.make_borrowing<InstanceRecord>(arena)
-  for try sq.next(&prep.statement) {
-    array.push(&rows, scan_instance(arena, &prep.statement))
+  for try sq.next(stmt) {
+    array.push(&rows, scan_instance(arena, stmt))
   }
   return rows.items
 }
@@ -456,15 +475,16 @@ pub fn crash_backoff_delay_secs(restarts: i64) i64 {
 }
 
 pub fn get_crash_backoff(arena: *mem.Arena, store: *const StateStore, key: str) CrashBackoff {
-  prep := sq.prepare(
-    store.db,
+  stmt := sq.cached(
+    store.stmts,
     "SELECT key, namespace, workload, restarts, last_failure_at, next_restart_at, reason FROM crash_backoff WHERE key = ?",
   ) catch { return CrashBackoff{} }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, key) catch { return CrashBackoff{} }
-  has := sq.next(&prep.statement) catch false
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, key) catch { return CrashBackoff{} }
+  has := sq.next(stmt) catch false
   if !has { return CrashBackoff{} }
-  return scan_crash_backoff(arena, &prep.statement)
+  return scan_crash_backoff(arena, stmt)
 }
 
 fn scan_crash_backoff(arena: *mem.Arena, stmt: *const sq.Statement) CrashBackoff {
@@ -499,19 +519,20 @@ pub fn record_crash_failure(arena: *mem.Arena, store: *const StateStore, key: st
   prev := get_crash_backoff(arena, store, key)
   restarts := prev.restarts + 1
   next_at := now + crash_backoff_delay_secs(restarts)
-  prep := sq.prepare(
-    store.db,
+  stmt := sq.cached(
+    store.stmts,
     "INSERT INTO crash_backoff (key, namespace, workload, restarts, last_failure_at, next_restart_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET restarts=excluded.restarts, last_failure_at=excluded.last_failure_at, next_restart_at=excluded.next_restart_at, reason=excluded.reason",
   ) catch { return prev }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, key) catch { return prev }
-  sq.bind_text(&prep.statement, 2, namespace) catch { return prev }
-  sq.bind_text(&prep.statement, 3, workload) catch { return prev }
-  sq.bind_i64(&prep.statement, 4, restarts) catch { return prev }
-  sq.bind_i64(&prep.statement, 5, now) catch { return prev }
-  sq.bind_i64(&prep.statement, 6, next_at) catch { return prev }
-  sq.bind_text(&prep.statement, 7, reason) catch { return prev }
-  _ = sq.step(&prep.statement) catch { return prev }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, key) catch { return prev }
+  sq.bind_text(stmt, 2, namespace) catch { return prev }
+  sq.bind_text(stmt, 3, workload) catch { return prev }
+  sq.bind_i64(stmt, 4, restarts) catch { return prev }
+  sq.bind_i64(stmt, 5, now) catch { return prev }
+  sq.bind_i64(stmt, 6, next_at) catch { return prev }
+  sq.bind_text(stmt, 7, reason) catch { return prev }
+  _ = sq.step(stmt) catch { return prev }
   return CrashBackoff{
     key: key,
     namespace: namespace,
@@ -524,10 +545,11 @@ pub fn record_crash_failure(arena: *mem.Arena, store: *const StateStore, key: st
 }
 
 pub fn clear_crash_backoff(store: *const StateStore, key: str) {
-  prep := sq.prepare(store.db, "DELETE FROM crash_backoff WHERE key = ?") catch { return }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, key) catch { return }
-  _ = sq.step(&prep.statement) catch { return }
+  stmt := sq.cached(store.stmts, "DELETE FROM crash_backoff WHERE key = ?") catch { return }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, key) catch { return }
+  _ = sq.step(stmt) catch { return }
 }
 
 fn secret_aad(arena: *mem.Arena, namespace: str, name: str) str {
@@ -536,26 +558,28 @@ fn secret_aad(arena: *mem.Arena, namespace: str, name: str) str {
 
 // Stores an already AEAD-encrypted secret ciphertext directly (used for HA PostgreSQL replication).
 pub fn put_secret_ciphertext(store: *const StateStore, namespace: str, name: str, cipher: str) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO secrets (namespace, name, ciphertext, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(namespace, name) DO UPDATE SET ciphertext=excluded.ciphertext, updated_at=excluded.updated_at",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, namespace)
-  try sq.bind_text(&prep.statement, 2, name)
-  try sq.bind_text(&prep.statement, 3, cipher)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  _ = try sq.step(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, namespace)
+  try sq.bind_text(stmt, 2, name)
+  try sq.bind_text(stmt, 3, cipher)
+  try sq.bind_i64(stmt, 4, now_unix_secs())
+  _ = try sq.step(stmt)
 }
 
 pub fn get_secret_ciphertext(arena: *mem.Arena, store: *const StateStore, namespace: str, name: str) str!io.IoErr {
-  prep := try sq.prepare(store.db, "SELECT ciphertext FROM secrets WHERE namespace = ? AND name = ?")
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, namespace)
-  try sq.bind_text(&prep.statement, 2, name)
-  has := try sq.next(&prep.statement)
+  stmt := try sq.cached(store.stmts, "SELECT ciphertext FROM secrets WHERE namespace = ? AND name = ?")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, namespace)
+  try sq.bind_text(stmt, 2, name)
+  has := try sq.next(stmt)
   if !has { fail .NotFound }
-  return sq.text(arena, &prep.statement, 0)
+  return sq.text(arena, stmt, 0)
 }
 
 // Encrypts and stores a cluster secret at rest using ChaCha20-Poly1305.
@@ -595,13 +619,14 @@ pub fn get_secret(arena: *mem.Arena, store: *const StateStore, namespace: str, n
 // Fetches and decrypts a secret from desk's own namespace-scoped store only: no `env://`, `file://`
 // or `dial://` handling and no environment/directory fallback. Fails with NotFound when missing.
 pub fn get_stored_secret(arena: *mem.Arena, store: *const StateStore, namespace: str, name: str) str!io.IoErr {
-  prep := try sq.prepare(store.db, "SELECT ciphertext FROM secrets WHERE namespace = ? AND name = ?")
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, namespace)
-  try sq.bind_text(&prep.statement, 2, name)
-  has := try sq.next(&prep.statement)
+  stmt := try sq.cached(store.stmts, "SELECT ciphertext FROM secrets WHERE namespace = ? AND name = ?")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, namespace)
+  try sq.bind_text(stmt, 2, name)
+  has := try sq.next(stmt)
   if !has { fail .NotFound }
-  cipher := sq.text(arena, &prep.statement, 0)
+  cipher := sq.text(arena, stmt, 0)
   aad := secret_aad(arena, namespace, name)
   return try decrypt_secret(arena, &store.master_key, aad, cipher)
 }
@@ -619,60 +644,64 @@ pub fn resolve_server_secret(arena: *mem.Arena, store: *const StateStore, namesp
 }
 
 pub fn delete_secret(store: *const StateStore, namespace: str, name: str) !io.IoErr {
-  prep := try sq.prepare(store.db, "DELETE FROM secrets WHERE namespace = ? AND name = ?")
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, namespace)
-  try sq.bind_text(&prep.statement, 2, name)
-  _ = try sq.step(&prep.statement)
+  stmt := try sq.cached(store.stmts, "DELETE FROM secrets WHERE namespace = ? AND name = ?")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, namespace)
+  try sq.bind_text(stmt, 2, name)
+  _ = try sq.step(stmt)
 }
 
 pub fn list_secrets(arena: *mem.Arena, store: *const StateStore) []SecretMeta!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT namespace, name, updated_at FROM secrets ORDER BY namespace, name",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   rows := array.make_borrowing<SecretMeta>(arena)
-  for try sq.next(&prep.statement) {
+  for try sq.next(stmt) {
     array.push(&rows, SecretMeta{
-      namespace: sq.text(arena, &prep.statement, 0),
-      name: sq.text(arena, &prep.statement, 1),
-      updated_at: sq.integer(&prep.statement, 2),
+      namespace: sq.text(arena, stmt, 0),
+      name: sq.text(arena, stmt, 1),
+      updated_at: sq.integer(stmt, 2),
     })
   }
   return rows.items
 }
 
 pub fn record_event(store: *const StateStore, namespace: str, workload: str, kind: str, message: str) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO events (namespace, workload, kind, message, created_at) VALUES (?, ?, ?, ?, ?)",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, namespace)
-  try sq.bind_text(&prep.statement, 2, workload)
-  try sq.bind_text(&prep.statement, 3, kind)
-  try sq.bind_text(&prep.statement, 4, message)
-  try sq.bind_i64(&prep.statement, 5, now_unix_secs())
-  _ = try sq.step(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, namespace)
+  try sq.bind_text(stmt, 2, workload)
+  try sq.bind_text(stmt, 3, kind)
+  try sq.bind_text(stmt, 4, message)
+  try sq.bind_i64(stmt, 5, now_unix_secs())
+  _ = try sq.step(stmt)
 }
 
 pub fn list_events(arena: *mem.Arena, store: *const StateStore, limit: i64) []EventRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, namespace, workload, kind, message, created_at FROM events ORDER BY id DESC LIMIT ?",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_i64(&prep.statement, 1, limit)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, limit)
   rows := array.make_borrowing<EventRecord>(arena)
-  for try sq.next(&prep.statement) {
+  for try sq.next(stmt) {
     array.push(&rows, EventRecord{
-      id: sq.integer(&prep.statement, 0),
-      namespace: sq.text(arena, &prep.statement, 1),
-      workload: sq.text(arena, &prep.statement, 2),
-      kind: sq.text(arena, &prep.statement, 3),
-      message: sq.text(arena, &prep.statement, 4),
-      created_at: sq.integer(&prep.statement, 5),
+      id: sq.integer(stmt, 0),
+      namespace: sq.text(arena, stmt, 1),
+      workload: sq.text(arena, stmt, 2),
+      kind: sq.text(arena, stmt, 3),
+      message: sq.text(arena, stmt, 4),
+      created_at: sq.integer(stmt, 5),
     })
   }
   return rows.items
@@ -683,19 +712,20 @@ pub const EventKeepCount: i64 = 10000
 
 // The events after id `after_id`, oldest first, at most `limit`.
 pub fn list_events_after(arena: *mem.Arena, store: *const StateStore, after_id: i64, limit: i64) []EventRecord {
-  prep := sq.prepare(store.db, "SELECT id, namespace, workload, kind, message, created_at FROM events WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
-  defer sq.finalize(&prep.statement)
-  sq.bind_i64(&prep.statement, 1, after_id) catch { return [] }
-  sq.bind_i64(&prep.statement, 2, limit) catch { return [] }
+  stmt := sq.cached(store.stmts, "SELECT id, namespace, workload, kind, message, created_at FROM events WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_i64(stmt, 1, after_id) catch { return [] }
+  sq.bind_i64(stmt, 2, limit) catch { return [] }
   rows := array.make_borrowing<EventRecord>(arena)
-  for sq.next(&prep.statement) catch false {
+  for sq.next(stmt) catch false {
     array.push(&rows, EventRecord{
-      id: sq.integer(&prep.statement, 0),
-      namespace: sq.text(arena, &prep.statement, 1),
-      workload: sq.text(arena, &prep.statement, 2),
-      kind: sq.text(arena, &prep.statement, 3),
-      message: sq.text(arena, &prep.statement, 4),
-      created_at: sq.integer(&prep.statement, 5),
+      id: sq.integer(stmt, 0),
+      namespace: sq.text(arena, stmt, 1),
+      workload: sq.text(arena, stmt, 2),
+      kind: sq.text(arena, stmt, 3),
+      message: sq.text(arena, stmt, 4),
+      created_at: sq.integer(stmt, 5),
     })
   }
   return rows.items
@@ -715,35 +745,39 @@ pub fn prune_events(store: *const StateStore, keep: i64, keep_after: i64) {
 
 // The id of the newest event (0 when there is none).
 pub fn max_event_id(store: *const StateStore) i64 {
-  prep := sq.prepare(store.db, "SELECT coalesce(max(id), 0) FROM events") catch { return 0 }
-  defer sq.finalize(&prep.statement)
-  if !(sq.next(&prep.statement) catch false) { return 0 }
-  return sq.integer(&prep.statement, 0)
+  stmt := sq.cached(store.stmts, "SELECT coalesce(max(id), 0) FROM events") catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return 0 }
+  return sq.integer(stmt, 0)
 }
 
 // The id of the newest audit record (0 when there is none).
 pub fn max_audit_id(store: *const StateStore) i64 {
-  prep := sq.prepare(store.db, "SELECT coalesce(max(id), 0) FROM audit_log") catch { return 0 }
-  defer sq.finalize(&prep.statement)
-  if !(sq.next(&prep.statement) catch false) { return 0 }
-  return sq.integer(&prep.statement, 0)
+  stmt := sq.cached(store.stmts, "SELECT coalesce(max(id), 0) FROM audit_log") catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return 0 }
+  return sq.integer(stmt, 0)
 }
 
 // A value this state store keeps about itself ("" when unset).
 pub fn local_meta_get(arena: *mem.Arena, store: *const StateStore, k: str) str {
-  prep := sq.prepare(store.db, "SELECT v FROM local_meta WHERE k = ?") catch { return "" }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, k) catch { return "" }
-  if !(sq.next(&prep.statement) catch false) { return "" }
-  return sq.text(arena, &prep.statement, 0)
+  stmt := sq.cached(store.stmts, "SELECT v FROM local_meta WHERE k = ?") catch { return "" }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, k) catch { return "" }
+  if !(sq.next(stmt) catch false) { return "" }
+  return sq.text(arena, stmt, 0)
 }
 
 pub fn local_meta_set(store: *const StateStore, k: str, v: str) {
-  prep := sq.prepare(store.db, "INSERT INTO local_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v") catch { return }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, k) catch { return }
-  sq.bind_text(&prep.statement, 2, v) catch { return }
-  _ = sq.step(&prep.statement) catch { return }
+  stmt := sq.cached(store.stmts, "INSERT INTO local_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v") catch { return }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, k) catch { return }
+  sq.bind_text(stmt, 2, v) catch { return }
+  _ = sq.step(stmt) catch { return }
 }
 
 pub fn compute_audit_hash(
@@ -770,18 +804,34 @@ pub fn compute_audit_hash(
   return sha256_hex(arena, canon)
 }
 
-pub fn record_audit(store: *const StateStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
+pub fn record_audit(arena: *mem.Arena, store: *const StateStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
+  scratch := arena
+  owned := false
+  mark: usize = 0
+  if scratch == nil {
+    scratch = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(scratch)
+  }
+  defer {
+    if owned {
+      mem.arena_release(scratch)
+    } else {
+      mem.arena_rewind(scratch, mark)
+    }
+  }
 
   prev_hash: str = "genesis"
   {
-    q := try sq.prepare(store.db, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
-    defer sq.finalize(&q.statement)
-    if try sq.next(&q.statement) {
-      h := sq.text(scratch, &q.statement, 0)
+    q := try sq.cached(store.stmts, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+    sq.done(q)
+    defer sq.done(q)
+    if try sq.next(q) {
+      h := sq.text(scratch, q, 0)
       if h.len > 0 { prev_hash = h }
     }
+    sq.done(q)
   }
 
   subj := subject
@@ -789,20 +839,21 @@ pub fn record_audit(store: *const StateStore, subject: str, action: str, target:
   ts := now_unix_secs()
   entry_hash := compute_audit_hash(scratch, prev_hash, subj, action, target, outcome, detail, ts)
 
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, subj)
-  try sq.bind_text(&prep.statement, 2, action)
-  try sq.bind_text(&prep.statement, 3, target)
-  try sq.bind_text(&prep.statement, 4, outcome)
-  try sq.bind_text(&prep.statement, 5, detail)
-  try sq.bind_i64(&prep.statement, 6, ts)
-  try sq.bind_text(&prep.statement, 7, prev_hash)
-  try sq.bind_text(&prep.statement, 8, entry_hash)
-  _ = try sq.step(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, subj)
+  try sq.bind_text(stmt, 2, action)
+  try sq.bind_text(stmt, 3, target)
+  try sq.bind_text(stmt, 4, outcome)
+  try sq.bind_text(stmt, 5, detail)
+  try sq.bind_i64(stmt, 6, ts)
+  try sq.bind_text(stmt, 7, prev_hash)
+  try sq.bind_text(stmt, 8, entry_hash)
+  _ = try sq.step(stmt)
 
   if store.audit_webhook_url.len > 0 {
     dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
@@ -810,26 +861,27 @@ pub fn record_audit(store: *const StateStore, subject: str, action: str, target:
 }
 
 pub fn list_audit_records(arena: *mem.Arena, store: *const StateStore, limit: i64) []AuditRecord!io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   lim := limit
   if lim <= 0 { lim = 50 }
-  try sq.bind_i64(&prep.statement, 1, lim)
+  try sq.bind_i64(stmt, 1, lim)
   rows := array.make_borrowing<AuditRecord>(arena)
-  for try sq.next(&prep.statement) {
+  for try sq.next(stmt) {
     array.push(&rows, AuditRecord{
-      id: sq.integer(&prep.statement, 0),
-      subject: sq.text(arena, &prep.statement, 1),
-      action: sq.text(arena, &prep.statement, 2),
-      target: sq.text(arena, &prep.statement, 3),
-      outcome: sq.text(arena, &prep.statement, 4),
-      detail: sq.text(arena, &prep.statement, 5),
-      created_at: sq.integer(&prep.statement, 6),
-      prev_hash: sq.text(arena, &prep.statement, 7),
-      entry_hash: sq.text(arena, &prep.statement, 8),
+      id: sq.integer(stmt, 0),
+      subject: sq.text(arena, stmt, 1),
+      action: sq.text(arena, stmt, 2),
+      target: sq.text(arena, stmt, 3),
+      outcome: sq.text(arena, stmt, 4),
+      detail: sq.text(arena, stmt, 5),
+      created_at: sq.integer(stmt, 6),
+      prev_hash: sq.text(arena, stmt, 7),
+      entry_hash: sq.text(arena, stmt, 8),
     })
   }
   return rows.items
@@ -837,22 +889,23 @@ pub fn list_audit_records(arena: *mem.Arena, store: *const StateStore, limit: i6
 
 // The audit records after id `after_id`, oldest first, at most `limit`.
 pub fn list_audit_after(arena: *mem.Arena, store: *const StateStore, after_id: i64, limit: i64) []AuditRecord {
-  prep := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
-  defer sq.finalize(&prep.statement)
-  sq.bind_i64(&prep.statement, 1, after_id) catch { return [] }
-  sq.bind_i64(&prep.statement, 2, limit) catch { return [] }
+  stmt := sq.cached(store.stmts, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_i64(stmt, 1, after_id) catch { return [] }
+  sq.bind_i64(stmt, 2, limit) catch { return [] }
   rows := array.make_borrowing<AuditRecord>(arena)
-  for sq.next(&prep.statement) catch false {
+  for sq.next(stmt) catch false {
     array.push(&rows, AuditRecord{
-      id: sq.integer(&prep.statement, 0),
-      subject: sq.text(arena, &prep.statement, 1),
-      action: sq.text(arena, &prep.statement, 2),
-      target: sq.text(arena, &prep.statement, 3),
-      outcome: sq.text(arena, &prep.statement, 4),
-      detail: sq.text(arena, &prep.statement, 5),
-      created_at: sq.integer(&prep.statement, 6),
-      prev_hash: sq.text(arena, &prep.statement, 7),
-      entry_hash: sq.text(arena, &prep.statement, 8),
+      id: sq.integer(stmt, 0),
+      subject: sq.text(arena, stmt, 1),
+      action: sq.text(arena, stmt, 2),
+      target: sq.text(arena, stmt, 3),
+      outcome: sq.text(arena, stmt, 4),
+      detail: sq.text(arena, stmt, 5),
+      created_at: sq.integer(stmt, 6),
+      prev_hash: sq.text(arena, stmt, 7),
+      entry_hash: sq.text(arena, stmt, 8),
     })
   }
   return rows.items
@@ -958,26 +1011,28 @@ pub fn verify_audit_records(arena: *mem.Arena, recs: []const AuditRecord) AuditV
 }
 
 pub fn revoke_token(store: *const StateStore, jti: str, revoked_by: str, reason: str) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO revoked_tokens (jti, revoked_by, reason, revoked_at) VALUES (?, ?, ?, ?) ON CONFLICT(jti) DO UPDATE SET revoked_by=excluded.revoked_by, reason=excluded.reason, revoked_at=excluded.revoked_at",
   )
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   by := revoked_by
   if by.len == 0 { by = "admin" }
-  try sq.bind_text(&prep.statement, 1, jti)
-  try sq.bind_text(&prep.statement, 2, by)
-  try sq.bind_text(&prep.statement, 3, reason)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  _ = try sq.step(&prep.statement)
+  try sq.bind_text(stmt, 1, jti)
+  try sq.bind_text(stmt, 2, by)
+  try sq.bind_text(stmt, 3, reason)
+  try sq.bind_i64(stmt, 4, now_unix_secs())
+  _ = try sq.step(stmt)
 }
 
 pub fn is_token_revoked(store: *const StateStore, jti: str) bool {
   if jti.len == 0 { return false }
-  prep := sq.prepare(store.db, "SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1") catch { return false }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, jti) catch { return false }
-  return sq.next(&prep.statement) catch false
+  stmt := sq.cached(store.stmts, "SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1") catch { return false }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, jti) catch { return false }
+  return sq.next(stmt) catch false
 }
 
 // The ids of all revoked tokens, in byte order.
@@ -991,10 +1046,11 @@ pub fn list_revoked_jtis(arena: *mem.Arena, store: *const StateStore) []str {
 
 // How many tokens are revoked, or -1 when the state store cannot be read.
 pub fn count_revoked_tokens(store: *const StateStore) i64 {
-  prep := sq.prepare(store.db, "SELECT count(*) FROM revoked_tokens") catch { return -1 }
-  defer sq.finalize(&prep.statement)
-  if !(sq.next(&prep.statement) catch false) { return -1 }
-  return sq.integer(&prep.statement, 0)
+  stmt := sq.cached(store.stmts, "SELECT count(*) FROM revoked_tokens") catch { return -1 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return -1 }
+  return sq.integer(stmt, 0)
 }
 
 // How long finished schedule runs are kept.
@@ -1003,16 +1059,17 @@ const ScheduleRunRetentionSecs: i64 = 7 * 86400
 // Claims the run of a schedule due at `due_at` (unix seconds) before it fires: returns the new
 // run's id, or 0 when that run was claimed before (by an earlier process or pass) or on error.
 pub fn claim_schedule_run(store: *const StateStore, ns: str, workload: str, schedule_name: str, due_at: i64) i64 {
-  prep := sq.prepare(
-    store.db,
+  stmt := sq.cached(
+    store.stmts,
     "INSERT OR IGNORE INTO schedule_runs (namespace, workload, schedule_name, due_at, exit_code, output, ran_at) VALUES (?, ?, ?, ?, -1, '', 0)",
   ) catch { return 0 }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, ns) catch { return 0 }
-  sq.bind_text(&prep.statement, 2, workload) catch { return 0 }
-  sq.bind_text(&prep.statement, 3, schedule_name) catch { return 0 }
-  sq.bind_i64(&prep.statement, 4, due_at) catch { return 0 }
-  _ = sq.step(&prep.statement) catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, ns) catch { return 0 }
+  sq.bind_text(stmt, 2, workload) catch { return 0 }
+  sq.bind_text(stmt, 3, schedule_name) catch { return 0 }
+  sq.bind_i64(stmt, 4, due_at) catch { return 0 }
+  _ = sq.step(stmt) catch { return 0 }
   if sq.changes(store.db) != 1 { return 0 }
   return sq.last_insert_rowid(store.db)
 }
@@ -1053,21 +1110,22 @@ pub struct OpenScheduleRun {
 // Unfinished schedule runs due at or after `since`, oldest first.
 pub fn list_open_schedule_runs(arena: *mem.Arena, store: *const StateStore, since: i64) []OpenScheduleRun {
   out := array.make_borrowing<OpenScheduleRun>(arena)
-  prep := sq.prepare(
-    store.db,
+  stmt := sq.cached(
+    store.stmts,
     "SELECT id, namespace, workload, schedule_name, due_at, node, dispatched_at FROM schedule_runs WHERE ran_at = 0 AND due_at >= ? ORDER BY due_at, id",
   ) catch { return out.items }
-  defer sq.finalize(&prep.statement)
-  sq.bind_i64(&prep.statement, 1, since) catch { return out.items }
-  for sq.next(&prep.statement) catch false {
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_i64(stmt, 1, since) catch { return out.items }
+  for sq.next(stmt) catch false {
     array.push(&out, OpenScheduleRun{
-      id: sq.integer(&prep.statement, 0),
-      namespace: sq.text(arena, &prep.statement, 1),
-      workload: sq.text(arena, &prep.statement, 2),
-      schedule_name: sq.text(arena, &prep.statement, 3),
-      due_at: sq.integer(&prep.statement, 4),
-      node: sq.text(arena, &prep.statement, 5),
-      dispatched_at: sq.integer(&prep.statement, 6),
+      id: sq.integer(stmt, 0),
+      namespace: sq.text(arena, stmt, 1),
+      workload: sq.text(arena, stmt, 2),
+      schedule_name: sq.text(arena, stmt, 3),
+      due_at: sq.integer(stmt, 4),
+      node: sq.text(arena, stmt, 5),
+      dispatched_at: sq.integer(stmt, 6),
     })
   }
   return out.items
@@ -1075,21 +1133,22 @@ pub fn list_open_schedule_runs(arena: *mem.Arena, store: *const StateStore, sinc
 
 // The unfinished run `id`, or one with id 0 when there is none.
 pub fn get_open_schedule_run(arena: *mem.Arena, store: *const StateStore, id: i64) OpenScheduleRun {
-  prep := sq.prepare(
-    store.db,
+  stmt := sq.cached(
+    store.stmts,
     "SELECT id, namespace, workload, schedule_name, due_at, node, dispatched_at FROM schedule_runs WHERE id = ? AND ran_at = 0",
   ) catch { return OpenScheduleRun{} }
-  defer sq.finalize(&prep.statement)
-  sq.bind_i64(&prep.statement, 1, id) catch { return OpenScheduleRun{} }
-  if !(sq.next(&prep.statement) catch false) { return OpenScheduleRun{} }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_i64(stmt, 1, id) catch { return OpenScheduleRun{} }
+  if !(sq.next(stmt) catch false) { return OpenScheduleRun{} }
   return OpenScheduleRun{
-    id: sq.integer(&prep.statement, 0),
-    namespace: sq.text(arena, &prep.statement, 1),
-    workload: sq.text(arena, &prep.statement, 2),
-    schedule_name: sq.text(arena, &prep.statement, 3),
-    due_at: sq.integer(&prep.statement, 4),
-    node: sq.text(arena, &prep.statement, 5),
-    dispatched_at: sq.integer(&prep.statement, 6),
+    id: sq.integer(stmt, 0),
+    namespace: sq.text(arena, stmt, 1),
+    workload: sq.text(arena, stmt, 2),
+    schedule_name: sq.text(arena, stmt, 3),
+    due_at: sq.integer(stmt, 4),
+    node: sq.text(arena, stmt, 5),
+    dispatched_at: sq.integer(stmt, 6),
   }
 }
 
@@ -1117,32 +1176,35 @@ pub fn close_schedule_run(arena: *mem.Arena, store: *const StateStore, id: i64, 
 pub fn set_schedule_run_node(store: *const StateStore, id: i64, node: str, dispatched: bool) !io.IoErr {
   at: i64 = 0
   if dispatched { at = now_unix_secs() }
-  prep := try sq.prepare(store.db, "UPDATE schedule_runs SET node = ?, dispatched_at = ? WHERE id = ? AND ran_at = 0")
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, node)
-  try sq.bind_i64(&prep.statement, 2, at)
-  try sq.bind_i64(&prep.statement, 3, id)
-  _ = try sq.step(&prep.statement)
+  stmt := try sq.cached(store.stmts, "UPDATE schedule_runs SET node = ?, dispatched_at = ? WHERE id = ? AND ran_at = 0")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, node)
+  try sq.bind_i64(stmt, 2, at)
+  try sq.bind_i64(stmt, 3, id)
+  _ = try sq.step(stmt)
 }
 
 pub fn get_secret_version_fp(arena: *mem.Arena, store: *const StateStore, ns: str, workload: str) str {
-  prep := sq.prepare(store.db, "SELECT fingerprint FROM secret_versions WHERE namespace = ? AND workload = ? LIMIT 1") catch { return "" }
-  defer sq.finalize(&prep.statement)
-  sq.bind_text(&prep.statement, 1, ns) catch { return "" }
-  sq.bind_text(&prep.statement, 2, workload) catch { return "" }
-  if !(sq.next(&prep.statement) catch false) { return "" }
-  return sq.text(arena, &prep.statement, 0)
+  stmt := sq.cached(store.stmts, "SELECT fingerprint FROM secret_versions WHERE namespace = ? AND workload = ? LIMIT 1") catch { return "" }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_text(stmt, 1, ns) catch { return "" }
+  sq.bind_text(stmt, 2, workload) catch { return "" }
+  if !(sq.next(stmt) catch false) { return "" }
+  return sq.text(arena, stmt, 0)
 }
 
 pub fn put_secret_version_fp(store: *const StateStore, ns: str, workload: str, fp: str) !io.IoErr {
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO secret_versions (namespace, workload, fingerprint, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(namespace, workload) DO UPDATE SET fingerprint=excluded.fingerprint, updated_at=excluded.updated_at",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, ns)
-  try sq.bind_text(&prep.statement, 2, workload)
-  try sq.bind_text(&prep.statement, 3, fp)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  _ = try sq.step(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, ns)
+  try sq.bind_text(stmt, 2, workload)
+  try sq.bind_text(stmt, 3, fp)
+  try sq.bind_i64(stmt, 4, now_unix_secs())
+  _ = try sq.step(stmt)
 }

@@ -6,6 +6,7 @@ use "core/parse"
 use "heap/mem"
 use "heap/strings"
 use "std/net"
+use "std/sync"
 
 fn ascii_lower_byte(b: u8) u8 {
   if b >= 'A' && b <= 'Z' { return b + 32 }
@@ -34,17 +35,101 @@ fn write_all_conn(conn: *net.Connection, data: []const u8) !io.IoErr {
   try net.connection_write(conn, data)
 }
 
-fn write_http_response(arena: *mem.Arena, conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) {
+fn write_http_response_ka(arena: *mem.Arena, conn: *net.Connection, status: u16, reason: str, ctype: str, body: str, keep_alive: bool) {
+  conn_hdr: str = "close"
+  if keep_alive { conn_hdr = "keep-alive" }
   resp := strings.format(
     arena,
-    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
     status,
     reason,
     ctype,
     body.len,
+    conn_hdr,
     body,
   )
   write_all_conn(conn, resp) catch {}
+}
+
+fn write_http_response(arena: *mem.Arena, conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) {
+  write_http_response_ka(arena, conn, status, reason, ctype, body, false)
+}
+
+const IngressRecvBufSize: usize = 65536
+const IngressWorkerArenaInitSize: usize = 128 * mem.KiB
+const IngressMaxKeepAliveReqs: usize = 1000
+
+// Reusable per-worker scratch arena + 64 KiB receive buffer so ingress worker
+// threads avoid per-connection `mem.arena_alloc` and per-request buffer pushes.
+struct IngressWorkerBuf {
+  arena: *mem.Arena,
+  recv_buf: []u8,
+  req_mark: usize,
+}
+
+struct IngressWorkerBufPool {
+  items: []IngressWorkerBuf,
+  count: usize,
+  lock: sync.Mutex,
+}
+
+fn ingress_buf_pool_init(arena: *mem.Arena, cap: usize) *IngressWorkerBufPool {
+  p := mem.push<IngressWorkerBufPool>(arena)
+  p.* = IngressWorkerBufPool{
+    items: mem.push_array<IngressWorkerBuf>(arena, cap),
+    count: 0,
+    lock: sync.mutex(),
+  }
+  return p
+}
+
+fn ingress_buf_pool_acquire(p: *IngressWorkerBufPool) IngressWorkerBuf {
+  if p != nil {
+    sync.lock(&p.lock)
+    if p.count > 0 {
+      p.count -= 1
+      wb := p.items[p.count]
+      sync.unlock(&p.lock)
+      mem.arena_transfer(wb.arena)
+      mem.arena_rewind(wb.arena, wb.req_mark)
+      return wb
+    }
+    sync.unlock(&p.lock)
+  }
+  a := mem.arena_alloc(IngressWorkerArenaInitSize)
+  buf := mem.push_array<u8>(a, IngressRecvBufSize)
+  mark := mem.arena_mark(a)
+  return IngressWorkerBuf{ arena: a, recv_buf: buf, req_mark: mark }
+}
+
+fn ingress_buf_pool_release(p: *IngressWorkerBufPool, wb: IngressWorkerBuf) {
+  if wb.arena == nil { return }
+  mem.arena_rewind(wb.arena, wb.req_mark)
+  if p != nil {
+    sync.lock(&p.lock)
+    if p.count < p.items.len {
+      p.items[p.count] = wb
+      p.count += 1
+      sync.unlock(&p.lock)
+      return
+    }
+    sync.unlock(&p.lock)
+  }
+  mem.arena_release(wb.arena)
+}
+
+fn ingress_buf_pool_destroy(p: *IngressWorkerBufPool) {
+  if p == nil { return }
+  sync.lock(&p.lock)
+  for i in 0..p.count {
+    if p.items[i].arena != nil {
+      mem.arena_transfer(p.items[i].arena)
+      mem.arena_release(p.items[i].arena)
+      p.items[i].arena = nil
+    }
+  }
+  p.count = 0
+  sync.unlock(&p.lock)
 }
 
 struct ParsedRawHttpReq {
@@ -55,6 +140,7 @@ struct ParsedRawHttpReq {
   host: str,
   is_upgrade: bool,
   is_chunked: bool,
+  keep_alive: bool,
   content_length: usize,
   hdr_end: usize,
 }
@@ -66,7 +152,7 @@ struct ChunkTailMatcher {
   total: usize,
 }
 
-fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
+fn chunk_tail_feed_at(m: *ChunkTailMatcher, data: []const u8, consumed_out: *usize) bool {
   for i in 0..data.len {
     b := data[i]
     m.total += 1
@@ -79,16 +165,24 @@ fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
     }
     if m.total == 5 && m.len >= 5 {
       if m.tail[0] == '0' && m.tail[1] == '\r' && m.tail[2] == '\n' && m.tail[3] == '\r' && m.tail[4] == '\n' {
+        consumed_out.* = i + 1
         return true
       }
     }
     if m.len == 7 {
       if m.tail[0] == '\r' && m.tail[1] == '\n' && m.tail[2] == '0' && m.tail[3] == '\r' && m.tail[4] == '\n' && m.tail[5] == '\r' && m.tail[6] == '\n' {
+        consumed_out.* = i + 1
         return true
       }
     }
   }
+  consumed_out.* = data.len
   return false
+}
+
+fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
+  used: usize = 0
+  return chunk_tail_feed_at(m, data, &used)
 }
 
 fn find_header_end(buf: []const u8) usize {
@@ -140,6 +234,10 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   is_upgrade := false
   is_chunked := false
   content_len: usize = 0
+  version := req_line[sp2 + 1..]
+  is_http10 := version.len >= 8 && ascii_eq_icase(version[..8], "HTTP/1.0")
+  conn_close := is_http10
+  conn_ka := false
 
   pos := line_end + 2
   for pos < hdrs.len {
@@ -164,8 +262,10 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
         host = val
       } else if ascii_eq_icase(name, "Upgrade") && val.len > 0 {
         is_upgrade = true
-      } else if ascii_eq_icase(name, "Connection") && ascii_contains_icase(val, "upgrade") {
-        is_upgrade = true
+      } else if ascii_eq_icase(name, "Connection") {
+        if ascii_contains_icase(val, "upgrade") { is_upgrade = true }
+        if ascii_contains_icase(val, "close") { conn_close = true }
+        if ascii_contains_icase(val, "keep-alive") { conn_ka = true }
       } else if ascii_eq_icase(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
         is_chunked = true
       } else if ascii_eq_icase(name, "Content-Length") {
@@ -182,6 +282,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     host: host,
     is_upgrade: is_upgrade,
     is_chunked: is_chunked,
+    keep_alive: !is_upgrade && (!conn_close || (is_http10 && conn_ka)),
     content_length: content_len,
     hdr_end: hdr_end,
   }

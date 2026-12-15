@@ -24,15 +24,16 @@ pub fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: 
     for s in refs {
       ref := parse_secret_ref(w.namespace, s.value)
       val := resolve_server_secret(arena, store, ref.namespace, ref.name) catch ""
-      strings.push(&sb, strings.format(arena, "|{}:{}={}", s.key, s.value, val))
+      strings.push_format(&sb, "|{}:{}={}", s.key, s.value, val)
     }
     w.spec_hash = short_hash(arena, strings.bytes(&sb))
   }
 }
 
 fn cp_manifest(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -50,20 +51,21 @@ fn cp_manifest(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     res,
     200,
     strings.format(
-    arena,
-    "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"note\":{},\"manifest_dcf\":{}}}",
-    rev.id,
-    json.write_string(arena, rev.cluster_name),
-    json.write_string(arena, rev.cluster_hash),
-    json.write_string(arena, rev.note),
-    json.write_string(arena, rev.canonical_dcf),
-  ),
+      arena,
+      "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"note\":{},\"manifest_dcf\":{}}}",
+      rev.id,
+      json.write_string(arena, rev.cluster_name),
+      json.write_string(arena, rev.cluster_hash),
+      json.write_string(arena, rev.note),
+      json.write_string(arena, rev.canonical_dcf),
+    ),
   )
 }
 
 fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -121,10 +123,8 @@ fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   if !pol_rep.ok { pol_ok_s = "false" }
 
   b := strings.Builder{ arena: arena }
-  strings.push(
+  strings.push_format(
     &b,
-    strings.format(
-    arena,
     "{{\"ok\":true,\"cluster\":{},\"current_revision\":{},\"current_hash\":{},\"proposed_hash\":{},\"changed\":{},\"workloads\":{},\"total_replicas\":{},\"quota_error\":{},\"policy_enabled\":{},\"policy_ok\":{},\"checked_workloads\":{},\"policy_violations\":[",
     json.write_string(arena, loaded.cluster.name),
     cur_rev.id,
@@ -137,31 +137,24 @@ fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
     pol_en_s,
     pol_ok_s,
     pol_rep.checked_workloads,
-  ),
   )
   for i in 0..pol_rep.violations.len {
     if i > 0 { strings.push(&b, ",") }
     v := &pol_rep.violations[i]
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"rule\":{},\"namespace\":{},\"workload\":{},\"message\":{}}}",
       json.write_string(arena, v.rule),
       json.write_string(arena, v.namespace),
       json.write_string(arena, v.workload),
       json.write_string(arena, v.message),
-    ),
     )
   }
-  strings.push(
+  strings.push_format(
     &b,
-    strings.format(
-    arena,
     "],\"current_dcf\":{},\"proposed_dcf\":{}}}",
     json.write_string(arena, cur_rev.canonical_dcf),
     json.write_string(arena, loaded.cluster.canonical_dcf),
-  ),
   )
   try send_json(res, 200, strings.bytes(&b))
 }
@@ -274,7 +267,9 @@ fn cp_move_published_volumes(arena: *mem.Arena, cp: *ControlPlane, drained: str)
   err := ""
   if rl.outcome == VolumeWritten { err = cp_move_volumes_locked(arena, cp, &rl) }
   if err.len == 0 && rl.outcome != VolumeWritten { err = "a volume could not be claimed in the shared ledger (another replica is changing it, or Postgres could not be reached)" }
-  if err.len > 0 { record_event(cp.store, "system", "volumes", "volume_move_failed", err) catch {} }
+  if err.len > 0 {
+    record_event(cp.store, "system", "volumes", "volume_move_failed", err) catch {}
+  }
   sync.unlock(&cp.lock)
   if err.len > 0 { console.eprintln("desk server: moving volumes after a published change: {} (the leader tries again)", err) }
 }
@@ -337,8 +332,9 @@ fn cp_keep_operator_secrets_locked(arena: *mem.Arena, cp: *ControlPlane, secrets
 }
 
 fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -373,7 +369,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     actor := subj
     if actor.len == 0 { actor = auth.subject }
     sync.lock(&cp.lock)
-    record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
+    record_audit(arena, cp.store, actor, "apply", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
     sync.unlock(&cp.lock)
     try send_json(res, 403, json_err(arena, refusal))
     return
@@ -397,13 +393,15 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     // `--bootstrap-subject` may apply the FIRST manifest (no revision yet), like the master token;
     // after that the active revision's RBAC policy applies to it as to everyone else.
     if is_bootstrap_subject(cp.bootstrap_subject, subj, active.id) {
-      if attempt == 0 { record_audit(cp.store, subj, "apply", loaded.cluster.name, "bootstrap", "first apply by --bootstrap-subject") catch {} }
+      if attempt == 0 {
+        record_audit(arena, cp.store, subj, "apply", loaded.cluster.name, "bootstrap", "first apply by --bootstrap-subject") catch {}
+      }
       subj = ""
     }
     if subj.len > 0 {
       deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &loaded.cluster)
       if deny.len > 0 {
-        record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
+        record_audit(arena, cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
         sync.unlock(&cp.lock)
         try send_json(res, 403, json_err(arena, deny))
         return
@@ -432,7 +430,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       if deny.len > 0 {
         store_rollback(cp.store)
         cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-        record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
+        record_audit(arena, cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
         sync.unlock(&cp.lock)
         try send_json(res, 403, json_err(arena, deny))
         return
@@ -445,7 +443,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       if actor.len == 0 { actor = auth.subject }
       store_rollback(cp.store)
       cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-      record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_quota", quota_err) catch {}
+      record_audit(arena, cp.store, actor, "apply", loaded.cluster.name, "denied_quota", quota_err) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 422, json_err(arena, quota_err))
       return
@@ -460,7 +458,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
         if actor.len == 0 { actor = auth.subject }
         store_rollback(cp.store)
         cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-        record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_policy", pol_err) catch {}
+        record_audit(arena, cp.store, actor, "apply", loaded.cluster.name, "denied_policy", pol_err) catch {}
         sync.unlock(&cp.lock)
         try send_json(res, 422, json_err(arena, strings.format(arena, "policy admission denied: {}", pol_err)))
         return
@@ -496,11 +494,11 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
             res,
             202,
             strings.format(
-            arena,
-            "{{\"provisioning\":true,\"node\":{},\"provider_id\":{},\"message\":\"cloud worker node provisioning; workloads will schedule upon join\"}}",
-            json.write_string(arena, vm_name),
-            json.write_string(arena, pr.provider_id),
-          ),
+              arena,
+              "{{\"provisioning\":true,\"node\":{},\"provider_id\":{},\"message\":\"cloud worker node provisioning; workloads will schedule upon join\"}}",
+              json.write_string(arena, vm_name),
+              json.write_string(arena, pr.provider_id),
+            ),
           )
           return
         }
@@ -549,7 +547,7 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     }
 
     rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
-    record_audit(cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len)) catch {}
+    record_audit(arena, cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len)) catch {}
 
     // Reconcile declared CSI persistent volumes (provision, online expand, attach where a volume
     // is attached nowhere) before the placements they follow are published. A volume attached to
@@ -625,23 +623,18 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     if vl.moves_deferred > 0 { cp_move_published_volumes(arena, cp, "") }
 
     b := strings.Builder{ arena: arena }
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"placements\":[",
       rev_id,
       json.write_string(arena, loaded.cluster.name),
       json.write_string(arena, loaded.cluster.cluster_hash),
-    ),
     )
     for i in 0..sched.placements.len {
       if i > 0 { strings.push(&b, ",") }
       p := &sched.placements[i]
-      strings.push(
+      strings.push_format(
         &b,
-        strings.format(
-        arena,
         "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"port\":{}}}",
         json.write_string(arena, p.instance_id),
         json.write_string(arena, p.node_name),
@@ -649,7 +642,6 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
         json.write_string(arena, p.workload),
         p.replica_index,
         p.port,
-      ),
       )
     }
     strings.push(&b, "]}")
@@ -659,8 +651,9 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
 }
 
 fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -791,8 +784,9 @@ fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
 }
 
 fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -833,17 +827,14 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
   }
 
   b := strings.Builder{ arena: arena }
-  strings.push(
+  strings.push_format(
     &b,
-    strings.format(
-    arena,
     "{{\"cluster\":{},\"revision\":{},\"hash\":{},\"nodes\":{},\"dns_count\":{},\"assignments\":[",
     json.write_string(arena, rev.cluster_name),
     rev.id,
     json.write_string(arena, rev.cluster_hash),
     node_count,
     dns_count,
-  ),
   )
   n_out: usize = 0
   for i in 0..assignments.len {
@@ -862,10 +853,8 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     } else if bytes.equal(st, PlacementWaitingForVolume) {
       st = "scheduled"
     }
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"status\":{},\"reason\":{},\"healthy\":{},\"port\":{},\"gpu_indices\":{}}}",
       json.write_string(arena, a.instance_id),
       json.write_string(arena, a.node_name),
@@ -877,7 +866,6 @@ fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
       hl_s,
       a.port,
       json.write_string(arena, a.gpu_indices),
-    ),
     )
   }
   strings.push(&b, "]}")
@@ -921,8 +909,9 @@ pub fn check_disruption_budget(
 }
 
 fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -942,7 +931,7 @@ fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   }
   delete_all_assignments(cp.store) catch {}
   clear_dns_records(cp.store) catch {}
-  record_audit(cp.store, auth.subject, "down", "cluster", "ok", strings.format(arena, "cleared={}", existing.len)) catch {}
+  record_audit(arena, cp.store, auth.subject, "down", "cluster", "ok", strings.format(arena, "cleared={}", existing.len)) catch {}
   change := cp_finish_change_locked(arena, cp, HaRevision{}, [])
   if change != ChangeKept {
     sync.unlock(&cp.lock)
@@ -955,8 +944,9 @@ fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
 }
 
 fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -1029,7 +1019,7 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
   quota_err := check_namespace_quotas(arena, &expanded.cluster)
   if quota_err.len > 0 {
     cp_drop_change_locked(arena, cp, cs)
-    record_audit(cp.store, auth.subject, "scale", strings.format(arena, "{}/{}", ns, wl), "denied_quota", quota_err) catch {}
+    record_audit(arena, cp.store, auth.subject, "scale", strings.format(arena, "{}/{}", ns, wl), "denied_quota", quota_err) catch {}
     sync.unlock(&cp.lock)
     try send_json(res, 422, json_err(arena, quota_err))
     return
@@ -1083,8 +1073,9 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
 }
 
 fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -1151,8 +1142,9 @@ fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
 }
 
 fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -1175,20 +1167,17 @@ fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
     if !nsf.all {
       // Notes name other namespaces' workloads ("scale prod/db -> 3"); a namespace-scoped reader
       // sees only when revisions happened.
-      strings.push(&b, strings.format(arena, "{{\"id\":{},\"created_at\":{}}}", r.id, r.created_at))
+      strings.push_format(&b, "{{\"id\":{},\"created_at\":{}}}", r.id, r.created_at)
       continue
     }
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"id\":{},\"cluster\":{},\"hash\":{},\"created_at\":{},\"note\":{}}}",
       r.id,
       json.write_string(arena, r.cluster_name),
       json.write_string(arena, r.cluster_hash),
       r.created_at,
       json.write_string(arena, r.note),
-    ),
     )
   }
   strings.push(&b, "]}")
@@ -1196,8 +1185,9 @@ fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
 }
 
 fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -1244,7 +1234,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   if subj.len > 0 {
     deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &loaded.cluster)
     if deny.len > 0 {
-      record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
+      record_audit(arena, cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 403, json_err(arena, deny))
       return
@@ -1252,7 +1242,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   }
   refusal := server_secret_ref_refusal(arena, &loaded.cluster, cp.store.state_dir, cp.store.protected_file)
   if refusal.len > 0 {
-    record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
+    record_audit(arena, cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
     sync.unlock(&cp.lock)
     try send_json(res, 403, json_err(arena, refusal))
     return
@@ -1275,7 +1265,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
     deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
     if deny.len > 0 {
       cp_drop_change_locked(arena, cp, cs)
-      record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
+      record_audit(arena, cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
       sync.unlock(&cp.lock)
       try send_json(res, 403, json_err(arena, deny))
       return
@@ -1319,7 +1309,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
   }
   note := strings.format(arena, "rollback to rev {}", rev_num)
   new_rev := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
-  record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", new_rev, sched.placements.len)) catch {}
+  record_audit(arena, cp.store, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", new_rev, sched.placements.len)) catch {}
   change := cp_finish_expanded_change_locked(arena, cp, HaRevision{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs)
   if change != ChangeKept {
     sync.unlock(&cp.lock)

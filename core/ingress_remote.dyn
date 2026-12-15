@@ -14,6 +14,7 @@ use "std/net/socket"
 use "std/sync"
 use "core/sync/atomic"
 use "std/thread"
+use tpool "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
 
@@ -170,7 +171,11 @@ struct RemoteIngressProxy {
 }
 
 fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute {
-  resp := cp_request(arena, server_url, token, "GET", "/api/v1/routes", "")
+  return fetch_remote_routes_pooled(arena, nil, server_url, token, cluster_out)
+}
+
+fn fetch_remote_routes_pooled(arena: *mem.Arena, pool: *http.ClientPool, server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute {
+  resp := cp_request_pooled(arena, pool, server_url, token, "", "GET", "/api/v1/routes", "")
   if !resp.ok { return [] }
   parsed := json.parse(arena, resp.body) catch { return [] }
   cname := json.get<str>(parsed, "cluster") catch ""
@@ -179,6 +184,7 @@ fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_o
   arr := json.object_get(parsed, "routes")
   if !json.is_array(arr) { return [] }
   list := array.make_borrowing<RemoteIngressRoute>(arena)
+  defer array.release(&list)
   item := arr.first
   for item != nil {
     if json.is_object(item) {
@@ -202,6 +208,10 @@ fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_o
           ei = ei.next
         }
       }
+      eps_slice := mem.push_array<RemoteEndpoint>(arena, eps.items.len)
+      for k in 0..eps.items.len { eps_slice[k] = eps.items[k] }
+      array.release(&eps)
+
       can_eps := array.make_borrowing<RemoteEndpoint>(arena)
       can_arr := json.object_get(item, "canary_endpoints")
       if json.is_array(can_arr) {
@@ -222,6 +232,10 @@ fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_o
           ci = ci.next
         }
       }
+      can_slice := mem.push_array<RemoteEndpoint>(arena, can_eps.items.len)
+      for k in 0..can_eps.items.len { can_slice[k] = can_eps.items[k] }
+      array.release(&can_eps)
+
       rport := json.get<i64>(item, "port") catch 80
       cw := json.get<i64>(item, "canary_weight") catch 0
       cmax := json.get<i64>(item, "canary_max_error_rate") catch 5
@@ -239,35 +253,46 @@ fn fetch_remote_routes(arena: *mem.Arena, server_url: str, token: str, cluster_o
           path: strings.clone(arena, json.get<str>(item, "path") catch "/"),
           port: #cast(u16, rport),
         },
-        endpoints: eps.items,
+        endpoints: eps_slice,
         canary_target: strings.clone(arena, json.get<str>(item, "canary_target") catch ""),
         canary_weight: #cast(u8, cw),
         canary_max_error_rate: #cast(u8, cmax),
         canary_min_requests: #cast(u32, cmin),
-        canary_endpoints: can_eps.items,
+        canary_endpoints: can_slice,
       })
     }
     item = item.next
   }
-  return list.items
+  out := mem.push_array<RemoteIngressRoute>(arena, list.items.len)
+  for k in 0..list.items.len { out[k] = list.items[k] }
+  return out
 }
 
 fn remote_ingress_poll_loop(proxy: *RemoteIngressProxy) {
   sleep_ms := proxy.poll_ms
   if sleep_ms < 250 { sleep_ms = 1000 }
+  spare_arena := mem.arena_alloc(0)
+  defer mem.arena_release(spare_arena)
+  poll_pool: http.ClientPool
+  defer http.pool_close(&poll_pool)
   for {
     time.sleep(sleep_ms * time.Millisecond)
-    next_arena := mem.arena_alloc(0)
+    mem.arena_reset(spare_arena)
     cname: str = ""
-    routes := fetch_remote_routes(next_arena, proxy.server_url, proxy.token, &cname)
+    routes := fetch_remote_routes_pooled(spare_arena, &poll_pool, proxy.server_url, proxy.token, &cname)
     sync.lock(&proxy.lock)
     carry_canary_state(proxy.routes, routes)
     old_arena := proxy.routes_arena
-    proxy.routes_arena = next_arena
+    proxy.routes_arena = spare_arena
     proxy.routes = routes
     if cname.len > 0 { proxy.cluster_name = cname }
     sync.unlock(&proxy.lock)
-    if old_arena != nil { mem.arena_release(old_arena) }
+    if old_arena != nil {
+      mem.arena_transfer(old_arena)
+      spare_arena = old_arena
+    } else {
+      spare_arena = mem.arena_alloc(0)
+    }
   }
 }
 
@@ -319,45 +344,191 @@ fn select_remote_endpoints(
       weight: key.weight,
     }
   }
-  healthy_eps := array.make_borrowing<RemoteEndpoint>(arena)
+  healthy_cnt: usize = 0
   for ep in pool {
-    if ep.healthy {
-      array.push(&healthy_eps, RemoteEndpoint{
-        address: strings.clone(arena, ep.address),
-        port: ep.port,
-        healthy: true,
-      })
-    }
+    if ep.healthy { healthy_cnt += 1 }
   }
-  if healthy_eps.items.len == 0 {
-    for ep in pool {
-      array.push(&healthy_eps, RemoteEndpoint{
+  use_all := healthy_cnt == 0
+  total_cnt := healthy_cnt
+  if use_all { total_cnt = pool.len }
+  start: usize = 0
+  if total_cnt > 0 {
+    start = #cast(usize, proxy.rr_tick % total_cnt)
+    proxy.rr_tick += 1
+  }
+  picked := mem.push_array<RemoteEndpoint>(arena, total_cnt)
+  pos: usize = 0
+  for ep in pool {
+    if use_all || ep.healthy {
+      picked[pos] = RemoteEndpoint{
         address: strings.clone(arena, ep.address),
         port: ep.port,
         healthy: ep.healthy,
-      })
+      }
+      pos += 1
     }
-  }
-  start: usize = 0
-  if healthy_eps.items.len > 0 {
-    start = #cast(usize, proxy.rr_tick % healthy_eps.items.len)
-    proxy.rr_tick += 1
   }
   sync.unlock(&proxy.lock)
 
-  if healthy_eps.items.len <= 1 { return healthy_eps.items }
-  rotated := array.make_borrowing<RemoteEndpoint>(arena)
-  for i in 0..healthy_eps.items.len {
-    array.push(&rotated, healthy_eps.items[(start + i) % healthy_eps.items.len])
+  if total_cnt <= 1 || start == 0 { return picked }
+  rotated := mem.push_array<RemoteEndpoint>(arena, total_cnt)
+  for i in 0..total_cnt {
+    rotated[i] = picked[(start + i) % total_cnt]
   }
-  return rotated.items
+  return rotated
 }
+
+const RemoteIngressMaxWorkers: usize = 64
+const RemoteIngressQueueCap: usize = 256
 
 struct RemoteStreamConnCtx {
   client: net.Connection,
   proxy: *RemoteIngressProxy,
   arena: *mem.Arena,
   ready_lock: sync.Mutex,
+}
+
+// Serves one client TCP connection with HTTP/1.1 keep-alive, reusing `arena` (rewound to `req_mark`
+// before each request) and `buf` across all requests on the connection.
+fn remote_stream_serve_conn(
+  arena: *mem.Arena,
+  buf: []u8,
+  req_mark: usize,
+  client: *net.Connection,
+  proxy: *RemoteIngressProxy,
+  active_workers: *atomic.AtomicU32,
+  max_workers: u32,
+) {
+  socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
+  pp_ip: u32 = 0
+  if proxy.proxy_protocol {
+    _ = consume_proxy_protocol_on_socket(client, &pp_ip)
+  }
+  buffered: usize = 0
+  req_count: usize = 0
+  for {
+    mem.arena_rewind(arena, req_mark)
+    if req_count > 0 {
+      socket.receive_timeout(client.descriptor, 10 * time.Second) catch {}
+    }
+    total := buffered
+    hdr_end := find_header_end(buf[..total])
+    for hdr_end == 0 && total < buf.len {
+      n := net.connection_read(client, buf[total..]) catch 0
+      if n == 0 { break }
+      total += n
+      hdr_end = find_header_end(buf[..total])
+    }
+    if hdr_end == 0 { break }
+    req_count += 1
+
+    if proxy.rate_limiter.rps > 0 {
+      ip_k := resolve_rate_limit_client_ip(client.descriptor, pp_ip, buf[..hdr_end], proxy.trust_proxy)
+      if !edge_rate_limit_allow(&proxy.rate_limiter, ip_k, now_unix_ms()) {
+        resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
+        write_all_conn(client, resp) catch {}
+        break
+      }
+    }
+
+    parsed := parse_raw_http_headers(buf[..total], hdr_end)
+    if !parsed.ok {
+      write_http_response(arena, client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
+      break
+    }
+
+    allow_ka := parsed.keep_alive && req_count < IngressMaxKeepAliveReqs
+    if allow_ka && active_workers != nil && max_workers > 1 {
+      cur_w := atomic.load_u32(active_workers, atomic.Acquire)
+      if cur_w * 4 >= max_workers * 3 { allow_ka = false }
+    }
+
+    if bytes.equal(parsed.path, "/_desk/health") {
+      extra_len := total - hdr_end
+      body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
+      keep_conn := allow_ka && body_complete
+      sync.lock(&proxy.lock)
+      rc := proxy.routes.len
+      cn := strings.clone(arena, proxy.cluster_name)
+      sync.unlock(&proxy.lock)
+      sync.lock(&proxy.upstream_pool.lock)
+      ph := proxy.upstream_pool.hits
+      pm := proxy.upstream_pool.misses
+      sync.unlock(&proxy.upstream_pool.lock)
+      write_http_response_ka(
+        arena,
+        client,
+        200,
+        "OK",
+        "application/json",
+        strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node\",\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n", json.write_string(arena, cn), rc, ph, pm),
+        keep_conn,
+      )
+      if !keep_conn { break }
+      req_consumed := hdr_end + parsed.content_length
+      if req_consumed < total {
+        rem_len := total - req_consumed
+        for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+        buffered = rem_len
+      } else {
+        buffered = 0
+      }
+      continue
+    }
+
+    wl_ns: str = ""
+    wl_name: str = ""
+    matched := false
+    pick := CanaryPick{}
+    eps := select_remote_endpoints(arena, proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched, &pick)
+    if !matched {
+      extra_len := total - hdr_end
+      body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
+      keep_conn := allow_ka && body_complete
+      write_http_response_ka(
+        arena,
+        client,
+        404,
+        "Not Found",
+        "text/plain",
+        strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
+        keep_conn,
+      )
+      if !keep_conn { break }
+      req_consumed := hdr_end + parsed.content_length
+      if req_consumed < total {
+        rem_len := total - req_consumed
+        for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+        buffered = rem_len
+      } else {
+        buffered = 0
+      }
+      continue
+    }
+    if parsed.is_upgrade {
+      socket.receive_timeout(client.descriptor, 0) catch {}
+    }
+    res := proxy_stream_to_endpoints_ka(
+      arena,
+      client,
+      buf[..total],
+      &parsed,
+      eps,
+      wl_ns,
+      wl_name,
+      &proxy.upstream_pool,
+      allow_ka,
+    )
+    _ = record_canary_response(proxy, &pick, res.status)
+    if !res.client_keep_alive { break }
+    if res.req_consumed < total {
+      rem_len := total - res.req_consumed
+      for k in 0..rem_len { buf[k] = buf[res.req_consumed + k] }
+      buffered = rem_len
+    } else {
+      buffered = 0
+    }
+  }
 }
 
 fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) {
@@ -370,76 +541,85 @@ fn remote_stream_handle_conn(ctx: *RemoteStreamConnCtx) {
     _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
     mem.arena_release(arena)
   }
-  socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
-  pp_ip: u32 = 0
-  if ctx.proxy.proxy_protocol {
-    _ = consume_proxy_protocol_on_socket(&ctx.client, &pp_ip)
-  }
-  buf := mem.push_array<u8>(arena, 65536)
-  total: usize = 0
-  hdr_end: usize = 0
-  for total < buf.len {
-    n := net.connection_read(&ctx.client, buf[total..]) catch 0
-    if n == 0 { break }
-    total += n
-    hdr_end = find_header_end(buf[..total])
-    if hdr_end > 0 { break }
-  }
-  if hdr_end == 0 { return }
-  if ctx.proxy.rate_limiter.rps > 0 {
-    ip_k := resolve_rate_limit_client_ip(ctx.client.descriptor, pp_ip, buf[..hdr_end], ctx.proxy.trust_proxy)
-    if !edge_rate_limit_allow(&ctx.proxy.rate_limiter, ip_k, now_unix_ms()) {
-      resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
-      write_all_conn(&ctx.client, resp) catch {}
-      return
-    }
-  }
-  parsed := parse_raw_http_headers(buf[..total], hdr_end)
-  if !parsed.ok {
-    write_http_response(arena, &ctx.client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
-    return
-  }
-  if bytes.equal(parsed.path, "/_desk/health") {
-    sync.lock(&ctx.proxy.lock)
-    rc := ctx.proxy.routes.len
-    cn := strings.clone(arena, ctx.proxy.cluster_name)
-    sync.unlock(&ctx.proxy.lock)
-    sync.lock(&ctx.proxy.upstream_pool.lock)
-    ph := ctx.proxy.upstream_pool.hits
-    pm := ctx.proxy.upstream_pool.misses
-    sync.unlock(&ctx.proxy.upstream_pool.lock)
-    write_http_response(
-      arena,
-      &ctx.client,
-      200,
-      "OK",
-      "application/json",
-      strings.format(arena, "{{\"status\":\"ok\",\"mode\":\"multi-node\",\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n", json.write_string(arena, cn), rc, ph, pm),
-    )
-    return
-  }
+  buf := mem.push_array<u8>(arena, IngressRecvBufSize)
+  req_mark := mem.arena_mark(arena)
+  remote_stream_serve_conn(arena, buf, req_mark, &ctx.client, ctx.proxy, nil, 0)
+}
 
-  wl_ns: str = ""
-  wl_name: str = ""
-  matched := false
-  pick := CanaryPick{}
-  eps := select_remote_endpoints(arena, ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched, &pick)
-  if !matched {
-    write_http_response(
-      arena,
-      &ctx.client,
-      404,
-      "Not Found",
-      "text/plain",
-      strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
-    )
-    return
+struct RemoteConnSlot {
+  client: net.Connection,
+  proxy: *RemoteIngressProxy,
+  dispatch: *RemoteIngressDispatch,
+  slot_idx: usize,
+}
+
+struct RemoteIngressDispatch {
+  slots: []RemoteConnSlot,
+  free_stack: []usize,
+  free_top: usize,
+  slot_lock: sync.Mutex,
+  buf_pool: *IngressWorkerBufPool,
+  active_workers: atomic.AtomicU32,
+  max_workers: u32,
+}
+
+fn remote_dispatch_init(arena: *mem.Arena, workers: usize, queue_cap: usize) *RemoteIngressDispatch {
+  slot_cap := workers + queue_cap
+  d := mem.push<RemoteIngressDispatch>(arena)
+  d.* = RemoteIngressDispatch{
+    slots: mem.push_array<RemoteConnSlot>(arena, slot_cap),
+    free_stack: mem.push_array<usize>(arena, slot_cap),
+    free_top: slot_cap,
+    slot_lock: sync.mutex(),
+    buf_pool: ingress_buf_pool_init(arena, workers),
+    max_workers: #cast(u32, workers),
   }
-  if parsed.is_upgrade {
-    socket.receive_timeout(ctx.client.descriptor, 0) catch {}
+  for i in 0..slot_cap {
+    d.slots[i].dispatch = d
+    d.slots[i].slot_idx = i
+    d.free_stack[i] = i
   }
-  status := proxy_stream_to_endpoints_pooled(arena, &ctx.client, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
-  _ = record_canary_response(ctx.proxy, &pick, status)
+  return d
+}
+
+fn remote_dispatch_destroy(d: *RemoteIngressDispatch) {
+  if d == nil { return }
+  ingress_buf_pool_destroy(d.buf_pool)
+}
+
+fn remote_dispatch_acquire_slot(d: *RemoteIngressDispatch) *RemoteConnSlot {
+  sync.lock(&d.slot_lock)
+  if d.free_top == 0 {
+    sync.unlock(&d.slot_lock)
+    return nil
+  }
+  d.free_top -= 1
+  idx := d.free_stack[d.free_top]
+  sync.unlock(&d.slot_lock)
+  return &d.slots[idx]
+}
+
+fn remote_dispatch_release_slot(d: *RemoteIngressDispatch, idx: usize) {
+  sync.lock(&d.slot_lock)
+  if d.free_top < d.free_stack.len {
+    d.free_stack[d.free_top] = idx
+    d.free_top += 1
+  }
+  sync.unlock(&d.slot_lock)
+}
+
+fn remote_dispatch_worker(slot: *RemoteConnSlot) {
+  dispatch := slot.dispatch
+  _ = atomic.fetch_add_u32(&dispatch.active_workers, 1, atomic.SeqCst)
+  wb := ingress_buf_pool_acquire(dispatch.buf_pool)
+  defer {
+    net.connection_close(&slot.client)
+    ingress_buf_pool_release(dispatch.buf_pool, wb)
+    _ = atomic.fetch_sub_u32(&dispatch.active_workers, 1, atomic.SeqCst)
+    _ = atomic.fetch_sub_u32(&slot.proxy.active_conns, 1, atomic.SeqCst)
+    remote_dispatch_release_slot(dispatch, slot.slot_idx)
+  }
+  remote_stream_serve_conn(wb.arena, wb.recv_buf, wb.req_mark, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
 }
 
 pub fn serve_remote_ingress_full(
@@ -516,27 +696,47 @@ pub fn serve_remote_ingress_full(
     if is_ipv6_literal(bind_host) && !bytes.starts_with(bind_host, "[") {
       disp_host = strings.format(bg_arena, "[{}]", bind_host)
     }
-    console.println("desk ingress listening on http://{}:{} (polling {} -> {} route(s), HTTP/1.1 + WebSocket + SSE + keepalive-pool, max_conns={}, rate_limit={}/s)", disp_host, listen_port, server_url, proxy.routes.len, max_c, rps)
+    workers: usize = RemoteIngressMaxWorkers
+    if proxy.max_conns > 0 && proxy.max_conns < workers {
+      workers = proxy.max_conns
+    }
+    if workers == 0 { workers = 1 }
+    queue_cap: usize = RemoteIngressQueueCap
+    if proxy.max_conns > 0 && proxy.max_conns < queue_cap {
+      queue_cap = proxy.max_conns
+    }
+    if queue_cap == 0 { queue_cap = 1 }
+    spawner := posix.spawner()
+    dispatch := remote_dispatch_init(bg_arena, workers, queue_cap)
+    pool := try tpool.start_spawned(bg_arena, workers, queue_cap, 256 * mem.KiB, &spawner)
+    defer {
+      tpool.stop(pool) catch {}
+      remote_dispatch_destroy(dispatch)
+    }
+    console.println("desk ingress listening on http://{}:{} (polling {} -> {} route(s), HTTP/1.1 keep-alive + WebSocket + SSE + keepalive-pool, workers={}, max_conns={}, rate_limit={}/s)", disp_host, listen_port, server_url, proxy.routes.len, workers, max_c, rps)
     for {
       client := try net.listener_accept(&ln)
       cur := atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)
       if proxy.max_conns > 0 && cur >= proxy.max_conns {
         _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
-        write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 29\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+        write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
         net.connection_close(&client)
         continue
       }
-      ca := mem.arena_alloc(0)
-      ctx := mem.push<RemoteStreamConnCtx>(ca)
-      ctx.* = RemoteStreamConnCtx{ client: client, proxy: proxy, arena: ca, ready_lock: sync.mutex() }
-      sync.lock(&ctx.ready_lock)
-      th := posix.spawn<RemoteStreamConnCtx>(ca, remote_stream_handle_conn, ctx, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
-      if th != nil {
-        detach_posix_thread(th)
-        sync.unlock(&ctx.ready_lock)
-      } else {
-        sync.unlock(&ctx.ready_lock)
-        remote_stream_handle_conn(ctx)
+      slot := remote_dispatch_acquire_slot(dispatch)
+      if slot == nil {
+        _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
+        write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+        net.connection_close(&client)
+        continue
+      }
+      slot.client = client
+      slot.proxy = proxy
+      if !tpool.submit(pool, remote_dispatch_worker, slot) {
+        remote_dispatch_release_slot(dispatch, slot.slot_idx)
+        _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
+        write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+        net.connection_close(&client)
       }
     }
   }

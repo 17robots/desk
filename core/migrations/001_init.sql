@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS assignments (
   port INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_assignments_node ON assignments(node_name);
 
 CREATE TABLE IF NOT EXISTS dns_records (
   fqdn TEXT NOT NULL,

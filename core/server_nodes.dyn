@@ -3,7 +3,9 @@
 
 use "core/bytes"
 use "core/io"
+use slice_ops "core/slice"
 use "heap/container/array"
+use "heap/container/map"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -22,9 +24,14 @@ struct StatusChange {
   healthy: bool,
 }
 
-fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64, changes: *array.Array<StatusChange>) usize {
+fn ingest_node_statuses(arena: *mem.Arena, cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64, changes: *array.Array<StatusChange>) usize {
   ignored_n: usize = 0
   if !json.is_array(statuses) { return 0 }
+  own_map := map.make_borrowing<str, usize>(arena)
+  defer map.release(&own_map)
+  for k in 0..own_assigned.len {
+    map.insert(&own_map, own_assigned[k].instance_id, k)
+  }
   item := statuses.first
   for item != nil {
     if json.is_object(item) {
@@ -34,19 +41,14 @@ fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json
       cpu_m := json.get<u32>(item, "cpu_pct") catch 0
       mem_m := json.get<u64>(item, "mem_mib") catch 0
       log_t := json.get<str>(item, "log_tail") catch ""
-      owner: *const AssignmentRecord = nil
-      for k in 0..own_assigned.len {
-        if bytes.equal(own_assigned[k].instance_id, iid) {
-          owner = &own_assigned[k]
-          break
-        }
-      }
-      if iid.len > 0 && owner != nil {
+      idx := map.get(&own_map, iid) catch own_assigned.len
+      if iid.len > 0 && idx < own_assigned.len {
+        owner := &own_assigned[idx]
         update_node_assignment_status(cp.store, node_name, iid, st, hl) catch {}
         if !bytes.equal(owner.status, st) || owner.healthy != hl {
           array.push(changes, StatusChange{ instance_id: iid, status: st, healthy: hl })
         }
-        upsert_live_metric(cp, iid, node_name, owner.namespace, owner.workload, cpu_m, mem_m, log_t, now)
+        upsert_live_metric(arena, cp, iid, node_name, owner.namespace, owner.workload, cpu_m, mem_m, log_t, now)
       } else if iid.len > 0 {
         ignored_n += 1
       }
@@ -56,22 +58,104 @@ fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json
   return ignored_n
 }
 
+fn extract_persistent_vol_names(out_arena: *mem.Arena, scratch: *mem.Arena, workload_dcf: str) []str {
+  if !bytes.contains(workload_dcf, "volumes") { return [] }
+  rewind := scratch != out_arena
+  mark: usize = 0
+  if rewind { mark = mem.arena_mark(scratch) }
+  defer {
+    if rewind { mem.arena_rewind(scratch, mark) }
+  }
+  pw := parse_workload_source(scratch, workload_dcf)
+  if !pw.ok { return [] }
+  cnt: usize = 0
+  for vm in pw.workload.volumes {
+    if bytes.equal(vm.kind, "persistent") { cnt += 1 }
+  }
+  if cnt == 0 { return [] }
+  names := mem.push_array<str>(out_arena, cnt)
+  pos: usize = 0
+  for vm in pw.workload.volumes {
+    if bytes.equal(vm.kind, "persistent") {
+      names[pos] = strings.clone(out_arena, vm.name)
+      pos += 1
+    }
+  }
+  return names
+}
+
+fn cp_assignment_vol_names_locked(arena: *mem.Arena, cp: *ControlPlane, a: *const AssignmentRecord) []str {
+  if cp == nil { return extract_persistent_vol_names(arena, arena, a.workload_dcf) }
+  if cp.vol_reqs_arena == nil || cp.vol_reqs_ver != cp.assignments_version {
+    if cp.vol_reqs_arena != nil {
+      mem.arena_transfer(cp.vol_reqs_arena)
+      mem.arena_release(cp.vol_reqs_arena)
+    }
+    va := mem.arena_alloc(0)
+    cp.vol_reqs_arena = va
+    cp.vol_reqs = map.make_borrowing<str, CachedVolReq>(va)
+    cp.vol_reqs_ver = cp.assignments_version
+  } else {
+    mem.arena_transfer(cp.vol_reqs_arena)
+    if cp.vol_reqs.tables != nil { mem.arena_transfer(cp.vol_reqs.tables) }
+  }
+  if map.contains(&cp.vol_reqs, a.instance_id) {
+    empty_vr := CachedVolReq{}
+    entry := map.get(&cp.vol_reqs, a.instance_id) catch empty_vr
+    if bytes.equal(entry.spec_hash, a.spec_hash) { return entry.vol_names }
+  }
+  vols := extract_persistent_vol_names(cp.vol_reqs_arena, arena, a.workload_dcf)
+  id_copy := strings.clone(cp.vol_reqs_arena, a.instance_id)
+  hash_copy := strings.clone(cp.vol_reqs_arena, a.spec_hash)
+  map.insert(&cp.vol_reqs, id_copy, CachedVolReq{ spec_hash: hash_copy, vol_names: vols })
+  return vols
+}
+
 // The placements of `own` (node `node`'s) that may be handed to it now (`placement_volume_wait`).
 // Each one held back is recorded as `waiting_for_volume`, and one handed out again as `scheduled`
 // (until its agent reports it); the status changes are added to `changes` for the other replicas.
 fn hold_back_waiting_placements(arena: *mem.Arena, store: *const StateStore, node: str, own: []const AssignmentRecord, changes: *array.Array<StatusChange>) []AssignmentRecord {
+  return hold_back_waiting_placements_cached(arena, nil, store, node, own, changes)
+}
+
+fn hold_back_waiting_placements_cached(arena: *mem.Arena, cp: *ControlPlane, store: *const StateStore, node: str, own: []const AssignmentRecord, changes: *array.Array<StatusChange>) []AssignmentRecord {
+  if own.len == 0 { return [] }
   pvs := list_persistent_volumes(arena, store) catch []
-  ready := array.make_borrowing<AssignmentRecord>(arena)
+  chg_map := map.make_borrowing<str, str>(arena)
+  defer map.release(&chg_map)
+  for c in changes.items {
+    map.insert(&chg_map, c.instance_id, c.status)
+  }
+  if pvs.len == 0 {
+    ready := mem.push_array<AssignmentRecord>(arena, own.len)
+    for i in 0..own.len {
+      a := &own[i]
+      ready[i] = a.*
+      st := map.get(&chg_map, a.instance_id) catch a.status
+      if bytes.equal(st, PlacementWaitingForVolume) {
+        update_node_assignment_status(store, node, a.instance_id, "scheduled", false) catch {}
+        array.push(changes, StatusChange{ instance_id: a.instance_id, status: "scheduled", healthy: false })
+      }
+    }
+    return ready
+  }
+  pv_map := map.make_borrowing<str, usize>(arena)
+  defer map.release(&pv_map)
+  for i in 0..pvs.len {
+    k := strings.format(arena, "{}\x00{}", pvs[i].namespace, pvs[i].name)
+    map.insert(&pv_map, k, i)
+  }
+  ready := mem.push_array<AssignmentRecord>(arena, own.len)
+  ready_n: usize = 0
   for i in 0..own.len {
     a := &own[i]
     // A status the agent just reported counts, not the one read before it.
-    st := a.status
-    for c in changes.items {
-      if bytes.equal(c.instance_id, a.instance_id) { st = c.status }
-    }
+    st := map.get(&chg_map, a.instance_id) catch a.status
     next := ""
-    if placement_volumes_ready(arena, pvs, a, node) {
-      array.push(&ready, a.*)
+    vol_names := cp_assignment_vol_names_locked(arena, cp, a)
+    if placement_volume_wait_indexed(arena, pvs, &pv_map, a.namespace, vol_names, node).len == 0 {
+      ready[ready_n] = a.*
+      ready_n += 1
       if bytes.equal(st, PlacementWaitingForVolume) { next = "scheduled" }
     } else if !bytes.equal(st, PlacementWaitingForVolume) {
       next = PlacementWaitingForVolume
@@ -81,73 +165,110 @@ fn hold_back_waiting_placements(arena: *mem.Arena, store: *const StateStore, nod
       array.push(changes, StatusChange{ instance_id: a.instance_id, status: next, healthy: false })
     }
   }
-  return ready.items
+  return ready[..ready_n]
 }
 
-fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
+fn live_metric_set_log(arena: *mem.Arena, m: *LiveMetric, log_tail: str) {
+  if log_tail.len == 0 {
+    m.log_tail = ""
+    return
+  }
+  if log_tail.len > m.log_buf.len {
+    cap := log_tail.len
+    if cap < 4096 { cap = 4096 }
+    if cap < 16384 && log_tail.len > 4096 { cap = 16384 }
+    m.log_buf = mem.push_bytes(arena, cap)
+  }
+  _ = slice_ops.copy(m.log_buf[..log_tail.len], log_tail)
+  m.log_tail = m.log_buf[..log_tail.len]
+}
+
+fn metrics_prepare_locked(cp: *ControlPlane) {
+  if cp.metrics_arena != nil { mem.arena_transfer(cp.metrics_arena) }
+  if cp.metrics.arena != nil { mem.arena_transfer(cp.metrics.arena) }
+  if cp.metrics_index.hash_key == nil && cp.metrics_arena != nil {
+    cp.metrics_index = map.make_borrowing<str, usize>(cp.metrics_arena)
+    for i in 0..cp.metrics.items.len {
+      map.insert(&cp.metrics_index, cp.metrics.items[i].instance_id, i)
+    }
+  } else if cp.metrics_index.tables != nil {
+    mem.arena_transfer(cp.metrics_index.tables)
+  }
+}
+
+fn upsert_live_metric(arena: *mem.Arena, cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
   push_delta: str = ""
   push_reset := false
   push_offset: u64 = 0
-  push_arena: *mem.Arena = nil
-
-  sync.lock(&cp.metrics_lock)
-  found := false
-  for i in 0..cp.metrics.items.len {
-    if bytes.equal(cp.metrics.items[i].instance_id, iid) {
-      found = true
-      cp.metrics.items[i].cpu_pct = cpu
-      cp.metrics.items[i].mem_mib = mem_m
-      if log_tail.len > 0 && !bytes.equal(cp.metrics.items[i].log_tail, log_tail) {
-        d := compute_log_delta(cp.metrics.items[i].log_tail, log_tail)
-        cp.metrics.items[i].log_tail = strings.clone(cp.metrics_arena, log_tail)
-        cp.metrics.items[i].log_offset += d.delta.len
-        cp.metrics.items[i].log_dirty = true
-        if d.delta.len > 0 {
-          push_arena = mem.arena_alloc(0)
-          push_delta = strings.clone(push_arena, d.delta)
-          push_reset = d.reset
-          push_offset = cp.metrics.items[i].log_offset
-        }
-      }
-      cp.metrics.items[i].updated_at = now
-      break
+  scratch := arena
+  owned := false
+  mark: usize = 0
+  if scratch == nil {
+    scratch = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(scratch)
+  }
+  defer {
+    if owned {
+      mem.arena_release(scratch)
+    } else {
+      mem.arena_rewind(scratch, mark)
     }
   }
-  if !found {
-    lt: str = ""
-    if log_tail.len > 0 { lt = strings.clone(cp.metrics_arena, log_tail) }
-    off := #cast(u64, lt.len)
-    array.push(&cp.metrics, LiveMetric{
+
+  sync.lock(&cp.metrics_lock)
+  metrics_prepare_locked(cp)
+  idx := map.get(&cp.metrics_index, iid) catch cp.metrics.items.len
+  if idx < cp.metrics.items.len {
+    m := &cp.metrics.items[idx]
+    m.cpu_pct = cpu
+    m.mem_mib = mem_m
+    if log_tail.len > 0 && !bytes.equal(m.log_tail, log_tail) {
+      d := compute_log_delta(m.log_tail, log_tail)
+      if d.delta.len > 0 {
+        push_delta = strings.clone(scratch, d.delta)
+        push_reset = d.reset
+      }
+      live_metric_set_log(cp.metrics_arena, m, log_tail)
+      m.log_offset += d.delta.len
+      m.log_dirty = true
+      if push_delta.len > 0 { push_offset = m.log_offset }
+    }
+    m.updated_at = now
+  } else {
+    lm := LiveMetric{
       instance_id: strings.clone(cp.metrics_arena, iid),
       node_name: strings.clone(cp.metrics_arena, node),
       namespace: strings.clone(cp.metrics_arena, ns),
       workload: strings.clone(cp.metrics_arena, wl),
       cpu_pct: cpu,
       mem_mib: mem_m,
-      log_tail: lt,
-      log_offset: off,
+      log_offset: log_tail.len,
       updated_at: now,
-      log_dirty: lt.len > 0,
-    })
-    if lt.len > 0 {
-      push_arena = mem.arena_alloc(0)
-      push_delta = strings.clone(push_arena, log_tail)
+      log_dirty: log_tail.len > 0,
+    }
+    live_metric_set_log(cp.metrics_arena, &lm, log_tail)
+    new_i := cp.metrics.items.len
+    array.push(&cp.metrics, lm)
+    map.insert(&cp.metrics_index, cp.metrics.items[new_i].instance_id, new_i)
+    if log_tail.len > 0 {
+      push_delta = strings.clone(scratch, log_tail)
       push_reset = true
-      push_offset = off
+      push_offset = lm.log_offset
     }
   }
   sync.unlock(&cp.metrics_lock)
 
-  if push_arena != nil {
-    defer mem.arena_release(push_arena)
-    if push_delta.len > 0 {
-      cp_publish_log_delta(cp, ns, wl, iid, node, push_delta, push_reset, push_offset)
-    }
+  if push_delta.len > 0 {
+    cp_publish_log_delta(scratch, cp, ns, wl, iid, node, push_delta, push_reset, push_offset)
   }
 }
 
 fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := evented.arena(res)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -170,10 +291,8 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     if (now - n.last_heartbeat) > DefaultHeartbeatTtlSecs {
       eff_status = "stale"
     }
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"cpu_total\":{},\"mem_total\":{},\"cpu_used\":{},\"mem_used\":{},\"gpu_total\":{},\"gpu_used\":{},\"gpu_model\":{},\"status\":{},\"last_heartbeat\":{}}}",
       json.write_string(arena, n.name),
       json.write_string(arena, n.address),
@@ -187,7 +306,6 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       json.write_string(arena, n.gpu_model),
       json.write_string(arena, eff_status),
       n.last_heartbeat,
-    ),
     )
   }
   strings.push(&b, "]}")
@@ -195,7 +313,9 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
 }
 
 fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := evented.arena(res)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -286,12 +406,12 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     res,
     200,
     strings.format(
-    arena,
-    "{{\"registered\":true,\"name\":{},\"overlay_ip\":{},\"node_token\":{}}}",
-    json.write_string(arena, name),
-    json.write_string(arena, overlay_ip),
-    json.write_string(arena, node_token),
-  ),
+      arena,
+      "{{\"registered\":true,\"name\":{},\"overlay_ip\":{},\"node_token\":{}}}",
+      json.write_string(arena, name),
+      json.write_string(arena, overlay_ip),
+      json.write_string(arena, node_token),
+    ),
   )
 }
 
@@ -305,6 +425,7 @@ fn ha_share_heartbeat(arena: *mem.Arena, cp: *ControlPlane, node_name: str, cpu_
     ha_set_assignment_status(arena, &cp.ha, node_name, c.instance_id, c.status, c.healthy, now)
   }
   reported := array.make_borrowing<LiveMetric>(arena)
+  defer array.release(&reported)
   sync.lock(&cp.metrics_lock)
   for i in 0..cp.metrics.items.len {
     m := &cp.metrics.items[i]
@@ -327,18 +448,19 @@ fn ha_share_heartbeat(arena: *mem.Arena, cp: *ControlPlane, node_name: str, cpu_
   if ha_share_live_metrics(arena, &cp.ha, reported.items) { return }
   // Not written: send the log tails again with the next heartbeat.
   sync.lock(&cp.metrics_lock)
+  metrics_prepare_locked(cp)
   for r in reported.items {
     if r.log_tail.len == 0 { continue }
-    for i in 0..cp.metrics.items.len {
-      if bytes.equal(cp.metrics.items[i].instance_id, r.instance_id) { cp.metrics.items[i].log_dirty = true }
-    }
+    idx := map.get(&cp.metrics_index, r.instance_id) catch cp.metrics.items.len
+    if idx < cp.metrics.items.len { cp.metrics.items[idx].log_dirty = true }
   }
   sync.unlock(&cp.metrics_lock)
 }
 
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -386,7 +508,8 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   now_hb := now_unix_secs()
   own_assigned := list_node_assignments(arena, cp.store, node_name) catch []
   status_changes := array.make_borrowing<StatusChange>(arena)
-  ignored_n := ingest_node_statuses(cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb, &status_changes)
+  defer array.release(&status_changes)
+  ignored_n := ingest_node_statuses(arena, cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb, &status_changes)
   if !store_commit(cp.store) {
     sync.unlock(&cp.lock)
     try send_json(res, 500, json_err(arena, "the heartbeat could not be saved to this server's state store"))
@@ -405,7 +528,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   // so its next heartbeat gets the full set again rather than "unchanged". A held-back placement
   // is recorded as `waiting_for_volume` (the status API adds the reason), and as `scheduled`
   // again once it is handed out, until the agent reports it.
-  ready := hold_back_waiting_placements(arena, cp.store, node_name, own_assigned, &status_changes)
+  ready := hold_back_waiting_placements_cached(arena, cp, cp.store, node_name, own_assigned, &status_changes)
   held_back := own_assigned.len - ready.len
   cur_ver := cp.assignments_version
   if held_back > 0 { cur_ver = 0 }
@@ -493,14 +616,12 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
   ha_share_heartbeat(arena, cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes.items)
 
   b := strings.Builder{ arena: arena }
-  strings.push(&b, strings.format(arena, "{{\"version\":{},\"pending_execs\":{},\"assignments\":[", cur_ver, pending_execs_json))
+  strings.push_format(&b, "{{\"version\":{},\"pending_execs\":{},\"assignments\":[", cur_ver, pending_execs_json)
   for i in 0..assigned.len {
     if i > 0 { strings.push(&b, ",") }
     a := &assigned[i]
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"spec_hash\":{},\"workload_dcf\":{},\"port\":{},\"gpu_indices\":{},\"resolved_secrets\":{},\"resolved_files\":{},\"secret_error\":{}}}",
       json.write_string(arena, a.instance_id),
       json.write_string(arena, a.namespace),
@@ -513,34 +634,28 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       resolved_sec_json[i],
       resolved_files_json[i],
       json.write_string(arena, secret_errs[i]),
-    ),
     )
   }
   strings.push(&b, "],\"dns\":[")
   for i in 0..dns_recs.len {
     if i > 0 { strings.push(&b, ",") }
     d := &dns_recs[i]
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"fqdn\":{},\"workload\":{},\"namespace\":{},\"address\":{},\"port\":{}}}",
       json.write_string(arena, d.fqdn),
       json.write_string(arena, d.workload),
       json.write_string(arena, d.namespace),
       json.write_string(arena, d.address),
       d.port,
-    ),
     )
   }
   strings.push(&b, "],\"mesh_peers\":[")
   for i in 0..peers.len {
     if i > 0 { strings.push(&b, ",") }
     p := &peers[i]
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-      arena,
       "{{\"node\":{},\"endpoint\":{},\"overlay_ip\":{},\"public_key\":{},\"wg_port\":{},\"status\":{}}}",
       json.write_string(arena, p.node_name),
       json.write_string(arena, p.endpoint_ip),
@@ -548,7 +663,6 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       json.write_string(arena, p.public_key),
       p.wg_port,
       json.write_string(arena, p.status),
-    ),
     )
   }
   strings.push(&b, "]}")
@@ -556,8 +670,9 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 }
 
 fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -575,7 +690,7 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
   sync.lock(&cp.lock)
   set_node_status(cp.store, node_name, "cordoned") catch {}
   record_event(cp.store, "system", node_name, "node_cordon", strings.format(arena, "cordoned node '{}'", node_name)) catch {}
-  record_audit(cp.store, auth.subject, "cordon", node_name, "ok", "status=cordoned") catch {}
+  record_audit(arena, cp.store, auth.subject, "cordon", node_name, "ok", "status=cordoned") catch {}
   sync.unlock(&cp.lock)
   ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
   console.println("desk server: cordoned node '{}'", node_name)
@@ -583,8 +698,9 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
 }
 
 fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -602,7 +718,7 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
   sync.lock(&cp.lock)
   set_node_status(cp.store, node_name, "ready") catch {}
   record_event(cp.store, "system", node_name, "node_uncordon", strings.format(arena, "uncordoned node '{}'", node_name)) catch {}
-  record_audit(cp.store, auth.subject, "uncordon", node_name, "ok", "status=ready") catch {}
+  record_audit(arena, cp.store, auth.subject, "uncordon", node_name, "ok", "status=ready") catch {}
   sync.unlock(&cp.lock)
   ha_set_node_status(arena, &cp.ha, node_name, "ready")
   console.println("desk server: uncordoned node '{}'", node_name)
@@ -610,8 +726,9 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
 }
 
 fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := acquire_request_arena(res)
+  defer release_request_arena(ra)
+  arena := ra.arena
   auth := auth_subject(arena, req, cp)
   if !auth.ok {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -646,7 +763,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     if rev.id == 0 || rev.canonical_dcf.len == 0 {
       set_node_status(cp.store, node_name, "cordoned") catch {}
       record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' (no active revision)", node_name)) catch {}
-      record_audit(cp.store, auth.subject, "drain", node_name, "ok", "moved=0") catch {}
+      record_audit(arena, cp.store, auth.subject, "drain", node_name, "ok", "moved=0") catch {}
       sync.unlock(&cp.lock)
       ha_set_node_status(arena, &cp.ha, node_name, "cordoned")
       try send_json(res, 200, strings.format(arena, "{{\"node\":{},\"status\":\"cordoned\",\"moved\":0}}", json.write_string(arena, node_name)))
@@ -678,7 +795,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       pdb_err := check_disruption_budget(arena, &expanded.cluster, cur_assigns, node_name)
       if pdb_err.len > 0 {
         cp_drop_change_locked(arena, cp, cs)
-        record_audit(cp.store, auth.subject, "drain", node_name, "denied_pdb", pdb_err) catch {}
+        record_audit(arena, cp.store, auth.subject, "drain", node_name, "denied_pdb", pdb_err) catch {}
         sync.unlock(&cp.lock)
         try send_json(res, 409, json_err(arena, pdb_err))
         return
@@ -722,7 +839,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       upsert_dns_record(cp.store, &d) catch {}
     }
     record_event(cp.store, "system", node_name, "node_drain", strings.format(arena, "drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
-    record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
+    record_audit(arena, cp.store, auth.subject, "drain", node_name, "ok", strings.format(arena, "placements={}", sched.placements.len)) catch {}
     // The volumes the new placements need that are attached nowhere are attached before the
     // drain is published; the node's own are fenced and moved after (`VolumeLedger.defer_moves`),
     // and no agent is sent a replica before its volume is there (`placement_volume_wait`). What is

@@ -51,7 +51,7 @@ fn cp_check_dial_secret_rotations_locked(arena: *mem.Arena, cp: *ControlPlane) u
     }
     msg := strings.format(arena, "dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
     record_event(cp.store, w.namespace, w.name, "secret_rotated", msg) catch {}
-    record_audit(cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
+    record_audit(arena, cp.store, "dial-watch", "secret_rotated", strings.format(arena, "{}/{}", w.namespace, w.name), "ok", msg) catch {}
     rolled += 1
   }
   if rolled == 0 && cs.written.items.len == 0 {
@@ -143,11 +143,12 @@ fn find_schedule_cmd(cluster: *const ClusterSpec, ns: str, wl: str, name: str) [
 // never reports, are recorded as failed. Returns how many runs it queued.
 fn cp_cron_tick(arena: *mem.Arena, cp: *ControlPlane, now_unix: i64) usize {
   alerts := array.make_borrowing<CronAlert>(arena)
+  defer array.release(&alerts)
   queued: usize = 0
   sync.lock(&cp.lock)
   alert_url := cp.store.alert_webhook_url
   if alert_url.len == 0 { alert_url = cp.store.audit_webhook_url }
-  leader := !cp.ha.enabled || cp.ha.is_leader
+  leader := !cp.ha.enabled || ha_is_leader(&cp.ha)
   empty_rev := RevisionRecord{}
   rev := empty_rev
   if leader { rev = latest_revision(arena, cp.store) catch empty_rev }
@@ -244,21 +245,24 @@ fn cp_record_cron_result(arena: *mem.Arena, cp: *ControlPlane, node_name: str, r
 // Runs the cron pass every few seconds (claims make extra passes harmless, and a new revision's
 // schedules are picked up promptly), in its own thread so it never delays health checks.
 fn cp_cron_loop(cp: *ControlPlane) {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
   for {
-    a := mem.arena_alloc(0)
+    mem.arena_reset(a)
     queued := cp_cron_tick(a, cp, now_unix_secs())
     if queued > 0 { console.println("desk server: cron sent {} scheduled job(s) to agents", queued) }
-    mem.arena_release(a)
     time.sleep(5 * time.Second)
   }
 }
 
 fn cp_health_loop(cp: *ControlPlane) {
   tick: u64 = 0
+  tick_arena := mem.arena_alloc(0)
+  defer mem.arena_release(tick_arena)
   for {
     time.sleep(1 * time.Second)
     tick += 1
-    tick_arena := mem.arena_alloc(0)
+    mem.arena_reset(tick_arena)
     sync.lock(&cp.lock)
     if tick % 60 == 0 {
       compact_cp_arenas_locked(cp, now_unix_secs())
@@ -267,12 +271,23 @@ fn cp_health_loop(cp: *ControlPlane) {
     if !cp.ha.enabled { cp_refresh_revoked_locked(cp, false) }
     is_leader := true
     if cp.ha.enabled {
+      seeded := cp_seed_operators_locked(tick_arena, cp)
+      if !seeded { cp_refresh_revoked_locked(cp, false) }
+      // Run Postgres leader election and incremental fetch WITHOUT holding cp.lock so slow PG
+      // round-trips never stall HTTP requests; re-acquire cp.lock for the single batched SQLite tx.
+      sync.unlock(&cp.lock)
       is_leader = ha_elect_leader(tick_arena, &cp.ha)
       // Postgres was not reachable at start: the protocol check runs on the first connection.
       cp_stop_if_refused(cp, ha_refusal(tick_arena, &cp.ha))
-      // The leader pulls too: nodes join and heartbeat, and manifests are applied, through any
-      // replica.
-      _ = cp_pull_shared_locked(tick_arena, cp)
+      sync_batch := HaSyncBatch{}
+      if seeded { sync_batch = ha_fetch_sync_batch(tick_arena, &cp.ha) }
+      sync.lock(&cp.lock)
+      if seeded {
+        if ha_apply_sync_batch_locked(tick_arena, &cp.ha, cp.store, &sync_batch) {
+          cp_bump_version_locked(cp)
+        }
+        cp_refresh_revoked_locked(cp, false)
+      }
       cp_keep_origin_locked(tick_arena, cp, tick)
       // What only talks to Postgres runs without cp.lock: requests are not held up while records
       // are copied, metrics pulled or Postgres pruned.
@@ -346,7 +361,6 @@ fn cp_health_loop(cp: *ControlPlane) {
         otlp_ep := cp.otlp_endpoint
         sync.unlock(&cp.lock)
         _ = push_otlp_metrics(tick_arena, otlp_ep, rev.cluster_name, nodes.len, ready_n, assigns.len, healthy_a, rev.id)
-        mem.arena_release(tick_arena)
         continue
       }
     }
@@ -354,6 +368,5 @@ fn cp_health_loop(cp: *ControlPlane) {
     if cp.has_federation && (tick == 1 || tick % 5 == 0) {
       _ = cp_refresh_federation_cache(tick_arena, cp)
     }
-    mem.arena_release(tick_arena)
   }
 }
