@@ -339,13 +339,61 @@ notes() {
 # exactly one such revision per scale it applied, and none for one it was refused.
 [[ "$(notes "$S1" 'scale default/app -> 3')" == 0 && "$(notes "$S2" 'scale default/app -> 2')" == 0 ]] || fail "race notes already in use"
 shared_revs_before="$(sql 'SELECT count(*) FROM desk_revisions')"
+# race_pair OUT1 OUT2 [LOCK_MS]: fire concurrent scale POSTs to S1 (replicas=3) and S2 (replicas=2)
+# over pre-connected sockets released together by a barrier. When LOCK_MS > 0, hold desk's
+# placements lock (7357003) briefly so both replicas finish cp_catch_up_locked on the same version
+# and deterministically collide at ha_publish_placements regardless of proxy latency or host speed.
+race_pair() {
+  local out1="$1" out2="$2" lock_ms="${3:-0}"
+  local holder=""
+  if (( lock_ms > 0 )); then
+    local sleep_s
+    sleep_s="$(python3 -I -c 'import sys; print(f"{int(sys.argv[1])/1000:.3f}")' "$lock_ms")"
+    if [[ -n "$PG_CONTAINER" ]]; then
+      podman exec -e PGAPPNAME=desk-smoke-race "$PG_CONTAINER" psql -U postgres -d "$DB" -Atq \
+        -c "BEGIN; SELECT pg_advisory_xact_lock(7357003); SELECT pg_sleep($sleep_s); COMMIT" >/dev/null 2>&1 &
+    else
+      PGAPPNAME=desk-smoke-race psql "$DB_URL" -Atq \
+        -c "BEGIN; SELECT pg_advisory_xact_lock(7357003); SELECT pg_sleep($sleep_s); COMMIT" >/dev/null 2>&1 &
+    fi
+    holder=$!
+    race_locked() { [[ "$(sql "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND l.objid = 7357003 AND a.application_name = 'desk-smoke-race'")" == 1 ]]; }
+    wait_for 5 race_locked || fail "race helper did not acquire placements lock 7357003"
+  fi
+  python3 -I - "$S1" "$S2" "$TOKEN" "$out1" "$out2" <<'PY'
+import http.client, json, sys, threading, urllib.parse
+s1, s2, token, out1, out2 = sys.argv[1:6]
+barrier = threading.Barrier(2)
+codes = [0, 0]
+def run(idx, base, replicas, out_path):
+  u = urllib.parse.urlsplit(base)
+  conn = http.client.HTTPConnection(u.hostname, u.port, timeout=15)
+  conn.connect()
+  body = json.dumps({"namespace": "default", "workload": "app", "replicas": replicas}).encode()
+  headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+  barrier.wait()
+  conn.request("POST", "/api/v1/scale", body=body, headers=headers)
+  resp = conn.getresponse()
+  data = resp.read().decode("utf-8", "replace")
+  conn.close()
+  codes[idx] = resp.status
+  with open(out_path, "w") as f:
+    f.write(data)
+t1 = threading.Thread(target=run, args=(0, s1, 3, out1))
+t2 = threading.Thread(target=run, args=(1, s2, 2, out2))
+t1.start(); t2.start(); t1.join(); t2.join()
+print(codes[0], codes[1])
+PY
+  if [[ -n "$holder" ]]; then wait "$holder" || true; fi
+}
 won1=0; won2=0; refused=0; rounds=0
 while (( rounds < 6 || (refused == 0 && rounds < 10) )); do
   rounds=$((rounds + 1))
-  cli "$S1" scale app 3 >"$TMP_DIR/race1.$rounds" 2>&1 & r1=$!
-  cli "$S2" scale app 2 >"$TMP_DIR/race2.$rounds" 2>&1 & r2=$!
-  if wait "$r1"; then won1=$((won1 + 1)); else grep -q 'retry' "$TMP_DIR/race1.$rounds" || fail "scale through S1: $(cat "$TMP_DIR/race1.$rounds")"; refused=$((refused + 1)); fi
-  if wait "$r2"; then won2=$((won2 + 1)); else grep -q 'retry' "$TMP_DIR/race2.$rounds" || fail "scale through S2: $(cat "$TMP_DIR/race2.$rounds")"; refused=$((refused + 1)); fi
+  lock_ms=0
+  if (( rounds >= 4 && refused == 0 )); then lock_ms=500; fi
+  read -r c1 c2 <<<"$(race_pair "$TMP_DIR/race1.$rounds" "$TMP_DIR/race2.$rounds" "$lock_ms")"
+  if [[ "$c1" == 200 ]]; then won1=$((won1 + 1)); else [[ "$c1" == 409 ]] && grep -q 'retry' "$TMP_DIR/race1.$rounds" || fail "scale through S1 (HTTP $c1): $(cat "$TMP_DIR/race1.$rounds")"; refused=$((refused + 1)); fi
+  if [[ "$c2" == 200 ]]; then won2=$((won2 + 1)); else [[ "$c2" == 409 ]] && grep -q 'retry' "$TMP_DIR/race2.$rounds" || fail "scale through S2 (HTTP $c2): $(cat "$TMP_DIR/race2.$rounds")"; refused=$((refused + 1)); fi
   want="$(shared_rev_replicas)"
   [[ "$(shared_app)" == "$want" ]] || fail "round $rounds: $(shared_app) shared assignments for a revision of $want replicas"
 done
