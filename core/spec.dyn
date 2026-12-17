@@ -2,7 +2,6 @@
 // DCF loading from files, stored revisions and embedded schemas.
 
 use "core/io"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/sync"
@@ -256,8 +255,8 @@ pub fn is_container_runtime(kind: RuntimeKind) bool {
   return kind == .Oci || kind == .Containerd || kind == .Crun
 }
 
-pub fn workload_key(arena: *mem.Arena, namespace: str, name: str) str {
-  return strings.format(arena, "{}/{}", namespace, name)
+pub fn workload_key(namespace: str, name: str) str in region {
+  return strings.format("{}/{}", namespace, name)
 }
 
 fn dir_of(path: str) str {
@@ -272,24 +271,24 @@ fn dir_of(path: str) str {
   return "."
 }
 
-fn join_path(arena: *mem.Arena, base_dir: str, rel: str) str {
+fn join_path(base_dir: str, rel: str) str in region {
   if rel.len > 0 && rel[0] == '/' { return rel }
   clean_rel := rel
   for strings.starts_with(clean_rel, "./") {
     clean_rel = clean_rel[2..]
   }
   if base_dir.len == 0 || base_dir == "." { return clean_rel }
-  if base_dir == "/" { return strings.format(arena, "/{}", clean_rel) }
-  return strings.format(arena, "{}/{}", base_dir, clean_rel)
+  if base_dir == "/" { return strings.format("/{}", clean_rel) }
+  return strings.format("{}/{}", base_dir, clean_rel)
 }
 
-fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult {
-  resolved := join_path(arena, dir_of(base_path), import_path)
-  data := fs.read_text(arena, resolved) catch {
+fn fs_loader_fn(_user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+  resolved := join_path(dir_of(base_path), import_path)
+  data := fs.read_text(resolved) catch {
     return .{
       ok: false,
       resolved_path: resolved,
-      error_message: strings.format(arena, "cannot read imported file '{}'", resolved),
+      error_message: strings.format("cannot read imported file '{}'", resolved),
     }
   }
   return .{
@@ -299,7 +298,7 @@ fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: str, import_path: s
   }
 }
 
-fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: str, import_path: str) dcf.SchemaLoadResult {
+fn embedded_schema_loader_fn(_user: rawptr, _base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   clean := import_path
   for strings.starts_with(clean, "./") { clean = clean[2..] }
   if strings.ends_with(clean, "probe.schema.dcf") {
@@ -323,48 +322,74 @@ fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: str, 
   return .{
     ok: false,
     resolved_path: import_path,
-    error_message: strings.format(arena, "unknown embedded schema '{}'", import_path),
+    error_message: strings.format("unknown embedded schema '{}'", import_path),
   }
+}
+
+nocopy struct EmbeddedSchemaCache {
+  mem: region,
+  schema: *const dcf.Schema,
 }
 
 g_embedded_schema_lock: sync.Mutex
-g_cluster_schema_arena: *mem.Arena
-g_cluster_schema: *const dcf.Schema
-g_federation_schema_arena: *mem.Arena
-g_federation_schema: *const dcf.Schema
+g_cluster_schema_cache: EmbeddedSchemaCache
+g_federation_schema_cache: EmbeddedSchemaCache
 
-fn load_embedded_cluster_schema(problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
-  sync.lock(&g_embedded_schema_lock)
-  defer sync.unlock(&g_embedded_schema_lock)
-  if g_cluster_schema != nil { return g_cluster_schema }
-  sa := mem.arena_alloc(0)
-  mem.arena_label(sa, "embedded_cluster_schema")
-  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
-  compiled := dcf.schema_with_loader(sa, schemas.ClusterSchemaSrc, "embedded/cluster.schema.dcf", &loader, problem) catch err {
-    mem.arena_release(sa)
-    fail err
+fn ensure_embedded_schema(cache: *EmbeddedSchemaCache, src: str, path: str, problem: *dcf.Problem) bool {
+  if cache.schema != nil { return true }
+  ok := true
+  in cache.mem {
+    loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+    compiled := dcf.schema_with_loader(src, path, &loader, problem) catch {
+      ok = false
+      break nil
+    }
+    if ok {
+      cache.schema = compiled
+    }
   }
-  mem.arena_lives_for_program(sa)
-  g_cluster_schema_arena = sa
-  g_cluster_schema = compiled
-  return compiled
+  return ok && cache.schema != nil
 }
 
-fn load_embedded_federation_schema(problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+fn check_and_resolve_with_cache(
+  cache: *EmbeddedSchemaCache,
+  src: str,
+  schema_path: str,
+  raw_val: *const dcf.Value,
+  err_prefix: str,
+  out_err: *str,
+) *const dcf.Value in region {
+  problem: dcf.Problem
   sync.lock(&g_embedded_schema_lock)
-  defer sync.unlock(&g_embedded_schema_lock)
-  if g_federation_schema != nil { return g_federation_schema }
-  sa := mem.arena_alloc(0)
-  mem.arena_label(sa, "embedded_federation_schema")
-  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
-  compiled := dcf.schema_with_loader(sa, schemas.FederationSchemaSrc, "embedded/federation.schema.dcf", &loader, problem) catch err {
-    mem.arena_release(sa)
-    fail err
+  loaded := ensure_embedded_schema(cache, src, schema_path, &problem)
+  sync.unlock(&g_embedded_schema_lock)
+  if !loaded {
+    out_err.* = strings.format("{}: {}", err_prefix, dcf.describe(&problem))
+    return nil
   }
-  mem.arena_lives_for_program(sa)
-  g_federation_schema_arena = sa
-  g_federation_schema = compiled
-  return compiled
+  problems := dcf.check_all(raw_val, cache.schema)
+  if problems.len > 0 {
+    out := strings.Builder{}
+    for i in 0..problems.len {
+      if i > 0 { strings.push(&out, "\n") }
+      strings.push(&out, dcf.describe(&problems[i]))
+    }
+    out_err.* = strings.text(&out)
+    return nil
+  }
+  resolved := dcf.resolve(raw_val, cache.schema, &problem) catch {
+    out_err.* = dcf.describe(&problem)
+    return nil
+  }
+  return resolved
+}
+
+fn check_and_resolve_cluster_schema(raw_val: *const dcf.Value, out_err: *str) *const dcf.Value in region {
+  return check_and_resolve_with_cache(&g_cluster_schema_cache, schemas.ClusterSchemaSrc, "embedded/cluster.schema.dcf", raw_val, "internal schema error", out_err)
+}
+
+fn check_and_resolve_federation_schema(raw_val: *const dcf.Value, out_err: *str) *const dcf.Value in region {
+  return check_and_resolve_with_cache(&g_federation_schema_cache, schemas.FederationSchemaSrc, "embedded/federation.schema.dcf", raw_val, "internal federation schema error", out_err)
 }
 
 pub struct ImageOverride {
@@ -386,8 +411,8 @@ fn override_matches_workload(target: str, ns: str, name: str) bool {
   return target == name
 }
 
-fn clone_table_with_image(arena: *mem.Arena, tbl: *const dcf.Value, new_image: str) *dcf.Value {
-  out := mem.push<dcf.Value>(arena)
+fn clone_table_with_image(tbl: *const dcf.Value, new_image: str) *dcf.Value in region {
+  out := #alloc(dcf.Value)
   out.* = tbl.*
   out.first = nil
   out.last = nil
@@ -395,7 +420,7 @@ fn clone_table_with_image(arena: *mem.Arena, tbl: *const dcf.Value, new_image: s
   replaced := false
   it := tbl.first
   for it != nil {
-    child := mem.push<dcf.Value>(arena)
+    child := #alloc(dcf.Value)
     child.* = it.*
     child.next = nil
     if child.key == "image" {
@@ -414,7 +439,7 @@ fn clone_table_with_image(arena: *mem.Arena, tbl: *const dcf.Value, new_image: s
     it = it.next
   }
   if !replaced {
-    node := mem.push<dcf.Value>(arena)
+    node := #alloc(dcf.Value)
     node.* = .{ kind: .String, key: "image", text: new_image }
     if out.last != nil {
       out.last.next = node
@@ -429,20 +454,19 @@ fn clone_table_with_image(arena: *mem.Arena, tbl: *const dcf.Value, new_image: s
 }
 
 fn clone_workloads_with_override(
-  arena: *mem.Arena,
   w_node: *const dcf.Value,
   default_ns: str,
   ov: *const ImageOverride,
   matched: *usize,
-) *dcf.Value {
-  out := mem.push<dcf.Value>(arena)
+) *dcf.Value in region {
+  out := #alloc(dcf.Value)
   out.* = w_node.*
   out.first = nil
   out.last = nil
   out.count = 0
   it := w_node.first
   for it != nil {
-    child := mem.push<dcf.Value>(arena)
+    child := #alloc(dcf.Value)
     child.* = it.*
     child.next = nil
     if dcf.kind(w_node) == .List && dcf.kind(it) == .Table {
@@ -450,7 +474,7 @@ fn clone_workloads_with_override(
       wns := val_str(dcf.get(it, "namespace"), default_ns)
       if wns.len == 0 { wns = default_ns }
       if override_matches_workload(ov.target, wns, wname) {
-        child = clone_table_with_image(arena, it, ov.image)
+        child = clone_table_with_image(it, ov.image)
         child.next = nil
         matched.* += 1
       }
@@ -466,7 +490,7 @@ fn clone_workloads_with_override(
       wns := val_str(dcf.get(it, "namespace"), key_ns)
       if wns.len == 0 { wns = default_ns }
       if override_matches_workload(ov.target, wns, wname) {
-        child = clone_table_with_image(arena, it, ov.image)
+        child = clone_table_with_image(it, ov.image)
         child.next = nil
         matched.* += 1
       }
@@ -484,15 +508,15 @@ fn clone_workloads_with_override(
   return out
 }
 
-fn clone_root_with_workloads(arena: *mem.Arena, root: *const dcf.Value, new_w: *dcf.Value) *const dcf.Value {
-  out := mem.push<dcf.Value>(arena)
+fn clone_root_with_workloads(root: *const dcf.Value, new_w: *dcf.Value) *const dcf.Value in region {
+  out := #alloc(dcf.Value)
   out.* = root.*
   out.first = nil
   out.last = nil
   out.count = 0
   it := root.first
   for it != nil {
-    child := mem.push<dcf.Value>(arena)
+    child := #alloc(dcf.Value)
     if it.key == "workloads" {
       child.* = new_w.*
       child.key = it.key
@@ -515,7 +539,7 @@ fn clone_root_with_workloads(arena: *mem.Arena, root: *const dcf.Value, new_w: *
 
 // Rebuilds `workloads` entries in `root` for every `--set-image` override before schema check
 // and canonical rendering so hashes, policies, and remote applies all see the overridden image.
-fn apply_image_overrides_to_tree(arena: *mem.Arena, root: *const dcf.Value, overrides: []const ImageOverride, out_root: **const dcf.Value) str {
+fn apply_image_overrides_to_tree(root: *const dcf.Value, overrides: []const ImageOverride, out_root: **const dcf.Value) str in region {
   out_root.* = root
   if overrides.len == 0 { return "" }
   default_ns := val_str(dcf.get(root, "namespace"), "default")
@@ -528,11 +552,11 @@ fn apply_image_overrides_to_tree(arena: *mem.Arena, root: *const dcf.Value, over
     w_node := dcf.get(cur, "workloads")
     matched: usize = 0
     if !dcf.is_missing(w_node) && (dcf.kind(w_node) == .List || dcf.kind(w_node) == .Table) {
-      new_w := clone_workloads_with_override(arena, w_node, default_ns, &ov, &matched)
-      cur = clone_root_with_workloads(arena, cur, new_w)
+      new_w := clone_workloads_with_override(w_node, default_ns, &ov, &matched)
+      cur = clone_root_with_workloads(cur, new_w)
     }
     if matched == 0 {
-      return strings.format(arena, "--set-image target '{}' did not match any workload in manifest", ov.target)
+      return strings.format("--set-image target '{}' did not match any workload in manifest", ov.target)
     }
   }
   out_root.* = cur
@@ -540,29 +564,29 @@ fn apply_image_overrides_to_tree(arena: *mem.Arena, root: *const dcf.Value, over
 }
 
 // Parses, validates, resolves defaults, and decodes a cluster manifest file on disk.
-pub fn load_cluster_file(arena: *mem.Arena, path: str) LoadResult {
-  return load_cluster_file_with_images(arena, path, [])
+pub fn load_cluster_file(path: str) LoadResult in region {
+  return load_cluster_file_with_images(path, [])
 }
 
-pub fn load_cluster_file_with_images(arena: *mem.Arena, path: str, overrides: []const ImageOverride) LoadResult {
-  source := fs.read_text(arena, path) catch {
-    return .{ ok: false, error: strings.format(arena, "cannot read manifest '{}'", path) }
+pub fn load_cluster_file_with_images(path: str, overrides: []const ImageOverride) LoadResult in region {
+  source := fs.read_text(path) catch {
+    return .{ ok: false, error: strings.format("cannot read manifest '{}'", path) }
   }
-  return parse_cluster_source_with_images(arena, source, path, overrides)
+  return parse_cluster_source_with_images(source, path, overrides)
 }
 
 // Parses, validates, resolves defaults, and decodes a SUBMITTED cluster manifest from source text,
 // including the object-name rules (`validate_cluster_names`). Use `parse_stored_cluster_source`
 // for manifests desk itself stored earlier (revisions, assignments), which must keep loading after
 // an upgrade tightens the name rules.
-pub fn parse_cluster_source(arena: *mem.Arena, source: str, base_path: str) LoadResult {
-  return parse_cluster_source_with_images(arena, source, base_path, [])
+pub fn parse_cluster_source(source: str, base_path: str) LoadResult in region {
+  return parse_cluster_source_with_images(source, base_path, [])
 }
 
-pub fn parse_cluster_source_with_images(arena: *mem.Arena, source: str, base_path: str, overrides: []const ImageOverride) LoadResult {
-  res := parse_stored_source_with_images(arena, source, base_path, false, overrides)
+pub fn parse_cluster_source_with_images(source: str, base_path: str, overrides: []const ImageOverride) LoadResult in region {
+  res := parse_stored_source_with_images(source, base_path, false, overrides)
   if !res.ok { return res }
-  name_err := validate_cluster_names(arena, &res.cluster)
+  name_err := validate_cluster_names(&res.cluster)
   if name_err.len > 0 { return .{ ok: false, error: name_err } }
   return res
 }
@@ -570,38 +594,26 @@ pub fn parse_cluster_source_with_images(arena: *mem.Arena, source: str, base_pat
 // Parses a manifest desk stored earlier (an active or historic revision, a node assignment): the
 // schema is still enforced, but object names are not re-validated, so a revision applied before the
 // name rules existed (e.g. a workload named "Api.v2") still schedules, routes and scales.
-pub fn parse_stored_cluster_source(arena: *mem.Arena, source: str, base_path: str) LoadResult {
-  return parse_stored_source_with_images(arena, source, base_path, false, [])
+pub fn parse_stored_cluster_source(source: str, base_path: str) LoadResult in region {
+  return parse_stored_source_with_images(source, base_path, false, [])
 }
 
-fn parse_stored_source(arena: *mem.Arena, source: str, base_path: str, standalone: bool) LoadResult {
-  return parse_stored_source_with_images(arena, source, base_path, standalone, [])
+fn parse_stored_source(source: str, base_path: str, standalone: bool) LoadResult in region {
+  return parse_stored_source_with_images(source, base_path, standalone, [])
 }
 
 // `standalone` is set for a lone workload wrapped in a stub cluster (a node assignment): it has no
 // cluster network declarations, so its `networks` are not checked against them.
-fn parse_stored_source_with_images(arena: *mem.Arena, source: str, base_path: str, standalone: bool, overrides: []const ImageOverride) LoadResult {
+fn parse_stored_source_with_images(source: str, base_path: str, standalone: bool, overrides: []const ImageOverride) LoadResult in region {
   problem: dcf.Problem
   loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
-  raw_val := dcf.parse_tree_with_loader(arena, source, base_path, &loader, &problem) catch {
-    return .{ ok: false, error: dcf.describe(arena, &problem) }
+  raw_val := dcf.parse_tree_with_loader(source, base_path, &loader, &problem) catch {
+    return .{ ok: false, error: dcf.describe(&problem) }
   }
-  ov_err := apply_image_overrides_to_tree(arena, raw_val, overrides, &raw_val)
+  ov_err := apply_image_overrides_to_tree(raw_val, overrides, &raw_val)
   if ov_err.len > 0 { return .{ ok: false, error: ov_err } }
-  cluster_schema := load_embedded_cluster_schema(&problem) catch {
-    return .{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
-  }
-  problems := dcf.check_all(arena, raw_val, cluster_schema)
-  if problems.len > 0 {
-    out := strings.Builder{ arena: arena }
-    for i in 0..problems.len {
-      if i > 0 { strings.push(&out, "\n") }
-      strings.push(&out, dcf.describe(arena, &problems[i]))
-    }
-    return .{ ok: false, error: strings.text(&out) }
-  }
-  resolved := dcf.resolve(arena, raw_val, cluster_schema, &problem) catch {
-    return .{ ok: false, error: dcf.describe(arena, &problem) }
-  }
-  return decode_cluster_value(arena, resolved, standalone)
+  schema_err: str = ""
+  resolved := check_and_resolve_cluster_schema(raw_val, &schema_err)
+  if resolved == nil { return .{ ok: false, error: schema_err } }
+  return decode_cluster_value(resolved, standalone)
 }

@@ -4,7 +4,6 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
-use "heap/mem"
 use "heap/strings"
 use "std/net"
 use "std/sync"
@@ -23,10 +22,9 @@ fn write_all_conn(conn: *net.Connection, data: []const u8) !io.IoErr {
   try net.connection_write(conn, data)
 }
 
-fn write_http_response_ka(arena: *mem.Arena, conn: *net.Connection, status: u16, reason: str, ctype: str, body: str, keep_alive: bool) {
+fn write_http_response_ka(conn: *net.Connection, status: u16, reason: str, ctype: str, body: str, keep_alive: bool) in region {
   conn_hdr := if keep_alive { "keep-alive" } else { "close" }
   resp := strings.format(
-    arena,
     "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
     status,
     reason,
@@ -38,20 +36,18 @@ fn write_http_response_ka(arena: *mem.Arena, conn: *net.Connection, status: u16,
   io.write_str(net.connection_writer(conn), resp) catch {}
 }
 
-fn write_http_response(arena: *mem.Arena, conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) {
-  write_http_response_ka(arena, conn, status, reason, ctype, body, false)
+fn write_http_response(conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) in region {
+  write_http_response_ka(conn, status, reason, ctype, body, false)
 }
 
 const IngressRecvBufSize: usize = 65536
-const IngressWorkerArenaInitSize: usize = 128 * mem.KiB
+const IngressWorkerArenaInitSize: usize = 128 * 1024
 const IngressMaxKeepAliveReqs: usize = 1000
 
-// Reusable per-worker scratch arena + 64 KiB receive buffer so ingress worker
-// threads avoid per-connection `mem.arena_alloc` and per-request buffer pushes.
+// Reusable per-worker 64 KiB receive buffer pool so ingress worker
+// threads avoid per-connection receive buffer allocations.
 struct IngressWorkerBuf {
-  arena: *mem.Arena,
   recv_buf: []u8,
-  req_mark: usize,
 }
 
 struct IngressWorkerBufPool {
@@ -60,61 +56,47 @@ struct IngressWorkerBufPool {
   lock: sync.Mutex,
 }
 
-fn ingress_buf_pool_init(arena: *mem.Arena, cap: usize) *IngressWorkerBufPool {
-  p := mem.push<IngressWorkerBufPool>(arena)
-  p.* = .{
-    items: mem.push_array<IngressWorkerBuf>(arena, cap),
-    count: 0,
-    lock: sync.mutex(),
+fn ingress_buf_pool_init(cap: usize) *IngressWorkerBufPool in region {
+  p := #alloc(IngressWorkerBufPool)
+  p.items = #alloc([]IngressWorkerBuf, cap)
+  for i in 0..cap {
+    p.items[i] = .{ recv_buf: #alloc([]u8, IngressRecvBufSize) }
   }
+  p.count = cap
+  p.lock = sync.mutex()
   return p
 }
 
-fn ingress_buf_pool_acquire(p: *IngressWorkerBufPool) IngressWorkerBuf {
+fn ingress_buf_pool_acquire(p: *IngressWorkerBufPool) IngressWorkerBuf in region {
   if p != nil {
     sync.lock(&p.lock)
     if p.count > 0 {
       p.count -= 1
       wb := p.items[p.count]
       sync.unlock(&p.lock)
-      mem.arena_transfer(wb.arena)
-      mem.arena_rewind(wb.arena, wb.req_mark)
       return wb
     }
     sync.unlock(&p.lock)
   }
-  a := mem.arena_alloc(IngressWorkerArenaInitSize)
-  buf := mem.push_array<u8>(a, IngressRecvBufSize)
-  mark := mem.arena_mark(a)
-  return .{ arena: a, recv_buf: buf, req_mark: mark }
+  buf := #alloc([]u8, IngressRecvBufSize)
+  return .{ recv_buf: buf }
 }
 
 fn ingress_buf_pool_release(p: *IngressWorkerBufPool, wb: IngressWorkerBuf) {
-  if wb.arena == nil { return }
-  mem.arena_rewind(wb.arena, wb.req_mark)
+  if wb.recv_buf.len == 0 { return }
   if p != nil {
     sync.lock(&p.lock)
     if p.count < p.items.len {
       p.items[p.count] = wb
       p.count += 1
-      sync.unlock(&p.lock)
-      return
     }
     sync.unlock(&p.lock)
   }
-  mem.arena_release(wb.arena)
 }
 
 fn ingress_buf_pool_destroy(p: *IngressWorkerBufPool) {
   if p == nil { return }
   sync.lock(&p.lock)
-  for i in 0..p.count {
-    if p.items[i].arena != nil {
-      mem.arena_transfer(p.items[i].arena)
-      mem.arena_release(p.items[i].arena)
-      p.items[i].arena = nil
-    }
-  }
   p.count = 0
   sync.unlock(&p.lock)
 }
@@ -275,9 +257,9 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   }
 }
 
-fn build_forwarded_headers_proto_ka(arena: *mem.Arena, raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 {
+fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 in region {
   hdrs := raw[..parsed.hdr_end - 2]
-  b := strings.Builder{ arena: arena }
+  b := strings.Builder{}
   line_end: usize = 0
   for line_end + 1 < hdrs.len {
     if hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n' { break }

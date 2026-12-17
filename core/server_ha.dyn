@@ -3,9 +3,6 @@
 // per-replica origin claims/locks, event & audit batch copying, and live metric sync.
 
 use "core/parse"
-use "heap/container/array"
-use "heap/container/map"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -18,47 +15,47 @@ use kit "../deps/kit"
 // shared set in Postgres is replaced with this replica's. Returns false when that could not be
 // shared because another replica changed the set first (or Postgres failed): this replica then
 // reloads the shared set, and the leader plans again on its next pass.
-fn cp_assignments_changed_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
+fn cp_assignments_changed_locked(cp: *ControlPlane) bool in region {
   cp_bump_version_locked(cp)
   if !cp.ha.enabled { return true }
-  assigns := list_assignments(arena, cp.store) catch []
-  dns := list_dns_records(arena, cp.store) catch []
-  crs := list_custom_resources(arena, cp.store) catch []
-  if cp_publish_locked(arena, cp, assigns, dns, crs, .{}, [], []) == PublishOk { return true }
-  cp_reload_shared_locked(arena, cp)
+  assigns := list_assignments(cp.store) catch []
+  dns := list_dns_records(cp.store) catch []
+  crs := list_custom_resources(cp.store) catch []
+  if cp_publish_locked(cp, assigns, dns, crs, .{}, [], []) == PublishOk { return true }
+  cp_reload_shared_locked(cp)
   return false
 }
 
-fn cp_publish_locked(arena: *mem.Arena, cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 {
+fn cp_publish_locked(cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 in region {
   if cp.publish_ctx != nil { return cp.publish(cp.publish_ctx, secrets) }
-  return ha_publish_placements(arena, &cp.ha, assigns, dns, crs, rev, secrets, seqs)
+  return ha_publish_placements(&cp.ha, assigns, dns, crs, rev, secrets, seqs)
 }
 
 // Before a change is planned under --pg-url: takes in what other replicas changed since the last
 // pull, so a change made through one replica right after one made through another is planned on
 // top of it rather than refused as a conflict.
-fn cp_catch_up_locked(arena: *mem.Arena, cp: *ControlPlane) {
+fn cp_catch_up_locked(cp: *ControlPlane) in region {
   if !cp.ha.enabled { return }
-  _ = cp_pull_shared_locked(arena, cp)
+  _ = cp_pull_shared_locked(cp)
 }
 
 // Drops what this replica knows of the shared state and loads it again.
-fn cp_reload_shared_locked(arena: *mem.Arena, cp: *ControlPlane) {
+fn cp_reload_shared_locked(cp: *ControlPlane) in region {
   ha_force_resync(&cp.ha)
-  _ = cp_pull_shared_locked(arena, cp)
+  _ = cp_pull_shared_locked(cp)
   cp_bump_version_locked(cp)
 }
 
 // Pulls what other replicas changed (`ha_sync_from_postgres`), and makes the revocations among it
 // visible to token checks at once. Returns true when anything changed. Caller holds cp.lock.
-fn cp_pull_shared_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
-  if !cp_seed_operators_locked(arena, cp) {
+fn cp_pull_shared_locked(cp: *ControlPlane) bool in region {
+  if !cp_seed_operators_locked(cp) {
     // Nothing is pulled before Postgres was reached once, but the revocations this replica holds
     // (its own, queued ones included) still reach token checks.
     cp_refresh_revoked_locked(cp, false)
     return false
   }
-  changed := ha_sync_from_postgres(arena, &cp.ha, cp.store)
+  changed := ha_sync_from_postgres(&cp.ha, cp.store)
   cp_refresh_revoked_locked(cp, false)
   if changed { cp_bump_version_locked(cp) }
   return changed
@@ -67,13 +64,13 @@ fn cp_pull_shared_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
 // On the first start with Postgres, uploads the operator registrations of this replica's state file
 // before anything is pulled (a pull would replace them), and stops the server when one conflicts
 // with a shared one. Returns false while that could not be done (Postgres did not answer).
-fn cp_seed_operators_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
+fn cp_seed_operators_locked(cp: *ControlPlane) bool in region {
   if cp.operators_seeded { return true }
-  if local_meta_get(arena, cp.store, "ha_operators_seeded") == "1" {
+  if local_meta_get(cp.store, "ha_operators_seeded") == "1" {
     cp.operators_seeded = true
     return true
   }
-  seed := ha_seed_operators(arena, &cp.ha, cp.store)
+  seed := ha_seed_operators(&cp.ha, cp.store)
   if !seed.reached { return false }
   cp_stop_if_refused(cp, seed.conflict)
   local_meta_set(cp.store, "ha_operators_seeded", "1")
@@ -84,11 +81,11 @@ fn cp_seed_operators_locked(arena: *mem.Arena, cp: *ControlPlane) bool {
 // Sends the shared writes queued in the HA outbox to Postgres, in order (see `outbox_flush`); called
 // without cp.lock. The ids of the ones superseded by a newer shared write are added to
 // `superseded` (unless nil). Returns how many are left queued.
-fn cp_flush_outbox(arena: *mem.Arena, cp: *ControlPlane, superseded: *array.Array<i64>) i64 {
+fn cp_flush_outbox(cp: *ControlPlane, superseded: *[..]i64) i64 in region {
   if !cp.ha.enabled { return 0 }
   sync.lock(&cp.outbox_lock)
   defer sync.unlock(&cp.outbox_lock)
-  return outbox_flush(arena, cp.store, &cp.lock, ha_send_outbox_entry, &cp.ha, superseded)
+  return outbox_flush(cp.store, &cp.lock, ha_send_outbox_entry, &cp.ha, superseded)
 }
 
 // What became of a write queued in the outbox (`cp_share_queued`).
@@ -100,12 +97,11 @@ pub const ShareSuperseded: i32 = 2
 
 // Tries to send outbox entry `id` (0: none) now, and says what became of it. Called without
 // cp.lock.
-fn cp_share_queued(arena: *mem.Arena, cp: *ControlPlane, id: i64) i32 {
+fn cp_share_queued(cp: *ControlPlane, id: i64) i32 in region {
   if !cp.ha.enabled || id <= 0 { return ShareDone }
-  superseded := mem.push<array.Array<i64>>(arena)
-  superseded.* = array.make_borrowing<i64>(arena)
-  _ = cp_flush_outbox(arena, cp, superseded)
-  for x in superseded.items {
+  superseded: [..]i64
+  _ = cp_flush_outbox(cp, &superseded)
+  for x in superseded[..] {
     if x == id { return ShareSuperseded }
   }
   sync.lock(&cp.lock)
@@ -116,8 +112,8 @@ fn cp_share_queued(arena: *mem.Arena, cp: *ControlPlane, id: i64) i32 {
 }
 
 // The answer to a secret write another replica's newer write superseded.
-fn superseded_secret_error(arena: *mem.Arena, what: str, ns: str, name: str) str {
-  return strings.format(arena, "secret {}/{} was {} on this server, but another control-plane replica changed it first; that newer change is kept and yours was dropped (see the secret_write_superseded event). Retry it to apply it on top", ns, name, what)
+fn superseded_secret_error(what: str, ns: str, name: str) str in region {
+  return strings.format("secret {}/{} was {} on this server, but another control-plane replica changed it first; that newer change is kept and yours was dropped (see the secret_write_superseded event). Retry it to apply it on top", ns, name, what)
 }
 
 // Part of the answer to a write made here that the other replicas do not have yet.
@@ -164,18 +160,18 @@ fn change_error(outcome: i32) str {
 // revision in the history, no event), and the shared state is reloaded. When the connection broke
 // at COMMIT, whether it landed is read back; if that cannot be learned it is rolled back here
 // and the shared state reloaded, which holds it if it landed. Returns a Change* outcome.
-fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, secrets: []const SecretCipher) i32 {
+fn cp_finish_change_locked(cp: *ControlPlane, rev: HaRevision, secrets: []const SecretCipher) i32 in region {
   if !cp.ha.enabled {
     if !store_commit(cp.store) { return ChangeNotStored }
     cp_bump_version_locked(cp)
     return ChangeKept
   }
-  assigns := list_assignments(arena, cp.store) catch []
-  dns := list_dns_records(arena, cp.store) catch []
-  crs := list_custom_resources(arena, cp.store) catch []
-  seqs := mem.push_array<i64>(arena, secrets.len)
+  assigns := list_assignments(cp.store) catch []
+  dns := list_dns_records(cp.store) catch []
+  crs := list_custom_resources(cp.store) catch []
+  seqs := #alloc([]i64, secrets.len)
   for k in 0..seqs.len { seqs[k] = 0 }
-  published := cp_publish_locked(arena, cp, assigns, dns, crs, rev, secrets, seqs)
+  published := cp_publish_locked(cp, assigns, dns, crs, rev, secrets, seqs)
   if published == PublishOk {
     // The shared version of each secret the change wrote, which later writes here are based on.
     for k in 0..secrets.len {
@@ -186,11 +182,11 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
       return ChangeKept
     }
     console.eprintln("desk server: a change shared through PostgreSQL could not be committed to the local state store; reloading the shared state")
-    cp_reload_shared_locked(arena, cp)
+    cp_reload_shared_locked(cp)
     return ChangeNotStored
   }
   store_rollback(cp.store)
-  cp_reload_shared_locked(arena, cp)
+  cp_reload_shared_locked(cp)
   if published == PublishConflict { return ChangeRefused }
   if published == PublishUnknown { return ChangeUnknown }
   return ChangeUnshared
@@ -199,16 +195,16 @@ fn cp_finish_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision
 // How this replica changes volume records (see `VolumeLedger`): under --pg-url each change is
 // claimed in Postgres first. `in_change`: inside `store_begin`, so local records are written by
 // `volume_ledger_flush` once the change ended.
-fn cp_volume_ledger(arena: *mem.Arena, cp: *ControlPlane, in_change: bool) VolumeLedger {
+fn cp_volume_ledger(cp: *ControlPlane, in_change: bool) VolumeLedger {
   ctx: rawptr = if cp.ha.enabled { &cp.ha } else { nil }
-  return volume_ledger(arena, ha_write_volume, ctx, in_change)
+  return volume_ledger(ha_write_volume, ctx, in_change)
 }
 
 // A volume ledger for a caller that holds cp.lock with no change open: cp.lock is let go around
 // each claim, backend call and settle (see `VolumeLedger.release`).
-fn cp_volume_ledger_releasing(arena: *mem.Arena, cp: *ControlPlane) VolumeLedger {
+fn cp_volume_ledger_releasing(cp: *ControlPlane) VolumeLedger {
   ctx: rawptr = if cp.ha.enabled { &cp.ha } else { nil }
-  return volume_ledger_releasing(arena, ha_write_volume, ctx, &cp.lock)
+  return volume_ledger_releasing(ha_write_volume, ctx, &cp.lock)
 }
 
 // The HTTP status and message for a volume change refused by the shared ledger.
@@ -220,51 +216,53 @@ fn volume_claim_status(outcome: i32) u16 {
 // Loads (or makes) this replica's origin, and how far its events and audit records were copied
 // to Postgres; the origin is then claimed for this process (see `cp_keep_origin_locked`). `arena`
 // lives as long as the server.
-fn cp_init_event_sharing(arena: *mem.Arena, cp: *ControlPlane) {
-  cp.origin_arena = arena
-  rand_hex := kit.random_hex(arena, 12) catch "000000000000000000000000"
+fn cp_init_event_sharing(cp: *ControlPlane) in region {
+  rand_hex := kit.random_hex(12) catch "000000000000000000000000"
   // Tagged with the protocol this release speaks (see ha_protocol.dyn).
-  cp.origin_nonce = ha_protocol_nonce(arena, rand_hex)
+  cp.origin_nonce = ha_protocol_nonce(rand_hex)
   // Held while this process runs, released by the OS when it exits however it exits: holding it
   // proves no other process on this host runs on this state store, so a claim on the origin
   // recorded with the same holder is a previous process's that is gone.
-  lk := take_origin_lock(origin_lock_path(arena, cp.store.db_path))
+  lk := take_origin_lock(origin_lock_path(cp.store.db_path))
   cp.origin_lock = lk.file
   cp.origin_restarted = lk.held
-  cwd: str = process.current_directory(arena) catch ""
-  cp.origin_holder = origin_holder_name(arena, host_name(arena), cp.store.db_path, cwd)
-  origin := local_meta_get(arena, cp.store, "ha_event_origin")
+  cwd: str = process.current_directory() catch ""
+  cp.origin_holder = origin_holder_name(host_name(), cp.store.db_path, cwd)
+  origin := local_meta_get(cp.store, "ha_event_origin")
   if origin.len == 0 {
-    cp_mint_origin_locked(arena, cp, false)
+    cp_mint_origin_locked(cp, false)
   } else {
     cp.origin_candidate = origin
   }
-  cp.events_shared_upto = parse.value<i64>(local_meta_get(arena, cp.store, "ha_events_shared_upto")) catch 0
-  audit_upto := local_meta_get(arena, cp.store, "ha_audit_shared_upto")
+  cp.events_shared_upto = parse.value<i64>(local_meta_get(cp.store, "ha_events_shared_upto")) catch 0
+  audit_upto := local_meta_get(cp.store, "ha_audit_shared_upto")
   if audit_upto.len == 0 {
     // First start of this version: a v0.24 replica appended each record to the shared log itself
     // when it wrote it, so the records already here are there and are not copied again.
     cp.audit_shared_upto = max_audit_id(cp.store)
-    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
+    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format("{}", cp.audit_shared_upto))
   } else {
     cp.audit_shared_upto = parse.value<i64>(audit_upto) catch 0
   }
-  cp_keep_origin_locked(arena, cp, 0)
+  cp_keep_origin_locked(cp, 0)
 }
 
 // Takes a new origin for this replica's events and audit records. `skip_existing`: the records
 // already in this state store were copied by another process (this one started from a copy of
 // its state store, or from a backup older than what it copied), so only newer ones are copied.
-fn cp_mint_origin_locked(arena: *mem.Arena, cp: *ControlPlane, skip_existing: bool) {
-  origin := kit.random_hex(cp.origin_arena, 12) catch "000000000000000000000000"
-  local_meta_set(cp.store, "ha_event_origin", origin)
-  cp.origin_candidate = origin
+fn cp_mint_origin_locked(cp: *ControlPlane, skip_existing: bool) in region {
+  in cp.origin_cache.mem {
+    origin := kit.random_hex(12) catch "000000000000000000000000"
+    local_meta_set(cp.store, "ha_event_origin", origin)
+    #push(&cp.origin_cache.candidates, origin)
+    cp.origin_candidate = origin
+  }
   cp.event_origin = ""
   if skip_existing {
     cp.events_shared_upto = max_event_id(cp.store)
     cp.audit_shared_upto = max_audit_id(cp.store)
-    local_meta_set(cp.store, "ha_events_shared_upto", strings.format(arena, "{}", cp.events_shared_upto))
-    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
+    local_meta_set(cp.store, "ha_events_shared_upto", strings.format("{}", cp.events_shared_upto))
+    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format("{}", cp.audit_shared_upto))
   }
 }
 
@@ -275,32 +273,32 @@ fn cp_mint_origin_locked(arena: *mem.Arena, cp: *ControlPlane, skip_existing: bo
 // being renewed belongs to another live replica started from a copy of this state store, and a
 // new origin is made. So is one when Postgres already has records under it newer than this state
 // store's (it was restored from a backup), or when another process took it over.
-fn cp_keep_origin_locked(arena: *mem.Arena, cp: *ControlPlane, tick: u64) {
+fn cp_keep_origin_locked(cp: *ControlPlane, tick: u64) in region {
   if !cp.ha.enabled || cp.origin_candidate.len == 0 { return }
   now := now_unix_secs()
   if cp.event_origin.len > 0 {
     if tick % 5 != 0 { return }
-    if ha_renew_origin(arena, &cp.ha, cp.event_origin, cp.origin_nonce, now) == 0 {
+    if ha_renew_origin(&cp.ha, cp.event_origin, cp.origin_nonce, now) == 0 {
       console.eprintln("desk ha: another process took over this replica's origin '{}'; copying events and audit records under a new one", cp.event_origin)
-      cp_mint_origin_locked(arena, cp, false)
+      cp_mint_origin_locked(cp, false)
     }
     return
   }
-  claim := ha_claim_origin(arena, &cp.ha, cp.origin_candidate, cp.origin_nonce, cp.origin_holder, cp.origin_restarted, now)
+  claim := ha_claim_origin(&cp.ha, cp.origin_candidate, cp.origin_nonce, cp.origin_holder, cp.origin_restarted, now)
   if !claim.ok { return }
   if !claim.claimed {
     // Renewed in the last OriginClaimSecs by a process that is not provably gone: one started
     // from a copy of this state store elsewhere (or another process on this one). Copying goes
     // on at once under a new origin, without the records that one already copied.
     console.eprintln("desk ha: another live process holds origin '{}' (one started from a copy of this state store); using a new origin", cp.origin_candidate)
-    cp_mint_origin_locked(arena, cp, true)
+    cp_mint_origin_locked(cp, true)
     return
   }
-  ids := ha_origin_ids(arena, &cp.ha, cp.origin_candidate)
+  ids := ha_origin_ids(&cp.ha, cp.origin_candidate)
   if !ids.ok { return }
   if ids.audit > max_audit_id(cp.store) || ids.events > max_event_id(cp.store) {
     console.eprintln("desk ha: PostgreSQL holds records of origin '{}' this state store does not (it was restored from an older copy); using a new origin", cp.origin_candidate)
-    cp_mint_origin_locked(arena, cp, true)
+    cp_mint_origin_locked(cp, true)
     return
   }
   cp.event_origin = cp.origin_candidate
@@ -313,8 +311,8 @@ pub struct OriginLock {
 
 // The origin lock of the state store at `db_path` (one per state file: replicas may share a
 // directory).
-pub fn origin_lock_path(arena: *mem.Arena, db_path: str) str {
-  return strings.format(arena, "{}.ha-origin.lock", db_path)
+pub fn origin_lock_path(db_path: str) str in region {
+  return strings.format("{}.ha-origin.lock", db_path)
 }
 
 // Takes the exclusive lock on `path` without waiting; `held` false when another process holds it
@@ -334,11 +332,11 @@ pub fn take_origin_lock(path: str) OriginLock {
 
 // Names the host and state store a process runs on, as recorded with its origin claim: the
 // state file's absolute path (`db_path`, relative to `cwd`) on `host`.
-pub fn origin_holder_name(arena: *mem.Arena, host: str, db_path: str, cwd: str) str {
+pub fn origin_holder_name(host: str, db_path: str, cwd: str) str in region {
   if host.len == 0 { return "" }
-  if db_path.len > 0 && db_path[0] == '/' { return strings.format(arena, "{}:{}", host, db_path) }
+  if db_path.len > 0 && db_path[0] == '/' { return strings.format("{}:{}", host, db_path) }
   if cwd.len == 0 { return "" }
-  return strings.format(arena, "{}:{}/{}", host, cwd, db_path)
+  return strings.format("{}:{}/{}", host, cwd, db_path)
 }
 
 // How many events, and how many audit records, one pass copies to Postgres: a backlog (after
@@ -358,48 +356,48 @@ struct CopyResult {
 }
 
 // Reads the next batch to copy (under cp.lock: it reads the state store).
-fn cp_copy_batch_locked(arena: *mem.Arena, cp: *ControlPlane) CopyBatch {
+fn cp_copy_batch_locked(cp: *ControlPlane) CopyBatch in region {
   if !cp.ha.enabled || cp.event_origin.len == 0 { return .{} }
   return .{
     origin: cp.event_origin,
-    events: list_events_after(arena, cp.store, cp.events_shared_upto, CopyBatchSize),
-    audit: list_audit_after(arena, cp.store, cp.audit_shared_upto, CopyBatchSize),
+    events: list_events_after(cp.store, cp.events_shared_upto, CopyBatchSize),
+    audit: list_audit_after(cp.store, cp.audit_shared_upto, CopyBatchSize),
   }
 }
 
 // Copies a batch to Postgres. Needs no cp.lock: copying a record twice (two passes at once) keeps
 // it once.
-fn cp_copy_push(arena: *mem.Arena, cp: *ControlPlane, b: *const CopyBatch) CopyResult {
+fn cp_copy_push(cp: *ControlPlane, b: *const CopyBatch) CopyResult in region {
   r := CopyResult{}
-  if b.events.len > 0 { r.events = ha_share_events(arena, &cp.ha, b.origin, b.events) }
-  if b.audit.len > 0 { r.audit = ha_share_audit(arena, &cp.ha, b.origin, b.audit) }
+  if b.events.len > 0 { r.events = ha_share_events(&cp.ha, b.origin, b.events) }
+  if b.audit.len > 0 { r.audit = ha_share_audit(&cp.ha, b.origin, b.audit) }
   return r
 }
 
 // Notes how far a copied batch got (under cp.lock).
-fn cp_copy_done_locked(arena: *mem.Arena, cp: *ControlPlane, b: *const CopyBatch, r: CopyResult) {
+fn cp_copy_done_locked(cp: *ControlPlane, b: *const CopyBatch, r: CopyResult) in region {
   // A batch copied under an origin given up meanwhile does not move the new origin's positions.
   if b.origin != cp.event_origin { return }
   if r.events && b.events[b.events.len - 1].id > cp.events_shared_upto {
     cp.events_shared_upto = b.events[b.events.len - 1].id
-    local_meta_set(cp.store, "ha_events_shared_upto", strings.format(arena, "{}", cp.events_shared_upto))
+    local_meta_set(cp.store, "ha_events_shared_upto", strings.format("{}", cp.events_shared_upto))
   }
   if r.audit && b.audit[b.audit.len - 1].id > cp.audit_shared_upto {
     cp.audit_shared_upto = b.audit[b.audit.len - 1].id
-    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format(arena, "{}", cp.audit_shared_upto))
+    local_meta_set(cp.store, "ha_audit_shared_upto", strings.format("{}", cp.audit_shared_upto))
   }
 }
 
 // Copies the next batch now, for a request about to read the shared events or audit log, so it
 // sees this replica's latest. Called with cp.lock held, and returns with it held, but releases it
 // while it talks to Postgres.
-fn cp_copy_now_locked(arena: *mem.Arena, cp: *ControlPlane) {
-  b := cp_copy_batch_locked(arena, cp)
+fn cp_copy_now_locked(cp: *ControlPlane) in region {
+  b := cp_copy_batch_locked(cp)
   if b.events.len == 0 && b.audit.len == 0 { return }
   sync.unlock(&cp.lock)
-  r := cp_copy_push(arena, cp, &b)
+  r := cp_copy_push(cp, &b)
   sync.lock(&cp.lock)
-  cp_copy_done_locked(arena, cp, &b, r)
+  cp_copy_done_locked(cp, &b, r)
 }
 
 struct PendingLogPush {
@@ -413,75 +411,78 @@ struct PendingLogPush {
 }
 
 // Takes the live metrics and log tails other replicas received into this one's view.
-fn cp_pull_live_metrics(arena: *mem.Arena, cp: *ControlPlane) {
+fn cp_pull_live_metrics(cp: *ControlPlane) in region {
   if !cp.ha.enabled { return }
   since := cp.metrics_synced_ts
   started := now_unix_secs()
-  pulled := ha_pull_live_metrics(arena, &cp.ha, since)
+  pulled := ha_pull_live_metrics(&cp.ha, since)
   if !pulled.ok { return }
-  pushes := array.make_borrowing<PendingLogPush>(arena)
-  defer array.release(&pushes)
+  pushes: [..]PendingLogPush
   sync.lock(&cp.metrics_lock)
-  metrics_prepare_locked(cp)
   for r in pulled.rows {
-    idx := map.get(&cp.metrics_index, r.instance_id) catch cp.metrics.items.len
-    if idx < cp.metrics.items.len {
-      m := &cp.metrics.items[idx]
-      if m.updated_at >= r.updated_at { continue }
-      if m.node_name != r.node_name { m.node_name = strings.clone(cp.metrics_arena, r.node_name) }
-      if m.namespace != r.namespace { m.namespace = strings.clone(cp.metrics_arena, r.namespace) }
-      if m.workload != r.workload { m.workload = strings.clone(cp.metrics_arena, r.workload) }
-      m.cpu_pct = r.cpu_pct
-      m.mem_mib = r.mem_mib
-      if r.log_tail.len > 0 && m.log_tail != r.log_tail {
-        d := compute_log_delta(m.log_tail, r.log_tail)
+    idx := cp.metrics_cache.index[r.instance_id] catch cp.metrics_cache.items.len
+    if idx < cp.metrics_cache.items.len {
+      if cp.metrics_cache.items[idx].updated_at >= r.updated_at { continue }
+      in cp.metrics_cache.mem {
+        if cp.metrics_cache.items[idx].node_name != r.node_name { cp.metrics_cache.items[idx].node_name = #clone(r.node_name) }
+        if cp.metrics_cache.items[idx].namespace != r.namespace { cp.metrics_cache.items[idx].namespace = #clone(r.namespace) }
+        if cp.metrics_cache.items[idx].workload != r.workload { cp.metrics_cache.items[idx].workload = #clone(r.workload) }
+      }
+      cp.metrics_cache.items[idx].cpu_pct = r.cpu_pct
+      cp.metrics_cache.items[idx].mem_mib = r.mem_mib
+      if r.log_tail.len > 0 && cp.metrics_cache.items[idx].log_tail != r.log_tail {
+        d := compute_log_delta(cp.metrics_cache.items[idx].log_tail, r.log_tail)
         if d.delta.len > 0 {
-          array.push(&pushes, .{
+          #push(&pushes, .{
             ns: r.namespace,
             wl: r.workload,
             iid: r.instance_id,
             node: r.node_name,
-            delta: strings.clone(arena, d.delta),
+            delta: #clone(d.delta),
             reset: d.reset,
-            offset: m.log_offset + d.delta.len,
+            offset: cp.metrics_cache.items[idx].log_offset + d.delta.len,
           })
         }
-        live_metric_set_log(cp.metrics_arena, m, r.log_tail)
-        m.log_offset += d.delta.len
+        in cp.metrics_cache.mem {
+          live_metric_set_log(&cp.metrics_cache.items[idx], r.log_tail)
+        }
+        cp.metrics_cache.items[idx].log_offset += d.delta.len
       }
-      m.updated_at = r.updated_at
-      m.log_dirty = false
+      cp.metrics_cache.items[idx].updated_at = r.updated_at
+      cp.metrics_cache.items[idx].log_dirty = false
       continue
     }
-    lm := LiveMetric{
-      instance_id: strings.clone(cp.metrics_arena, r.instance_id),
-      node_name: strings.clone(cp.metrics_arena, r.node_name),
-      namespace: strings.clone(cp.metrics_arena, r.namespace),
-      workload: strings.clone(cp.metrics_arena, r.workload),
-      cpu_pct: r.cpu_pct,
-      mem_mib: r.mem_mib,
-      log_offset: r.log_tail.len,
-      updated_at: r.updated_at,
+    in cp.metrics_cache.mem {
+      lm := LiveMetric{
+        instance_id: #clone(r.instance_id),
+        node_name: #clone(r.node_name),
+        namespace: #clone(r.namespace),
+        workload: #clone(r.workload),
+        cpu_pct: r.cpu_pct,
+        mem_mib: r.mem_mib,
+        log_offset: r.log_tail.len,
+        updated_at: r.updated_at,
+      }
+      live_metric_set_log(&lm, r.log_tail)
+      new_i := cp.metrics_cache.items.len
+      #push(&cp.metrics_cache.items, lm)
+      cp.metrics_cache.index[cp.metrics_cache.items[new_i].instance_id] = new_i
     }
-    live_metric_set_log(cp.metrics_arena, &lm, r.log_tail)
-    new_i := cp.metrics.items.len
-    array.push(&cp.metrics, lm)
-    map.insert(&cp.metrics_index, cp.metrics.items[new_i].instance_id, new_i)
     if r.log_tail.len > 0 {
-      array.push(&pushes, .{
+      #push(&pushes, .{
         ns: r.namespace,
         wl: r.workload,
         iid: r.instance_id,
         node: r.node_name,
-        delta: strings.clone(arena, r.log_tail),
+        delta: #clone(r.log_tail),
         reset: true,
-        offset: lm.log_offset,
+        offset: r.log_tail.len,
       })
     }
   }
   sync.unlock(&cp.metrics_lock)
-  for p in pushes.items {
-    cp_publish_log_delta(arena, cp, p.ns, p.wl, p.iid, p.node, p.delta, p.reset, p.offset)
+  for p in pushes[..] {
+    cp_publish_log_delta(cp, p.ns, p.wl, p.iid, p.node, p.delta, p.reset, p.offset)
   }
   // Reports land with the reporting replica's clock: look back a little each time.
   cp.metrics_synced_ts = started - 5

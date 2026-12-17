@@ -1,9 +1,7 @@
 // Unified ClusterSnapshot collector powering `desk get`, `desk describe`, and `desk ui`
 // across both local SQLite state stores and remote `desk server` control planes.
 
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 
 pub struct WorkloadSummary {
@@ -35,9 +33,9 @@ pub struct InstanceView {
 }
 
 // The status of instance `iv` as shown to a person: with the reason, when there is one.
-pub fn instance_status_text(arena: *mem.Arena, iv: *const InstanceView) str {
+pub fn instance_status_text(iv: *const InstanceView) str in region {
   if iv.reason.len == 0 { return iv.status }
-  return strings.format(arena, "{} ({})", iv.status, iv.reason)
+  return strings.format("{} ({})", iv.status, iv.reason)
 }
 
 pub struct ClusterSnapshot {
@@ -56,40 +54,40 @@ pub struct ClusterSnapshot {
   error: str,
 }
 
-pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) ClusterSnapshot {
+pub fn collect_local_snapshot(store: *const StateStore) ClusterSnapshot in region {
   empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, store) catch empty_rev
+  rev := latest_revision(store) catch empty_rev
 
-  insts := refresh_instances(arena, store) catch []
-  nodes := list_nodes(arena, store) catch []
-  crs := list_custom_resources(arena, store) catch []
-  dns := list_dns_records(arena, store) catch []
-  events := list_events(arena, store, 50) catch []
-  secrets := list_secrets(arena, store) catch []
+  insts := refresh_instances(store) catch []
+  nodes := list_nodes(store) catch []
+  crs := list_custom_resources(store) catch []
+  dns := list_dns_records(store) catch []
+  events := list_events(store, 50) catch []
+  secrets := list_secrets(store) catch []
 
   // Collect OCI metrics in a single batched `<cli> stats --no-stream` call instead of N calls.
-  oci_cids := array.make_in<str>(arena)
-  oci_map := mem.push_array<isize>(arena, insts.len)
+  oci_cids: [..]str
+  oci_map := #alloc([]isize, insts.len)
   for i in 0..insts.len {
     oci_map[i] = -1
     if insts[i].runtime == "oci" && insts[i].status == "running" && insts[i].container_id.len > 0 {
-      oci_map[i] = #cast(isize, oci_cids.items.len)
-      array.push(&oci_cids, insts[i].container_id)
+      oci_map[i] = #cast(isize, oci_cids.len)
+      #push(&oci_cids, insts[i].container_id)
     }
   }
-  oci_metrics := collect_oci_metrics_batch(arena, oci_cids.items)
+  oci_metrics := collect_oci_metrics_batch(oci_cids[..])
 
-  views := array.make_borrowing<InstanceView>(arena)
+  views: [..]InstanceView
   for i in 0..insts.len {
     inst := &insts[i]
     m: InstanceMetrics = if oci_map[i] >= 0 {
       oci_metrics[#cast(usize, oci_map[i])]
     } else if inst.status == "running" {
-      collect_instance_metrics(arena, inst)
+      collect_instance_metrics(inst)
     } else {
       .{}
     }
-    array.push(&views, .{
+    #push(&views, .{
       id: inst.id,
       namespace: inst.namespace,
       workload: inst.workload,
@@ -105,21 +103,21 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
     })
   }
 
-  wls := array.make_borrowing<WorkloadSummary>(arena)
+  wls: [..]WorkloadSummary
   if rev.id > 0 && rev.canonical_dcf.len > 0 {
-    parsed := parse_stored_cluster_source(arena, rev.canonical_dcf, "rev.dcf")
+    parsed := parse_stored_cluster_source(rev.canonical_dcf, "rev.dcf")
     if parsed.ok {
-      expanded := expand_cluster_resources(arena, store, &parsed.cluster)
+      expanded := expand_cluster_resources(store, &parsed.cluster)
       src_cluster := if expanded.ok { &expanded.cluster } else { &parsed.cluster }
       for w in src_cluster.workloads {
         ready_n: u32 = 0
-        for iv in views.items {
+        for iv in views[..] {
           is_ready := (iv.status == "running" || (w.mode == "job" && iv.status == "completed")) && iv.healthy
           if iv.namespace == w.namespace && iv.workload == w.name && is_ready {
             ready_n += 1
           }
         }
-        array.push(&wls, .{
+        #push(&wls, .{
           namespace: w.namespace,
           name: w.name,
           runtime: runtime_name(w.runtime),
@@ -138,9 +136,9 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
     cluster_name: cname,
     revision: rev.id,
     cluster_hash: rev.cluster_hash,
-    mode: strings.format(arena, "local ({})", store.db_path),
-    workloads: wls.items,
-    instances: views.items,
+    mode: strings.format("local ({})", store.db_path),
+    workloads: wls[..],
+    instances: views[..],
     nodes: nodes,
     resources: crs,
     dns: dns,
@@ -150,10 +148,10 @@ pub fn collect_local_snapshot(arena: *mem.Arena, store: *const StateStore) Clust
   }
 }
 
-pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) ClusterSnapshot {
-  st_resp := cp_request(arena, server_url, token, "GET", "/api/v1/status", "")
+pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in region {
+  st_resp := cp_request(server_url, token, "GET", "/api/v1/status", "")
   if !st_resp.ok { return .{ ok: false, error: st_resp.error } }
-  st_json := json.parse_borrowed(arena, st_resp.body) catch {
+  st_json := json.parse_borrowed(st_resp.body) catch {
     return .{ ok: false, error: "invalid JSON from /api/v1/status" }
   }
 
@@ -161,8 +159,8 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
   rev := json.get<i64>(st_json, "revision") catch 0
   chash := json.get<str>(st_json, "hash") catch ""
 
-  views := array.make_borrowing<InstanceView>(arena)
-  wls := array.make_borrowing<WorkloadSummary>(arena)
+  views: [..]InstanceView
+  wls: [..]WorkloadSummary
 
   arr := json.object_get(st_json, "assignments")
   if json.is_array(arr) {
@@ -180,15 +178,15 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
           healthy: json.get<bool>(item, "healthy") catch false,
           port: json.get<i64>(item, "port") catch 0,
         }
-        array.push(&views, iv)
+        #push(&views, iv)
 
         // Aggregate into WorkloadSummary list
         found := false
-        for i in 0..wls.items.len {
-          if wls.items[i].namespace == iv.namespace && wls.items[i].name == iv.workload {
-            wls.items[i].desired += 1
+        for i in 0..wls.len {
+          if wls[i].namespace == iv.namespace && wls[i].name == iv.workload {
+            wls[i].desired += 1
             if iv.status == "running" && iv.healthy {
-              wls.items[i].ready += 1
+              wls[i].ready += 1
             }
             found = true
             break
@@ -196,7 +194,7 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
         }
         if !found {
           r0: u32 = if iv.status == "running" && iv.healthy { 1 } else { 0 }
-          array.push(&wls, .{
+          #push(&wls, .{
             namespace: iv.namespace,
             name: iv.workload,
             runtime: "scheduled",
@@ -211,16 +209,16 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
   }
 
   // Fetch nodes
-  nodes := array.make_borrowing<NodeRecord>(arena)
-  n_resp := cp_request(arena, server_url, token, "GET", "/api/v1/nodes", "")
+  nodes: [..]NodeRecord
+  n_resp := cp_request(server_url, token, "GET", "/api/v1/nodes", "")
   if n_resp.ok {
-    n_json := json.parse_borrowed(arena, n_resp.body) catch &json.Nil
+    n_json := json.parse_borrowed(n_resp.body) catch &json.Nil
     n_arr := json.object_get(n_json, "nodes")
     if json.is_array(n_arr) {
       it := n_arr.first
       for it != nil {
         if json.is_object(it) {
-          array.push(&nodes, .{
+          #push(&nodes, .{
             name: json.get<str>(it, "name") catch "",
             address: json.get<str>(it, "address") catch "",
             labels_dcf: json.get<str>(it, "labels_dcf") catch "",
@@ -238,16 +236,16 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
   }
 
   // Fetch custom resources
-  crs := array.make_borrowing<CustomResourceRecord>(arena)
-  r_resp := cp_request(arena, server_url, token, "GET", "/api/v1/resources", "")
+  crs: [..]CustomResourceRecord
+  r_resp := cp_request(server_url, token, "GET", "/api/v1/resources", "")
   if r_resp.ok {
-    r_json := json.parse_borrowed(arena, r_resp.body) catch &json.Nil
+    r_json := json.parse_borrowed(r_resp.body) catch &json.Nil
     r_arr := json.object_get(r_json, "resources")
     if json.is_array(r_arr) {
       it := r_arr.first
       for it != nil {
         if json.is_object(it) {
-          array.push(&crs, .{
+          #push(&crs, .{
             namespace: json.get<str>(it, "namespace") catch "default",
             kind: json.get<str>(it, "kind") catch "",
             name: json.get<str>(it, "name") catch "",
@@ -263,16 +261,16 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
   }
 
   // Fetch DNS
-  dns := array.make_borrowing<DnsRecord>(arena)
-  d_resp := cp_request(arena, server_url, token, "GET", "/api/v1/dns", "")
+  dns: [..]DnsRecord
+  d_resp := cp_request(server_url, token, "GET", "/api/v1/dns", "")
   if d_resp.ok {
-    d_json := json.parse_borrowed(arena, d_resp.body) catch &json.Nil
+    d_json := json.parse_borrowed(d_resp.body) catch &json.Nil
     d_arr := json.object_get(d_json, "records")
     if json.is_array(d_arr) {
       it := d_arr.first
       for it != nil {
         if json.is_object(it) {
-          array.push(&dns, .{
+          #push(&dns, .{
             fqdn: json.get<str>(it, "fqdn") catch "",
             address: json.get<str>(it, "address") catch "",
             port: json.get<i64>(it, "port") catch 0,
@@ -286,16 +284,16 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
   }
 
   // Fetch Events
-  events := array.make_borrowing<EventRecord>(arena)
-  e_resp := cp_request(arena, server_url, token, "GET", "/api/v1/events", "")
+  events: [..]EventRecord
+  e_resp := cp_request(server_url, token, "GET", "/api/v1/events", "")
   if e_resp.ok {
-    e_json := json.parse_borrowed(arena, e_resp.body) catch &json.Nil
+    e_json := json.parse_borrowed(e_resp.body) catch &json.Nil
     e_arr := json.object_get(e_json, "events")
     if json.is_array(e_arr) {
       it := e_arr.first
       for it != nil {
         if json.is_object(it) {
-          array.push(&events, .{
+          #push(&events, .{
             id: json.get<i64>(it, "id") catch 0,
             namespace: json.get<str>(it, "namespace") catch "",
             workload: json.get<str>(it, "workload") catch "",
@@ -310,16 +308,16 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
   }
 
   // Fetch Secrets metadata
-  secrets := array.make_borrowing<SecretMeta>(arena)
-  sec_resp := cp_request(arena, server_url, token, "GET", "/api/v1/secrets", "")
+  secrets: [..]SecretMeta
+  sec_resp := cp_request(server_url, token, "GET", "/api/v1/secrets", "")
   if sec_resp.ok {
-    sec_json := json.parse_borrowed(arena, sec_resp.body) catch &json.Nil
+    sec_json := json.parse_borrowed(sec_resp.body) catch &json.Nil
     sec_arr := json.object_get(sec_json, "secrets")
     if json.is_array(sec_arr) {
       it := sec_arr.first
       for it != nil {
         if json.is_object(it) {
-          array.push(&secrets, .{
+          #push(&secrets, .{
             namespace: json.get<str>(it, "namespace") catch "default",
             name: json.get<str>(it, "name") catch "",
             updated_at: json.get<i64>(it, "updated_at") catch 0,
@@ -334,24 +332,24 @@ pub fn collect_remote_snapshot(arena: *mem.Arena, server_url: str, token: str) C
     cluster_name: cname,
     revision: rev,
     cluster_hash: chash,
-    mode: strings.format(arena, "remote ({})", server_url),
-    workloads: wls.items,
-    instances: views.items,
-    nodes: nodes.items,
-    resources: crs.items,
-    dns: dns.items,
-    events: events.items,
-    secrets: secrets.items,
+    mode: strings.format("remote ({})", server_url),
+    workloads: wls[..],
+    instances: views[..],
+    nodes: nodes[..],
+    resources: crs[..],
+    dns: dns[..],
+    events: events[..],
+    secrets: secrets[..],
     ok: true,
   }
 }
 
-pub fn format_describe(arena: *mem.Arena, snap: *const ClusterSnapshot, target: str) str {
-  b := strings.Builder{ arena: arena }
+pub fn format_describe(snap: *const ClusterSnapshot, target: str) str in region {
+  b := strings.Builder{}
   // Check custom resource match first ("kind/name" or bare name)
   for cr in snap.resources {
-    full := strings.format(arena, "{}/{}", cr.kind, cr.name)
-    ns_full := strings.format(arena, "{}/{}", cr.namespace, cr.name)
+    full := strings.format("{}/{}", cr.kind, cr.name)
+    ns_full := strings.format("{}/{}", cr.namespace, cr.name)
     if target == full || target == cr.name || target == ns_full {
       strings.push_format(&b, "Resource:  {}/{}\n", cr.kind, cr.name)
       strings.push_format(&b, "Namespace: {}\n", cr.namespace)
@@ -389,7 +387,7 @@ pub fn format_describe(arena: *mem.Arena, snap: *const ClusterSnapshot, target: 
 
   // Check workload match ("ns/name" or bare name)
   for w in snap.workloads {
-    full := strings.format(arena, "{}/{}", w.namespace, w.name)
+    full := strings.format("{}/{}", w.namespace, w.name)
     if target == full || target == w.name {
       strings.push_format(&b, "Workload:  {}/{}\n", w.namespace, w.name)
       strings.push_format(&b, "Runtime:   {}\n", w.runtime)
@@ -415,5 +413,5 @@ pub fn format_describe(arena: *mem.Arena, snap: *const ClusterSnapshot, target: 
     }
   }
 
-  return strings.format(arena, "no workload, node, or custom resource matching '{}'\n", target)
+  return strings.format("no workload, node, or custom resource matching '{}'\n", target)
 }

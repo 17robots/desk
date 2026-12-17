@@ -8,8 +8,6 @@
 
 use "core/io"
 use "core/parse"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use pgdb "std/db/postgres"
@@ -68,7 +66,17 @@ struct PgPoolSlot {
   tls_sess: *kitpg.TlsSession,
 }
 
-pub struct HaPostgres {
+nocopy struct HaReleasesState {
+  mem: region,
+  releases: [..]VolumeRelease,
+}
+
+nocopy struct HaRefusalState {
+  mem: region,
+  refusal: str,
+}
+
+pub nocopy struct HaPostgres {
   enabled: bool,
   is_leader: bool,
   pg_url: str,
@@ -91,9 +99,8 @@ pub struct HaPostgres {
   assignments_next_seq: i64,
   operators_next_seq: i64,
   // Volume claims whose COMMIT got no answer and could not be read back (`VolumeUnknown`), to be
-  // released by `ha_release_volume_claims`; their strings live in `release_arena`.
-  releases: array.Array<VolumeRelease>,
-  release_arena: *mem.Arena,
+  // released by `ha_release_volume_claims`; their strings live in `releases_state.mem`.
+  releases_state: HaReleasesState,
   lock: sync.Mutex,
   pool: [PgPoolSize]PgPoolSlot,
   pool_hits: u64,
@@ -103,18 +110,16 @@ pub struct HaPostgres {
   // has, the pool hands out no connection, so nothing is read or written before it. Under
   // pool_lock.
   protocol_ok: bool,
-  // Why this replica may not run on this database ("" while it may), in `refusal_arena`; under
-  // `lock`.
-  refusal: str,
-  refusal_arena: *mem.Arena,
+  // Why this replica may not run on this database ("" while it may); under `lock`.
+  refusal_state: HaRefusalState,
   // This replica's origin and holder as its previous process claimed them (see
   // `ha_protocol_refusal`), set before the first connection.
   self_origin: str,
   self_holder: str,
 }
 
-pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
-  p := kitpg.parse_url(arena, url)
+pub fn parse_pg_url(url: str) PgUrl in region {
+  p := kitpg.parse_url(url)
   return .{
     user: p.user,
     password: p.password,
@@ -128,27 +133,26 @@ pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
   }
 }
 
-fn pg_env_or(arena: *mem.Arena, name: str) str {
-  return kit.env_or(arena, name, "")
+fn pg_env_or(name: str) str in region {
+  return kit.env_or(name, "")
 }
 
 // Dials TCP and negotiates TLS per libpq sslmode/PGSSLMODE/PGSSLROOTCERT/~/.postgresql/root.crt.
 fn pg_connect_transport(
-  arena: *mem.Arena,
   parsed: *const PgUrl,
   out_conn: *net.Connection,
   out_tls: **kitpg.TlsSession,
   out_cli: *pgdb.Client,
-) bool {
+) bool in region {
   mode: str = ""
-  mode_err := kitpg.effective_sslmode(parsed.sslmode, pg_env_or(arena, "PGSSLMODE"), &mode)
+  mode_err := kitpg.effective_sslmode(parsed.sslmode, pg_env_or("PGSSLMODE"), &mode)
   if mode_err.len > 0 {
     console.eprintln("desk ha: {}", mode_err)
     return false
   }
-  home := pg_env_or(arena, "HOME")
-  def_ca := kitpg.default_root_cert(arena, home)
-  ca := kitpg.root_cert(pg_env_or(arena, "PGSSLROOTCERT"), def_ca, def_ca.len > 0 && fs.exists(def_ca))
+  home := pg_env_or("HOME")
+  def_ca := kitpg.default_root_cert(home)
+  ca := kitpg.root_cert(pg_env_or("PGSSLROOTCERT"), def_ca, def_ca.len > 0 && fs.exists(def_ca))
   verify: kitpg.TlsVerify = .None
   if kitpg.wants_tls(mode) {
     verr := kitpg.tls_verify_mode(mode, ca, &verify)
@@ -157,7 +161,7 @@ fn pg_connect_transport(
       return false
     }
   }
-  conn := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
+  conn := connect_tcp_host_ipv4(parsed.host, parsed.port) catch { return false }
   out_conn.* = conn
   out_tls.* = nil
   if kitpg.wants_tls(mode) {
@@ -165,7 +169,7 @@ fn pg_connect_transport(
       if err == .Unsupported && mode == "prefer" {
         // Server declined TLS under sslmode=prefer: reconnect cleanly in plaintext.
         net.connection_close(out_conn)
-        plain := connect_tcp_host_ipv4(arena, parsed.host, parsed.port) catch { return false }
+        plain := connect_tcp_host_ipv4(parsed.host, parsed.port) catch { return false }
         out_conn.* = plain
         out_cli.* = pgdb.client(net.connection_reader(out_conn), net.connection_writer(out_conn))
         return true
@@ -190,7 +194,7 @@ pub fn namespace_advisory_lock_id(ns: str) i64 {
   return (#cast(i64, 0x44534B01) << 32) | #cast(i64, h)
 }
 
-pub fn ha_init(_arena: *mem.Arena, pg_url: str) HaPostgres {
+pub fn ha_init(pg_url: str) HaPostgres {
   if pg_url.len == 0 {
     return .{ enabled: false, is_leader: true, lock: sync.mutex(), pool_lock: sync.mutex() }
   }
@@ -242,8 +246,8 @@ const PgReplyTimeout: i64 = 45 * time.Second
 // "database", NUL, this value, NUL: a value of "<db>" NUL "application_name" NUL "<name>" adds the
 // parameter (a test checks the bytes). Set at startup, the name is kept by a pooler that replays
 // startup parameters rather than session SETs; PgSessionSql sets it again on the session itself.
-fn pg_startup_database(arena: *mem.Arena, database: str) str {
-  b := strings.Builder{ arena: arena }
+fn pg_startup_database(database: str) str in region {
+  b := strings.Builder{}
   strings.push(&b, database)
   strings.push_byte(&b, 0)
   strings.push(&b, "application_name")
@@ -253,10 +257,10 @@ fn pg_startup_database(arena: *mem.Arena, database: str) str {
 }
 
 // Sets up a new session (`PgSessionSql`, and the reply timeout on its socket). False when it failed.
-fn pg_session_setup(arena: *mem.Arena, conn: *net.Connection, cli: *pgdb.Client) bool {
+fn pg_session_setup(conn: *net.Connection, cli: *pgdb.Client) bool in region {
   socket.receive_timeout(conn.descriptor, PgReplyTimeout) catch {}
   socket.send_timeout(conn.descriptor, PgReplyTimeout) catch {}
-  res := pgdb.query(cli, arena, PgSessionSql) catch { return false }
+  res := pgdb.query(cli, PgSessionSql) catch { return false }
   return !res.has_error
 }
 
@@ -274,11 +278,11 @@ fn pg_close_slot_conn(slot: *PgPoolSlot) {
   }
 }
 
-fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
-  parsed := parse_pg_url(arena, pg_url)
+fn pg_dial_slot(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool in region {
+  parsed := parse_pg_url(pg_url)
   if !parsed.ok { return false }
-  if !pg_connect_transport(arena, &parsed, &slot.conn, &slot.tls_sess, &slot.client) { return false }
-  pgdb.startup(&slot.client, arena, parsed.user, pg_startup_database(arena, parsed.database), parsed.password) catch {
+  if !pg_connect_transport(&parsed, &slot.conn, &slot.tls_sess, &slot.client) { return false }
+  pgdb.startup(&slot.client, parsed.user, pg_startup_database(parsed.database), parsed.password) catch {
     if slot.tls_sess != nil {
       kitpg.tls_close(slot.tls_sess)
       slot.tls_sess = nil
@@ -286,7 +290,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
     net.connection_close(&slot.conn)
     return false
   }
-  if !pg_session_setup(arena, &slot.conn, &slot.client) {
+  if !pg_session_setup(&slot.conn, &slot.client) {
     if slot.tls_sess != nil {
       kitpg.tls_close(slot.tls_sess)
       slot.tls_sess = nil
@@ -295,7 +299,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
     return false
   }
   if init_schema {
-    res := pgdb.query(&slot.client, arena, PgInitSchemaSql) catch {
+    res := pgdb.query(&slot.client, PgInitSchemaSql) catch {
       if slot.tls_sess != nil {
         kitpg.tls_close(slot.tls_sess)
         slot.tls_sess = nil
@@ -318,7 +322,7 @@ fn pg_dial_slot(arena: *mem.Arena, pg_url: str, slot: *PgPoolSlot, init_schema: 
 
 // Acquires an idle PostgreSQL connection from the 8-slot pool (or dials a fresh slot).
 // Returns slot index `< PgPoolSize` on success, or `PgPoolSize` on failure.
-fn ha_pool_acquire(arena: *mem.Arena, ha: *HaPostgres) usize {
+fn ha_pool_acquire(ha: *HaPostgres) usize in region {
   if !ha.enabled { return PgPoolSize }
   for _attempt in 0..40 {
     sync.lock(&ha.pool_lock)
@@ -348,7 +352,7 @@ fn ha_pool_acquire(arena: *mem.Arena, ha: *HaPostgres) usize {
     sync.unlock(&ha.pool_lock)
 
     if free_idx < PgPoolSize {
-      if pg_dial_slot(arena, ha.pg_url, &ha.pool[free_idx], need_schema) {
+      if pg_dial_slot(ha.pg_url, &ha.pool[free_idx], need_schema) {
         sync.lock(&ha.pool_lock)
         ha.pool_dials += 1
         if need_schema { ha.schema_ready = true }
@@ -388,11 +392,11 @@ pub struct HaQueryResult {
 }
 
 // Runs one parameterized statement on a pooled connection.
-pub fn ha_query(arena: *mem.Arena, ha: *HaPostgres, sql: str, params: []const str) HaQueryResult {
+pub fn ha_query(ha: *HaPostgres, sql: str, params: []const str) HaQueryResult in region {
   if !ha.enabled { return .{} }
-  idx := ha_pool_acquire(arena, ha)
+  idx := ha_pool_acquire(ha)
   if idx >= PgPoolSize { return .{} }
-  res := pgdb.query_params(&ha.pool[idx].client, arena, sql, params) catch {
+  res := pgdb.query_params(&ha.pool[idx].client, sql, params) catch {
     ha_pool_release(ha, idx, false)
     return .{}
   }
@@ -425,16 +429,16 @@ fn ha_disconnect_locked(ha: *HaPostgres) {
   }
 }
 
-fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
+fn ha_ensure_connected_locked(ha: *HaPostgres) bool in region {
   if !ha.enabled { return false }
   if ha.connected { return true }
-  parsed := parse_pg_url(arena, ha.pg_url)
+  parsed := parse_pg_url(ha.pg_url)
   if !parsed.ok {
     console.eprintln("desk ha: invalid --pg-url: {}", parsed.why)
     return false
   }
-  if !pg_connect_transport(arena, &parsed, &ha.conn, &ha.tls_sess, &ha.client) { return false }
-  pgdb.startup(&ha.client, arena, parsed.user, pg_startup_database(arena, parsed.database), parsed.password) catch {
+  if !pg_connect_transport(&parsed, &ha.conn, &ha.tls_sess, &ha.client) { return false }
+  pgdb.startup(&ha.client, parsed.user, pg_startup_database(parsed.database), parsed.password) catch {
     if ha.tls_sess != nil {
       kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
@@ -442,7 +446,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
     net.connection_close(&ha.conn)
     return false
   }
-  if !pg_session_setup(arena, &ha.conn, &ha.client) {
+  if !pg_session_setup(&ha.conn, &ha.client) {
     if ha.tls_sess != nil {
       kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
@@ -450,7 +454,7 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
     net.connection_close(&ha.conn)
     return false
   }
-  res := pgdb.query(&ha.client, arena, PgInitSchemaSql) catch {
+  res := pgdb.query(&ha.client, PgInitSchemaSql) catch {
     if ha.tls_sess != nil {
       kitpg.tls_close(ha.tls_sess)
       ha.tls_sess = nil
@@ -471,17 +475,19 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
   sync.unlock(&ha.pool_lock)
   if !checked {
     // Before anything else is read or written (see ha_protocol.dyn).
-    st := ha_read_protocol_state(arena, &ha.client, now_unix_secs(), true)
-    st.allow_legacy_sessions = csi_env(arena, HaAllowLegacySessionsEnv, "") == "1"
-    refusal := if st.reached { ha_protocol_refusal(arena, HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) } else { "" }
+    st := ha_read_protocol_state(&ha.client, now_unix_secs(), true)
+    st.allow_legacy_sessions = csi_env(HaAllowLegacySessionsEnv, "") == "1"
+    refusal := if st.reached { ha_protocol_refusal(HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) } else { "" }
     if refusal.len == 0 && st.legacy_session.len > 0 {
       // A weak sign, or one the operator said to let pass: reported, not refused.
       console.eprintln("desk ha: a session that may be an older desk server's is connected to this PostgreSQL database (it sets no application_name and {}); starting anyway", st.legacy_session)
     }
     if !st.reached || refusal.len > 0 {
       if refusal.len > 0 {
-        if ha.refusal_arena == nil { ha.refusal_arena = mem.arena_alloc(0) }
-        ha.refusal = strings.clone(ha.refusal_arena, refusal)
+        ha.refusal_state = HaRefusalState{}
+        in ha.refusal_state.mem {
+          ha.refusal_state.refusal = #clone(refusal)
+        }
       }
       pgdb.terminate(&ha.client) catch {}
       if ha.tls_sess != nil {
@@ -501,18 +507,17 @@ fn ha_ensure_connected_locked(arena: *mem.Arena, ha: *HaPostgres) bool {
 }
 
 // Why this replica may not run on this database ("" while it may; see ha_protocol.dyn).
-pub fn ha_refusal(arena: *mem.Arena, ha: *HaPostgres) str {
+pub fn ha_refusal(ha: *HaPostgres) str in region {
   sync.lock(&ha.lock)
   defer sync.unlock(&ha.lock)
-  return strings.clone(arena, ha.refusal)
+  return #clone(ha.refusal_state.refusal)
 }
 
 pub fn ha_disconnect(ha: *HaPostgres) {
   sync.lock(&ha.lock)
   ha_disconnect_locked(ha)
-  if ha.refusal_arena != nil { mem.arena_release(ha.refusal_arena) }
-  ha.refusal_arena = nil
-  ha.refusal = ""
+  ha.refusal_state = HaRefusalState{}
+  ha.releases_state = HaReleasesState{}
   sync.unlock(&ha.lock)
   sync.lock(&ha.pool_lock)
   for i in 0..PgPoolSize {
@@ -532,16 +537,16 @@ pub fn ha_is_leader(ha: *HaPostgres) bool {
   return v
 }
 
-pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
+pub fn ha_elect_leader(ha: *HaPostgres) bool in region {
   if !ha.enabled { return true }
   sync.lock(&ha.lock)
   defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(arena, ha) {
+  if !ha_ensure_connected_locked(ha) {
     ha.is_leader = false
     return false
   }
-  sql := strings.format(arena, "SELECT pg_try_advisory_lock({})", DeskLeaderLockId)
-  res := pgdb.query(&ha.client, arena, sql) catch {
+  sql := strings.format("SELECT pg_try_advisory_lock({})", DeskLeaderLockId)
+  res := pgdb.query(&ha.client, sql) catch {
     ha_disconnect_locked(ha)
     return false
   }
@@ -562,14 +567,14 @@ pub fn ha_elect_leader(arena: *mem.Arena, ha: *HaPostgres) bool {
 
 // Takes transaction advisory lock `id` (see the lock order at DeskLeaderLockId). Fails, like any
 // statement, after the session's lock_timeout.
-fn pg_lock(arena: *mem.Arena, cli: *pgdb.Client, id: i64, healthy: *bool) bool {
+fn pg_lock(cli: *pgdb.Client, id: i64, healthy: *bool) bool in region {
   none: [0]str
-  return pg_tx_step(arena, cli, strings.format(arena, "SELECT pg_advisory_xact_lock({})", id), none[..], healthy)
+  return pg_tx_step(cli, strings.format("SELECT pg_advisory_xact_lock({})", id), none[..], healthy)
 }
 
 // Runs one statement of a transaction; `healthy` turns false when the connection broke.
-fn pg_tx_step(arena: *mem.Arena, cli: *pgdb.Client, sql: str, params: []const str, healthy: *bool) bool {
-  res := pgdb.query_params(cli, arena, sql, params) catch {
+fn pg_tx_step(cli: *pgdb.Client, sql: str, params: []const str, healthy: *bool) bool in region {
+  res := pgdb.query_params(cli, sql, params) catch {
     healthy.* = false
     return false
   }

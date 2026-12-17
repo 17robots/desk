@@ -1,8 +1,6 @@
 // Bidirectional TCP port forwarding (`desk port-forward`).
 
 use "core/io"
-use "heap/mem"
-use "heap/strings"
 use "std/console"
 use "std/net"
 use "std/net/socket"
@@ -23,36 +21,65 @@ fn pf_copy_loop(p: *PfPipe) {
   }
 }
 
-struct PfConnCtx {
+const MaxPfSlots: usize = 128
+
+nocopy struct PfConnCtx {
+  mem: region,
   client: net.Connection,
   target_host: str,
   target_port: u16,
-  arena: *mem.Arena,
+  in_use: bool,
+  thread: *posix.Thread,
   ready_lock: sync.Mutex,
+}
+
+g_pf_lock: sync.Mutex
+g_pf_slots: [MaxPfSlots]PfConnCtx
+
+fn acquire_pf_slot() *PfConnCtx {
+  sync.lock(&g_pf_lock)
+  defer sync.unlock(&g_pf_lock)
+  for i in 0..MaxPfSlots {
+    if !g_pf_slots[i].in_use {
+      g_pf_slots[i].in_use = true
+      return &g_pf_slots[i]
+    }
+  }
+  return nil
+}
+
+fn release_pf_slot(ctx: *PfConnCtx) {
+  sync.lock(&g_pf_lock)
+  ctx.target_host = ""
+  ctx.thread = nil
+  #clear(&ctx.mem)
+  ctx.in_use = false
+  sync.unlock(&g_pf_lock)
 }
 
 fn pf_handle_conn(ctx: *PfConnCtx) {
   sync.lock(&ctx.ready_lock)
   sync.unlock(&ctx.ready_lock)
-  mem.arena_transfer(ctx.arena)
   defer {
     net.connection_close(&ctx.client)
-    mem.arena_release(ctx.arena)
+    release_pf_slot(ctx)
   }
-  upstream := connect_tcp_host_ipv4(ctx.arena, ctx.target_host, ctx.target_port) catch {
-    return
-  }
-  defer net.connection_close(&upstream)
+  region {
+    upstream := connect_tcp_host_ipv4(ctx.target_host, ctx.target_port) catch {
+      return
+    }
+    defer net.connection_close(&upstream)
 
-  p1 := PfPipe{ src: &ctx.client, dst: &upstream }
-  p2 := PfPipe{ src: &upstream, dst: &ctx.client }
-  no_t: *posix.Thread = nil
-  th := posix.spawn<PfPipe>(ctx.arena, pf_copy_loop, &p1, .{ stack_size: 256 * mem.KiB }) catch no_t
-  pf_copy_loop(&p2)
-  socket.shutdown(ctx.client.descriptor, socket.ShutdownBoth) catch {}
-  socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
-  if th != nil {
-    posix.join(th) catch {}
+    p1 := PfPipe{ src: &ctx.client, dst: &upstream }
+    p2 := PfPipe{ src: &upstream, dst: &ctx.client }
+    no_t: *posix.Thread = nil
+    th := posix.spawn<PfPipe>(pf_copy_loop, &p1, .{ stack_size: 256 * 1024 }) catch no_t
+    pf_copy_loop(&p2)
+    socket.shutdown(ctx.client.descriptor, socket.ShutdownBoth) catch {}
+    socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
+    if th != nil {
+      posix.join(th) catch {}
+    }
   }
 }
 
@@ -63,20 +90,23 @@ pub fn run_port_forward(local_port: u16, target_host: str, target_port: u16) !io
   console.println("Forwarding 127.0.0.1:{} -> {}:{} (Ctrl+C to stop)...", local_port, target_host, target_port)
   for {
     client := try net.listener_accept(&ln)
-    ca := mem.arena_alloc(0)
-    ctx := mem.push<PfConnCtx>(ca)
-    ctx.* = .{
-      client: client,
-      target_host: strings.clone(ca, target_host),
-      target_port: target_port,
-      arena: ca,
-      ready_lock: sync.mutex(),
+    ctx := acquire_pf_slot()
+    if ctx == nil {
+      net.connection_close(&client)
+      continue
     }
+    ctx.client = client
+    ctx.target_port = target_port
+    ctx.ready_lock = sync.mutex()
     sync.lock(&ctx.ready_lock)
     no_t: *posix.Thread = nil
-    th := posix.spawn<PfConnCtx>(ca, pf_handle_conn, ctx, .{ stack_size: 256 * mem.KiB }) catch no_t
-    if th != nil {
-      detach_posix_thread(th)
+    ctx.thread = nil
+    in ctx.mem {
+      ctx.target_host = #clone(target_host)
+      ctx.thread = posix.spawn<PfConnCtx>(pf_handle_conn, ctx, .{ stack_size: 256 * 1024 }) catch no_t
+    }
+    if ctx.thread != nil {
+      detach_posix_thread(ctx.thread)
       sync.unlock(&ctx.ready_lock)
     } else {
       sync.unlock(&ctx.ready_lock)

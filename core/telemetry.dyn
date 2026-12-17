@@ -4,37 +4,69 @@
 // - Periodic OTLP/HTTP JSON Metrics push (`--otlp-endpoint URL`) emitting standard
 //   OpenTelemetry `ExportMetricsServiceRequest` (`resourceMetrics`) payloads.
 
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/thread/posix"
 use "std/time"
 
-struct WebhookJob {
-  arena: *mem.Arena,
+const MaxWebhookSlots: usize = 64
+
+nocopy struct WebhookJob {
+  mem: region,
   url: str,
   auth_header: str,
   payload: str,
+  in_use: bool,
+  thread: *posix.Thread,
+  ready_lock: sync.Mutex,
 }
 
-fn telemetry_http_post_sync(arena: *mem.Arena, url: str, auth_header: str, payload: str) bool {
-  hdrs := array.make_borrowing<http.Header>(arena)
-  array.push(&hdrs, .{ name: "Content-Type", value: "application/json" })
-  if auth_header.len > 0 {
-    array.push(&hdrs, .{ name: "Authorization", value: auth_header })
+g_webhook_lock: sync.Mutex
+g_webhook_slots: [MaxWebhookSlots]WebhookJob
+
+fn acquire_webhook_slot() *WebhookJob {
+  sync.lock(&g_webhook_lock)
+  defer sync.unlock(&g_webhook_lock)
+  for i in 0..MaxWebhookSlots {
+    if !g_webhook_slots[i].in_use {
+      g_webhook_slots[i].in_use = true
+      return &g_webhook_slots[i]
+    }
   }
-  resp := native_http_do(arena, "POST", url, hdrs.items, payload, true, 10) catch { return false }
+  return nil
+}
+
+fn release_webhook_slot(job: *WebhookJob) {
+  sync.lock(&g_webhook_lock)
+  job.url = ""
+  job.auth_header = ""
+  job.payload = ""
+  job.thread = nil
+  #clear(&job.mem)
+  job.in_use = false
+  sync.unlock(&g_webhook_lock)
+}
+
+fn telemetry_http_post_sync(url: str, auth_header: str, payload: str) bool in region {
+  hdrs: [..]http.Header
+  #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
+  if auth_header.len > 0 {
+    #push(&hdrs, .{ name: "Authorization", value: auth_header })
+  }
+  resp := native_http_do("POST", url, hdrs[..], payload, true, 10) catch { return false }
   return resp.ok
 }
 
 fn webhook_worker(job: *WebhookJob) {
-  mem.arena_transfer(job.arena)
-  _ = telemetry_http_post_sync(job.arena, job.url, job.auth_header, job.payload)
-  a := job.arena
-  mem.arena_release(a)
+  sync.lock(&job.ready_lock)
+  sync.unlock(&job.ready_lock)
+  region {
+    _ = telemetry_http_post_sync(job.url, job.auth_header, job.payload)
+  }
+  release_webhook_slot(job)
 }
 
 // Formats an audit event as SIEM-ready JSON (including hash-chain links `prev_hash` & `entry_hash`)
@@ -51,102 +83,109 @@ pub fn dispatch_audit_webhook(
   entry_hash: str,
 ) {
   if webhook_url.len == 0 { return }
-  a := mem.arena_alloc(0)
-  auth := strings.trim(process.environment(a, "DESK_AUDIT_WEBHOOK_AUTH") catch "")
-  payload := strings.format(
-    a,
-    "{{\"source\":\"desk\",\"event_type\":\"audit\",\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
-    json.write_string(a, subject),
-    json.write_string(a, action),
-    json.write_string(a, target),
-    json.write_string(a, outcome),
-    json.write_string(a, detail),
-    created_at,
-    json.write_string(a, prev_hash),
-    json.write_string(a, entry_hash),
-  )
-  job := mem.push<WebhookJob>(a)
-  job.* = .{
-    arena: a,
-    url: strings.clone(a, webhook_url),
-    auth_header: auth,
-    payload: payload,
-  }
+  job := acquire_webhook_slot()
+  if job == nil { return }
+  job.ready_lock = sync.mutex()
+  sync.lock(&job.ready_lock)
   no_t: *posix.Thread = nil
-  t := posix.spawn<WebhookJob>(a, webhook_worker, job, .{ stack_size: 256 * mem.KiB }) catch no_t
-  if t == nil {
-    mem.arena_release(a)
+  job.thread = nil
+  in job.mem {
+    auth := strings.trim(process.environment("DESK_AUDIT_WEBHOOK_AUTH") catch "")
+    payload := strings.format(
+      "{{\"source\":\"desk\",\"event_type\":\"audit\",\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
+      json.write_string(subject),
+      json.write_string(action),
+      json.write_string(target),
+      json.write_string(outcome),
+      json.write_string(detail),
+      created_at,
+      json.write_string(prev_hash),
+      json.write_string(entry_hash),
+    )
+    job.url = #clone(webhook_url)
+    job.auth_header = auth
+    job.payload = payload
+    job.thread = posix.spawn<WebhookJob>(webhook_worker, job, .{ stack_size: 256 * 1024 }) catch no_t
   }
+  if job.thread == nil {
+    sync.unlock(&job.ready_lock)
+    release_webhook_slot(job)
+    return
+  }
+  detach_posix_thread(job.thread)
+  sync.unlock(&job.ready_lock)
 }
 
 // Dispatches an operational alert (e.g. failed cron backup, secret rotation error) to a webhook URL
 // (`--alert-webhook` / `DESK_ALERT_WEBHOOK`, compatible with Discord, Slack, ntfy, and custom JSON receivers).
 pub fn dispatch_alert_webhook(webhook_url: str, severity: str, title: str, message: str) {
-  a := mem.arena_alloc(0)
-  url := webhook_url
-  if url.len == 0 {
-    url = strings.trim(process.environment(a, "DESK_ALERT_WEBHOOK") catch "")
+  job := acquire_webhook_slot()
+  if job == nil { return }
+  job.ready_lock = sync.mutex()
+  sync.lock(&job.ready_lock)
+  no_t: *posix.Thread = nil
+  job.thread = nil
+  have_url := false
+  in job.mem {
+    url := webhook_url
+    if url.len == 0 {
+      url = strings.trim(process.environment("DESK_ALERT_WEBHOOK") catch "")
+    }
+    if url.len > 0 {
+      have_url = true
+      auth := strings.trim(process.environment("DESK_ALERT_WEBHOOK_AUTH") catch "")
+      summary := strings.format("[desk:{}] {} — {}", severity, title, message)
+      payload := strings.format(
+        "{{\"source\":\"desk\",\"event_type\":\"alert\",\"severity\":{},\"title\":{},\"message\":{},\"text\":{},\"content\":{}}}",
+        json.write_string(severity),
+        json.write_string(title),
+        json.write_string(message),
+        json.write_string(summary),
+        json.write_string(summary),
+      )
+      job.url = #clone(url)
+      job.auth_header = auth
+      job.payload = payload
+      job.thread = posix.spawn<WebhookJob>(webhook_worker, job, .{ stack_size: 256 * 1024 }) catch no_t
+    }
   }
-  if url.len == 0 {
-    mem.arena_release(a)
+  if !have_url || job.thread == nil {
+    sync.unlock(&job.ready_lock)
+    release_webhook_slot(job)
     return
   }
-  auth := strings.trim(process.environment(a, "DESK_ALERT_WEBHOOK_AUTH") catch "")
-  summary := strings.format(a, "[desk:{}] {} — {}", severity, title, message)
-  payload := strings.format(
-    a,
-    "{{\"source\":\"desk\",\"event_type\":\"alert\",\"severity\":{},\"title\":{},\"message\":{},\"text\":{},\"content\":{}}}",
-    json.write_string(a, severity),
-    json.write_string(a, title),
-    json.write_string(a, message),
-    json.write_string(a, summary),
-    json.write_string(a, summary),
-  )
-  job := mem.push<WebhookJob>(a)
-  job.* = .{
-    arena: a,
-    url: strings.clone(a, url),
-    auth_header: auth,
-    payload: payload,
-  }
-  no_t: *posix.Thread = nil
-  t := posix.spawn<WebhookJob>(a, webhook_worker, job, .{ stack_size: 256 * mem.KiB }) catch no_t
-  if t == nil {
-    mem.arena_release(a)
-  }
+  detach_posix_thread(job.thread)
+  sync.unlock(&job.ready_lock)
 }
 
-fn otlp_gauge(arena: *mem.Arena, name: str, now_ns: i64, val: i64) str {
+fn otlp_gauge(name: str, now_ns: i64, val: i64) str in region {
   return strings.format(
-    arena,
     "{{\"name\":{},\"gauge\":{{\"dataPoints\":[{{\"timeUnixNano\":\"{}\",\"asInt\":\"{}\"}}]}}}}",
-    json.write_string(arena, name),
+    json.write_string(name),
     now_ns,
     val,
   )
 }
 
 pub fn build_otlp_metrics_json(
-  arena: *mem.Arena,
   cluster_name: str,
   nodes_total: usize,
   nodes_ready: usize,
   assignments_total: usize,
   assignments_healthy: usize,
   revision_id: i64,
-) str {
+) str in region {
   now_ns := time.realtime_now().seconds * 1000000000
   cname := cluster_name
   if cname.len == 0 { cname = "desk" }
-  m1 := otlp_gauge(arena, "desk.nodes.total", now_ns, #cast(i64, nodes_total))
-  m2 := otlp_gauge(arena, "desk.nodes.ready", now_ns, #cast(i64, nodes_ready))
-  m3 := otlp_gauge(arena, "desk.assignments.total", now_ns, #cast(i64, assignments_total))
-  m4 := otlp_gauge(arena, "desk.assignments.healthy", now_ns, #cast(i64, assignments_healthy))
-  m5 := otlp_gauge(arena, "desk.cluster.revision", now_ns, revision_id)
+  m1 := otlp_gauge("desk.nodes.total", now_ns, #cast(i64, nodes_total))
+  m2 := otlp_gauge("desk.nodes.ready", now_ns, #cast(i64, nodes_ready))
+  m3 := otlp_gauge("desk.assignments.total", now_ns, #cast(i64, assignments_total))
+  m4 := otlp_gauge("desk.assignments.healthy", now_ns, #cast(i64, assignments_healthy))
+  m5 := otlp_gauge("desk.cluster.revision", now_ns, revision_id)
   return strings.format(
-    arena,
     "{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"desk-control-plane\"}}}},{{\"key\":\"cluster.name\",\"value\":{{\"stringValue\":{}}}}}]}},\"scopeMetrics\":[{{\"scope\":{{\"name\":\"desk.server\",\"version\":\"0.14.0\"}},\"metrics\":[{},{},{},{},{}]}}]}}]}}",
-    json.write_string(arena, cname),
+    json.write_string(cname),
     m1,
     m2,
     m3,
@@ -156,7 +195,6 @@ pub fn build_otlp_metrics_json(
 }
 
 pub fn push_otlp_metrics(
-  arena: *mem.Arena,
   otlp_endpoint: str,
   cluster_name: str,
   nodes_total: usize,
@@ -164,15 +202,15 @@ pub fn push_otlp_metrics(
   assignments_total: usize,
   assignments_healthy: usize,
   revision_id: i64,
-) bool {
+) bool in region {
   if otlp_endpoint.len == 0 { return false }
   ep := otlp_endpoint
   for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
   url := ep
   if !strings.ends_with(url, "/v1/metrics") {
-    url = strings.format(arena, "{}/v1/metrics", ep)
+    url = strings.format("{}/v1/metrics", ep)
   }
-  auth := strings.trim(process.environment(arena, "DESK_OTLP_AUTH") catch "")
-  payload := build_otlp_metrics_json(arena, cluster_name, nodes_total, nodes_ready, assignments_total, assignments_healthy, revision_id)
-  return telemetry_http_post_sync(arena, url, auth, payload)
+  auth := strings.trim(process.environment("DESK_OTLP_AUTH") catch "")
+  payload := build_otlp_metrics_json(cluster_name, nodes_total, nodes_ready, assignments_total, assignments_healthy, revision_id)
+  return telemetry_http_post_sync(url, auth, payload)
 }

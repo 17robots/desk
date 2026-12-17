@@ -3,8 +3,6 @@
 
 use "core/io"
 use "core/sync/atomic"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -26,12 +24,14 @@ pub struct LiveDnsEntry {
   port: u16,
 }
 
-pub struct DnsServer {
-  lock: sync.Mutex,
-  // The arena that holds this struct and its thread, released by `dns_server_stop`.
-  home: *mem.Arena,
-  arena: *mem.Arena,
+nocopy struct DnsEntriesCache {
+  mem: region,
   entries: []LiveDnsEntry,
+}
+
+pub nocopy struct DnsServer {
+  lock: sync.Mutex,
+  entries_cache: DnsEntriesCache,
   rr_tick: u64,
   sock_fd: isize,
   port: u16,
@@ -67,8 +67,8 @@ fn parse_ipv4_octets(ip_str: str, out: *[4]u8) bool {
 }
 
 // Decodes a DNS QNAME starting at `offset` in `pkt`; returns (name, next_offset).
-fn dns_decode_qname(arena: *mem.Arena, pkt: []const u8, offset: usize, next_out: *usize) str {
-  b := strings.Builder{ arena: arena }
+fn dns_decode_qname(pkt: []const u8, offset: usize, next_out: *usize) str in region {
+  b := strings.Builder{}
   pos := offset
   first := true
   for pos < pkt.len {
@@ -91,11 +91,11 @@ fn dns_decode_qname(arena: *mem.Arena, pkt: []const u8, offset: usize, next_out:
   return ""
 }
 
-fn push_u16_be(arena: *mem.Arena, b: *strings.Builder, v: u16) {
+fn push_u16_be(b: *strings.Builder, v: u16) in region {
   strings.push_bytes(b, [#cast(u8, (v >> 8) & 0xff), #cast(u8, v & 0xff)])
 }
 
-fn push_u32_be(arena: *mem.Arena, b: *strings.Builder, v: u32) {
+fn push_u32_be(b: *strings.Builder, v: u32) in region {
   tmp: [4]u8 = [
     #cast(u8, (v >> 24) & 0xff),
     #cast(u8, (v >> 16) & 0xff),
@@ -105,7 +105,7 @@ fn push_u32_be(arena: *mem.Arena, b: *strings.Builder, v: u32) {
   strings.push_bytes(b, tmp[..])
 }
 
-fn push_dns_name(arena: *mem.Arena, b: *strings.Builder, name: str) {
+fn push_dns_name(b: *strings.Builder, name: str) in region {
   pos: usize = 0
   for pos < name.len {
     end := pos
@@ -121,12 +121,12 @@ fn push_dns_name(arena: *mem.Arena, b: *strings.Builder, name: str) {
 }
 
 // Pure RFC 1035 DNS query processor: answers Type A (1) and Type SRV (33) with round-robin rotation.
-pub fn handle_dns_query_packet(arena: *mem.Arena, pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64) []const u8 {
+pub fn handle_dns_query_packet(pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64) []const u8 in region {
   if pkt.len < 12 { return [] }
   qdcount := (#cast(u16, pkt[4]) << 8) | #cast(u16, pkt[5])
   if qdcount == 0 { return [] }
   qend: usize = 0
-  qname := dns_decode_qname(arena, pkt, 12, &qend)
+  qname := dns_decode_qname(pkt, 12, &qend)
   if qname.len == 0 || qend + 4 > pkt.len { return [] }
   qtype := (#cast(u16, pkt[qend]) << 8) | #cast(u16, pkt[qend + 1])
   qclass := (#cast(u16, pkt[qend + 2]) << 8) | #cast(u16, pkt[qend + 3])
@@ -134,60 +134,60 @@ pub fn handle_dns_query_packet(arena: *mem.Arena, pkt: []const u8, entries: []co
   question_end := qend + 4
 
   // Match against fqdn, <wl>.<ns>, or <wl>
-  matched := array.make_borrowing<LiveDnsEntry>(arena)
+  matched: [..]LiveDnsEntry
   for e in entries {
     if strings.equal_ascii_fold(qname, e.fqdn) || strings.equal_ascii_fold(qname, e.short_ns) || strings.equal_ascii_fold(qname, e.short_name) {
-      array.push(&matched, e)
+      #push(&matched, e)
     }
   }
 
-  b := strings.Builder{ arena: arena }
+  b := strings.Builder{}
   // Copy transaction ID
   strings.push_bytes(&b, pkt[0..2])
   // Flags: QR=1, AA=1, RD copied, RCODE = 0 (OK) or 3 (NXDOMAIN)
   rd := pkt[2] & 1
   flags_hi: u8 = 0x84 | rd
   flags_lo: u8 = 0x00
-  if matched.items.len == 0 { flags_lo = 0x03 }
+  if matched.len == 0 { flags_lo = 0x03 }
   strings.push_bytes(&b, [flags_hi, flags_lo])
 
   ancount: u16 = 0
-  if matched.items.len > 0 && (qtype == 1 || qtype == 33 || qtype == 255) {
-    ancount = #cast(u16, matched.items.len)
+  if matched.len > 0 && (qtype == 1 || qtype == 33 || qtype == 255) {
+    ancount = #cast(u16, matched.len)
   }
-  push_u16_be(arena, &b, 1) // QDCOUNT
-  push_u16_be(arena, &b, ancount) // ANCOUNT
-  push_u16_be(arena, &b, 0) // NSCOUNT
-  push_u16_be(arena, &b, 0) // ARCOUNT
+  push_u16_be(&b, 1) // QDCOUNT
+  push_u16_be(&b, ancount) // ANCOUNT
+  push_u16_be(&b, 0) // NSCOUNT
+  push_u16_be(&b, 0) // ARCOUNT
   // Echo Question section verbatim
   strings.push_bytes(&b, pkt[12..question_end])
 
   if ancount > 0 {
-    start := #cast(usize, rr_tick.* % matched.items.len)
+    start := #cast(usize, rr_tick.* % matched.len)
     rr_tick.* += 1
-    for i in 0..matched.items.len {
-      e := &matched.items[(start + i) % matched.items.len]
+    for i in 0..matched.len {
+      e := &matched[(start + i) % matched.len]
       // Pointer to QNAME at offset 12 (0xC00C)
-      push_u16_be(arena, &b, 0xc00c)
+      push_u16_be(&b, 0xc00c)
       if qtype == 33 {
         // SRV record: priority=10, weight=10, port=e.port, target=e.fqdn
-        push_u16_be(arena, &b, 33)
-        push_u16_be(arena, &b, 1)
-        push_u32_be(arena, &b, 10) // 10s TTL
-        tgt_b := strings.Builder{ arena: arena }
-        push_dns_name(arena, &tgt_b, e.fqdn)
+        push_u16_be(&b, 33)
+        push_u16_be(&b, 1)
+        push_u32_be(&b, 10) // 10s TTL
+        tgt_b := strings.Builder{}
+        push_dns_name(&tgt_b, e.fqdn)
         tgt_bytes := strings.bytes(&tgt_b)
-        push_u16_be(arena, &b, #cast(u16, 6 + tgt_bytes.len))
-        push_u16_be(arena, &b, 10) // priority
-        push_u16_be(arena, &b, 10) // weight
-        push_u16_be(arena, &b, e.port)
+        push_u16_be(&b, #cast(u16, 6 + tgt_bytes.len))
+        push_u16_be(&b, 10) // priority
+        push_u16_be(&b, 10) // weight
+        push_u16_be(&b, e.port)
         strings.push_bytes(&b, tgt_bytes)
       } else {
         // A record
-        push_u16_be(arena, &b, 1)
-        push_u16_be(arena, &b, 1)
-        push_u32_be(arena, &b, 10) // 10s TTL
-        push_u16_be(arena, &b, 4)
+        push_u16_be(&b, 1)
+        push_u16_be(&b, 1)
+        push_u32_be(&b, 10) // 10s TTL
+        push_u16_be(&b, 4)
         strings.push_bytes(&b, e.ip[..])
       }
     }
@@ -209,18 +209,18 @@ fn dns_server_loop(srv: *DnsServer) {
       continue
     }
     if n < 12 { continue }
-    q_arena := mem.arena_alloc(0)
-    sync.lock(&srv.lock)
-    resp := handle_dns_query_packet(q_arena, req_buf[..n], srv.entries, &srv.rr_tick)
-    sync.unlock(&srv.lock)
-    if resp.len > 0 && peer_len > 0 && #cast(usize, peer_len) <= peer_buf.len {
-      _ = socket.send_to(fd, resp, 0, peer_buf[..peer_len]) catch 0
+    region q_mem {
+      sync.lock(&srv.lock)
+      resp := handle_dns_query_packet(req_buf[..n], srv.entries_cache.entries, &srv.rr_tick)
+      sync.unlock(&srv.lock)
+      if resp.len > 0 && peer_len > 0 && #cast(usize, peer_len) <= peer_buf.len {
+        _ = socket.send_to(fd, resp, 0, peer_buf[..peer_len]) catch 0
+      }
     }
-    mem.arena_release(q_arena)
   }
 }
 
-pub fn start_dns_server(port: u16) *DnsServer!io.IoErr {
+pub fn start_dns_server(port: u16) *DnsServer!io.IoErr in region {
   fd := try socket.open(socket.AddressFamilyIpv4, socket.SocketDatagram, 0)
   socket.reuse_address(fd, true) catch {}
   addr := socket.ipv4(127, 0, 0, 1, port)
@@ -230,20 +230,17 @@ pub fn start_dns_server(port: u16) *DnsServer!io.IoErr {
   }
   socket.receive_timeout(fd, 250 * time.Millisecond) catch {}
 
-  srv_arena := mem.arena_alloc(0)
-  srv := mem.push<DnsServer>(srv_arena)
-  srv.home = srv_arena
+  srv := #alloc(DnsServer)
   srv.lock = sync.mutex()
   sync.lock(&srv.lock)
   srv.sock_fd = fd
   srv.port = port
   atomic.store_u32(&srv.running, 1, atomic.SeqCst)
   no_t: *posix.Thread = nil
-  srv.thread = posix.spawn<DnsServer>(srv_arena, dns_server_loop, srv, .{ stack_size: 256 * mem.KiB }) catch no_t
+  srv.thread = posix.spawn<DnsServer>(dns_server_loop, srv, .{ stack_size: 256 * 1024 }) catch no_t
   sync.unlock(&srv.lock)
   if srv.thread == nil {
     socket.close(fd)
-    mem.arena_release(srv_arena)
     fail .InvalidInput
   }
   return srv
@@ -251,28 +248,30 @@ pub fn start_dns_server(port: u16) *DnsServer!io.IoErr {
 
 pub fn dns_server_update(srv: *DnsServer, recs: []const DnsRecord) {
   if srv == nil { return }
-  next_arena := mem.arena_alloc(0)
-  list := array.make_borrowing<LiveDnsEntry>(next_arena)
-  for r in recs {
-    ip: [4]u8
-    if !parse_ipv4_octets(r.address, &ip) { continue }
-    array.push(&list, .{
-      fqdn: strings.clone(next_arena, r.fqdn),
-      short_ns: strings.format(next_arena, "{}.{}", r.workload, r.namespace),
-      short_name: strings.clone(next_arena, r.workload),
-      ip: ip,
-      port: #cast(u16, r.port),
-    })
+  next := DnsEntriesCache{}
+  in next.mem {
+    list: [..]LiveDnsEntry
+    for r in recs {
+      ip: [4]u8
+      if !parse_ipv4_octets(r.address, &ip) { continue }
+      #push(&list, .{
+        fqdn: #clone(r.fqdn),
+        short_ns: strings.format("{}.{}", r.workload, r.namespace),
+        short_name: #clone(r.workload),
+        ip: ip,
+        port: #cast(u16, r.port),
+      })
+    }
+    next.entries = list[..]
   }
   sync.lock(&srv.lock)
-  old := srv.arena
-  srv.arena = next_arena
-  srv.entries = list.items
+  old := #take(&srv.entries_cache)
+  srv.entries_cache = #take(&next)
   sync.unlock(&srv.lock)
-  if old != nil { mem.arena_release(old) }
+  _ = &old
 }
 
-// Stops the server, joins its thread and frees it: `srv` is invalid afterwards.
+// Stops the server, joins its thread and clears its cached entries.
 pub fn dns_server_stop(srv: *DnsServer) {
   if srv == nil { return }
   atomic.store_u32(&srv.running, 0, atomic.SeqCst)
@@ -280,24 +279,24 @@ pub fn dns_server_stop(srv: *DnsServer) {
     posix.join(srv.thread) catch {}
   }
   socket.close(srv.sock_fd)
-  if srv.arena != nil { mem.arena_release(srv.arena) }
-  mem.arena_release(srv.home)
+  srv.entries_cache.entries = []
+  #clear(&srv.entries_cache.mem)
 }
 
 // ============================================================
 // 2. Network Policy Engine (L3/L4 isolation + nftables export)
 // ============================================================
 
-pub fn collect_cluster_netpols(arena: *mem.Arena, cluster: *const ClusterSpec) []NetworkPolicySpec {
-  list := array.make_borrowing<NetworkPolicySpec>(arena)
+pub fn collect_cluster_netpols(cluster: *const ClusterSpec) []NetworkPolicySpec in region {
+  list: [..]NetworkPolicySpec
   for p in cluster.network_policies {
-    array.push(&list, p)
+    #push(&list, p)
   }
   // Inline workload `allow_from = [...]` automatically generates a policy targeting that workload!
   for w in cluster.workloads {
     if w.allow_from.len > 0 {
-      array.push(&list, .{
-        name: strings.format(arena, "{}-allow-from", w.name),
+      #push(&list, .{
+        name: strings.format("{}-allow-from", w.name),
         namespace: w.namespace,
         target: w.name,
         allow_from: w.allow_from,
@@ -305,7 +304,7 @@ pub fn collect_cluster_netpols(arena: *mem.Arena, cluster: *const ClusterSpec) [
       })
     }
   }
-  return list.items
+  return list[..]
 }
 
 fn peer_matches_rule(rule_ref: str, caller_ns: str, caller_wl: str, target_ns: str) bool {
@@ -373,9 +372,9 @@ fn str_in(list: []const str, s: str) bool {
 }
 
 // Renders declarative Linux nftables rules for `desk netpol` inspection & optional node enforcement.
-pub fn render_netpol_nftables(arena: *mem.Arena, cluster: *const ClusterSpec, dns_recs: []const DnsRecord) str {
-  pols := collect_cluster_netpols(arena, cluster)
-  b := strings.Builder{ arena: arena }
+pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const DnsRecord) str in region {
+  pols := collect_cluster_netpols(cluster)
+  b := strings.Builder{}
   strings.push(&b, "# Generated by desk netpol — declarative L3/L4 workload isolation\n")
   strings.push(&b, "table inet desk_netpol {\n")
   strings.push(&b, "  chain forward {\n")
@@ -422,12 +421,12 @@ pub fn render_netpol_nftables(arena: *mem.Arena, cluster: *const ClusterSpec, dn
     strings.push_format(&b, "\n    # Policy '{}' -> target {}/{}", p.name, pns, p.target)
   }
   if pols.len > 0 { strings.push(&b, "\n") }
-  seen_dst := array.make_in<str>(arena)
+  seen_dst: [..]str
   for dst in dns_recs {
-    dst_key := strings.format(arena, "{}|{}", dst.address, dst.port)
-    if str_in(seen_dst.items, dst_key) { continue }
-    array.push(&seen_dst, dst_key)
-    names := strings.Builder{ arena: arena }
+    dst_key := strings.format("{}|{}", dst.address, dst.port)
+    if str_in(seen_dst[..], dst_key) { continue }
+    #push(&seen_dst, dst_key)
+    names := strings.Builder{}
     n_pol: usize = 0
     for p in pols {
       pns := p.namespace
@@ -440,12 +439,12 @@ pub fn render_netpol_nftables(arena: *mem.Arena, cluster: *const ClusterSpec, dn
     }
     if n_pol == 0 { continue }
     strings.push_format(&b, "\n    # Policies [{}] -> target {}/{}\n", strings.text(&names), dst.namespace, dst.workload)
-    seen_rule := array.make_in<str>(arena)
+    seen_rule: [..]str
     for src in dns_recs {
       if !netpol_allows(pols, src.namespace, src.workload, dst.namespace, dst.workload, #cast(u16, dst.port)) { continue }
-      rule: str = if dst.port > 0 { strings.format(arena, "    ip saddr {} ip daddr {} tcp dport {} accept\n", src.address, dst.address, dst.port) } else { strings.format(arena, "    ip saddr {} ip daddr {} accept\n", src.address, dst.address) }
-      if str_in(seen_rule.items, rule) { continue }
-      array.push(&seen_rule, rule)
+      rule: str = if dst.port > 0 { strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", src.address, dst.address, dst.port) } else { strings.format("    ip saddr {} ip daddr {} accept\n", src.address, dst.address) }
+      if str_in(seen_rule[..], rule) { continue }
+      #push(&seen_rule, rule)
       strings.push(&b, rule)
     }
     if dst.port > 0 {
@@ -466,38 +465,37 @@ pub struct NetpolApplyResult {
 }
 
 // Applies (or syntax-checks when `check_only` is true) a rendered `nftables` ruleset via `nft -f`.
-pub fn apply_netpol_nftables(arena: *mem.Arena, nft_script: str, check_only: bool) NetpolApplyResult {
-  h := short_hash(arena, nft_script)
-  nft_bin := process.find_executable(arena, "nft") catch ""
+pub fn apply_netpol_nftables(nft_script: str, check_only: bool) NetpolApplyResult in region {
+  h := short_hash(nft_script)
+  nft_bin := process.find_executable("nft") catch ""
   if nft_bin.len == 0 {
     return .{ ok: false, rules_hash: h, error: "nft binary not found on PATH (install nftables to enforce network policies)" }
   }
   fs.make_directory_all(".desk") catch {}
-  path := strings.format(arena, ".desk/netpol-{}.nft", h)
+  path := strings.format(".desk/netpol-{}.nft", h)
   // Prepend table flush so repeated reconciles are idempotent and atomic.
-  full := strings.format(arena, "table inet desk_netpol\nflush table inet desk_netpol\n{}", nft_script)
+  full := strings.format("table inet desk_netpol\nflush table inet desk_netpol\n{}", nft_script)
   fs.write_text(path, full) catch {
-    return .{ ok: false, rules_hash: h, error: strings.format(arena, "failed to write '{}'", path) }
+    return .{ ok: false, rules_hash: h, error: strings.format("failed to write '{}'", path) }
   }
   defer {
     fs.remove(path) catch {}
   }
-  args := array.make_in<str>(arena)
-  array.push(&args, nft_bin)
-  if check_only { array.push(&args, "-c") }
-  array.push(&args, "-f")
-  array.push(&args, path)
+  args: [..]str
+  #push(&args, nft_bin)
+  if check_only { #push(&args, "-c") }
+  #push(&args, "-f")
+  #push(&args, path)
   cap := process.capture_text(
-    arena,
     nft_bin,
-    args.items,
+    args[..],
     .{ group: true },
     .{ timeout: 15 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
   ) catch {
     return .{ ok: false, rules_hash: h, error: "failed to execute nft" }
   }
   if !cap.exit.finished || cap.exit.code != 0 {
-    return .{ ok: false, rules_hash: h, error: strings.format(arena, "nft exited {}: {}", cap.exit.code, strings.trim(cap.errors)) }
+    return .{ ok: false, rules_hash: h, error: strings.format("nft exited {}: {}", cap.exit.code, strings.trim(cap.errors)) }
   }
   return .{ ok: true, applied: !check_only, rules_hash: h }
 }

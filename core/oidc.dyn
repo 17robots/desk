@@ -7,9 +7,7 @@ use "core/crypto/ed25519"
 use "core/crypto/p256"
 use "core/crypto/rsa"
 use "core/parse"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net"
@@ -36,50 +34,55 @@ pub struct JwkEntry {
   y: []const u8,
 }
 
-pub struct OidcVerifier {
+nocopy struct OidcKeysCache {
+  mem: region,
+  resolved_jwks_url: str,
+  keys: []JwkEntry,
+}
+
+pub nocopy struct OidcVerifier {
   enabled: bool,
   cfg: OidcConfig,
-  resolved_jwks_url: str,
-  keys_arena: *mem.Arena,
-  keys: []JwkEntry,
+  keys_cache: OidcKeysCache,
   fetched_at: i64,
   lock: sync.Mutex,
 }
 
-pub fn oidc_verifier_init(arena: *mem.Arena, cfg: OidcConfig) OidcVerifier {
+pub fn oidc_verifier_init(cfg: OidcConfig) OidcVerifier in region {
   enabled := cfg.issuer.len > 0 || cfg.jwks_url.len > 0
   claim := cfg.subject_claim
   if claim.len == 0 { claim = "sub" }
-  return .{
+  v := OidcVerifier{
     enabled: enabled,
     cfg: .{
-      issuer: strings.clone(arena, cfg.issuer),
-      jwks_url: strings.clone(arena, cfg.jwks_url),
-      audience: strings.clone(arena, cfg.audience),
-      subject_claim: strings.clone(arena, claim),
+      issuer: #clone(cfg.issuer),
+      jwks_url: #clone(cfg.jwks_url),
+      audience: #clone(cfg.audience),
+      subject_claim: #clone(claim),
     },
-    resolved_jwks_url: strings.clone(arena, cfg.jwks_url),
-    keys_arena: nil,
-    keys: [],
     fetched_at: 0,
     lock: sync.mutex(),
   }
+  if cfg.jwks_url.len > 0 {
+    in v.keys_cache.mem {
+      v.keys_cache.resolved_jwks_url = #clone(cfg.jwks_url)
+    }
+  }
+  return #take(&v)
 }
 
 pub fn oidc_verifier_release(v: *OidcVerifier) {
   sync.lock(&v.lock)
-  if v.keys_arena != nil {
-    mem.arena_release(v.keys_arena)
-    v.keys_arena = nil
-    v.keys = []
-  }
+  v.keys_cache.keys = []
+  v.keys_cache.resolved_jwks_url = ""
+  #clear(&v.keys_cache.mem)
   sync.unlock(&v.lock)
 }
 
 // RFC 4648 base64url decoder (supports unpadded and padded URL-safe or standard alphabets).
-pub fn base64url_decode(arena: *mem.Arena, src: str) []u8 {
+pub fn base64url_decode(src: str) []u8 in region {
   if src.len == 0 { return [] }
-  out := mem.push_bytes(arena, (src.len * 3) / 4 + 4)
+  out := #alloc([]u8, (src.len * 3) / 4 + 4)
   olen: usize = 0
   acc: u32 = 0
   bits: u32 = 0
@@ -111,21 +114,21 @@ pub fn base64url_decode(arena: *mem.Arena, src: str) []u8 {
   return out[..olen]
 }
 
-fn oidc_http_get(arena: *mem.Arena, url: str) str {
+fn oidc_http_get(url: str) str in region {
   if strings.starts_with(url, "file://") {
     p := url[7..]
-    return fs.read_text(arena, p) catch ""
+    return fs.read_text(p) catch ""
   }
   if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
-    return fs.read_text(arena, url) catch ""
+    return fs.read_text(url) catch ""
   }
   ep := parse_server_url(url)
   if !ep.ok { return "" }
-  conn := connect_tcp_host_ipv4(arena, ep.host, ep.port) catch { return "" }
+  conn := connect_tcp_host_ipv4(ep.host, ep.port) catch { return "" }
   defer net.connection_close(&conn)
   target := ep.prefix
   if target.len == 0 { target = "/" }
-  host_hdr: str = strings.format(arena, "{}:{}", ep.host, ep.port)
+  host_hdr: str = strings.format("{}:{}", ep.host, ep.port)
   if (!ep.tls && ep.port == 80) || (ep.tls && ep.port == 443) { host_hdr = ep.host }
   req := http.ClientRequest{
     method: "GET",
@@ -137,11 +140,11 @@ fn oidc_http_get(arena: *mem.Arena, url: str) str {
   }
   resp := http.ClientResponse{}
   if ep.tls {
-    insec_env := process.environment(arena, "DESK_TLS_INSECURE") catch ""
+    insec_env := process.environment("DESK_TLS_INSECURE") catch ""
     skip_verify := insec_env == "1" || ep.host == "127.0.0.1" || ep.host == "localhost"
     roots: []const []const u8
     if !skip_verify {
-      roots = tls13.load_system_roots(arena) catch []
+      roots = tls13.load_system_roots() catch []
     }
     tls_cfg := tls13.ClientConfig{
       hostname: ep.host,
@@ -149,22 +152,22 @@ fn oidc_http_get(arena: *mem.Arena, url: str) str {
       now_unix: now_unix_secs(),
       insecure_skip_verify: skip_verify,
     }
-    sess := tls13.client_handshake(arena, net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch { return "" }
-    resp = http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req) catch { return "" }
+    sess := tls13.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch { return "" }
+    resp = http.client_do_with(tls13.reader(sess), tls13.writer(sess), req) catch { return "" }
     tls13.close_notify(sess) catch {}
   } else {
-    resp = http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch { return "" }
+    resp = http.client_do_with(net.connection_reader(&conn), net.connection_writer(&conn), req) catch { return "" }
   }
   if resp.status < 200 || resp.status >= 300 { return "" }
   return http.response_body_str(&resp)
 }
 
-pub fn parse_jwks_json(arena: *mem.Arena, body: str) []JwkEntry {
-  out := array.make_borrowing<JwkEntry>(arena)
-  if body.len == 0 { return out.items }
-  root := json.parse_borrowed(arena, body) catch { return out.items }
+pub fn parse_jwks_json(body: str) []JwkEntry in region {
+  out: [..]JwkEntry
+  if body.len == 0 { return out[..] }
+  root := json.parse_borrowed(body) catch { return out[..] }
   keys_node := json.object_get(root, "keys")
-  if !json.is_array(keys_node) { return out.items }
+  if !json.is_array(keys_node) { return out[..] }
   item := keys_node.first
   for item != nil {
     if json.is_object(item) {
@@ -177,59 +180,55 @@ pub fn parse_jwks_json(arena: *mem.Arena, body: str) []JwkEntry {
         e_b64 := json.get<str>(item, "e") catch ""
         x_b64 := json.get<str>(item, "x") catch ""
         y_b64 := json.get<str>(item, "y") catch ""
-        array.push(&out, .{
-          kid: strings.clone(arena, kid),
-          kty: strings.clone(arena, kty),
-          alg: strings.clone(arena, alg),
-          crv: strings.clone(arena, crv),
-          n: base64url_decode(arena, n_b64),
-          e: base64url_decode(arena, e_b64),
-          x: base64url_decode(arena, x_b64),
-          y: base64url_decode(arena, y_b64),
+        #push(&out, .{
+          kid: #clone(kid),
+          kty: #clone(kty),
+          alg: #clone(alg),
+          crv: #clone(crv),
+          n: base64url_decode(n_b64),
+          e: base64url_decode(e_b64),
+          x: base64url_decode(x_b64),
+          y: base64url_decode(y_b64),
         })
       }
     }
     item = item.next
   }
-  return out.items
+  return out[..]
 }
 
 fn oidc_refresh_jwks_locked(v: *OidcVerifier, force: bool) bool {
   now := now_unix_secs()
-  if !force && v.keys.len > 0 && now - v.fetched_at < 300 { return true }
-  if force && v.fetched_at > 0 && now - v.fetched_at < 5 { return v.keys.len > 0 }
+  if !force && v.keys_cache.keys.len > 0 && now - v.fetched_at < 300 { return true }
+  if force && v.fetched_at > 0 && now - v.fetched_at < 5 { return v.keys_cache.keys.len > 0 }
 
-  next_arena := mem.arena_alloc(0)
-  jwks_url := v.resolved_jwks_url
-  if jwks_url.len == 0 && v.cfg.issuer.len > 0 {
-    iss := v.cfg.issuer
-    for iss.len > 0 && iss[iss.len - 1] == '/' { iss = iss[..iss.len - 1] }
-    disc_url := strings.format(next_arena, "{}/.well-known/openid-configuration", iss)
-    disc_body := oidc_http_get(next_arena, disc_url)
-    if disc_body.len > 0 {
-      droot := json.parse_borrowed(next_arena, disc_body) catch {
-        mem.arena_release(next_arena)
-        return false
+  next := OidcKeysCache{}
+  ok := false
+  in next.mem {
+    jwks_url := #clone(v.keys_cache.resolved_jwks_url)
+    if jwks_url.len == 0 && v.cfg.issuer.len > 0 {
+      iss := v.cfg.issuer
+      for iss.len > 0 && iss[iss.len - 1] == '/' { iss = iss[..iss.len - 1] }
+      disc_url := strings.format("{}/.well-known/openid-configuration", iss)
+      disc_body := oidc_http_get(disc_url)
+      if disc_body.len > 0 {
+        droot := json.parse_borrowed(disc_body) catch { return false }
+        jwks_url = json.get<str>(droot, "jwks_uri") catch ""
       }
-      jwks_url = json.get<str>(droot, "jwks_uri") catch ""
+    }
+    if jwks_url.len > 0 {
+      body := oidc_http_get(jwks_url)
+      entries := parse_jwks_json(body)
+      if entries.len > 0 {
+        next.keys = entries
+        next.resolved_jwks_url = #clone(jwks_url)
+        ok = true
+      }
     }
   }
-  if jwks_url.len == 0 {
-    mem.arena_release(next_arena)
-    return false
-  }
-  body := oidc_http_get(next_arena, jwks_url)
-  entries := parse_jwks_json(next_arena, body)
-  if entries.len == 0 {
-    mem.arena_release(next_arena)
-    return false
-  }
-  old_arena := v.keys_arena
-  v.keys_arena = next_arena
-  v.keys = entries
-  v.resolved_jwks_url = strings.clone(next_arena, jwks_url)
+  if !ok { return false }
+  v.keys_cache = #take(&next)
   v.fetched_at = now
-  if old_arena != nil { mem.arena_release(old_arena) }
   return true
 }
 
@@ -275,12 +274,11 @@ fn jwt_aud_matches(payload: *const json.Value, expected_aud: str) bool {
 
 // Verifies a compact JWS JWT against an explicit JWK slice (used directly in unit tests & by OidcVerifier).
 pub fn verify_jwt_with_keys(
-  arena: *mem.Arena,
   token: str,
   cfg: *const OidcConfig,
   keys: []const JwkEntry,
   now_secs: i64,
-) AuthSubject {
+) AuthSubject in region {
   d1 := find_dot(token)
   if d1 == 0 || d1 + 1 >= token.len { return .{ ok: false } }
   rest := token[d1 + 1..]
@@ -292,13 +290,13 @@ pub fn verify_jwt_with_keys(
   if find_dot(sig_b64) < sig_b64.len { return .{ ok: false } }
 
   signing_input := token[..d1 + 1 + d2]
-  hdr_raw := base64url_decode(arena, hdr_b64)
-  pay_raw := base64url_decode(arena, pay_b64)
-  sig_raw := base64url_decode(arena, sig_b64)
+  hdr_raw := base64url_decode(hdr_b64)
+  pay_raw := base64url_decode(pay_b64)
+  sig_raw := base64url_decode(sig_b64)
   if hdr_raw.len == 0 || pay_raw.len == 0 || sig_raw.len == 0 { return .{ ok: false } }
 
-  hdr := json.parse_borrowed_bytes(arena, hdr_raw) catch { return .{ ok: false } }
-  pay := json.parse_borrowed_bytes(arena, pay_raw) catch { return .{ ok: false } }
+  hdr := json.parse_borrowed_bytes(hdr_raw) catch { return .{ ok: false } }
+  pay := json.parse_borrowed_bytes(pay_raw) catch { return .{ ok: false } }
   alg := json.get<str>(hdr, "alg") catch ""
   kid := json.get<str>(hdr, "kid") catch ""
   if alg.len == 0 || alg == "none" { return .{ ok: false } }
@@ -320,7 +318,7 @@ pub fn verify_jwt_with_keys(
   if subj.len == 0 { return .{ ok: false } }
 
   if exp > 0 && now_secs > exp + 30 {
-    return .{ ok: false, subject: strings.clone(arena, subj), jti: strings.clone(arena, jti), expires_at: exp }
+    return .{ ok: false, subject: #clone(subj), jti: #clone(jti), expires_at: exp }
   }
   if nbf > 0 && now_secs + 30 < nbf { return .{ ok: false } }
 
@@ -338,23 +336,23 @@ pub fn verify_jwt_with_keys(
   return .{
     ok: true,
     is_admin: false,
-    subject: strings.clone(arena, subj),
-    jti: strings.clone(arena, jti),
+    subject: #clone(subj),
+    jti: #clone(jti),
     expires_at: exp,
   }
 }
 
 // Verifies an OIDC JWT using the cached JWKS (auto-refreshing once on unknown `kid`).
-pub fn oidc_verify_jwt(arena: *mem.Arena, v: *OidcVerifier, token: str) AuthSubject {
+pub fn oidc_verify_jwt(v: *OidcVerifier, token: str) AuthSubject in region {
   if !v.enabled { return .{ ok: false } }
   now := now_unix_secs()
   sync.lock(&v.lock)
   _ = oidc_refresh_jwks_locked(v, false)
-  res := verify_jwt_with_keys(arena, token, &v.cfg, v.keys, now)
+  res := verify_jwt_with_keys(token, &v.cfg, v.keys_cache.keys, now)
   if !res.ok && res.expires_at == 0 {
     // Retry once after forcing a JWKS refresh in case the IdP rotated keys.
     if oidc_refresh_jwks_locked(v, true) {
-      res = verify_jwt_with_keys(arena, token, &v.cfg, v.keys, now)
+      res = verify_jwt_with_keys(token, &v.cfg, v.keys_cache.keys, now)
     }
   }
   sync.unlock(&v.lock)

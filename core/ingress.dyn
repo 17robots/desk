@@ -4,9 +4,7 @@
 
 use "core/io"
 use "core/sync/atomic"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net"
@@ -42,28 +40,40 @@ pub struct IngressRoute {
   port: u16,
 }
 
-pub struct IngressProxy {
+nocopy struct LocalRoutesCache {
+  mem: region,
+  routes: []IngressRoute,
+}
+
+nocopy struct LocalInstCache {
+  mem: region,
+  initialized: bool,
+  items: []InstanceRecord,
+}
+
+nocopy struct LocalStoreMem {
+  mem: region,
+  store: StateStore,
+}
+
+pub nocopy struct IngressProxy {
   cluster_name: str,
   state_path: str,
-  routes: []IngressRoute,
-  routes_arena: *mem.Arena,
-  inst_cache: []InstanceRecord,
-  inst_cache_arena: *mem.Arena,
-  inst_spare_arena: *mem.Arena,
+  routes_cache: LocalRoutesCache,
+  inst_cache: LocalInstCache,
   inst_cache_ms: i64,
-  inst_store: StateStore,
-  inst_store_arena: *mem.Arena,
+  inst_store_state: LocalStoreMem,
   inst_store_lock: sync.Mutex,
   upstream_pool: UpstreamConnPool,
   lock: sync.Mutex,
   rr_tick: u64,
 }
 
-pub fn extract_ingress_routes(arena: *mem.Arena, cluster: *const ClusterSpec) []IngressRoute {
-  list := array.make_borrowing<IngressRoute>(arena)
+pub fn extract_ingress_routes(cluster: *const ClusterSpec) []IngressRoute in region {
+  list: [..]IngressRoute
   for w in cluster.workloads {
     if w.ingress.enabled && w.ingress.port > 0 {
-      array.push(&list, .{
+      #push(&list, .{
         namespace: w.namespace,
         workload: w.name,
         host: w.ingress.host,
@@ -72,7 +82,7 @@ pub fn extract_ingress_routes(arena: *mem.Arena, cluster: *const ClusterSpec) []
       })
     }
   }
-  return list.items
+  return list[..]
 }
 
 fn strip_host_port(host: str) str {
@@ -106,21 +116,19 @@ struct ProxyStreamResult {
 }
 
 fn proxy_stream_to_endpoints(
-  arena: *mem.Arena,
   client: *net.Connection,
   raw_req: []const u8,
   parsed: *const ParsedRawHttpReq,
   endpoints: []const RemoteEndpoint,
   wl_ns: str,
   wl_name: str,
-) {
-  _ = proxy_stream_to_endpoints_ka(arena, client, raw_req, parsed, endpoints, wl_ns, wl_name, nil, false)
+) in region {
+  _ = proxy_stream_to_endpoints_ka(client, raw_req, parsed, endpoints, wl_ns, wl_name, nil, false)
 }
 
 // Proxies one HTTP/1.1 request and returns the status the client got: the upstream's, 502 or 503
 // from desk when no upstream answered, or 0 when it is unknown (a WebSocket upgrade).
 fn proxy_stream_to_endpoints_pooled(
-  arena: *mem.Arena,
   client: *net.Connection,
   raw_req: []const u8,
   parsed: *const ParsedRawHttpReq,
@@ -128,8 +136,8 @@ fn proxy_stream_to_endpoints_pooled(
   wl_ns: str,
   wl_name: str,
   pool: *UpstreamConnPool,
-) u16 {
-  r := proxy_stream_to_endpoints_ka(arena, client, raw_req, parsed, endpoints, wl_ns, wl_name, pool, false)
+) u16 in region {
+  r := proxy_stream_to_endpoints_ka(client, raw_req, parsed, endpoints, wl_ns, wl_name, pool, false)
   return r.status
 }
 
@@ -137,7 +145,6 @@ fn proxy_stream_to_endpoints_pooled(
 // (preserving any pipelined bytes for the next request) and reports whether the client TCP socket
 // remains cleanly aligned for HTTP/1.1 keep-alive reuse.
 fn proxy_stream_to_endpoints_ka(
-  arena: *mem.Arena,
   client: *net.Connection,
   raw_req: []const u8,
   parsed: *const ParsedRawHttpReq,
@@ -146,7 +153,7 @@ fn proxy_stream_to_endpoints_ka(
   wl_name: str,
   pool: *UpstreamConnPool,
   client_wants_ka: bool,
-) ProxyStreamResult {
+) ProxyStreamResult in region {
   extra := raw_req[parsed.hdr_end..]
   body_already := extra
   req_consumed := raw_req.len
@@ -171,12 +178,11 @@ fn proxy_stream_to_endpoints_ka(
   if endpoints.len == 0 {
     ka_err := client_wants_ka && body_complete_in_buf
     write_http_response_ka(
-      arena,
       client,
       503,
       "Service Unavailable",
       "text/plain",
-      strings.format(arena, "desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
+      strings.format("desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
       ka_err,
     )
     return .{ status: 503, req_consumed: req_consumed, client_keep_alive: ka_err }
@@ -184,13 +190,13 @@ fn proxy_stream_to_endpoints_ka(
 
   use_pool := pool != nil && !parsed.is_upgrade
   can_retry := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
-  fwd_hdrs := build_forwarded_headers_proto_ka(arena, raw_req, parsed, "http", use_pool)
+  fwd_hdrs := build_forwarded_headers_proto_ka(raw_req, parsed, "http", use_pool)
 
   chosen_host: str = ""
   chosen_port: u16 = 0
   upstream := net.Connection{}
   from_pool := false
-  resp_buf := mem.push_array<u8>(arena, 16384)
+  resp_buf := #alloc([]u8, 16384)
   resp_total: usize = 0
   resp_hdr_end: usize = 0
   pipelined_after_stream := false
@@ -199,7 +205,7 @@ fn proxy_stream_to_endpoints_ka(
     connected := false
     for ep in endpoints {
       if attempt == 0 && use_pool {
-        c := upstream_pool_acquire(pool, arena, ep.address, ep.port, &from_pool) catch { continue }
+        c := upstream_pool_acquire(pool, ep.address, ep.port, &from_pool) catch { continue }
         upstream = c
         chosen_host = ep.address
         chosen_port = ep.port
@@ -207,7 +213,7 @@ fn proxy_stream_to_endpoints_ka(
         break
       } else {
         from_pool = false
-        c := connect_tcp_host_ipv4(arena, ep.address, ep.port) catch { continue }
+        c := connect_tcp_host_ipv4(ep.address, ep.port) catch { continue }
         upstream = c
         chosen_host = ep.address
         chosen_port = ep.port
@@ -218,12 +224,11 @@ fn proxy_stream_to_endpoints_ka(
     if !connected {
       ka_err := client_wants_ka && body_complete_in_buf
       write_http_response_ka(
-        arena,
         client,
         502,
         "Bad Gateway",
         "text/plain",
-        strings.format(arena, "desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
+        strings.format("desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
         ka_err,
       )
       return .{ status: 502, req_consumed: req_consumed, client_keep_alive: ka_err }
@@ -238,16 +243,17 @@ fn proxy_stream_to_endpoints_ka(
       net.connection_close(&upstream)
       if from_pool && can_retry && attempt == 0 { continue }
       ka_err := client_wants_ka && body_complete_in_buf
-      write_http_response_ka(arena, client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", ka_err)
+      write_http_response_ka(client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", ka_err)
       return .{ status: 502, req_consumed: req_consumed, client_keep_alive: ka_err }
     }
 
     if parsed.is_upgrade {
       defer net.connection_close(&upstream)
-      p_c2u := PfPipe{ src: client, dst: &upstream }
+      p_c2u := #alloc(PfPipe)
+      p_c2u.* = .{ src: client, dst: &upstream }
       p_u2c := PfPipe{ src: &upstream, dst: client }
       no_t: *posix.Thread = nil
-      th := posix.spawn<PfPipe>(arena, pf_copy_loop, &p_c2u, .{ stack_size: 256 * mem.KiB }) catch no_t
+      th := posix.spawn<PfPipe>(pf_copy_loop, p_c2u, .{ stack_size: 256 * 1024 }) catch no_t
       pf_copy_loop(&p_u2c)
       socket.shutdown(client.descriptor, socket.ShutdownBoth) catch {}
       socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
@@ -390,55 +396,46 @@ fn proxy_stream_to_endpoints_ka(
   return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
 }
 
-fn collect_local_endpoints(arena: *mem.Arena, proxy: *IngressProxy, route: *const IngressRoute) []RemoteEndpoint {
-  eps := array.make_borrowing<RemoteEndpoint>(arena)
-  defer array.release(&eps)
+fn collect_local_endpoints(proxy: *IngressProxy, route: *const IngressRoute) []RemoteEndpoint in region {
+  eps: [..]RemoteEndpoint
   if proxy.state_path.len > 0 {
     now_ms := now_unix_ms()
     sync.lock(&proxy.lock)
-    need_refresh := proxy.inst_cache_arena == nil || (now_ms - proxy.inst_cache_ms) >= 500
+    need_refresh := !proxy.inst_cache.initialized || (now_ms - proxy.inst_cache_ms) >= 500
     sync.unlock(&proxy.lock)
     if need_refresh {
       sync.lock(&proxy.inst_store_lock)
       sync.lock(&proxy.lock)
-      still_need := proxy.inst_cache_arena == nil || (now_ms - proxy.inst_cache_ms) >= 500
+      still_need := !proxy.inst_cache.initialized || (now_ms - proxy.inst_cache_ms) >= 500
       sync.unlock(&proxy.lock)
       if still_need {
-        if !proxy.inst_store.open {
-          if proxy.inst_store_arena == nil {
-            proxy.inst_store_arena = mem.arena_alloc(0)
-          } else {
-            mem.arena_transfer(proxy.inst_store_arena)
-            mem.arena_reset(proxy.inst_store_arena)
+        if !proxy.inst_store_state.store.open {
+          #clear(&proxy.inst_store_state.mem)
+          in proxy.inst_store_state.mem {
+            empty_store := StateStore{}
+            opened := open_sqlite_store(proxy.state_path) catch empty_store
+            if opened.open { proxy.inst_store_state.store = opened }
           }
-          empty_store := StateStore{}
-          opened := open_sqlite_store(proxy.inst_store_arena, proxy.state_path) catch empty_store
-          if opened.open { proxy.inst_store = opened }
         }
-        if proxy.inst_store.open {
-          next_a := proxy.inst_spare_arena
-          if next_a == nil {
-            next_a = mem.arena_alloc(0)
-          } else {
-            mem.arena_transfer(next_a)
-            mem.arena_reset(next_a)
+        if proxy.inst_store_state.store.open {
+          next_cache := LocalInstCache{ initialized: true }
+          in next_cache.mem {
+            next_cache.items = list_instances(&proxy.inst_store_state.store) catch []
           }
-          all_insts := list_instances(next_a, &proxy.inst_store) catch []
           sync.lock(&proxy.lock)
-          old_a := proxy.inst_cache_arena
-          proxy.inst_cache = all_insts
-          proxy.inst_cache_arena = next_a
+          old_cache := #take(&proxy.inst_cache)
+          proxy.inst_cache = #take(&next_cache)
           proxy.inst_cache_ms = now_ms
           sync.unlock(&proxy.lock)
-          proxy.inst_spare_arena = old_a
+          _ = &old_cache
         }
       }
       sync.unlock(&proxy.inst_store_lock)
     }
     sync.lock(&proxy.lock)
-    for inst in proxy.inst_cache {
+    for inst in proxy.inst_cache.items {
       if inst.namespace == route.namespace && inst.workload == route.workload && inst.status == "running" && inst.port > 0 && inst.port <= 65535 {
-        array.push(&eps, .{
+        #push(&eps, .{
           address: "127.0.0.1",
           port: #cast(u16, inst.port),
           healthy: inst.healthy,
@@ -447,23 +444,23 @@ fn collect_local_endpoints(arena: *mem.Arena, proxy: *IngressProxy, route: *cons
     }
     sync.unlock(&proxy.lock)
   }
-  if eps.items.len == 0 {
-    one := mem.push_array<RemoteEndpoint>(arena, 1)
+  if eps.len == 0 {
+    one := #alloc([]RemoteEndpoint, 1)
     one[0] = .{ address: "127.0.0.1", port: route.port, healthy: true }
     return one
   }
-  if eps.items.len == 1 {
-    one := mem.push_array<RemoteEndpoint>(arena, 1)
-    one[0] = eps.items[0]
+  if eps.len == 1 {
+    one := #alloc([]RemoteEndpoint, 1)
+    one[0] = eps[0]
     return one
   }
   sync.lock(&proxy.lock)
-  start := #cast(usize, proxy.rr_tick % eps.items.len)
+  start := #cast(usize, proxy.rr_tick % eps.len)
   proxy.rr_tick += 1
   sync.unlock(&proxy.lock)
-  rotated := mem.push_array<RemoteEndpoint>(arena, eps.items.len)
-  for i in 0..eps.items.len {
-    rotated[i] = eps.items[(start + i) % eps.items.len]
+  rotated := #alloc([]RemoteEndpoint, eps.len)
+  for i in 0..eps.len {
+    rotated[i] = eps[(start + i) % eps.len]
   }
   return rotated
 }
@@ -471,12 +468,9 @@ fn collect_local_endpoints(arena: *mem.Arena, proxy: *IngressProxy, route: *cons
 const LocalIngressWorkers: usize = 32
 const LocalIngressQueueCap: usize = 128
 
-// Serves one client TCP connection with HTTP/1.1 keep-alive, reusing `arena` (rewound to `req_mark`
-// before each request) and `buf` across all requests on the connection.
+// Serves one client TCP connection with HTTP/1.1 keep-alive, reusing `buf` across all requests on the connection.
 fn local_stream_serve_conn(
-  arena: *mem.Arena,
   buf: []u8,
-  req_mark: usize,
   client: *net.Connection,
   proxy: *IngressProxy,
   active_workers: *atomic.AtomicU32,
@@ -485,126 +479,124 @@ fn local_stream_serve_conn(
   buffered: usize = 0
   req_count: usize = 0
   for {
-    mem.arena_rewind(arena, req_mark)
-    if req_count == 0 {
-      socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
-    } else {
-      socket.receive_timeout(client.descriptor, 10 * time.Second) catch {}
-    }
-    total := buffered
-    hdr_end := find_header_end(buf[..total])
-    for hdr_end == 0 && total < buf.len {
-      n := net.connection_read(client, buf[total..]) catch 0
-      if n == 0 { break }
-      total += n
-      hdr_end = find_header_end(buf[..total])
-    }
-    if hdr_end == 0 { break }
-    req_count += 1
+    region req_mem {
+      if req_count == 0 {
+        socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
+      } else {
+        socket.receive_timeout(client.descriptor, 10 * time.Second) catch {}
+      }
+      total := buffered
+      hdr_end := find_header_end(buf[..total])
+      for hdr_end == 0 && total < buf.len {
+        n := net.connection_read(client, buf[total..]) catch 0
+        if n == 0 { break }
+        total += n
+        hdr_end = find_header_end(buf[..total])
+      }
+      if hdr_end == 0 { break }
+      req_count += 1
 
-    parsed := parse_raw_http_headers(buf[..total], hdr_end)
-    if !parsed.ok {
-      write_http_response(arena, client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
-      break
-    }
+      parsed := parse_raw_http_headers(buf[..total], hdr_end)
+      if !parsed.ok {
+        write_http_response(client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
+        break
+      }
 
-    allow_ka := parsed.keep_alive && req_count < IngressMaxKeepAliveReqs
-    if allow_ka && active_workers != nil && max_workers > 1 {
-      cur_w := atomic.load_u32(active_workers, atomic.Acquire)
-      if cur_w * 4 >= max_workers * 3 { allow_ka = false }
-    }
+      allow_ka := parsed.keep_alive && req_count < IngressMaxKeepAliveReqs
+      if allow_ka && active_workers != nil && max_workers > 1 {
+        cur_w := atomic.load_u32(active_workers, atomic.Acquire)
+        if cur_w * 4 >= max_workers * 3 { allow_ka = false }
+      }
 
-    if parsed.path == "/_desk/health" {
-      extra_len := total - hdr_end
-      body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
-      keep_conn := allow_ka && body_complete
+      if parsed.path == "/_desk/health" {
+        extra_len := total - hdr_end
+        body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
+        keep_conn := allow_ka && body_complete
+        sync.lock(&proxy.lock)
+        rc := proxy.routes_cache.routes.len
+        cn := #clone(proxy.cluster_name)
+        sync.unlock(&proxy.lock)
+        write_http_response_ka(
+          client,
+          200,
+          "OK",
+          "application/json",
+          strings.format("{{\"status\":\"ok\",\"cluster\":{},\"routes\":{}}}\n", json.write_string(cn), rc),
+          keep_conn,
+        )
+        if !keep_conn { break }
+        req_consumed := hdr_end + parsed.content_length
+        if req_consumed < total {
+          rem_len := total - req_consumed
+          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          buffered = rem_len
+        } else {
+          buffered = 0
+        }
+        continue
+      }
+
       sync.lock(&proxy.lock)
-      rc := proxy.routes.len
-      cn := strings.clone(arena, proxy.cluster_name)
+      matched := match_ingress_route(proxy.routes_cache.routes, parsed.host, parsed.path)
+      has_route := matched != nil
+      route_copy := IngressRoute{}
+      if matched != nil {
+        route_copy = .{
+          namespace: #clone(matched.namespace),
+          workload: #clone(matched.workload),
+          host: #clone(matched.host),
+          path: #clone(matched.path),
+          port: matched.port,
+        }
+      }
       sync.unlock(&proxy.lock)
-      write_http_response_ka(
-        arena,
+      if !has_route {
+        extra_len := total - hdr_end
+        body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
+        keep_conn := allow_ka && body_complete
+        write_http_response_ka(
+          client,
+          404,
+          "Not Found",
+          "text/plain",
+          strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
+          keep_conn,
+        )
+        if !keep_conn { break }
+        req_consumed := hdr_end + parsed.content_length
+        if req_consumed < total {
+          rem_len := total - req_consumed
+          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          buffered = rem_len
+        } else {
+          buffered = 0
+        }
+        continue
+      }
+
+      if parsed.is_upgrade {
+        // Clear short receive timeout for long-lived WebSocket tunnels.
+        socket.receive_timeout(client.descriptor, 0) catch {}
+      }
+      eps := collect_local_endpoints(proxy, &route_copy)
+      res := proxy_stream_to_endpoints_ka(
         client,
-        200,
-        "OK",
-        "application/json",
-        strings.format(arena, "{{\"status\":\"ok\",\"cluster\":{},\"routes\":{}}}\n", json.write_string(arena, cn), rc),
-        keep_conn,
+        buf[..total],
+        &parsed,
+        eps,
+        route_copy.namespace,
+        route_copy.workload,
+        &proxy.upstream_pool,
+        allow_ka,
       )
-      if !keep_conn { break }
-      req_consumed := hdr_end + parsed.content_length
-      if req_consumed < total {
-        rem_len := total - req_consumed
-        for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+      if !res.client_keep_alive { break }
+      if res.req_consumed < total {
+        rem_len := total - res.req_consumed
+        for k in 0..rem_len { buf[k] = buf[res.req_consumed + k] }
         buffered = rem_len
       } else {
         buffered = 0
       }
-      continue
-    }
-
-    sync.lock(&proxy.lock)
-    matched := match_ingress_route(proxy.routes, parsed.host, parsed.path)
-    has_route := matched != nil
-    route_copy := IngressRoute{}
-    if matched != nil {
-      route_copy = .{
-        namespace: strings.clone(arena, matched.namespace),
-        workload: strings.clone(arena, matched.workload),
-        host: strings.clone(arena, matched.host),
-        path: strings.clone(arena, matched.path),
-        port: matched.port,
-      }
-    }
-    sync.unlock(&proxy.lock)
-    if !has_route {
-      extra_len := total - hdr_end
-      body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
-      keep_conn := allow_ka && body_complete
-      write_http_response_ka(
-        arena,
-        client,
-        404,
-        "Not Found",
-        "text/plain",
-        strings.format(arena, "desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
-        keep_conn,
-      )
-      if !keep_conn { break }
-      req_consumed := hdr_end + parsed.content_length
-      if req_consumed < total {
-        rem_len := total - req_consumed
-        for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
-        buffered = rem_len
-      } else {
-        buffered = 0
-      }
-      continue
-    }
-
-    if parsed.is_upgrade {
-      // Clear short receive timeout for long-lived WebSocket tunnels.
-      socket.receive_timeout(client.descriptor, 0) catch {}
-    }
-    eps := collect_local_endpoints(arena, proxy, &route_copy)
-    res := proxy_stream_to_endpoints_ka(
-      arena,
-      client,
-      buf[..total],
-      &parsed,
-      eps,
-      route_copy.namespace,
-      route_copy.workload,
-      &proxy.upstream_pool,
-      allow_ka,
-    )
-    if !res.client_keep_alive { break }
-    if res.req_consumed < total {
-      rem_len := total - res.req_consumed
-      for k in 0..rem_len { buf[k] = buf[res.req_consumed + k] }
-      buffered = rem_len
-    } else {
-      buffered = 0
     }
   }
 }
@@ -626,15 +618,15 @@ struct LocalIngressDispatch {
   max_workers: u32,
 }
 
-fn local_dispatch_init(arena: *mem.Arena, workers: usize, queue_cap: usize) *LocalIngressDispatch {
+fn local_dispatch_init(workers: usize, queue_cap: usize) *LocalIngressDispatch in region {
   slot_cap := workers + queue_cap
-  d := mem.push<LocalIngressDispatch>(arena)
+  d := #alloc(LocalIngressDispatch)
   d.* = .{
-    slots: mem.push_array<LocalConnSlot>(arena, slot_cap),
-    free_stack: mem.push_array<usize>(arena, slot_cap),
+    slots: #alloc([]LocalConnSlot, slot_cap),
+    free_stack: #alloc([]usize, slot_cap),
     free_top: slot_cap,
     slot_lock: sync.mutex(),
-    buf_pool: ingress_buf_pool_init(arena, workers),
+    buf_pool: ingress_buf_pool_init(workers),
     max_workers: #cast(u32, workers),
   }
   for i in 0..slot_cap {
@@ -674,103 +666,90 @@ fn local_dispatch_release_slot(d: *LocalIngressDispatch, idx: usize) {
 fn local_dispatch_worker(slot: *LocalConnSlot) {
   dispatch := slot.dispatch
   _ = atomic.fetch_add_u32(&dispatch.active_workers, 1, atomic.SeqCst)
-  wb := ingress_buf_pool_acquire(dispatch.buf_pool)
-  defer {
-    net.connection_close(&slot.client)
-    ingress_buf_pool_release(dispatch.buf_pool, wb)
-    _ = atomic.fetch_sub_u32(&dispatch.active_workers, 1, atomic.SeqCst)
-    local_dispatch_release_slot(dispatch, slot.slot_idx)
+  region worker_mem {
+    wb := ingress_buf_pool_acquire(dispatch.buf_pool)
+    defer {
+      net.connection_close(&slot.client)
+      ingress_buf_pool_release(dispatch.buf_pool, wb)
+      _ = atomic.fetch_sub_u32(&dispatch.active_workers, 1, atomic.SeqCst)
+      local_dispatch_release_slot(dispatch, slot.slot_idx)
+    }
+    local_stream_serve_conn(wb.recv_buf, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
   }
-  local_stream_serve_conn(wb.arena, wb.recv_buf, wb.req_mark, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
 }
 
 pub fn serve_ingress(cluster: *const ClusterSpec, listen_port: u16, state_path: str, manifest_path: str, supervise_interval_ms: i64) !io.IoErr {
-  sup_arena := mem.arena_alloc(0)
-  defer mem.arena_release(sup_arena)
-  routes_arena := mem.arena_alloc(0)
-  proxy := mem.push<IngressProxy>(sup_arena)
-  proxy.* = .{
-    cluster_name: cluster.name,
-    state_path: state_path,
-    routes: extract_ingress_routes(routes_arena, cluster),
-    routes_arena: routes_arena,
-    inst_store_lock: sync.mutex(),
-    lock: sync.mutex(),
-    rr_tick: 0,
-  }
-  upstream_pool_init(&proxy.upstream_pool)
-  defer {
-    upstream_pool_close_all(&proxy.upstream_pool)
-    sync.lock(&proxy.inst_store_lock)
-    close_store(&proxy.inst_store)
-    if proxy.inst_store_arena != nil {
-      mem.arena_transfer(proxy.inst_store_arena)
-      mem.arena_release(proxy.inst_store_arena)
+  region sup_mem {
+    proxy := #alloc(IngressProxy)
+    proxy.cluster_name = cluster.name
+    proxy.state_path = state_path
+    in proxy.routes_cache.mem {
+      proxy.routes_cache.routes = extract_ingress_routes(cluster)
     }
-    if proxy.inst_spare_arena != nil {
-      mem.arena_transfer(proxy.inst_spare_arena)
-      mem.arena_release(proxy.inst_spare_arena)
+    proxy.inst_store_lock = sync.mutex()
+    proxy.lock = sync.mutex()
+    proxy.rr_tick = 0
+    upstream_pool_init(&proxy.upstream_pool)
+    defer {
+      upstream_pool_close_all(&proxy.upstream_pool)
+      sync.lock(&proxy.inst_store_lock)
+      close_store(&proxy.inst_store_state.store)
+      proxy.inst_store_state = LocalStoreMem{}
+      sync.unlock(&proxy.inst_store_lock)
+      sync.lock(&proxy.lock)
+      proxy.inst_cache = LocalInstCache{}
+      proxy.routes_cache = LocalRoutesCache{}
+      sync.unlock(&proxy.lock)
     }
-    sync.unlock(&proxy.inst_store_lock)
-    sync.lock(&proxy.lock)
-    if proxy.inst_cache_arena != nil {
-      mem.arena_transfer(proxy.inst_cache_arena)
-      mem.arena_release(proxy.inst_cache_arena)
-    }
-    if proxy.routes_arena != nil {
-      mem.arena_transfer(proxy.routes_arena)
-      mem.arena_release(proxy.routes_arena)
-    }
-    sync.unlock(&proxy.lock)
-  }
 
-  sup_ctx := DevSupervisorCtx{
-    cluster: cluster,
-    manifest_path: manifest_path,
-    state_path: state_path,
-    interval_ms: supervise_interval_ms,
-    proxy: proxy,
-  }
-  if state_path.len > 0 && supervise_interval_ms > 0 {
-    no_thread: *posix.Thread = nil
-    _ = posix.spawn<DevSupervisorCtx>(sup_arena, dev_supervisor_entry, &sup_ctx, .{ stack_size: 512 * mem.KiB }) catch no_thread
-    if manifest_path.len > 0 {
-      console.println("desk supervisor: watching '{}' + workloads every {}ms (hot-reload + auto-restart + cron)", manifest_path, supervise_interval_ms)
-    } else {
-      console.println("desk supervisor: watching workloads every {}ms for auto-restart", supervise_interval_ms)
+    sup_ctx := DevSupervisorCtx{
+      cluster: cluster,
+      manifest_path: manifest_path,
+      state_path: state_path,
+      interval_ms: supervise_interval_ms,
+      proxy: proxy,
     }
-  }
-
-  spawner := posix.spawner()
-  dispatch := local_dispatch_init(sup_arena, LocalIngressWorkers, LocalIngressQueueCap)
-  pool := try tpool.start_spawned(sup_arena, LocalIngressWorkers, LocalIngressQueueCap, 256 * mem.KiB, &spawner)
-  defer {
-    tpool.stop(pool) catch {}
-    local_dispatch_destroy(dispatch)
-  }
-
-  bind_addr := socket.ipv4(127, 0, 0, 1, listen_port)
-  ln := try net.listen_tcp_ipv4(&bind_addr, 128)
-  defer net.listener_close(&ln)
-
-  console.println("desk ingress listening on http://127.0.0.1:{} ({} route(s), HTTP/1.1 keep-alive + WebSocket + SSE, {} workers)", listen_port, proxy.routes.len, LocalIngressWorkers)
-  for r in proxy.routes {
-    console.println("  http://{}:{}{} -> {}/{} (127.0.0.1:{})", r.host, listen_port, r.path, r.namespace, r.workload, r.port)
-  }
-  for {
-    client := try net.listener_accept(&ln)
-    slot := local_dispatch_acquire_slot(dispatch)
-    if slot == nil {
-      write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
-      net.connection_close(&client)
-      continue
+    if state_path.len > 0 && supervise_interval_ms > 0 {
+      no_thread: *posix.Thread = nil
+      _ = posix.spawn<DevSupervisorCtx>(dev_supervisor_entry, &sup_ctx, .{ stack_size: 512 * 1024 }) catch no_thread
+      if manifest_path.len > 0 {
+        console.println("desk supervisor: watching '{}' + workloads every {}ms (hot-reload + auto-restart + cron)", manifest_path, supervise_interval_ms)
+      } else {
+        console.println("desk supervisor: watching workloads every {}ms for auto-restart", supervise_interval_ms)
+      }
     }
-    slot.client = client
-    slot.proxy = proxy
-    if !tpool.submit(pool, local_dispatch_worker, slot) {
-      local_dispatch_release_slot(dispatch, slot.slot_idx)
-      write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
-      net.connection_close(&client)
+
+    spawner := posix.spawner()
+    dispatch := local_dispatch_init(LocalIngressWorkers, LocalIngressQueueCap)
+    pool := try tpool.start_spawned(LocalIngressWorkers, LocalIngressQueueCap, 256 * 1024, &spawner)
+    defer {
+      tpool.stop(pool) catch {}
+      local_dispatch_destroy(dispatch)
+    }
+
+    bind_addr := socket.ipv4(127, 0, 0, 1, listen_port)
+    ln := try net.listen_tcp_ipv4(&bind_addr, 128)
+    defer net.listener_close(&ln)
+
+    console.println("desk ingress listening on http://127.0.0.1:{} ({} route(s), HTTP/1.1 keep-alive + WebSocket + SSE, {} workers)", listen_port, proxy.routes_cache.routes.len, LocalIngressWorkers)
+    for r in proxy.routes_cache.routes {
+      console.println("  http://{}:{}{} -> {}/{} (127.0.0.1:{})", r.host, listen_port, r.path, r.namespace, r.workload, r.port)
+    }
+    for {
+      client := try net.listener_accept(&ln)
+      slot := local_dispatch_acquire_slot(dispatch)
+      if slot == nil {
+        write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+        net.connection_close(&client)
+        continue
+      }
+      slot.client = client
+      slot.proxy = proxy
+      if !tpool.submit(pool, local_dispatch_worker, slot) {
+        local_dispatch_release_slot(dispatch, slot.slot_idx)
+        write_all_conn(&client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+        net.connection_close(&client)
+      }
     }
   }
 }

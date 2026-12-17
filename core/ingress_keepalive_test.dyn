@@ -3,7 +3,6 @@
 
 use "core/io"
 use "core/sync/atomic"
-use "heap/mem"
 use "heap/strings"
 use "std/net"
 use "std/net/socket"
@@ -25,8 +24,6 @@ struct FakeKaUpstream {
 }
 
 fn fake_ka_upstream_entry(u: *FakeKaUpstream) {
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
   for {
     c := net.listener_accept(&u.ln) catch { break }
     if atomic.load_u32(&u.stop, atomic.SeqCst) != 0 {
@@ -58,15 +55,17 @@ fn fake_ka_upstream_entry(u: *FakeKaUpstream) {
       }
       if total < need { break }
       _ = atomic.fetch_add_u32(&u.reqs_served, 1, atomic.SeqCst)
-      mem.arena_reset(a)
-      body := strings.format(a, "ok:{}\n", parsed.path)
-      resp := strings.format(
-        a,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-        body.len,
-        body,
-      )
-      io.write_str(net.connection_writer(&c), resp) catch { break }
+      write_ok := true
+      region {
+        body := strings.format("ok:{}\n", parsed.path)
+        resp := strings.format(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+          body.len,
+          body,
+        )
+        io.write_str(net.connection_writer(&c), resp) catch { write_ok = false }
+      }
+      if !write_ok { break }
       if need < total {
         rem := total - need
         for k in 0..rem { buf[k] = buf[need + k] }
@@ -80,8 +79,8 @@ fn fake_ka_upstream_entry(u: *FakeKaUpstream) {
   }
 }
 
-fn start_fake_ka_upstream(arena: *mem.Arena) *FakeKaUpstream {
-  u := mem.push<FakeKaUpstream>(arena)
+fn start_fake_ka_upstream() *FakeKaUpstream in region {
+  u := #alloc(FakeKaUpstream)
   addr := socket.ipv4(127, 0, 0, 1, 0)
   ln := net.listen_tcp_ipv4(&addr, 16) catch {
     testing.expect(false, "fake ka upstream listen")
@@ -89,7 +88,7 @@ fn start_fake_ka_upstream(arena: *mem.Arena) *FakeKaUpstream {
   }
   u.* = .{ ln: ln, port: bound_port_of(ln.descriptor) }
   no_t: *posix.Thread = nil
-  u.thread = posix.spawn<FakeKaUpstream>(arena, fake_ka_upstream_entry, u, .{ stack_size: 256 * mem.KiB }) catch no_t
+  u.thread = posix.spawn<FakeKaUpstream>(fake_ka_upstream_entry, u, .{ stack_size: 256 * 1024 }) catch no_t
   testing.expect(u.thread != nil && u.port != 0, "fake ka upstream started")
   return u
 }
@@ -107,11 +106,10 @@ fn stop_fake_ka_upstream(u: *FakeKaUpstream) {
 
 // Reads one complete Content-Length-framed HTTP/1.1 response from `c` using `buf` as a leftover buffer.
 fn read_one_http_response(
-  arena: *mem.Arena,
   c: *net.Connection,
   buf: []u8,
   buffered: *usize,
-) str {
+) str in region {
   total := buffered.*
   hdr_end := find_header_end(buf[..total])
   for hdr_end == 0 && total < buf.len {
@@ -131,7 +129,7 @@ fn read_one_http_response(
     if n == 0 { break }
     total += n
   }
-  out := strings.clone(arena, #cast(str, buf[..need]))
+  out := #clone(#cast(str, buf[..need]))
   if need < total {
     rem := total - need
     for k in 0..rem { buf[k] = buf[need + k] }
@@ -143,310 +141,306 @@ fn read_one_http_response(
 }
 
 fn test_local_ingress_keepalive_pipelining_and_upstream_pool() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  up := start_fake_ka_upstream(arena)
-  defer stop_fake_ka_upstream(up)
+    up := start_fake_ka_upstream()
+    defer stop_fake_ka_upstream(up)
 
-  routes := mem.push_array<IngressRoute>(arena, 1)
-  routes[0] = .{
-    namespace: "default",
-    workload: "api",
-    host: "*",
-    path: "/api",
-    port: up.port,
-  }
-  proxy := mem.push<IngressProxy>(arena)
-  proxy.* = .{
-    cluster_name: "local-ka",
-    routes: routes,
-    inst_store_lock: sync.mutex(),
-    lock: sync.mutex(),
-  }
-  upstream_pool_init(&proxy.upstream_pool)
-  defer upstream_pool_close_all(&proxy.upstream_pool)
+    routes := #alloc([]IngressRoute, 1)
+    routes[0] = .{
+      namespace: "default",
+      workload: "api",
+      host: "*",
+      path: "/api",
+      port: up.port,
+    }
+    proxy := #alloc(IngressProxy)
+    proxy.cluster_name = "local-ka"
+    proxy.routes_cache.routes = routes
+    proxy.inst_store_lock = sync.mutex()
+    proxy.lock = sync.mutex()
+    upstream_pool_init(&proxy.upstream_pool)
+    defer upstream_pool_close_all(&proxy.upstream_pool)
 
-  spawner := posix.spawner()
-  dispatch := local_dispatch_init(arena, 2, 8)
-  pool := tpool.start_spawned(arena, 2, 8, 256 * mem.KiB, &spawner) catch {
-    testing.expect(false, "start local ingress pool")
-    return
-  }
-  defer {
-    tpool.stop(pool) catch {}
-    local_dispatch_destroy(dispatch)
-  }
+    spawner := posix.spawner()
+    dispatch := local_dispatch_init(2, 8)
+    pool := tpool.start_spawned(2, 8, 256 * 1024, &spawner) catch {
+      testing.expect(false, "start local ingress pool")
+      return
+    }
+    defer {
+      tpool.stop(pool) catch {}
+      local_dispatch_destroy(dispatch)
+    }
 
-  addr := socket.ipv4(127, 0, 0, 1, 0)
-  ln := net.listen_tcp_ipv4(&addr, 8) catch {
-    testing.expect(false, "listen local ingress test")
-    return
-  }
-  defer net.listener_close(&ln)
-  port := bound_port_of(ln.descriptor)
+    addr := socket.ipv4(127, 0, 0, 1, 0)
+    ln := net.listen_tcp_ipv4(&addr, 8) catch {
+      testing.expect(false, "listen local ingress test")
+      return
+    }
+    defer net.listener_close(&ln)
+    port := bound_port_of(ln.descriptor)
 
-  // Connect client #1 and dispatch to bounded worker pool.
-  caddr := socket.ipv4(127, 0, 0, 1, port)
-  client := net.connect_tcp_ipv4(&caddr) catch {
-    testing.expect(false, "connect local ingress test")
-    return
-  }
-  srv_conn := net.listener_accept(&ln) catch {
-    net.connection_close(&client)
-    testing.expect(false, "accept local ingress test")
-    return
-  }
-  slot := local_dispatch_acquire_slot(dispatch)
-  testing.expect(slot != nil, "acquired local conn slot")
-  slot.client = srv_conn
-  slot.proxy = proxy
-  testing.expect(tpool.submit(pool, local_dispatch_worker, slot), "submitted local conn to pool")
-
-  socket.receive_timeout(client.descriptor, 5 * time.Second) catch {}
-  rbuf: [8192]u8
-  buffered: usize = 0
-
-  // 4 consecutive requests on ONE TCP connection (health + 3 proxied keep-alive requests).
-  write_all_conn(&client, "GET /_desk/health HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {}
-  r1 := read_one_http_response(arena, &client, rbuf[..], &buffered)
-  testing.expect(http_status_of(r1) == 200 && strings.contains(r1, "Connection: keep-alive"), "health keeps connection alive")
-
-  write_all_conn(&client, "GET /api/one HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {}
-  r2 := read_one_http_response(arena, &client, rbuf[..], &buffered)
-  testing.expect(http_status_of(r2) == 200 && strings.contains(r2, "ok:/api/one"), "proxied req 1 succeeded")
-
-  write_all_conn(&client, "POST /api/two HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello") catch {}
-  r3 := read_one_http_response(arena, &client, rbuf[..], &buffered)
-  testing.expect(http_status_of(r3) == 200 && strings.contains(r3, "ok:/api/two"), "proxied POST req 2 succeeded on same conn")
-
-  write_all_conn(&client, "GET /api/three HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {}
-  r4 := read_one_http_response(arena, &client, rbuf[..], &buffered)
-  testing.expect(http_status_of(r4) == 200 && strings.contains(r4, "ok:/api/three"), "proxied req 3 succeeded on same conn")
-  net.connection_close(&client)
-
-  // Connect client #2 and send 2 pipelined requests in one write.
-  client2 := net.connect_tcp_ipv4(&caddr) catch {
-    testing.expect(false, "connect local ingress test 2")
-    return
-  }
-  srv_conn2 := net.listener_accept(&ln) catch {
-    net.connection_close(&client2)
-    testing.expect(false, "accept local ingress test 2")
-    return
-  }
-  slot2 := local_dispatch_acquire_slot(dispatch)
-  testing.expect(slot2 != nil, "acquired local conn slot 2")
-  slot2.client = srv_conn2
-  slot2.proxy = proxy
-  testing.expect(tpool.submit(pool, local_dispatch_worker, slot2), "submitted local conn 2 to pool")
-
-  socket.receive_timeout(client2.descriptor, 5 * time.Second) catch {}
-  buffered2: usize = 0
-  write_all_conn(
-    &client2,
-    "GET /_desk/health HTTP/1.1\r\nHost: localhost\r\n\r\nGET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-  ) catch {}
-  p1 := read_one_http_response(arena, &client2, rbuf[..], &buffered2)
-  p2 := read_one_http_response(arena, &client2, rbuf[..], &buffered2)
-  testing.expect(http_status_of(p1) == 200, "pipelined req 1 -> 200")
-  testing.expect(http_status_of(p2) == 404, "pipelined req 2 -> 404")
-  net.connection_close(&client2)
-
-  tpool.wait(pool)
-
-  testing.expect(atomic.load_u32(&up.reqs_served, atomic.SeqCst) == 3, "upstream served all 3 proxied requests")
-  testing.expect(atomic.load_u32(&up.conns_accepted, atomic.SeqCst) == 1, "upstream keep-alive pool reused 1 TCP connection")
-  sync.lock(&proxy.upstream_pool.lock)
-  hits := proxy.upstream_pool.hits
-  sync.unlock(&proxy.upstream_pool.lock)
-  testing.expect(hits >= 2, "local ingress upstream pool recorded hits")
-  testing.expect(dispatch.buf_pool.count > 0, "worker arenas returned to reusable buf pool")
-}
-
-fn test_remote_ingress_keepalive_and_pooled_workers() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-
-  up := start_fake_ka_upstream(arena)
-  defer stop_fake_ka_upstream(up)
-
-  eps := mem.push_array<RemoteEndpoint>(arena, 1)
-  eps[0] = .{ address: "127.0.0.1", port: up.port, healthy: true }
-  routes := mem.push_array<RemoteIngressRoute>(arena, 1)
-  routes[0] = .{
-    base: .{ namespace: "default", workload: "web", host: "*", path: "/" },
-    endpoints: eps,
-  }
-  proxy := mem.push<RemoteIngressProxy>(arena)
-  proxy.* = .{
-    cluster_name: "remote-ka",
-    routes: routes,
-    max_conns: 16,
-    lock: sync.mutex(),
-  }
-  edge_rate_limiter_init(&proxy.rate_limiter, 0)
-  upstream_pool_init(&proxy.upstream_pool)
-  defer upstream_pool_close_all(&proxy.upstream_pool)
-
-  spawner := posix.spawner()
-  dispatch := remote_dispatch_init(arena, 2, 8)
-  pool := tpool.start_spawned(arena, 2, 8, 256 * mem.KiB, &spawner) catch {
-    testing.expect(false, "start remote ingress pool")
-    return
-  }
-  defer {
-    tpool.stop(pool) catch {}
-    remote_dispatch_destroy(dispatch)
-  }
-
-  addr := socket.ipv4(127, 0, 0, 1, 0)
-  ln := net.listen_tcp_ipv4(&addr, 8) catch {
-    testing.expect(false, "listen remote ingress test")
-    return
-  }
-  defer net.listener_close(&ln)
-  port := bound_port_of(ln.descriptor)
-  caddr := socket.ipv4(127, 0, 0, 1, port)
-
-  rbuf: [8192]u8
-  for conn_idx in 0..2 {
+    // Connect client #1 and dispatch to bounded worker pool.
+    caddr := socket.ipv4(127, 0, 0, 1, port)
     client := net.connect_tcp_ipv4(&caddr) catch {
-      testing.expect(false, "connect remote ingress test")
+      testing.expect(false, "connect local ingress test")
       return
     }
     srv_conn := net.listener_accept(&ln) catch {
       net.connection_close(&client)
-      testing.expect(false, "accept remote ingress test")
+      testing.expect(false, "accept local ingress test")
       return
     }
-    _ = atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)
-    slot := remote_dispatch_acquire_slot(dispatch)
-    testing.expect(slot != nil, "acquired remote conn slot")
+    slot := local_dispatch_acquire_slot(dispatch)
+    testing.expect(slot != nil, "acquired local conn slot")
     slot.client = srv_conn
     slot.proxy = proxy
-    testing.expect(tpool.submit(pool, remote_dispatch_worker, slot), "submitted remote conn to pool")
+    testing.expect(tpool.submit(pool, local_dispatch_worker, slot), "submitted local conn to pool")
 
     socket.receive_timeout(client.descriptor, 5 * time.Second) catch {}
+    rbuf: [8192]u8
     buffered: usize = 0
-    for req_idx in 0..3 {
-      conn_hdr := if req_idx == 2 { "close" } else { "keep-alive" }
-      req := strings.format(arena, "GET /r/{}/{} HTTP/1.1\r\nHost: web.test\r\nConnection: {}\r\n\r\n", conn_idx, req_idx, conn_hdr)
-      io.write_str(net.connection_writer(&client), req) catch {}
-      resp := read_one_http_response(arena, &client, rbuf[..], &buffered)
-      want := strings.format(arena, "ok:/r/{}/{}", conn_idx, req_idx)
-      testing.expect(http_status_of(resp) == 200 && strings.contains(resp, want), "remote keep-alive response matched")
-    }
+
+    // 4 consecutive requests on ONE TCP connection (health + 3 proxied keep-alive requests).
+    write_all_conn(&client, "GET /_desk/health HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {}
+    r1 := read_one_http_response(&client, rbuf[..], &buffered)
+    testing.expect(http_status_of(r1) == 200 && strings.contains(r1, "Connection: keep-alive"), "health keeps connection alive")
+
+    write_all_conn(&client, "GET /api/one HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {}
+    r2 := read_one_http_response(&client, rbuf[..], &buffered)
+    testing.expect(http_status_of(r2) == 200 && strings.contains(r2, "ok:/api/one"), "proxied req 1 succeeded")
+
+    write_all_conn(&client, "POST /api/two HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello") catch {}
+    r3 := read_one_http_response(&client, rbuf[..], &buffered)
+    testing.expect(http_status_of(r3) == 200 && strings.contains(r3, "ok:/api/two"), "proxied POST req 2 succeeded on same conn")
+
+    write_all_conn(&client, "GET /api/three HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {}
+    r4 := read_one_http_response(&client, rbuf[..], &buffered)
+    testing.expect(http_status_of(r4) == 200 && strings.contains(r4, "ok:/api/three"), "proxied req 3 succeeded on same conn")
     net.connection_close(&client)
+
+    // Connect client #2 and send 2 pipelined requests in one write.
+    client2 := net.connect_tcp_ipv4(&caddr) catch {
+      testing.expect(false, "connect local ingress test 2")
+      return
+    }
+    srv_conn2 := net.listener_accept(&ln) catch {
+      net.connection_close(&client2)
+      testing.expect(false, "accept local ingress test 2")
+      return
+    }
+    slot2 := local_dispatch_acquire_slot(dispatch)
+    testing.expect(slot2 != nil, "acquired local conn slot 2")
+    slot2.client = srv_conn2
+    slot2.proxy = proxy
+    testing.expect(tpool.submit(pool, local_dispatch_worker, slot2), "submitted local conn 2 to pool")
+
+    socket.receive_timeout(client2.descriptor, 5 * time.Second) catch {}
+    buffered2: usize = 0
+    write_all_conn(
+      &client2,
+      "GET /_desk/health HTTP/1.1\r\nHost: localhost\r\n\r\nGET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ) catch {}
+    p1 := read_one_http_response(&client2, rbuf[..], &buffered2)
+    p2 := read_one_http_response(&client2, rbuf[..], &buffered2)
+    testing.expect(http_status_of(p1) == 200, "pipelined req 1 -> 200")
+    testing.expect(http_status_of(p2) == 404, "pipelined req 2 -> 404")
+    net.connection_close(&client2)
+
+    tpool.wait(pool)
+
+    testing.expect(atomic.load_u32(&up.reqs_served, atomic.SeqCst) == 3, "upstream served all 3 proxied requests")
+    testing.expect(atomic.load_u32(&up.conns_accepted, atomic.SeqCst) == 1, "upstream keep-alive pool reused 1 TCP connection")
+    sync.lock(&proxy.upstream_pool.lock)
+    hits := proxy.upstream_pool.hits
+    sync.unlock(&proxy.upstream_pool.lock)
+    testing.expect(hits >= 2, "local ingress upstream pool recorded hits")
+    testing.expect(dispatch.buf_pool.count > 0, "worker arenas returned to reusable buf pool")
   }
+}
 
-  tpool.wait(pool)
+fn test_remote_ingress_keepalive_and_pooled_workers() {
+  region {
 
-  testing.expect(atomic.load_u32(&proxy.active_conns, atomic.SeqCst) == 0, "remote active_conns returned to 0")
-  testing.expect(atomic.load_u32(&up.reqs_served, atomic.SeqCst) == 6, "remote upstream served all 6 keep-alive requests")
-  sync.lock(&proxy.upstream_pool.lock)
-  hits := proxy.upstream_pool.hits
-  sync.unlock(&proxy.upstream_pool.lock)
-  testing.expect(hits >= 4, "remote upstream pool recorded hits across keep-alive connections")
-  testing.expect(dispatch.buf_pool.count > 0, "remote worker arenas returned to reusable buf pool")
+    up := start_fake_ka_upstream()
+    defer stop_fake_ka_upstream(up)
+
+    eps := #alloc([]RemoteEndpoint, 1)
+    eps[0] = .{ address: "127.0.0.1", port: up.port, healthy: true }
+    routes := #alloc([]RemoteIngressRoute, 1)
+    routes[0] = .{
+      base: .{ namespace: "default", workload: "web", host: "*", path: "/" },
+      endpoints: eps,
+    }
+    proxy := #alloc(RemoteIngressProxy)
+    proxy.routes_cache.cluster_name = "remote-ka"
+    proxy.routes_cache.routes = routes
+    proxy.max_conns = 16
+    proxy.lock = sync.mutex()
+    edge_rate_limiter_init(&proxy.rate_limiter, 0)
+    upstream_pool_init(&proxy.upstream_pool)
+    defer upstream_pool_close_all(&proxy.upstream_pool)
+
+    spawner := posix.spawner()
+    dispatch := remote_dispatch_init(2, 8)
+    pool := tpool.start_spawned(2, 8, 256 * 1024, &spawner) catch {
+      testing.expect(false, "start remote ingress pool")
+      return
+    }
+    defer {
+      tpool.stop(pool) catch {}
+      remote_dispatch_destroy(dispatch)
+    }
+
+    addr := socket.ipv4(127, 0, 0, 1, 0)
+    ln := net.listen_tcp_ipv4(&addr, 8) catch {
+      testing.expect(false, "listen remote ingress test")
+      return
+    }
+    defer net.listener_close(&ln)
+    port := bound_port_of(ln.descriptor)
+    caddr := socket.ipv4(127, 0, 0, 1, port)
+
+    rbuf: [8192]u8
+    for conn_idx in 0..2 {
+      client := net.connect_tcp_ipv4(&caddr) catch {
+        testing.expect(false, "connect remote ingress test")
+        return
+      }
+      srv_conn := net.listener_accept(&ln) catch {
+        net.connection_close(&client)
+        testing.expect(false, "accept remote ingress test")
+        return
+      }
+      _ = atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)
+      slot := remote_dispatch_acquire_slot(dispatch)
+      testing.expect(slot != nil, "acquired remote conn slot")
+      slot.client = srv_conn
+      slot.proxy = proxy
+      testing.expect(tpool.submit(pool, remote_dispatch_worker, slot), "submitted remote conn to pool")
+
+      socket.receive_timeout(client.descriptor, 5 * time.Second) catch {}
+      buffered: usize = 0
+      for req_idx in 0..3 {
+        conn_hdr := if req_idx == 2 { "close" } else { "keep-alive" }
+        req := strings.format("GET /r/{}/{} HTTP/1.1\r\nHost: web.test\r\nConnection: {}\r\n\r\n", conn_idx, req_idx, conn_hdr)
+        io.write_str(net.connection_writer(&client), req) catch {}
+        resp := read_one_http_response(&client, rbuf[..], &buffered)
+        want := strings.format("ok:/r/{}/{}", conn_idx, req_idx)
+        testing.expect(http_status_of(resp) == 200 && strings.contains(resp, want), "remote keep-alive response matched")
+      }
+      net.connection_close(&client)
+    }
+
+    tpool.wait(pool)
+
+    testing.expect(atomic.load_u32(&proxy.active_conns, atomic.SeqCst) == 0, "remote active_conns returned to 0")
+    testing.expect(atomic.load_u32(&up.reqs_served, atomic.SeqCst) == 6, "remote upstream served all 6 keep-alive requests")
+    sync.lock(&proxy.upstream_pool.lock)
+    hits := proxy.upstream_pool.hits
+    sync.unlock(&proxy.upstream_pool.lock)
+    testing.expect(hits >= 4, "remote upstream pool recorded hits across keep-alive connections")
+    testing.expect(dispatch.buf_pool.count > 0, "remote worker arenas returned to reusable buf pool")
+  }
 }
 
 fn test_state_store_prepared_statement_cache() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  dir := new_test_dir(arena, "stmt-cache")
-  defer remove_test_dir(arena, dir)
-  db_path := strings.format(arena, "{}/state.db", dir)
-  store := open_sqlite_store(arena, db_path) catch {
-    testing.expect(false, "open sqlite store")
-    return
+  region {
+    dir := new_test_dir("stmt-cache")
+    defer remove_test_dir(dir)
+    db_path := strings.format("{}/state.db", dir)
+    store := open_sqlite_store(db_path) catch {
+      testing.expect(false, "open sqlite store")
+      return
+    }
+    defer close_store(&store)
+    testing.expect(store.stmts != nil, "StateStore initializes sq.Cache")
+
+    empty_rev := RevisionRecord{}
+    empty_pv := PersistentVolumeRecord{}
+
+    // First pass: warms cached statements across store.dyn and cluster_store.dyn.
+    rev1 := save_revision(&store, "c1", "hash1", "name = c1\n", "init") catch 0
+    testing.expect(rev1 > 0, "save_revision")
+    lr := latest_revision(&store) catch empty_rev
+    testing.expect(lr.id == rev1, "latest_revision")
+    gr := get_revision(&store, rev1) catch empty_rev
+    testing.expect(gr.id == rev1, "get_revision")
+    _ = list_revisions(&store, 5) catch []
+
+    n := NodeRecord{
+      name: "w1",
+      address: "10.0.0.1",
+      cpu_total: 4000,
+      mem_total: 8192,
+      status: "ready",
+      last_heartbeat: 100,
+      joined_at: 100,
+    }
+    upsert_node(&store, &n) catch { testing.expect(false, "upsert_node") }
+    touch_node_heartbeat_full(&store, "w1", 500, 1024, 0, "") catch { testing.expect(false, "touch_node_heartbeat_full") }
+    nodes := list_nodes(&store) catch []
+    testing.expect(nodes.len == 1, "list_nodes")
+
+    asgn := AssignmentRecord{
+      instance_id: "default/api/0",
+      node_name: "w1",
+      namespace: "default",
+      workload: "api",
+      replica_index: 0,
+      spec_hash: "h1",
+      workload_dcf: "name = api\n",
+      status: "running",
+      healthy: true,
+      port: 8080,
+      updated_at: 100,
+    }
+    upsert_assignment(&store, &asgn) catch { testing.expect(false, "upsert_assignment") }
+    update_node_assignment_status(&store, "w1", "default/api/0", "running", true) catch { testing.expect(false, "update_node_assignment_status") }
+    na := list_node_assignments(&store, "w1") catch []
+    testing.expect(na.len == 1, "list_node_assignments")
+    all_a := list_assignments(&store) catch []
+    testing.expect(all_a.len == 1, "list_assignments")
+
+    pv := PersistentVolumeRecord{
+      namespace: "default",
+      name: "data",
+      driver: "local",
+      size_bytes: 1024,
+      access_mode: "ReadWriteOnce",
+      phase: "available",
+      generation: 1,
+      updated_at: 100,
+    }
+    upsert_persistent_volume(&store, &pv) catch { testing.expect(false, "upsert_persistent_volume") }
+    got_pv := get_persistent_volume(&store, "default", "data") catch empty_pv
+    testing.expect(got_pv.name == "data", "get_persistent_volume")
+    pvs := list_persistent_volumes(&store) catch []
+    testing.expect(pvs.len == 1, "list_persistent_volumes")
+
+    record_event(&store, "default", "api", "started", "ok") catch { testing.expect(false, "record_event") }
+    _ = list_events(&store, 10) catch []
+    record_audit(&store, "alice", "apply", "c1", "ok", "v1") catch { testing.expect(false, "record_audit") }
+    _ = list_audit_records(&store, 10) catch []
+    revoke_token(&store, "jti-1", "admin", "test") catch { testing.expect(false, "revoke_token") }
+    testing.expect(is_token_revoked(&store, "jti-1"), "is_token_revoked")
+    testing.expect(count_revoked_tokens(&store) == 1, "count_revoked_tokens")
+
+    warmed := store.stmts.count
+    testing.expect(warmed >= 20 && warmed <= sq.CacheSize, "cached statements populated within capacity")
+
+    // Second pass: must reuse every prepared statement with zero new cache entries.
+    rev2 := save_revision(&store, "c1", "hash2", "name = c1\n", "v2") catch 0
+    testing.expect(rev2 > rev1, "save_revision reuse")
+    lr2 := latest_revision(&store) catch empty_rev
+    testing.expect(lr2.id == rev2, "latest_revision reuse")
+    touch_node_heartbeat_full(&store, "w1", 600, 1024, 0, "") catch {}
+    update_node_assignment_status(&store, "w1", "default/api/0", "running", true) catch {}
+    na2 := list_node_assignments(&store, "w1") catch []
+    testing.expect(na2.len == 1, "list_node_assignments reuse")
+    record_audit(&store, "alice", "apply", "c1", "ok", "v2") catch {}
+    testing.expect(is_token_revoked(&store, "jti-1") && !is_token_revoked(&store, "jti-2"), "is_token_revoked reuse")
+    testing.expect(store.stmts.count == warmed, "second pass reused cached statements without growing cache")
   }
-  defer close_store(&store)
-  testing.expect(store.stmts != nil, "StateStore initializes sq.Cache")
-
-  empty_rev := RevisionRecord{}
-  empty_pv := PersistentVolumeRecord{}
-
-  // First pass: warms cached statements across store.dyn and cluster_store.dyn.
-  rev1 := save_revision(&store, "c1", "hash1", "name = c1\n", "init") catch 0
-  testing.expect(rev1 > 0, "save_revision")
-  lr := latest_revision(arena, &store) catch empty_rev
-  testing.expect(lr.id == rev1, "latest_revision")
-  gr := get_revision(arena, &store, rev1) catch empty_rev
-  testing.expect(gr.id == rev1, "get_revision")
-  _ = list_revisions(arena, &store, 5) catch []
-
-  n := NodeRecord{
-    name: "w1",
-    address: "10.0.0.1",
-    cpu_total: 4000,
-    mem_total: 8192,
-    status: "ready",
-    last_heartbeat: 100,
-    joined_at: 100,
-  }
-  upsert_node(&store, &n) catch { testing.expect(false, "upsert_node") }
-  touch_node_heartbeat_full(&store, "w1", 500, 1024, 0, "") catch { testing.expect(false, "touch_node_heartbeat_full") }
-  nodes := list_nodes(arena, &store) catch []
-  testing.expect(nodes.len == 1, "list_nodes")
-
-  asgn := AssignmentRecord{
-    instance_id: "default/api/0",
-    node_name: "w1",
-    namespace: "default",
-    workload: "api",
-    replica_index: 0,
-    spec_hash: "h1",
-    workload_dcf: "name = api\n",
-    status: "running",
-    healthy: true,
-    port: 8080,
-    updated_at: 100,
-  }
-  upsert_assignment(&store, &asgn) catch { testing.expect(false, "upsert_assignment") }
-  update_node_assignment_status(&store, "w1", "default/api/0", "running", true) catch { testing.expect(false, "update_node_assignment_status") }
-  na := list_node_assignments(arena, &store, "w1") catch []
-  testing.expect(na.len == 1, "list_node_assignments")
-  all_a := list_assignments(arena, &store) catch []
-  testing.expect(all_a.len == 1, "list_assignments")
-
-  pv := PersistentVolumeRecord{
-    namespace: "default",
-    name: "data",
-    driver: "local",
-    size_bytes: 1024,
-    access_mode: "ReadWriteOnce",
-    phase: "available",
-    generation: 1,
-    updated_at: 100,
-  }
-  upsert_persistent_volume(&store, &pv) catch { testing.expect(false, "upsert_persistent_volume") }
-  got_pv := get_persistent_volume(arena, &store, "default", "data") catch empty_pv
-  testing.expect(got_pv.name == "data", "get_persistent_volume")
-  pvs := list_persistent_volumes(arena, &store) catch []
-  testing.expect(pvs.len == 1, "list_persistent_volumes")
-
-  record_event(&store, "default", "api", "started", "ok") catch { testing.expect(false, "record_event") }
-  _ = list_events(arena, &store, 10) catch []
-  record_audit(arena, &store, "alice", "apply", "c1", "ok", "v1") catch { testing.expect(false, "record_audit") }
-  _ = list_audit_records(arena, &store, 10) catch []
-  revoke_token(&store, "jti-1", "admin", "test") catch { testing.expect(false, "revoke_token") }
-  testing.expect(is_token_revoked(&store, "jti-1"), "is_token_revoked")
-  testing.expect(count_revoked_tokens(&store) == 1, "count_revoked_tokens")
-
-  warmed := store.stmts.count
-  testing.expect(warmed >= 20 && warmed <= sq.CacheSize, "cached statements populated within capacity")
-
-  // Second pass: must reuse every prepared statement with zero new cache entries.
-  rev2 := save_revision(&store, "c1", "hash2", "name = c1\n", "v2") catch 0
-  testing.expect(rev2 > rev1, "save_revision reuse")
-  lr2 := latest_revision(arena, &store) catch empty_rev
-  testing.expect(lr2.id == rev2, "latest_revision reuse")
-  touch_node_heartbeat_full(&store, "w1", 600, 1024, 0, "") catch {}
-  update_node_assignment_status(&store, "w1", "default/api/0", "running", true) catch {}
-  na2 := list_node_assignments(arena, &store, "w1") catch []
-  testing.expect(na2.len == 1, "list_node_assignments reuse")
-  record_audit(arena, &store, "alice", "apply", "c1", "ok", "v2") catch {}
-  testing.expect(is_token_revoked(&store, "jti-1") && !is_token_revoked(&store, "jti-2"), "is_token_revoked reuse")
-  testing.expect(store.stmts.count == warmed, "second pass reused cached statements without growing cache")
 }

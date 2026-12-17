@@ -4,10 +4,7 @@
 // server_ops; HA coordination lives in server_ha and background loops in server_loops.
 
 use "core/io"
-use "heap/container/array"
-use "heap/container/map"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -39,7 +36,48 @@ struct CachedVolReq {
   vol_names: []str,
 }
 
-struct ControlPlane {
+nocopy struct CpFedCache {
+  mem: region,
+  json: str,
+  at: i64,
+}
+
+nocopy struct CpMetricsCache {
+  mem: region,
+  items: [..]LiveMetric,
+  index: map[str]usize,
+}
+
+nocopy struct CpVolReqsCache {
+  mem: region,
+  ver: u64,
+  initialized: bool,
+  reqs: map[str]CachedVolReq,
+}
+
+nocopy struct CpRbacCache {
+  mem: region,
+  ver: u64,
+  initialized: bool,
+  policy: RbacPolicy,
+  namespaces: []str,
+  has_policy: bool,
+}
+
+nocopy struct CpRevokedCache {
+  mem: region,
+  initialized: bool,
+  jtis: []str,
+  rows: i64,
+  gen: u64,
+}
+
+nocopy struct CpOriginCache {
+  mem: region,
+  candidates: [..]str,
+}
+
+nocopy struct ControlPlane {
   store: *StateStore,
   // Master cluster token ("" on an OIDC-only server).
   token: str,
@@ -63,22 +101,12 @@ struct ControlPlane {
   federation: FederationSpec,
   federation_file: str,
   fed_lock: sync.Mutex,
-  fed_cache_arena: *mem.Arena,
-  fed_cache_json: str,
-  fed_cache_at: i64,
-  metrics_arena: *mem.Arena,
-  metrics: array.Array<LiveMetric>,
-  metrics_index: map.Map<str, usize>,
+  fed_cache: CpFedCache,
+  metrics_cache: CpMetricsCache,
   metrics_lock: sync.Mutex,
   // Cached persistent volume names per assignment instance_id (under cp.lock, invalidated on assignments_version change).
-  vol_reqs_ver: u64,
-  vol_reqs_arena: *mem.Arena,
-  vol_reqs: map.Map<str, CachedVolReq>,
-  rbac_cache_ver: u64,
-  rbac_cache_arena: *mem.Arena,
-  rbac_cache_policy: RbacPolicy,
-  rbac_cache_namespaces: []str,
-  rbac_cache_has_policy: bool,
+  vol_reqs_cache: CpVolReqsCache,
+  rbac_cache: CpRbacCache,
   rbac_lock: sync.Mutex,
   pending_rollout_rev: i64,
   prev_healthy_rev: i64,
@@ -96,13 +124,13 @@ struct ControlPlane {
   // HA: the origin this process claims (or holds), the random nonce that tells this process from
   // another started from a copy of the same state store, the host and state store it runs on
   // (`origin_holder_name`), whether it holds the state store's origin lock (no other process on
-  // this host runs on it), that lock, and the arena these live in.
+  // this host runs on it), that lock, and the region these live in.
   origin_candidate: str,
   origin_nonce: str,
   origin_holder: str,
   origin_restarted: bool,
   origin_lock: fs.File,
-  origin_arena: *mem.Arena,
+  origin_cache: CpOriginCache,
   events_shared_upto: i64,
   // HA: the id of this replica's last audit record appended to the shared chain.
   audit_shared_upto: i64,
@@ -122,24 +150,14 @@ struct ControlPlane {
   // before auth_lock; nothing is locked while holding it.
   auth_lock: sync.Mutex,
   // The revoked token ids, as a snapshot built whole from the state store and never changed after
-  // (see `cp_refresh_revoked_locked`); nil until the server starts.
-  revoked: *RevokedSnapshot,
+  // (see `cp_refresh_revoked_locked`).
+  revoked_cache: CpRevokedCache,
   // `assignments_version`, mirrored for readers that do not hold cp.lock (`cp_bump_version_locked`).
   auth_version: u64,
   // HA: this replica's operator registrations were uploaded to Postgres (see core/ha_operators.dyn);
   // nothing is pulled before.
   operators_seeded: bool,
   lock: sync.Mutex,
-}
-
-// The ids of the revoked tokens, sorted, in an arena of their own. A snapshot is never changed: a
-// revocation (or one pulled from another replica) builds a new one, swapped in whole under
-// `auth_lock`, and the old one is released then.
-struct RevokedSnapshot {
-  arena: *mem.Arena,
-  jtis: []str,
-  // Rows in `revoked_tokens` when it was built, to notice ones added by another process.
-  rows: i64,
 }
 
 // Stands in for `ha_publish_placements` in tests; returns one of its Publish* outcomes.
@@ -194,23 +212,6 @@ server_routes: [46]http.Route<ControlPlane> = [
   http.get("/api/v1/exec/result/:id", cp_exec_poll),
 ]
 
-struct RequestArena {
-  arena: *mem.Arena,
-  owned: bool,
-}
-
-fn acquire_request_arena(res: *http.Response) RequestArena {
-  a := evented.arena(res)
-  if a != nil { return .{ arena: a, owned: false } }
-  return .{ arena: mem.arena_alloc(0), owned: true }
-}
-
-fn release_request_arena(ra: RequestArena) {
-  if ra.owned && ra.arena != nil {
-    mem.arena_release(ra.arena)
-  }
-}
-
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   try http.respond_str(res, body, .{
     status: status,
@@ -218,15 +219,14 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   })
 }
 
-fn json_err(arena: *mem.Arena, msg: str) str {
-  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
 fn cp_fallback(res: *http.Response, _req: *const http.Request, _cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  try send_json(res, 404, json_err(arena, "not found"))
+  region {
+    try send_json(res, 404, json_err("not found"))
+  }
 }
 
 fn cp_web_ui(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -287,73 +287,67 @@ fn cp_web_ui_js(res: *http.Response, _req: *const http.Request, cp: *ControlPlan
 }
 
 fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  suite := kit.suite_links_from_env(arena)
-  suite_json := kit.suite_links_json(arena, &suite)
-  sync.lock(&cp.lock)
-  defer sync.unlock(&cp.lock)
-  nodes := list_nodes(arena, cp.store) catch []
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, cp.store) catch empty_rev
-  ha_role: str = "standalone"
-  if cp.ha.enabled {
-    if ha_is_leader(&cp.ha) {
-      ha_role = "leader"
-    } else {
-      ha_role = "standby"
+  region {
+    suite := kit.suite_links_from_env()
+    suite_json := kit.suite_links_json(&suite)
+    sync.lock(&cp.lock)
+    defer sync.unlock(&cp.lock)
+    nodes := list_nodes(cp.store) catch []
+    empty_rev := RevisionRecord{ id: 0 }
+    rev := latest_revision(cp.store) catch empty_rev
+    ha_role: str = "standalone"
+    if cp.ha.enabled {
+      if ha_is_leader(&cp.ha) {
+        ha_role = "leader"
+      } else {
+        ha_role = "standby"
+      }
     }
+    body := strings.format(
+      "{{\"status\":\"ok\",\"version\":{},\"ha_role\":{},\"nodes\":{},\"revision\":{},\"cluster\":{},\"suite\":{}}}",
+      json.write_string(desk_version()),
+      json.write_string(ha_role),
+      nodes.len,
+      rev.id,
+      json.write_string(rev.cluster_name),
+      suite_json,
+    )
+    try send_json(res, 200, body)
   }
-  body := strings.format(
-    arena,
-    "{{\"status\":\"ok\",\"version\":{},\"ha_role\":{},\"nodes\":{},\"revision\":{},\"cluster\":{},\"suite\":{}}}",
-    json.write_string(arena, desk_version()),
-    json.write_string(arena, ha_role),
-    nodes.len,
-    rev.id,
-    json.write_string(arena, rev.cluster_name),
-    suite_json,
-  )
-  try send_json(res, 200, body)
 }
 
 fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
-  // Compact live metrics arena under dedicated metrics_lock.
+  // Compact live metrics region under dedicated metrics_lock.
+  old := CpMetricsCache{}
   sync.lock(&cp.metrics_lock)
-  if cp.metrics.items.len > 0 {
-    next_ma := mem.arena_alloc(0)
-    next_m := array.make_borrowing<LiveMetric>(next_ma)
-    next_idx := map.make_borrowing<str, usize>(next_ma)
-    for i in 0..cp.metrics.items.len {
-      m := &cp.metrics.items[i]
-      if now - m.updated_at > 600 { continue }
-      lm := LiveMetric{
-        instance_id: strings.clone(next_ma, m.instance_id),
-        node_name: strings.clone(next_ma, m.node_name),
-        namespace: strings.clone(next_ma, m.namespace),
-        workload: strings.clone(next_ma, m.workload),
-        cpu_pct: m.cpu_pct,
-        mem_mib: m.mem_mib,
-        log_offset: m.log_offset,
-        updated_at: m.updated_at,
-        log_dirty: m.log_dirty,
+  if cp.metrics_cache.items.len > 0 {
+    next := CpMetricsCache{}
+    in next.mem {
+      for i in 0..cp.metrics_cache.items.len {
+        m := &cp.metrics_cache.items[i]
+        if now - m.updated_at > 600 { continue }
+        lm := LiveMetric{
+          instance_id: #clone(m.instance_id),
+          node_name: #clone(m.node_name),
+          namespace: #clone(m.namespace),
+          workload: #clone(m.workload),
+          cpu_pct: m.cpu_pct,
+          mem_mib: m.mem_mib,
+          log_offset: m.log_offset,
+          updated_at: m.updated_at,
+          log_dirty: m.log_dirty,
+        }
+        live_metric_set_log(&lm, m.log_tail)
+        new_i := next.items.len
+        #push(&next.items, lm)
+        next.index[next.items[new_i].instance_id] = new_i
       }
-      live_metric_set_log(next_ma, &lm, m.log_tail)
-      new_i := next_m.items.len
-      array.push(&next_m, lm)
-      map.insert(&next_idx, next_m.items[new_i].instance_id, new_i)
     }
-    old_ma := cp.metrics_arena
-    cp.metrics_arena = next_ma
-    cp.metrics = #take(&next_m)
-    cp.metrics_index = #take(&next_idx)
-    if old_ma != nil {
-      mem.arena_transfer(old_ma)
-      mem.arena_release(old_ma)
-    }
+    old = #take(&cp.metrics_cache)
+    cp.metrics_cache = #take(&next)
   }
   sync.unlock(&cp.metrics_lock)
+  _ = &old
 }
 
 // Bumps `assignments_version` (cached RBAC policies and agents' views are rebuilt) and its mirror
@@ -380,29 +374,29 @@ fn cp_auth_version(cp: *ControlPlane) u64 {
 fn cp_refresh_revoked_locked(cp: *ControlPlane, force: bool) {
   rows := count_revoked_tokens(cp.store)
   if rows < 0 { return }
-  if !force && cp.revoked != nil && cp.revoked.rows == rows { return }
-  a := mem.arena_alloc(0)
-  snap := mem.push<RevokedSnapshot>(a)
-  snap.* = .{ arena: a, jtis: list_revoked_jtis(a, cp.store), rows: rows }
+  if !force && cp.revoked_cache.initialized && cp.revoked_cache.rows == rows { return }
+  next := CpRevokedCache{ initialized: true, rows: rows }
+  in next.mem {
+    next.jtis = list_revoked_jtis(cp.store)
+  }
   sync.lock(&cp.auth_lock)
-  old := cp.revoked
-  cp.revoked = snap
+  next.gen = cp.revoked_cache.gen + 1
+  old := #take(&cp.revoked_cache)
+  cp.revoked_cache = #take(&next)
   sync.unlock(&cp.auth_lock)
-  // A reader looks a snapshot up only while holding auth_lock, so none still uses the old one.
-  if old != nil { mem.arena_release(old.arena) }
+  _ = &old
 }
 
 // True when `jti` is in the current revoked snapshot. Reads no state store and takes no cp.lock.
 fn cp_is_revoked(cp: *ControlPlane, jti: str) bool {
   sync.lock(&cp.auth_lock)
   defer sync.unlock(&cp.auth_lock)
-  snap := cp.revoked
-  if snap == nil { return false }
+  if !cp.revoked_cache.initialized { return false }
   lo: usize = 0
-  hi := snap.jtis.len
+  hi := cp.revoked_cache.jtis.len
   for lo < hi {
     mid := lo + (hi - lo) / 2
-    c := strings.compare(snap.jtis[mid], jti)
+    c := strings.compare(cp.revoked_cache.jtis[mid], jti)
     if c == 0 { return true }
     if c < 0 { lo = mid + 1 } else { hi = mid }
   }
@@ -434,17 +428,17 @@ struct ServerAuth {
 // token (generated and stored on first start). An OIDC server without --token is OIDC-only: it has
 // no master token, node credentials are signed with a key derived from the master key, and starting
 // with no revision requires `bootstrap_subject`.
-fn resolve_server_auth(arena: *mem.Arena, store: *const StateStore, override_token: str, oidc_on: bool, bootstrap_subject: str) ServerAuth {
+fn resolve_server_auth(store: *const StateStore, override_token: str, oidc_on: bool, bootstrap_subject: str) ServerAuth in region {
   token: str = ""
   if !oidc_on || override_token.len > 0 {
-    token = ensure_cluster_token(arena, store, override_token) catch {
+    token = ensure_cluster_token(store, override_token) catch {
       return .{ ok: false, error: "cannot store the cluster token in the state store" }
     }
   }
   node_key := token
-  if node_key.len == 0 { node_key = derive_node_credential_key(arena, &store.master_key) }
+  if node_key.len == 0 { node_key = derive_node_credential_key(&store.master_key) }
   empty_rev := RevisionRecord{ id: 0 }
-  active := latest_revision(arena, store) catch empty_rev
+  active := latest_revision(store) catch empty_rev
   needs_bootstrap := active.id == 0
   if token.len == 0 && needs_bootstrap && bootstrap_subject.len == 0 {
     return .{
@@ -458,15 +452,15 @@ fn resolve_server_auth(arena: *mem.Arena, store: *const StateStore, override_tok
 // Logs (once, at server start) the object names of the active revision that the current name rules
 // reject. The revision keeps working (stored revisions are not re-validated); the next apply must
 // rename them.
-fn warn_invalid_stored_names(arena: *mem.Arena, store: *const StateStore) {
+fn warn_invalid_stored_names(store: *const StateStore) in region {
   empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, store) catch empty_rev
+  rev := latest_revision(store) catch empty_rev
   if rev.id == 0 || rev.canonical_dcf.len == 0 { return }
-  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "startup.dcf")
+  loaded := parse_stored_cluster_source(rev.canonical_dcf, "startup.dcf")
   if !loaded.ok { return }
-  errs := cluster_name_errors(arena, &loaded.cluster, 20)
+  errs := cluster_name_errors(&loaded.cluster, 20)
   if errs.len == 0 { return }
-  b := strings.Builder{ arena: arena }
+  b := strings.Builder{}
   for i in 0..errs.len {
     if i > 0 { strings.push(&b, "; ") }
     strings.push(&b, errs[i])
@@ -477,7 +471,6 @@ fn warn_invalid_stored_names(arena: *mem.Arena, store: *const StateStore) {
 // Parameters for the embedded local worker node auto-started by `desk server --dev`.
 // Runs on its own isolated SQLite state store and communicates over HTTP like any remote agent.
 struct DevAgentParams {
-  arena: *mem.Arena,
   server_url: str,
   token: str,
   db_path: str,
@@ -489,33 +482,32 @@ struct DevAgentParams {
 fn cp_dev_agent_loop(p: *DevAgentParams) {
   sync.lock(&p.ready_lock)
   sync.unlock(&p.ready_lock)
-  arena := p.arena
-  mem.arena_transfer(arena)
-  defer mem.arena_release(arena)
   // Give the HTTP listener a brief moment to bind so first registration succeeds cleanly.
   time.sleep(250 * time.Millisecond)
-  agent_store := open_sqlite_store(arena, p.db_path) catch {
-    console.eprintln("desk dev-agent: cannot open state store '{}'", p.db_path)
-    return
+  region {
+    agent_store := open_sqlite_store(p.db_path) catch {
+      console.eprintln("desk dev-agent: cannot open state store '{}'", p.db_path)
+      return
+    }
+    defer close_store(&agent_store)
+    cfg := AgentConfig{
+      server_url: p.server_url,
+      token: p.token,
+      node_name: p.node_name,
+      address: p.address,
+      labels_dcf: "role = dev\n",
+      cpu_total: 4000,
+      mem_total: 4294967296,
+      gpu_total: 0,
+      gpu_model: "",
+      interval_ms: 500,
+      dns_port: 0,
+      wg_key_path: "",
+      mesh_conf_path: "",
+      enforce_netpol: false,
+    }
+    run_agent(&agent_store, &cfg) catch {}
   }
-  defer close_store(&agent_store)
-  cfg := AgentConfig{
-    server_url: p.server_url,
-    token: p.token,
-    node_name: p.node_name,
-    address: p.address,
-    labels_dcf: "role = dev\n",
-    cpu_total: 4000,
-    mem_total: 4294967296,
-    gpu_total: 0,
-    gpu_model: "",
-    interval_ms: 500,
-    dns_port: 0,
-    wg_key_path: "",
-    mesh_conf_path: "",
-    enforce_netpol: false,
-  }
-  run_agent(&agent_store, &cfg) catch {}
 }
 
 pub fn serve_control_plane_opts(
@@ -526,210 +518,189 @@ pub fn serve_control_plane_opts(
   tls_key: str,
   cloud_cfg: *const CloudNodeConfig,
 ) !io.IoErr {
-  tok_arena := mem.arena_alloc(0)
-  defer mem.arena_release(tok_arena)
-  oidc_on := cloud_cfg.oidc_issuer.len > 0 || cloud_cfg.oidc_jwks_url.len > 0
-  sa := resolve_server_auth(tok_arena, store, override_token, oidc_on, cloud_cfg.bootstrap_subject)
-  if !sa.ok {
-    console.eprintln("desk server: {}", sa.error)
-    fail .InvalidInput
-  }
-  token := sa.token
-  node_key := sa.node_key
-  bootstrap_subject := cloud_cfg.bootstrap_subject
-  if token.len == 0 {
-    console.println("desk server: OIDC-only mode (no master token); node credentials are signed with a key derived from the cluster master key")
-    if sa.needs_bootstrap {
-      console.println("desk server: bootstrap: OIDC subject '{}' may apply the first manifest", bootstrap_subject)
-    }
-  }
-  warn_invalid_stored_names(tok_arena, store)
-
-  pol_path := cloud_cfg.policy_file
-  srv_pol := PolicySpec{}
-  if pol_path.len > 0 {
-    pl := load_policy_file(tok_arena, pol_path)
-    if !pl.ok {
-      console.eprintln("desk server: failed to load policy file '{}': {}", pol_path, pl.error)
+  region tok_mem {
+    oidc_on := cloud_cfg.oidc_issuer.len > 0 || cloud_cfg.oidc_jwks_url.len > 0
+    sa := resolve_server_auth(store, override_token, oidc_on, cloud_cfg.bootstrap_subject)
+    if !sa.ok {
+      console.eprintln("desk server: {}", sa.error)
       fail .InvalidInput
     }
-    srv_pol = pl.policy
-    console.println("desk server: Policy-as-Code admission guardrails active (file='{}')", pol_path)
-  }
-
-  fed_path := cloud_cfg.federation_file
-  has_fed := false
-  fed_spec := FederationSpec{}
-  if fed_path.len > 0 {
-    fl := load_federation_file(tok_arena, fed_path)
-    if !fl.ok {
-      console.eprintln("desk server: failed to load federation file '{}': {}", fed_path, fl.error)
-      fail .InvalidInput
-    }
-    has_fed = true
-    fed_spec = fl.spec
-    console.println("desk server: Federation visibility active (file='{}', fleet='{}', {} region(s))", fed_path, fl.spec.name, fl.spec.regions.len)
-  }
-
-  // The CLI fills the webhooks from --audit-webhook/--alert-webhook or DESK_AUDIT_WEBHOOK/DESK_ALERT_WEBHOOK.
-  wh_url := cloud_cfg.audit_webhook
-  if wh_url.len > 0 {
-    store.audit_webhook_url = wh_url
-    console.println("desk server: SIEM audit webhook enabled -> {}", wh_url)
-  }
-  defer { store.audit_webhook_url = "" }
-
-  alert_url := cloud_cfg.alert_webhook
-  if alert_url.len > 0 {
-    store.alert_webhook_url = alert_url
-    console.println("desk server: Alert webhook enabled -> {}", alert_url)
-  }
-  defer { store.alert_webhook_url = "" }
-
-  otlp_ep := cloud_cfg.otlp_endpoint
-  if otlp_ep.len > 0 {
-    console.println("desk server: OTLP/HTTP metrics export enabled -> {}", otlp_ep)
-  }
-
-  ui_on := cloud_cfg.enable_ui
-  if ui_on {
-    console.println("desk server: Enterprise Web Console enabled at /ui")
-  }
-
-  metrics_arena := mem.arena_alloc(0)
-  cp := ControlPlane{
-    store: store,
-    token: token,
-    node_key: node_key,
-    bootstrap_subject: bootstrap_subject,
-    assignments_version: 1,
-    cloud_cfg: cloud_cfg.*,
-    ha: ha_init(tok_arena, cloud_cfg.pg_url),
-    oidc: oidc_verifier_init(
-      tok_arena,
-      .{
-        issuer: cloud_cfg.oidc_issuer,
-        jwks_url: cloud_cfg.oidc_jwks_url,
-        audience: cloud_cfg.oidc_audience,
-        subject_claim: cloud_cfg.oidc_claim,
-      },
-    ),
-    server_policy: srv_pol,
-    otlp_endpoint: otlp_ep,
-    enable_ui: ui_on,
-    stream_lock: sync.mutex(),
-    has_federation: has_fed,
-    federation: fed_spec,
-    federation_file: fed_path,
-    fed_lock: sync.mutex(),
-    metrics_arena: metrics_arena,
-    metrics: array.make_borrowing<LiveMetric>(metrics_arena),
-    metrics_index: map.make_borrowing<str, usize>(metrics_arena),
-    metrics_lock: sync.mutex(),
-    rbac_lock: sync.mutex(),
-    outbox_lock: sync.mutex(),
-    auth_lock: sync.mutex(),
-    lock: sync.mutex(),
-  }
-  defer oidc_verifier_release(&cp.oidc)
-  defer {
-    if cp.metrics_arena != nil {
-      mem.arena_transfer(cp.metrics_arena)
-      mem.arena_release(cp.metrics_arena)
-    }
-    if cp.vol_reqs_arena != nil {
-      mem.arena_transfer(cp.vol_reqs_arena)
-      mem.arena_release(cp.vol_reqs_arena)
-    }
-    if cp.rbac_cache_arena != nil { mem.arena_release(cp.rbac_cache_arena) }
-    if cp.revoked != nil { mem.arena_release(cp.revoked.arena) }
-    if cp.fed_cache_arena != nil { mem.arena_release(cp.fed_cache_arena) }
-  }
-  if cp.oidc.enabled {
-    console.println("desk server: OIDC/JWKS auth enabled (issuer='{}', jwks='{}', claim='{}')", cp.oidc.cfg.issuer, cp.oidc.cfg.jwks_url, cp.oidc.cfg.subject_claim)
-  }
-  if cp.ha.enabled {
-    // This replica's previous process, which an older release may have run (see ha_protocol.dyn).
-    cp.ha.self_origin = local_meta_get(tok_arena, cp.store, "ha_event_origin")
-    cp.ha.self_holder = origin_holder_name(tok_arena, host_name(tok_arena), cp.store.db_path, process.current_directory(tok_arena) catch "")
-    _ = ha_elect_leader(tok_arena, &cp.ha)
-    refusal := ha_refusal(tok_arena, &cp.ha)
-    if refusal.len > 0 {
-      console.eprintln("desk server: {}", refusal)
-      fail .InvalidInput
-    }
-    // Load the shared state before serving: a change made from a cache that has not seen the
-    // shared placement set would only be refused as a conflict.
-    sync_arena := mem.arena_alloc(0)
-    _ = cp_pull_shared_locked(sync_arena, &cp)
-    mem.arena_release(sync_arena)
-    cp_init_event_sharing(tok_arena, &cp)
-  }
-  // Token checks read the revocations from this snapshot from now on (no thread runs yet).
-  cp_refresh_revoked_locked(&cp, true)
-  cp.auth_version = cp.assignments_version
-  defer ha_disconnect(&cp.ha)
-  no_t: *posix.Thread = nil
-  _ = posix.spawn<ControlPlane>(tok_arena, cp_health_loop, &cp, .{ stack_size: 512 * mem.KiB }) catch no_t
-  _ = posix.spawn<ControlPlane>(tok_arena, cp_cron_loop, &cp, .{ stack_size: 512 * mem.KiB }) catch no_t
-
-  if cloud_cfg.dev_mode {
-    scheme := if tls_cert.len > 0 && tls_key.len > 0 { "https" } else { "http" }
-    display_host := cloud_cfg.bind_addr
-    if display_host.len == 0 || display_host == "0.0.0.0" { display_host = "127.0.0.1" }
-    base_url := strings.format(tok_arena, "{}://{}:{}", scheme, display_host, port)
-    console.println("")
-    console.println("WARNING: --dev mode is for local development only (do not use in production)")
-    console.println("desk server --dev ready:")
-    console.println("  Web UI:       {}/ui", base_url)
-    if token.len > 0 {
-      console.println("  Bearer token: {}", token)
-      console.println("  State DB:     {}", store.db_path)
-      console.println("  Local worker: local (auto-joining)")
-      console.println("  Quick start:  desk apply cluster.dcf --server {} --token {}", base_url, token)
-    } else {
-      console.println("  State DB:     {}", store.db_path)
-      console.println("  Quick start:  desk apply cluster.dcf --server {} --token <OIDC token>", base_url)
-    }
-    console.println("")
-    if token.len > 0 {
-      dev_arena := mem.arena_alloc(0)
-      dev_params := mem.push<DevAgentParams>(dev_arena)
-      agent_db: str = if store.db_path != ":memory:" { strings.format(dev_arena, "{}.agent/state.db", store.db_path) } else { ":memory:" }
-      dev_params.* = .{
-        arena: dev_arena,
-        server_url: strings.clone(dev_arena, base_url),
-        token: strings.clone(dev_arena, token),
-        db_path: agent_db,
-        node_name: strings.clone(dev_arena, "local"),
-        address: strings.clone(dev_arena, display_host),
-        ready_lock: sync.mutex(),
+    token := sa.token
+    node_key := sa.node_key
+    bootstrap_subject := cloud_cfg.bootstrap_subject
+    if token.len == 0 {
+      console.println("desk server: OIDC-only mode (no master token); node credentials are signed with a key derived from the cluster master key")
+      if sa.needs_bootstrap {
+        console.println("desk server: bootstrap: OIDC subject '{}' may apply the first manifest", bootstrap_subject)
       }
-      sync.lock(&dev_params.ready_lock)
-      dev_th := posix.spawn<DevAgentParams>(tok_arena, cp_dev_agent_loop, dev_params, .{ stack_size: 1024 * mem.KiB }) catch no_t
-      if dev_th != nil {
-        detach_posix_thread(dev_th)
-        sync.unlock(&dev_params.ready_lock)
+    }
+    warn_invalid_stored_names(store)
+
+    pol_path := cloud_cfg.policy_file
+    srv_pol := PolicySpec{}
+    if pol_path.len > 0 {
+      pl := load_policy_file(pol_path)
+      if !pl.ok {
+        console.eprintln("desk server: failed to load policy file '{}': {}", pol_path, pl.error)
+        fail .InvalidInput
+      }
+      srv_pol = pl.policy
+      console.println("desk server: Policy-as-Code admission guardrails active (file='{}')", pol_path)
+    }
+
+    fed_path := cloud_cfg.federation_file
+    has_fed := false
+    fed_spec := FederationSpec{}
+    if fed_path.len > 0 {
+      fl := load_federation_file(fed_path)
+      if !fl.ok {
+        console.eprintln("desk server: failed to load federation file '{}': {}", fed_path, fl.error)
+        fail .InvalidInput
+      }
+      has_fed = true
+      fed_spec = fl.spec
+      console.println("desk server: Federation visibility active (file='{}', fleet='{}', {} region(s))", fed_path, fl.spec.name, fl.spec.regions.len)
+    }
+
+    // The CLI fills the webhooks from --audit-webhook/--alert-webhook or DESK_AUDIT_WEBHOOK/DESK_ALERT_WEBHOOK.
+    wh_url := cloud_cfg.audit_webhook
+    if wh_url.len > 0 {
+      store.audit_webhook_url = wh_url
+      console.println("desk server: SIEM audit webhook enabled -> {}", wh_url)
+    }
+    defer { store.audit_webhook_url = "" }
+
+    alert_url := cloud_cfg.alert_webhook
+    if alert_url.len > 0 {
+      store.alert_webhook_url = alert_url
+      console.println("desk server: Alert webhook enabled -> {}", alert_url)
+    }
+    defer { store.alert_webhook_url = "" }
+
+    otlp_ep := cloud_cfg.otlp_endpoint
+    if otlp_ep.len > 0 {
+      console.println("desk server: OTLP/HTTP metrics export enabled -> {}", otlp_ep)
+    }
+
+    ui_on := cloud_cfg.enable_ui
+    if ui_on {
+      console.println("desk server: Enterprise Web Console enabled at /ui")
+    }
+
+    cp := ControlPlane{
+      store: store,
+      token: token,
+      node_key: node_key,
+      bootstrap_subject: bootstrap_subject,
+      assignments_version: 1,
+      cloud_cfg: cloud_cfg.*,
+      ha: ha_init(cloud_cfg.pg_url),
+      oidc: oidc_verifier_init(
+        .{
+          issuer: cloud_cfg.oidc_issuer,
+          jwks_url: cloud_cfg.oidc_jwks_url,
+          audience: cloud_cfg.oidc_audience,
+          subject_claim: cloud_cfg.oidc_claim,
+        },
+      ),
+      server_policy: srv_pol,
+      otlp_endpoint: otlp_ep,
+      enable_ui: ui_on,
+      stream_lock: sync.mutex(),
+      has_federation: has_fed,
+      federation: fed_spec,
+      federation_file: fed_path,
+      fed_lock: sync.mutex(),
+      metrics_lock: sync.mutex(),
+      rbac_lock: sync.mutex(),
+      outbox_lock: sync.mutex(),
+      auth_lock: sync.mutex(),
+      lock: sync.mutex(),
+    }
+    defer oidc_verifier_release(&cp.oidc)
+    if cp.oidc.enabled {
+      console.println("desk server: OIDC/JWKS auth enabled (issuer='{}', jwks='{}', claim='{}')", cp.oidc.cfg.issuer, cp.oidc.cfg.jwks_url, cp.oidc.cfg.subject_claim)
+    }
+    if cp.ha.enabled {
+      // This replica's previous process, which an older release may have run (see ha_protocol.dyn).
+      cp.ha.self_origin = local_meta_get(cp.store, "ha_event_origin")
+      cp.ha.self_holder = origin_holder_name(host_name(), cp.store.db_path, process.current_directory() catch "")
+      _ = ha_elect_leader(&cp.ha)
+      refusal := ha_refusal(&cp.ha)
+      if refusal.len > 0 {
+        console.eprintln("desk server: {}", refusal)
+        fail .InvalidInput
+      }
+      // Load the shared state before serving: a change made from a cache that has not seen the
+      // shared placement set would only be refused as a conflict.
+      region sync_mem {
+        _ = cp_pull_shared_locked(&cp)
+      }
+      cp_init_event_sharing(&cp)
+    }
+    // Token checks read the revocations from this snapshot from now on (no thread runs yet).
+    cp_refresh_revoked_locked(&cp, true)
+    cp.auth_version = cp.assignments_version
+    defer ha_disconnect(&cp.ha)
+    no_t: *posix.Thread = nil
+    _ = posix.spawn<ControlPlane>(cp_health_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
+    _ = posix.spawn<ControlPlane>(cp_cron_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
+
+    if cloud_cfg.dev_mode {
+      scheme := if tls_cert.len > 0 && tls_key.len > 0 { "https" } else { "http" }
+      display_host := cloud_cfg.bind_addr
+      if display_host.len == 0 || display_host == "0.0.0.0" { display_host = "127.0.0.1" }
+      base_url := strings.format("{}://{}:{}", scheme, display_host, port)
+      console.println("")
+      console.println("WARNING: --dev mode is for local development only (do not use in production)")
+      console.println("desk server --dev ready:")
+      console.println("  Web UI:       {}/ui", base_url)
+      if token.len > 0 {
+        console.println("  Bearer token: {}", token)
+        console.println("  State DB:     {}", store.db_path)
+        console.println("  Local worker: local (auto-joining)")
+        console.println("  Quick start:  desk apply cluster.dcf --server {} --token {}", base_url, token)
       } else {
-        sync.unlock(&dev_params.ready_lock)
-        mem.arena_release(dev_arena)
+        console.println("  State DB:     {}", store.db_path)
+        console.println("  Quick start:  desk apply cluster.dcf --server {} --token <OIDC token>", base_url)
+      }
+      console.println("")
+      if token.len > 0 {
+        dev_params := #alloc(DevAgentParams)
+        agent_db: str = if store.db_path != ":memory:" { strings.format("{}.agent/state.db", store.db_path) } else { ":memory:" }
+        dev_params.* = .{
+          server_url: #clone(base_url),
+          token: #clone(token),
+          db_path: agent_db,
+          node_name: "local",
+          address: #clone(display_host),
+          ready_lock: sync.mutex(),
+        }
+        sync.lock(&dev_params.ready_lock)
+        dev_th := posix.spawn<DevAgentParams>(cp_dev_agent_loop, dev_params, .{ stack_size: 1024 * 1024 }) catch no_t
+        if dev_th != nil {
+          detach_posix_thread(dev_th)
+          sync.unlock(&dev_params.ready_lock)
+        } else {
+          sync.unlock(&dev_params.ready_lock)
+        }
       }
     }
+
+    spawner := posix.spawner()
+    router := http.router(server_routes[..], &cp)
+    router.fallback = cp_fallback
+
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 128
+    config.send_size = 16 * 1024
+    config.overflow_send_size = 512 * 1024
+    config.overflow_send_count = 4
+    config.upload_size = 1 * (1024 * 1024)
+    config.upload_count = 4
+    config.request_arena_size = 4 * (1024 * 1024)
+
+    try serve_control_plane_listener(config, cloud_cfg.bind_addr, port, token, tls_cert, tls_key, cloud_cfg.tls_client_ca, &router)
   }
-
-  spawner := posix.spawner()
-  router := http.router(server_routes[..], &cp)
-  router.fallback = cp_fallback
-
-  config := evented.default_config()
-  config.spawner = &spawner
-  config.connections_per_worker = 128
-  config.send_size = 16 * mem.KiB
-  config.overflow_send_size = 512 * mem.KiB
-  config.overflow_send_count = 4
-  config.upload_size = 1 * mem.MiB
-  config.upload_count = 4
-  config.request_arena_size = 4 * mem.MiB
-
-  try serve_control_plane_listener(tok_arena, config, cloud_cfg.bind_addr, port, token, tls_cert, tls_key, cloud_cfg.tls_client_ca, &router)
 }

@@ -3,7 +3,6 @@
 
 use "core/io"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net/http"
@@ -13,141 +12,138 @@ use "std/sync"
 // a secret automatically triggers a rolling reload of only the affected workloads!
 // Every scheduling path (apply, scale, drain, rollback, autoscale, failover) must call this, or the
 // placements' instance ids change and healthy replicas are needlessly restarted.
-pub fn fold_secret_hashes(arena: *mem.Arena, store: *const StateStore, cluster: *ClusterSpec) {
+pub fn fold_secret_hashes(store: *const StateStore, cluster: *ClusterSpec) in region {
   for i in 0..cluster.workloads.len {
     w := &cluster.workloads[i]
-    refs := workload_secret_refs(arena, w)
+    refs := workload_secret_refs(w)
     if refs.len == 0 { continue }
-    sb := strings.Builder{ arena: arena }
+    sb := strings.Builder{}
     strings.push(&sb, w.spec_hash)
     for s in refs {
       ref := parse_secret_ref(w.namespace, s.value)
-      val := resolve_server_secret(arena, store, ref.namespace, ref.name) catch ""
+      val := resolve_server_secret(store, ref.namespace, ref.name) catch ""
       strings.push_format(&sb, "|{}:{}={}", s.key, s.value, val)
     }
-    w.spec_hash = short_hash(arena, strings.bytes(&sb))
+    w.spec_hash = short_hash(strings.bytes(&sb))
   }
 }
 
 fn cp_manifest(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    if !rbac_permits(cp, &auth, req, "*", "read") {
+      try send_json(res, 403, json_err("RBAC denied: cluster-wide read permission required"))
+      return
+    }
+    sync.lock(&cp.lock)
+    empty_rev := RevisionRecord{}
+    rev := latest_revision(cp.store) catch empty_rev
+    sync.unlock(&cp.lock)
+    try send_json(
+      res,
+      200,
+      strings.format(
+        "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"note\":{},\"manifest_dcf\":{}}}",
+        rev.id,
+        json.write_string(rev.cluster_name),
+        json.write_string(rev.cluster_hash),
+        json.write_string(rev.note),
+        json.write_string(rev.canonical_dcf),
+      ),
+    )
   }
-  if !rbac_permits(arena, cp, &auth, req, "*", "read") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide read permission required"))
-    return
-  }
-  sync.lock(&cp.lock)
-  empty_rev := RevisionRecord{}
-  rev := latest_revision(arena, cp.store) catch empty_rev
-  sync.unlock(&cp.lock)
-  try send_json(
-    res,
-    200,
-    strings.format(
-      arena,
-      "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"note\":{},\"manifest_dcf\":{}}}",
-      rev.id,
-      json.write_string(arena, rev.cluster_name),
-      json.write_string(arena, rev.cluster_hash),
-      json.write_string(arena, rev.note),
-      json.write_string(arena, rev.canonical_dcf),
-    ),
-  )
 }
 
 fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  if !rbac_permits(arena, cp, &auth, req, "*", "read") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide read permission required"))
-    return
-  }
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  manifest_dcf := json.get<str>(parsed, "manifest_dcf") catch ""
-  if manifest_dcf.len == 0 {
-    try send_json(res, 400, json_err(arena, "missing manifest_dcf"))
-    return
-  }
-  loaded := parse_cluster_source(arena, manifest_dcf, "preview.dcf")
-  if !loaded.ok {
-    try send_json(res, 400, json_err(arena, loaded.error))
-    return
-  }
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    if !rbac_permits(cp, &auth, req, "*", "read") {
+      try send_json(res, 403, json_err("RBAC denied: cluster-wide read permission required"))
+      return
+    }
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    manifest_dcf := json.get<str>(parsed, "manifest_dcf") catch ""
+    if manifest_dcf.len == 0 {
+      try send_json(res, 400, json_err("missing manifest_dcf"))
+      return
+    }
+    loaded := parse_cluster_source(manifest_dcf, "preview.dcf")
+    if !loaded.ok {
+      try send_json(res, 400, json_err(loaded.error))
+      return
+    }
 
-  sync.lock(&cp.lock)
-  // A preview never writes: generated secrets are not stored and operators are not called.
-  expanded := expand_cluster_resources_dry(arena, cp.store, &loaded.cluster)
-  if !expanded.ok {
+    sync.lock(&cp.lock)
+    // A preview never writes: generated secrets are not stored and operators are not called.
+    expanded := expand_cluster_resources_dry(cp.store, &loaded.cluster)
+    if !expanded.ok {
+      sync.unlock(&cp.lock)
+      try send_json(res, 400, json_err(expanded.error))
+      return
+    }
+    quota_err := check_namespace_quotas(&expanded.cluster)
+    eff_pol := merge_policies(&expanded.cluster.policies, &cp.server_policy)
+    pol_rep := if eff_pol.enabled { evaluate_cluster_policy(&expanded.cluster, &eff_pol) } else { PolicyEvalResult{ ok: true, checked_workloads: expanded.cluster.workloads.len } }
+    empty_rev := RevisionRecord{}
+    cur_rev := latest_revision(cp.store) catch empty_rev
     sync.unlock(&cp.lock)
-    try send_json(res, 400, json_err(arena, expanded.error))
-    return
-  }
-  quota_err := check_namespace_quotas(arena, &expanded.cluster)
-  eff_pol := merge_policies(arena, &expanded.cluster.policies, &cp.server_policy)
-  pol_rep := if eff_pol.enabled { evaluate_cluster_policy(arena, &expanded.cluster, &eff_pol) } else { PolicyEvalResult{ ok: true, checked_workloads: expanded.cluster.workloads.len } }
-  empty_rev := RevisionRecord{}
-  cur_rev := latest_revision(arena, cp.store) catch empty_rev
-  sync.unlock(&cp.lock)
 
-  total_replicas: u64 = 0
-  for w in expanded.cluster.workloads {
-    total_replicas += w.replicas
-  }
+    total_replicas: u64 = 0
+    for w in expanded.cluster.workloads {
+      total_replicas += w.replicas
+    }
 
-  changed_s := if cur_rev.id > 0 && cur_rev.cluster_hash == loaded.cluster.cluster_hash { "false" } else { "true" }
-  pol_en_s := if eff_pol.enabled { "true" } else { "false" }
-  pol_ok_s := if !pol_rep.ok { "false" } else { "true" }
+    changed_s := if cur_rev.id > 0 && cur_rev.cluster_hash == loaded.cluster.cluster_hash { "false" } else { "true" }
+    pol_en_s := if eff_pol.enabled { "true" } else { "false" }
+    pol_ok_s := if !pol_rep.ok { "false" } else { "true" }
 
-  b := strings.Builder{ arena: arena }
-  strings.push_format(
-    &b,
-    "{{\"ok\":true,\"cluster\":{},\"current_revision\":{},\"current_hash\":{},\"proposed_hash\":{},\"changed\":{},\"workloads\":{},\"total_replicas\":{},\"quota_error\":{},\"policy_enabled\":{},\"policy_ok\":{},\"checked_workloads\":{},\"policy_violations\":[",
-    json.write_string(arena, loaded.cluster.name),
-    cur_rev.id,
-    json.write_string(arena, cur_rev.cluster_hash),
-    json.write_string(arena, loaded.cluster.cluster_hash),
-    changed_s,
-    expanded.cluster.workloads.len,
-    total_replicas,
-    json.write_string(arena, quota_err),
-    pol_en_s,
-    pol_ok_s,
-    pol_rep.checked_workloads,
-  )
-  for i in 0..pol_rep.violations.len {
-    if i > 0 { strings.push(&b, ",") }
-    v := &pol_rep.violations[i]
+    b := strings.Builder{}
     strings.push_format(
       &b,
-      "{{\"rule\":{},\"namespace\":{},\"workload\":{},\"message\":{}}}",
-      json.write_string(arena, v.rule),
-      json.write_string(arena, v.namespace),
-      json.write_string(arena, v.workload),
-      json.write_string(arena, v.message),
+      "{{\"ok\":true,\"cluster\":{},\"current_revision\":{},\"current_hash\":{},\"proposed_hash\":{},\"changed\":{},\"workloads\":{},\"total_replicas\":{},\"quota_error\":{},\"policy_enabled\":{},\"policy_ok\":{},\"checked_workloads\":{},\"policy_violations\":[",
+      json.write_string(loaded.cluster.name),
+      cur_rev.id,
+      json.write_string(cur_rev.cluster_hash),
+      json.write_string(loaded.cluster.cluster_hash),
+      changed_s,
+      expanded.cluster.workloads.len,
+      total_replicas,
+      json.write_string(quota_err),
+      pol_en_s,
+      pol_ok_s,
+      pol_rep.checked_workloads,
     )
+    for i in 0..pol_rep.violations.len {
+      if i > 0 { strings.push(&b, ",") }
+      v := &pol_rep.violations[i]
+      strings.push_format(
+        &b,
+        "{{\"rule\":{},\"namespace\":{},\"workload\":{},\"message\":{}}}",
+        json.write_string(v.rule),
+        json.write_string(v.namespace),
+        json.write_string(v.workload),
+        json.write_string(v.message),
+      )
+    }
+    strings.push_format(
+      &b,
+      "],\"current_dcf\":{},\"proposed_dcf\":{}}}",
+      json.write_string(cur_rev.canonical_dcf),
+      json.write_string(loaded.cluster.canonical_dcf),
+    )
+    try send_json(res, 200, strings.text(&b))
   }
-  strings.push_format(
-    &b,
-    "],\"current_dcf\":{},\"proposed_dcf\":{}}}",
-    json.write_string(arena, cur_rev.canonical_dcf),
-    json.write_string(arena, loaded.cluster.canonical_dcf),
-  )
-  try send_json(res, 200, strings.text(&b))
 }
 
 // Writes again, outside the change that was rolled back, the secrets external operators returned
@@ -155,26 +151,24 @@ fn cp_diff(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
 // they must not be lost with the change. Under --pg-url they are shared too. (Secrets desk
 // generates itself stay part of the change.)
 // The secrets an expansion inside a change stores (see `cp_expand_in_change_locked`).
-struct ChangeSecrets {
+nocopy struct ChangeSecrets {
   // All of them, and only those: shared with the change (`cp_finish_change_locked`).
-  written: array.Array<SecretCipher>,
+  written: [..]SecretCipher,
   // The ones external operators returned: kept even when the change is not.
-  operator: array.Array<SecretCipher>,
+  operator: [..]SecretCipher,
 }
 
-fn cp_change_secrets(arena: *mem.Arena) *ChangeSecrets {
-  cs := mem.push<ChangeSecrets>(arena)
-  cs.* = .{ written: array.make_borrowing<SecretCipher>(arena), operator: array.make_borrowing<SecretCipher>(arena) }
-  return cs
+fn cp_change_secrets() *ChangeSecrets in region {
+  return #alloc(ChangeSecrets)
 }
 
 // Expands `cluster`'s resources inside the change the caller began, noting in `cs` the secrets
 // the expansion stores (generated ones, and those operators returned), so they are shared with the
 // change, or rolled back with it.
-fn cp_expand_in_change_locked(arena: *mem.Arena, cp: *ControlPlane, cluster: *const ClusterSpec, cs: *ChangeSecrets) ExpandResult {
+fn cp_expand_in_change_locked(cp: *ControlPlane, cluster: *const ClusterSpec, cs: *ChangeSecrets) ExpandResult in region {
   cp.store.operator_secrets = &cs.operator
   cp.store.change_secrets = &cs.written
-  expanded := expand_cluster_resources(arena, cp.store, cluster)
+  expanded := expand_cluster_resources(cp.store, cluster)
   cp.store.operator_secrets = nil
   cp.store.change_secrets = nil
   return expanded
@@ -190,51 +184,51 @@ struct PublishedVolumes {
   placements: []Placement,
 }
 
-fn cp_published_volumes_locked(arena: *mem.Arena, cp: *ControlPlane) PublishedVolumes {
+fn cp_published_volumes_locked(cp: *ControlPlane) PublishedVolumes in region {
   empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, cp.store) catch empty_rev
+  rev := latest_revision(cp.store) catch empty_rev
   if rev.id == 0 || rev.canonical_dcf.len == 0 { return .{} }
-  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "volumes.dcf")
+  loaded := parse_stored_cluster_source(rev.canonical_dcf, "volumes.dcf")
   if !loaded.ok { return .{} }
   c := loaded.cluster
-  expanded := expand_cluster_resources_dry(arena, cp.store, &loaded.cluster)
+  expanded := expand_cluster_resources_dry(cp.store, &loaded.cluster)
   if expanded.ok { c.volumes = expanded.cluster.volumes }
-  assigns := list_assignments(arena, cp.store) catch []
-  c.workloads = workloads_of_assignments(arena, assigns)
-  return .{ ok: true, cluster: c, placements: placements_of_assignments(arena, assigns) }
+  assigns := list_assignments(cp.store) catch []
+  c.workloads = workloads_of_assignments(assigns)
+  return .{ ok: true, cluster: c, placements: placements_of_assignments(assigns) }
 }
 
 // The workloads assignments `assigns` record, once each.
-fn workloads_of_assignments(arena: *mem.Arena, assigns: []const AssignmentRecord) []WorkloadSpec {
-  out := array.make_borrowing<WorkloadSpec>(arena)
+fn workloads_of_assignments(assigns: []const AssignmentRecord) []WorkloadSpec in region {
+  out: [..]WorkloadSpec
   for a in assigns {
     seen := false
-    for w in out.items {
+    for w in out[..] {
       if w.namespace == a.namespace && w.name == a.workload { seen = true }
     }
     if seen { continue }
-    pw := parse_workload_source(arena, a.workload_dcf)
+    pw := parse_workload_source(a.workload_dcf)
     if !pw.ok { continue }
     w := pw.workload
     w.namespace = a.namespace
     w.name = a.workload
-    array.push(&out, w)
+    #push(&out, w)
   }
-  return out.items
+  return out[..]
 }
 
 // Attaches or moves (fencing first, for ReadWriteOnce) the published volumes not bound where
 // they belong now (`volumes_to_move`), with cp.lock (held) let go around each claim and backend
 // call. "" or why one could not be.
-fn cp_move_volumes_locked(arena: *mem.Arena, cp: *ControlPlane, rl: *VolumeLedger) str {
-  pub_v := cp_published_volumes_locked(arena, cp)
+fn cp_move_volumes_locked(cp: *ControlPlane, rl: *VolumeLedger) str in region {
+  pub_v := cp_published_volumes_locked(cp)
   if !pub_v.ok { return "" }
-  pvs := list_persistent_volumes(arena, cp.store) catch []
-  todo := volumes_to_move(arena, &pub_v.cluster, pub_v.placements, pvs)
+  pvs := list_persistent_volumes(cp.store) catch []
+  todo := volumes_to_move(&pub_v.cluster, pub_v.placements, pvs)
   if todo.len == 0 { return "" }
   c := pub_v.cluster
   c.volumes = todo
-  return reconcile_cluster_volumes(arena, cp.store, rl, &c, pub_v.placements)
+  return reconcile_cluster_volumes(cp.store, rl, &c, pub_v.placements)
 }
 
 // Moves the volumes a published change left where they were (`VolumeLedger.defer_moves`): each
@@ -246,17 +240,17 @@ fn cp_move_volumes_locked(arena: *mem.Arena, cp: *ControlPlane, rl: *VolumeLedge
 // published meanwhile is followed, not this one's plan. No node is sent a replica before its
 // volume is there (`placement_volume_wait`); a move that fails is logged with a
 // `volume_move_failed` event, and the leader tries it again (`cp_settle_held_back_volumes`).
-fn cp_move_published_volumes(arena: *mem.Arena, cp: *ControlPlane, drained: str) {
+fn cp_move_published_volumes(cp: *ControlPlane, drained: str) in region {
   sync.lock(&cp.lock)
-  cp_catch_up_locked(arena, cp)
-  rl := cp_volume_ledger_releasing(arena, cp)
+  cp_catch_up_locked(cp)
+  rl := cp_volume_ledger_releasing(cp)
   if drained.len > 0 {
-    for n in list_nodes(arena, cp.store) catch [] {
-      if n.name == drained && n.status == "cordoned" { _ = csi_detach_node_volumes(arena, cp.store, &rl, drained) }
+    for n in list_nodes(cp.store) catch [] {
+      if n.name == drained && n.status == "cordoned" { _ = csi_detach_node_volumes(cp.store, &rl, drained) }
     }
   }
   err := ""
-  if rl.outcome == VolumeWritten { err = cp_move_volumes_locked(arena, cp, &rl) }
+  if rl.outcome == VolumeWritten { err = cp_move_volumes_locked(cp, &rl) }
   if err.len == 0 && rl.outcome != VolumeWritten { err = "a volume could not be claimed in the shared ledger (another replica is changing it, or Postgres could not be reached)" }
   if err.len > 0 {
     record_event(cp.store, "system", "volumes", "volume_move_failed", err) catch {}
@@ -266,8 +260,8 @@ fn cp_move_published_volumes(arena: *mem.Arena, cp: *ControlPlane, drained: str)
 }
 
 // The placements assignments `assigns` record (for `reconcile_cluster_volumes`).
-fn placements_of_assignments(arena: *mem.Arena, assigns: []const AssignmentRecord) []Placement {
-  out := mem.push_array<Placement>(arena, assigns.len)
+fn placements_of_assignments(assigns: []const AssignmentRecord) []Placement in region {
+  out := #alloc([]Placement, assigns.len)
   for i in 0..assigns.len {
     a := &assigns[i]
     out[i] = .{
@@ -291,27 +285,27 @@ fn placements_of_assignments(arena: *mem.Arena, assigns: []const AssignmentRecor
 // that published it stopped first) is attached or moved there (`cp_move_volumes_locked`). Only
 // reads and parses unless something is to be moved; a volume being provisioned, or whose
 // provision failed, is left to the next apply.
-fn cp_settle_held_back_volumes(arena: *mem.Arena, cp: *ControlPlane) {
-  rl := cp_volume_ledger_releasing(arena, cp)
-  err := cp_move_volumes_locked(arena, cp, &rl)
+fn cp_settle_held_back_volumes(cp: *ControlPlane) in region {
+  rl := cp_volume_ledger_releasing(cp)
+  err := cp_move_volumes_locked(cp, &rl)
   if err.len > 0 { console.eprintln("desk server: moving volumes to the replicas waiting for them: {}", err) }
 }
 
 // Rolls back a change that expanded resources: the secrets operators returned for it are kept.
-fn cp_drop_change_locked(arena: *mem.Arena, cp: *ControlPlane, cs: *ChangeSecrets) {
+fn cp_drop_change_locked(cp: *ControlPlane, cs: *ChangeSecrets) {
   store_rollback(cp.store)
-  cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
+  cp_keep_operator_secrets_locked(cp, cs.operator[..])
 }
 
 // Ends a change that expanded resources (`cp_finish_change_locked`), its secrets shared with it;
 // when it is not kept, the secrets operators returned for it are.
-fn cp_finish_expanded_change_locked(arena: *mem.Arena, cp: *ControlPlane, rev: HaRevision, cs: *ChangeSecrets) i32 {
-  change := cp_finish_change_locked(arena, cp, rev, cs.written.items)
-  if change != ChangeKept { cp_keep_operator_secrets_locked(arena, cp, cs.operator.items) }
+fn cp_finish_expanded_change_locked(cp: *ControlPlane, rev: HaRevision, cs: *ChangeSecrets) i32 in region {
+  change := cp_finish_change_locked(cp, rev, cs.written[..])
+  if change != ChangeKept { cp_keep_operator_secrets_locked(cp, cs.operator[..]) }
   return change
 }
 
-fn cp_keep_operator_secrets_locked(arena: *mem.Arena, cp: *ControlPlane, secrets: []const SecretCipher) {
+fn cp_keep_operator_secrets_locked(cp: *ControlPlane, secrets: []const SecretCipher) {
   if secrets.len == 0 { return }
   // Each with the queued write that shares it (sent by the next tick: cp.lock is held here).
   began := store_begin(cp.store)
@@ -323,193 +317,936 @@ fn cp_keep_operator_secrets_locked(arena: *mem.Arena, cp: *ControlPlane, secrets
 }
 
 fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  manifest_dcf := json.get<str>(parsed, "manifest_dcf") catch ""
-  note := json.get<str>(parsed, "note") catch "remote apply"
-  if manifest_dcf.len == 0 {
-    try send_json(res, 400, json_err(arena, "missing manifest_dcf"))
-    return
-  }
-
-  loaded := parse_cluster_source(arena, manifest_dcf, "remote.dcf")
-  if !loaded.ok {
-    try send_json(res, 400, json_err(arena, loaded.error))
-    return
-  }
-
-  if auth.node.len > 0 {
-    try send_json(res, 403, json_err(arena, "node credentials cannot apply manifests"))
-    return
-  }
-  // RBAC for signed per-subject / OIDC tokens and master-token `X-Desk-Subject` impersonation is
-  // evaluated against the ACTIVE revision's policy, never the rbac block of the submitted manifest.
-  subj := effective_rbac_subject(&auth, req)
-  refusal := server_secret_ref_refusal(arena, &loaded.cluster, cp.store.state_dir, cp.store.protected_file)
-  if refusal.len > 0 {
-    actor := subj
-    if actor.len == 0 { actor = auth.subject }
-    sync.lock(&cp.lock)
-    record_audit(arena, cp.store, actor, "apply", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
-    sync.unlock(&cp.lock)
-    try send_json(res, 403, json_err(arena, refusal))
-    return
-  }
-
-  // Planned twice when volumes need the backend: the first plan only finds that out, and the
-  // change is dropped while they are reconciled with cp.lock let go around each backend call (see
-  // `VolumeLedger`); the second is planned on what they became. Every refusal that does not depend
-  // on the volumes (RBAC, quota, policy, scheduling) is checked in the first plan, before they are
-  // touched. Volumes that move off a node (fenced, for ReadWriteOnce) are moved only once the
-  // change is published (`cp_move_published_volumes`): one refused before then touched no disk a
-  // running replica uses.
-  for attempt in 0..2 {
-    subj = effective_rbac_subject(&auth, req)
-    sync.lock(&cp.lock)
-    cp_catch_up_locked(arena, cp)
-    // Authorize the SUBMITTED manifest before any resource is expanded: expansion stores generated
-    // secrets and calls operators, so a denied change must never reach it.
-    empty_active := RevisionRecord{ id: 0 }
-    active := latest_revision(arena, cp.store) catch empty_active
-    // `--bootstrap-subject` may apply the FIRST manifest (no revision yet), like the master token;
-    // after that the active revision's RBAC policy applies to it as to everyone else.
-    if is_bootstrap_subject(cp.bootstrap_subject, subj, active.id) {
-      if attempt == 0 {
-        record_audit(arena, cp.store, subj, "apply", loaded.cluster.name, "bootstrap", "first apply by --bootstrap-subject") catch {}
-      }
-      subj = ""
-    }
-    if subj.len > 0 {
-      deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &loaded.cluster)
-      if deny.len > 0 {
-        record_audit(arena, cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
-        sync.unlock(&cp.lock)
-        try send_json(res, 403, json_err(arena, deny))
-        return
-      }
-    }
-    // Everything the apply writes from here on (the secrets desk generates for operators included)
-    // is one local transaction: kept when the apply goes through, rolled back when it is refused.
-    // Secrets an external operator returned are kept either way (see `cp_keep_operator_secrets_locked`).
-    if !store_begin(cp.store) {
-      sync.unlock(&cp.lock)
-      try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    cs := cp_change_secrets(arena)
-    expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
-    if !expanded.ok {
-      store_rollback(cp.store)
-      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-      sync.unlock(&cp.lock)
-      try send_json(res, 400, json_err(arena, expanded.error))
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
       return
     }
-    if subj.len > 0 {
-      // Operator-emitted workloads (secret references, binds) are authorized too.
-      deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
-      if deny.len > 0 {
-        store_rollback(cp.store)
-        cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-        record_audit(arena, cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
-        sync.unlock(&cp.lock)
-        try send_json(res, 403, json_err(arena, deny))
-        return
-      }
+    manifest_dcf := json.get<str>(parsed, "manifest_dcf") catch ""
+    note := json.get<str>(parsed, "note") catch "remote apply"
+    if manifest_dcf.len == 0 {
+      try send_json(res, 400, json_err("missing manifest_dcf"))
+      return
     }
 
-    quota_err := check_namespace_quotas(arena, &expanded.cluster)
-    if quota_err.len > 0 {
+    loaded := parse_cluster_source(manifest_dcf, "remote.dcf")
+    if !loaded.ok {
+      try send_json(res, 400, json_err(loaded.error))
+      return
+    }
+
+    if auth.node.len > 0 {
+      try send_json(res, 403, json_err("node credentials cannot apply manifests"))
+      return
+    }
+    // RBAC for signed per-subject / OIDC tokens and master-token `X-Desk-Subject` impersonation is
+    // evaluated against the ACTIVE revision's policy, never the rbac block of the submitted manifest.
+    subj := effective_rbac_subject(&auth, req)
+    refusal := server_secret_ref_refusal(&loaded.cluster, cp.store.state_dir, cp.store.protected_file)
+    if refusal.len > 0 {
       actor := subj
       if actor.len == 0 { actor = auth.subject }
-      store_rollback(cp.store)
-      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-      record_audit(arena, cp.store, actor, "apply", loaded.cluster.name, "denied_quota", quota_err) catch {}
+      sync.lock(&cp.lock)
+      record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
       sync.unlock(&cp.lock)
-      try send_json(res, 422, json_err(arena, quota_err))
+      try send_json(res, 403, json_err(refusal))
       return
     }
 
-    eff_pol := merge_policies(arena, &expanded.cluster.policies, &cp.server_policy)
-    if eff_pol.enabled {
-      pol_rep := evaluate_cluster_policy(arena, &expanded.cluster, &eff_pol)
-      if !pol_rep.ok {
-        pol_err := format_policy_violations(arena, &pol_rep)
+    // Planned twice when volumes need the backend: the first plan only finds that out, and the
+    // change is dropped while they are reconciled with cp.lock let go around each backend call (see
+    // `VolumeLedger`); the second is planned on what they became. Every refusal that does not depend
+    // on the volumes (RBAC, quota, policy, scheduling) is checked in the first plan, before they are
+    // touched. Volumes that move off a node (fenced, for ReadWriteOnce) are moved only once the
+    // change is published (`cp_move_published_volumes`): one refused before then touched no disk a
+    // running replica uses.
+    for attempt in 0..2 {
+      subj = effective_rbac_subject(&auth, req)
+      sync.lock(&cp.lock)
+      cp_catch_up_locked(cp)
+      // Authorize the SUBMITTED manifest before any resource is expanded: expansion stores generated
+      // secrets and calls operators, so a denied change must never reach it.
+      empty_active := RevisionRecord{ id: 0 }
+      active := latest_revision(cp.store) catch empty_active
+      // `--bootstrap-subject` may apply the FIRST manifest (no revision yet), like the master token;
+      // after that the active revision's RBAC policy applies to it as to everyone else.
+      if is_bootstrap_subject(cp.bootstrap_subject, subj, active.id) {
+        if attempt == 0 {
+          record_audit(cp.store, subj, "apply", loaded.cluster.name, "bootstrap", "first apply by --bootstrap-subject") catch {}
+        }
+        subj = ""
+      }
+      if subj.len > 0 {
+        deny := manifest_change_denial(subj, &active, &loaded.cluster, &loaded.cluster)
+        if deny.len > 0 {
+          record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
+          sync.unlock(&cp.lock)
+          try send_json(res, 403, json_err(deny))
+          return
+        }
+      }
+      // Everything the apply writes from here on (the secrets desk generates for operators included)
+      // is one local transaction: kept when the apply goes through, rolled back when it is refused.
+      // Secrets an external operator returned are kept either way (see `cp_keep_operator_secrets_locked`).
+      if !store_begin(cp.store) {
+        sync.unlock(&cp.lock)
+        try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
+        return
+      }
+      cs := cp_change_secrets()
+      expanded := cp_expand_in_change_locked(cp, &loaded.cluster, cs)
+      if !expanded.ok {
+        store_rollback(cp.store)
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        sync.unlock(&cp.lock)
+        try send_json(res, 400, json_err(expanded.error))
+        return
+      }
+      if subj.len > 0 {
+        // Operator-emitted workloads (secret references, binds) are authorized too.
+        deny := manifest_change_denial(subj, &active, &loaded.cluster, &expanded.cluster)
+        if deny.len > 0 {
+          store_rollback(cp.store)
+          cp_keep_operator_secrets_locked(cp, cs.operator[..])
+          record_audit(cp.store, subj, "apply", loaded.cluster.name, "denied_rbac", deny) catch {}
+          sync.unlock(&cp.lock)
+          try send_json(res, 403, json_err(deny))
+          return
+        }
+      }
+
+      quota_err := check_namespace_quotas(&expanded.cluster)
+      if quota_err.len > 0 {
         actor := subj
         if actor.len == 0 { actor = auth.subject }
         store_rollback(cp.store)
-        cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-        record_audit(arena, cp.store, actor, "apply", loaded.cluster.name, "denied_policy", pol_err) catch {}
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_quota", quota_err) catch {}
         sync.unlock(&cp.lock)
-        try send_json(res, 422, json_err(arena, strings.format(arena, "policy admission denied: {}", pol_err)))
+        try send_json(res, 422, json_err(quota_err))
         return
+      }
+
+      eff_pol := merge_policies(&expanded.cluster.policies, &cp.server_policy)
+      if eff_pol.enabled {
+        pol_rep := evaluate_cluster_policy(&expanded.cluster, &eff_pol)
+        if !pol_rep.ok {
+          pol_err := format_policy_violations(&pol_rep)
+          actor := subj
+          if actor.len == 0 { actor = auth.subject }
+          store_rollback(cp.store)
+          cp_keep_operator_secrets_locked(cp, cs.operator[..])
+          record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_policy", pol_err) catch {}
+          sync.unlock(&cp.lock)
+          try send_json(res, 422, json_err(strings.format("policy admission denied: {}", pol_err)))
+          return
+        }
+      }
+
+      fold_secret_hashes(cp.store, &expanded.cluster)
+      nodes := list_nodes(cp.store) catch []
+      now := now_unix_secs()
+      ttl := cp.cloud_cfg.node_ttl_secs
+      if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
+      sched := schedule_cluster(&expanded.cluster, nodes, now, ttl)
+      if !sched.ok {
+        store_rollback(cp.store)
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        // Karpenter-style cloud node autoscaler: if a --node-provider is configured,
+        // automatically provision a new cloud VM with `desk agent` cloud-init!
+        if cp.cloud_cfg.provider_url.len > 0 {
+          cp.vm_seq += 1
+          vm_name := strings.format("desk-auto-{}", cp.vm_seq)
+          prov_cfg := cp.cloud_cfg
+          tok := cp.token
+          // An OIDC-only server has no join token: the VM joins with a node credential minted for it.
+          if tok.len == 0 { tok = mint_node_credential(cp.node_key, vm_name) }
+          sync.unlock(&cp.lock)
+          pr := provision_cloud_worker(&prov_cfg, tok, vm_name, "")
+          if pr.ok {
+            sync.lock(&cp.lock)
+            record_event(cp.store, "system", vm_name, "node_provision", strings.format("auto-provisioned cloud VM {} ({})", vm_name, pr.provider_id)) catch {}
+            sync.unlock(&cp.lock)
+            console.println("desk server: auto-provisioned cloud worker '{}' ({})", vm_name, pr.provider_id)
+            try send_json(
+              res,
+              202,
+              strings.format(
+                "{{\"provisioning\":true,\"node\":{},\"provider_id\":{},\"message\":\"cloud worker node provisioning; workloads will schedule upon join\"}}",
+                json.write_string(vm_name),
+                json.write_string(pr.provider_id),
+              ),
+            )
+            return
+          }
+          try send_json(res, 409, json_err(strings.format("{} (cloud auto-provision also failed: {})", sched.error, pr.error)))
+          return
+        }
+        sync.unlock(&cp.lock)
+        try send_json(res, 409, json_err(sched.error))
+        return
+      }
+
+      // Snapshot previous revision before persisting so multi-node rollout guard can auto-rollback on probe timeout.
+      empty_prev := RevisionRecord{ id: 0 }
+      prev_rev := latest_revision(cp.store) catch empty_prev
+
+      // Persist all assignments, DNS records, custom resources, and revision in the same transaction.
+      clear_custom_resources(cp.store) catch {}
+      for cr in expanded.resources {
+        upsert_custom_resource(cp.store, &cr) catch {}
+        record_event(cp.store, cr.namespace, cr.name, "resource", strings.format("{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
+      }
+
+      delete_all_assignments(cp.store) catch {}
+      for p in sched.placements {
+        a := AssignmentRecord{
+          instance_id: p.instance_id,
+          node_name: p.node_name,
+          namespace: p.namespace,
+          workload: p.workload,
+          replica_index: p.replica_index,
+          spec_hash: p.spec_hash,
+          workload_dcf: p.workload_dcf,
+          status: "scheduled",
+          healthy: false,
+          port: p.port,
+          gpu_indices: p.gpu_indices,
+          updated_at: now,
+        }
+        upsert_assignment(cp.store, &a) catch {}
+      }
+
+      clear_dns_records(cp.store) catch {}
+      dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
+      for d in dns_recs {
+        upsert_dns_record(cp.store, &d) catch {}
+      }
+
+      rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
+      record_audit(cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format("rev={} placements={}", rev_id, sched.placements.len)) catch {}
+
+      // Reconcile declared CSI persistent volumes (provision, online expand, attach where a volume
+      // is attached nowhere) before the placements they follow are published. A volume attached to
+      // another node is moved (fenced and attached) after the change is published; until it is
+      // there, its node is not sent the replica (`placement_volume_wait`). What is done on the
+      // backend is recorded whatever becomes of the change (see `VolumeLedger`); a volume that
+      // could not be reconciled fails the apply.
+      vl := cp_volume_ledger(cp, true)
+      vl.plan_only = attempt == 0
+      vl.defer_moves = true
+      vol_err := if expanded.cluster.volumes.len > 0 { reconcile_cluster_volumes(cp.store, &vl, &expanded.cluster, sched.placements) } else { "" }
+      if vl.needs_work {
+        // The backend is needed: not inside this change, which holds cp.lock throughout. It is
+        // dropped, the volumes are reconciled with cp.lock let go around each claim and backend
+        // call, and the change is planned again on what they became (a volume that still needs work
+        // then, say after a node was lost meanwhile, is reconciled inside it).
+        cp_drop_change_locked(cp, cs)
+        rl := cp_volume_ledger_releasing(cp)
+        rl.defer_moves = true
+        vol_err = reconcile_cluster_volumes(cp.store, &rl, &expanded.cluster, sched.placements)
+        if vol_err.len > 0 {
+          if rl.outcome != VolumeWritten { cp_reload_shared_locked(cp) }
+          sync.unlock(&cp.lock)
+          status: u16 = if rl.outcome != VolumeWritten { volume_claim_status(rl.outcome) } else { 500 }
+          try send_json(res, status, json_err(vol_err))
+          return
+        }
+        sync.unlock(&cp.lock)
+        continue
+      }
+      if vol_err.len > 0 {
+        store_rollback(cp.store)
+        volume_ledger_flush(cp.store, &vl)
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        if vl.outcome != VolumeWritten { cp_reload_shared_locked(cp) }
+        sync.unlock(&cp.lock)
+        status: u16 = if vl.outcome != VolumeWritten { volume_claim_status(vl.outcome) } else { 500 }
+        try send_json(res, status, json_err(vol_err))
+        return
+      }
+      change := cp_finish_change_locked(cp, .{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs.written[..])
+      volume_ledger_flush(cp.store, &vl)
+      if change != ChangeKept {
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        sync.unlock(&cp.lock)
+        try send_json(res, change_status(change), json_err(change_error(change)))
+        return
+      }
+      if prev_rev.id > 0 && prev_rev.cluster_hash != loaded.cluster.cluster_hash && sched.placements.len > 0 {
+        max_to: i64 = 30
+        for w in expanded.cluster.workloads {
+          s := #cast(i64, w.rollout.ready_timeout_ns / 1000000000)
+          if s > max_to { max_to = s }
+        }
+        if max_to < 5 { max_to = 5 }
+        if max_to > 600 { max_to = 600 }
+        cp.pending_rollout_rev = rev_id
+        if cp.prev_healthy_rev == 0 { cp.prev_healthy_rev = prev_rev.id }
+        cp.rollout_started_at = now
+        cp.rollout_timeout_secs = max_to
+        cp.last_rollout_state = "progressing"
+      } else if prev_rev.id == 0 {
+        cp.pending_rollout_rev = 0
+        cp.prev_healthy_rev = rev_id
+        cp.last_rollout_state = "complete"
+      }
+      sync.unlock(&cp.lock)
+      if vl.moves_deferred > 0 { cp_move_published_volumes(cp, "") }
+
+      b := strings.Builder{}
+      strings.push_format(
+        &b,
+        "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"placements\":[",
+        rev_id,
+        json.write_string(loaded.cluster.name),
+        json.write_string(loaded.cluster.cluster_hash),
+      )
+      for i in 0..sched.placements.len {
+        if i > 0 { strings.push(&b, ",") }
+        p := &sched.placements[i]
+        strings.push_format(
+          &b,
+          "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"port\":{}}}",
+          json.write_string(p.instance_id),
+          json.write_string(p.node_name),
+          json.write_string(p.namespace),
+          json.write_string(p.workload),
+          p.replica_index,
+          p.port,
+        )
+      }
+      strings.push(&b, "]}")
+      console.println("desk server: applied '{}' rev {} ({} placement(s))", loaded.cluster.name, rev_id, sched.placements.len)
+      try send_json(res, 200, strings.text(&b))
+    }
+  }
+}
+
+fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    nsf := rbac_ns_filter(cp, &auth, req, "read")
+    if !ns_filter_any(&nsf) {
+      try send_json(res, 403, json_err("RBAC denied: read permission required"))
+      return
+    }
+    sync.lock(&cp.lock)
+    empty_rev := RevisionRecord{ id: 0 }
+    rev := latest_revision(cp.store) catch empty_rev
+    assignments := list_assignments(cp.store) catch []
+    ready: usize = 0
+    for a in assignments {
+      if a.healthy || a.status == "completed" { ready += 1 }
+    }
+    st := cp.last_rollout_state
+    if st.len == 0 { st = "idle" }
+    pend := cp.pending_rollout_rev
+    prev_ok := cp.prev_healthy_rev
+    elapsed: i64 = if pend > 0 { now_unix_secs() - cp.rollout_started_at } else { 0 }
+    to_s := cp.rollout_timeout_secs
+    sync.unlock(&cp.lock)
+
+    body := strings.format(
+      "{{\"state\":{},\"current_revision\":{},\"pending_revision\":{},\"prev_healthy_revision\":{},\"ready\":{},\"total\":{},\"elapsed_secs\":{},\"timeout_secs\":{}}}",
+      json.write_string(st),
+      rev.id,
+      pend,
+      prev_ok,
+      ready,
+      assignments.len,
+      elapsed,
+      to_s,
+    )
+    try send_json(res, 200, body)
+  }
+}
+
+fn cp_check_rollout_locked(cp: *ControlPlane) in region {
+  if cp.pending_rollout_rev == 0 { return }
+  assignments := list_assignments(cp.store) catch []
+  if assignments.len == 0 { return }
+  ready: usize = 0
+  for a in assignments {
+    if a.healthy || a.status == "completed" { ready += 1 }
+  }
+  if ready == assignments.len {
+    cp.prev_healthy_rev = cp.pending_rollout_rev
+    cp.pending_rollout_rev = 0
+    cp.last_rollout_state = "complete"
+    record_event(cp.store, "system", "rollout", "rollout", strings.format("rev {} healthy ({}/{} ready)", cp.prev_healthy_rev, ready, assignments.len)) catch {}
+    return
+  }
+  now := now_unix_secs()
+  if (now - cp.rollout_started_at) < cp.rollout_timeout_secs { return }
+
+  // Rollout timed out with unhealthy replicas — automatically roll back to previous healthy revision!
+  target_rev := cp.prev_healthy_rev
+  failed_rev := cp.pending_rollout_rev
+  cp.pending_rollout_rev = 0
+  if target_rev <= 0 {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  rev := get_revision(cp.store, target_rev) catch {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  loaded := parse_stored_cluster_source(rev.canonical_dcf, "auto_rollback.dcf")
+  if !loaded.ok {
+    cp.last_rollout_state = "failed"
+    return
+  }
+  // The secrets the expansion stores are part of the rollback, and shared with it.
+  if !store_begin(cp.store) { return }
+  cs := cp_change_secrets()
+  expanded := cp_expand_in_change_locked(cp, &loaded.cluster, cs)
+  if !expanded.ok {
+    cp_drop_change_locked(cp, cs)
+    cp.last_rollout_state = "failed"
+    return
+  }
+  fold_secret_hashes(cp.store, &expanded.cluster)
+  nodes := list_nodes(cp.store) catch []
+  sched := schedule_cluster(&expanded.cluster, nodes, now, cp.cloud_cfg.node_ttl_secs)
+  if !sched.ok {
+    cp_drop_change_locked(cp, cs)
+    cp.last_rollout_state = "failed"
+    return
+  }
+  delete_all_assignments(cp.store) catch {}
+  for p in sched.placements {
+    a := AssignmentRecord{
+      instance_id: p.instance_id,
+      node_name: p.node_name,
+      namespace: p.namespace,
+      workload: p.workload,
+      replica_index: p.replica_index,
+      spec_hash: p.spec_hash,
+      workload_dcf: p.workload_dcf,
+      status: "scheduled",
+      healthy: false,
+      port: p.port,
+      gpu_indices: p.gpu_indices,
+      updated_at: now,
+    }
+    upsert_assignment(cp.store, &a) catch {}
+  }
+  clear_dns_records(cp.store) catch {}
+  dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
+  for d in dns_recs {
+    upsert_dns_record(cp.store, &d) catch {}
+  }
+  note := strings.format("auto-rollback to rev {} (rev {} failed readiness timeout)", target_rev, failed_rev)
+  _ = save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
+  record_event(cp.store, "system", "rollout", "auto-rollback", note) catch {}
+  if cp_finish_expanded_change_locked(cp, .{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs) != ChangeKept {
+    // Lost to another replica's change (or not stored), which supersedes the failed rollout.
+    cp.last_rollout_state = "failed"
+    return
+  }
+  cp.last_rollout_state = "rolled_back"
+  console.eprintln("desk server: {}", note)
+}
+
+fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    nsf := rbac_ns_filter(cp, &auth, req, "read")
+    if !ns_filter_any(&nsf) {
+      try send_json(res, 403, json_err("RBAC denied: read permission required"))
+      return
+    }
+    sync.lock(&cp.lock)
+    empty_rev := RevisionRecord{ id: 0 }
+    rev := latest_revision(cp.store) catch empty_rev
+    nodes := list_nodes(cp.store) catch []
+    assignments := list_assignments(cp.store) catch []
+    dns_recs := list_dns_records(cp.store) catch []
+    pvs := list_persistent_volumes(cp.store) catch []
+    sync.unlock(&cp.lock)
+
+    // Without cluster-wide read, count only what the caller can see: nodes running one of its
+    // namespaces' replicas and DNS records of its namespaces.
+    node_count := nodes.len
+    dns_count := dns_recs.len
+    if !nsf.all {
+      node_count = 0
+      for n in nodes {
+        for a in assignments {
+          if a.node_name == n.name && ns_filter_has(&nsf, a.namespace) {
+            node_count += 1
+            break
+          }
+        }
+      }
+      dns_count = 0
+      for d in dns_recs {
+        if ns_filter_has(&nsf, d.namespace) { dns_count += 1 }
       }
     }
 
-    fold_secret_hashes(arena, cp.store, &expanded.cluster)
-    nodes := list_nodes(arena, cp.store) catch []
-    now := now_unix_secs()
-    ttl := cp.cloud_cfg.node_ttl_secs
-    if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
-    sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
-    if !sched.ok {
-      store_rollback(cp.store)
-      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-      // Karpenter-style cloud node autoscaler: if a --node-provider is configured,
-      // automatically provision a new cloud VM with `desk agent` cloud-init!
-      if cp.cloud_cfg.provider_url.len > 0 {
-        cp.vm_seq += 1
-        vm_name := strings.format(arena, "desk-auto-{}", cp.vm_seq)
-        prov_cfg := cp.cloud_cfg
-        tok := cp.token
-        // An OIDC-only server has no join token: the VM joins with a node credential minted for it.
-        if tok.len == 0 { tok = mint_node_credential(arena, cp.node_key, vm_name) }
-        sync.unlock(&cp.lock)
-        pr := provision_cloud_worker(arena, &prov_cfg, tok, vm_name, "")
-        if pr.ok {
-          sync.lock(&cp.lock)
-          record_event(cp.store, "system", vm_name, "node_provision", strings.format(arena, "auto-provisioned cloud VM {} ({})", vm_name, pr.provider_id)) catch {}
-          sync.unlock(&cp.lock)
-          console.println("desk server: auto-provisioned cloud worker '{}' ({})", vm_name, pr.provider_id)
-          try send_json(
-            res,
-            202,
-            strings.format(
-              arena,
-              "{{\"provisioning\":true,\"node\":{},\"provider_id\":{},\"message\":\"cloud worker node provisioning; workloads will schedule upon join\"}}",
-              json.write_string(arena, vm_name),
-              json.write_string(arena, pr.provider_id),
-            ),
-          )
-          return
-        }
-        try send_json(res, 409, json_err(arena, strings.format(arena, "{} (cloud auto-provision also failed: {})", sched.error, pr.error)))
-        return
+    b := strings.Builder{}
+    strings.push_format(
+      &b,
+      "{{\"cluster\":{},\"revision\":{},\"hash\":{},\"nodes\":{},\"dns_count\":{},\"assignments\":[",
+      json.write_string(rev.cluster_name),
+      rev.id,
+      json.write_string(rev.cluster_hash),
+      node_count,
+      dns_count,
+    )
+    n_out: usize = 0
+    for i in 0..assignments.len {
+      a := &assignments[i]
+      if !ns_filter_has(&nsf, a.namespace) { continue }
+      if n_out > 0 { strings.push(&b, ",") }
+      n_out += 1
+      hl_s := if a.healthy { "true" } else { "false" }
+      // A placement held back for its volume says so, and why, from the volume as it is now.
+      st := a.status
+      why := placement_volume_wait(pvs, a, a.node_name)
+      if why.len > 0 {
+        st = PlacementWaitingForVolume
+        hl_s = "false"
+      } else if st == PlacementWaitingForVolume {
+        st = "scheduled"
       }
+      strings.push_format(
+        &b,
+        "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"status\":{},\"reason\":{},\"healthy\":{},\"port\":{},\"gpu_indices\":{}}}",
+        json.write_string(a.instance_id),
+        json.write_string(a.node_name),
+        json.write_string(a.namespace),
+        json.write_string(a.workload),
+        a.replica_index,
+        json.write_string(st),
+        json.write_string(why),
+        hl_s,
+        a.port,
+        json.write_string(a.gpu_indices),
+      )
+    }
+    strings.push(&b, "]}")
+    try send_json(res, 200, strings.text(&b))
+  }
+}
+
+// Evaluates Pod Disruption Budgets (`min_available`) before draining `draining_node`.
+// Returns an empty string if safe to drain, or a clear human-readable violation message.
+pub fn check_disruption_budget(
+  cluster: *const ClusterSpec,
+  assignments: []const AssignmentRecord,
+  draining_node: str,
+) str in region {
+  for w in cluster.workloads {
+    if w.min_available == 0 { continue }
+    on_draining: u32 = 0
+    surviving_healthy: u32 = 0
+    for a in assignments {
+      if a.namespace == w.namespace && a.workload == w.name {
+        if a.node_name == draining_node {
+          on_draining += 1
+        } else if a.status == "running" && a.healthy {
+          surviving_healthy += 1
+        }
+      }
+    }
+    if on_draining > 0 && surviving_healthy < w.min_available {
+      return strings.format(
+        "disruption budget violated for {}/{}: draining '{}' leaves {} healthy replica(s), below min_available={} (use --force to override)",
+        w.namespace,
+        w.name,
+        draining_node,
+        surviving_healthy,
+        w.min_available,
+      )
+    }
+  }
+  return ""
+}
+
+fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    if !rbac_allows_cluster_verb(cp, &auth, req, "admin") {
+      try send_json(res, 403, json_err("RBAC denied: cluster-wide admin permission required"))
+      return
+    }
+    sync.lock(&cp.lock)
+    cp_catch_up_locked(cp)
+    existing := list_assignments(cp.store) catch []
+    if !store_begin(cp.store) {
       sync.unlock(&cp.lock)
-      try send_json(res, 409, json_err(arena, sched.error))
+      try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
+      return
+    }
+    delete_all_assignments(cp.store) catch {}
+    clear_dns_records(cp.store) catch {}
+    record_audit(cp.store, auth.subject, "down", "cluster", "ok", strings.format("cleared={}", existing.len)) catch {}
+    change := cp_finish_change_locked(cp, .{}, [])
+    if change != ChangeKept {
+      sync.unlock(&cp.lock)
+      try send_json(res, change_status(change), json_err(change_error(change)))
+      return
+    }
+    sync.unlock(&cp.lock)
+    console.println("desk server: cleared {} assignment(s) (workers will drain on next heartbeat)", existing.len)
+    try send_json(res, 200, strings.format("{{\"cleared\":{}}}", existing.len))
+  }
+}
+
+fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    ns := json.get<str>(parsed, "namespace") catch "default"
+    wl := json.get<str>(parsed, "workload") catch ""
+    replicas := json.get<u32>(parsed, "replicas") catch 1
+    if wl.len == 0 {
+      try send_json(res, 400, json_err("missing workload"))
+      return
+    }
+    if !rbac_permits(cp, &auth, req, ns, "apply") {
+      try send_json(res, 403, json_err(strings.format("RBAC denied: apply permission required in namespace '{}'", ns)))
       return
     }
 
-    // Snapshot previous revision before persisting so multi-node rollout guard can auto-rollback on probe timeout.
-    empty_prev := RevisionRecord{ id: 0 }
-    prev_rev := latest_revision(arena, cp.store) catch empty_prev
+    sync.lock(&cp.lock)
+    cp_catch_up_locked(cp)
+    empty_rev := RevisionRecord{ id: 0 }
+    rev := latest_revision(cp.store) catch empty_rev
+    if rev.id == 0 || rev.canonical_dcf.len == 0 {
+      sync.unlock(&cp.lock)
+      try send_json(res, 404, json_err("no active cluster revision"))
+      return
+    }
+    loaded := parse_stored_cluster_source(rev.canonical_dcf, "remote_scale.dcf")
+    if !loaded.ok {
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(loaded.error))
+      return
+    }
+    if find_workload(&loaded.cluster, ns, wl) == nil {
+      sync.unlock(&cp.lock)
+      try send_json(res, 404, json_err(strings.format("workload '{}/{}' not found", ns, wl)))
+      return
+    }
+    // Change only `replicas` in the stored canonical manifest so rbac, quotas, policies, network
+    // policies, volumes, gitops, ... all survive the scale.
+    updated_dcf := set_workload_replicas_dcf(rev.canonical_dcf, ns, wl, replicas)
+    if updated_dcf.len == 0 {
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(strings.format("cannot rewrite replicas of '{}/{}'", ns, wl)))
+      return
+    }
+    next_loaded := parse_stored_cluster_source(updated_dcf, "remote_scale_next.dcf")
+    if !next_loaded.ok {
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(next_loaded.error))
+      return
+    }
+    // The secrets the expansion stores are part of the scale, and shared with it.
+    if !store_begin(cp.store) {
+      sync.unlock(&cp.lock)
+      try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
+      return
+    }
+    cs := cp_change_secrets()
+    expanded := cp_expand_in_change_locked(cp, &next_loaded.cluster, cs)
+    if !expanded.ok {
+      cp_drop_change_locked(cp, cs)
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(expanded.error))
+      return
+    }
+    quota_err := check_namespace_quotas(&expanded.cluster)
+    if quota_err.len > 0 {
+      cp_drop_change_locked(cp, cs)
+      record_audit(cp.store, auth.subject, "scale", strings.format("{}/{}", ns, wl), "denied_quota", quota_err) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 422, json_err(quota_err))
+      return
+    }
+    fold_secret_hashes(cp.store, &expanded.cluster)
+    nodes := list_nodes(cp.store) catch []
+    now := now_unix_secs()
+    ttl := cp.cloud_cfg.node_ttl_secs
+    if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
+    sched := schedule_cluster(&expanded.cluster, nodes, now, ttl)
+    if !sched.ok {
+      cp_drop_change_locked(cp, cs)
+      sync.unlock(&cp.lock)
+      try send_json(res, 409, json_err(sched.error))
+      return
+    }
+    delete_all_assignments(cp.store) catch {}
+    for p in sched.placements {
+      a := AssignmentRecord{
+        instance_id: p.instance_id,
+        node_name: p.node_name,
+        namespace: p.namespace,
+        workload: p.workload,
+        replica_index: p.replica_index,
+        spec_hash: p.spec_hash,
+        workload_dcf: p.workload_dcf,
+        status: "scheduled",
+        healthy: false,
+        port: p.port,
+        gpu_indices: p.gpu_indices,
+        updated_at: now,
+      }
+      upsert_assignment(cp.store, &a) catch {}
+    }
+    clear_dns_records(cp.store) catch {}
+    dns_recs := build_dns_records(next_loaded.cluster.dns_domain, sched.placements, now)
+    for d in dns_recs {
+      upsert_dns_record(cp.store, &d) catch {}
+    }
+    note := strings.format("scale {}/{} -> {}", ns, wl, replicas)
+    rev_id := save_revision(cp.store, next_loaded.cluster.name, next_loaded.cluster.cluster_hash, next_loaded.cluster.canonical_dcf, note) catch 0
+    record_event(cp.store, ns, wl, "scale", note) catch {}
+    change := cp_finish_expanded_change_locked(cp, .{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }, cs)
+    if change != ChangeKept {
+      sync.unlock(&cp.lock)
+      try send_json(res, change_status(change), json_err(change_error(change)))
+      return
+    }
+    sync.unlock(&cp.lock)
+    try send_json(res, 200, strings.format("{{\"revision\":{},\"namespace\":{},\"workload\":{},\"replicas\":{},\"placements\":{}}}", rev_id, json.write_string(ns), json.write_string(wl), replicas, sched.placements.len))
+  }
+}
 
-    // Persist all assignments, DNS records, custom resources, and revision in the same transaction.
-    clear_custom_resources(cp.store) catch {}
-    for cr in expanded.resources {
-      upsert_custom_resource(cp.store, &cr) catch {}
-      record_event(cp.store, cr.namespace, cr.name, "resource", strings.format(arena, "{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
+fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    ns := json.get<str>(parsed, "namespace") catch "default"
+    wl := json.get<str>(parsed, "workload") catch ""
+    if wl.len == 0 {
+      try send_json(res, 400, json_err("missing workload"))
+      return
+    }
+    if !rbac_permits(cp, &auth, req, ns, "apply") {
+      try send_json(res, 403, json_err(strings.format("RBAC denied: apply permission required in namespace '{}'", ns)))
+      return
+    }
+
+    sync.lock(&cp.lock)
+    cp_catch_up_locked(cp)
+    all := list_assignments(cp.store) catch []
+    now := now_unix_secs()
+    restarted: usize = 0
+    if !store_begin(cp.store) {
+      sync.unlock(&cp.lock)
+      try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
+      return
+    }
+    delete_all_assignments(cp.store) catch {}
+    for a in all {
+      next_a := a
+      if a.namespace == ns && a.workload == wl {
+        // Fresh instance_id forces worker agent to stop the old replica and launch a fresh one!
+        next_a.instance_id = strings.format("desk-{}-{}-{}-r{}", a.namespace, a.workload, a.replica_index, now)
+        next_a.status = "scheduled"
+        next_a.healthy = false
+        next_a.updated_at = now
+        restarted += 1
+      }
+      upsert_assignment(cp.store, &next_a) catch {}
+    }
+    if restarted > 0 {
+      record_event(cp.store, ns, wl, "restart", strings.format("remote restart ({} replica(s))", restarted)) catch {}
+    }
+    if restarted == 0 {
+      _ = store_commit(cp.store)
+    } else {
+      change := cp_finish_change_locked(cp, .{}, [])
+      if change != ChangeKept {
+        sync.unlock(&cp.lock)
+        try send_json(res, change_status(change), json_err(change_error(change)))
+        return
+      }
+    }
+    sync.unlock(&cp.lock)
+
+    if restarted == 0 {
+      try send_json(res, 404, json_err(strings.format("no scheduled instances for '{}/{}'", ns, wl)))
+      return
+    }
+    try send_json(res, 200, strings.format("{{\"restarted\":{},\"namespace\":{},\"workload\":{}}}", restarted, json.write_string(ns), json.write_string(wl)))
+  }
+}
+
+fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    nsf := rbac_ns_filter(cp, &auth, req, "read")
+    if !ns_filter_any(&nsf) {
+      try send_json(res, 403, json_err("RBAC denied: read permission required"))
+      return
+    }
+    sync.lock(&cp.lock)
+    revs := list_revisions(cp.store, 30) catch []
+    sync.unlock(&cp.lock)
+
+    b := strings.Builder{}
+    strings.push(&b, "{\"revisions\":[")
+    for i in 0..revs.len {
+      if i > 0 { strings.push(&b, ",") }
+      r := &revs[i]
+      if !nsf.all {
+        // Notes name other namespaces' workloads ("scale prod/db -> 3"); a namespace-scoped reader
+        // sees only when revisions happened.
+        strings.push_format(&b, "{{\"id\":{},\"created_at\":{}}}", r.id, r.created_at)
+        continue
+      }
+      strings.push_format(
+        &b,
+        "{{\"id\":{},\"cluster\":{},\"hash\":{},\"created_at\":{},\"note\":{}}}",
+        r.id,
+        json.write_string(r.cluster_name),
+        json.write_string(r.cluster_hash),
+        r.created_at,
+        json.write_string(r.note),
+      )
+    }
+    strings.push(&b, "]}")
+    try send_json(res, 200, strings.text(&b))
+  }
+}
+
+fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+  region {
+    auth := auth_subject(req, cp)
+    if !auth.ok {
+      try send_json(res, 401, json_err("unauthorized"))
+      return
+    }
+    if auth.node.len > 0 {
+      try send_json(res, 403, json_err("node credentials cannot roll back"))
+      return
+    }
+    subj := effective_rbac_subject(&auth, req)
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    target_rev := json.get<i64>(parsed, "revision") catch 0
+
+    sync.lock(&cp.lock)
+    cp_catch_up_locked(cp)
+    rev_num := target_rev
+    if rev_num <= 0 {
+      revs := list_revisions(cp.store, 2) catch []
+      if revs.len < 2 {
+        sync.unlock(&cp.lock)
+        try send_json(res, 400, json_err("no previous revision available to roll back to"))
+        return
+      }
+      rev_num = revs[1].id
+    }
+    rev := get_revision(cp.store, rev_num) catch {
+      sync.unlock(&cp.lock)
+      try send_json(res, 404, json_err(strings.format("revision {} not found", rev_num)))
+      return
+    }
+    loaded := parse_stored_cluster_source(rev.canonical_dcf, "remote_rollback.dcf")
+    if !loaded.ok {
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(loaded.error))
+      return
+    }
+    // A rollback replaces the active manifest, so it is authorized exactly like an apply of the
+    // target revision, and before any resource of it is expanded (expansion has side effects).
+    empty_active := RevisionRecord{ id: 0 }
+    active := latest_revision(cp.store) catch empty_active
+    if subj.len > 0 {
+      deny := manifest_change_denial(subj, &active, &loaded.cluster, &loaded.cluster)
+      if deny.len > 0 {
+        record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
+        sync.unlock(&cp.lock)
+        try send_json(res, 403, json_err(deny))
+        return
+      }
+    }
+    refusal := server_secret_ref_refusal(&loaded.cluster, cp.store.state_dir, cp.store.protected_file)
+    if refusal.len > 0 {
+      record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
+      sync.unlock(&cp.lock)
+      try send_json(res, 403, json_err(refusal))
+      return
+    }
+    // The secrets the expansion stores are part of the rollback, and shared with it.
+    if !store_begin(cp.store) {
+      sync.unlock(&cp.lock)
+      try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
+      return
+    }
+    cs := cp_change_secrets()
+    expanded := cp_expand_in_change_locked(cp, &loaded.cluster, cs)
+    if !expanded.ok {
+      cp_drop_change_locked(cp, cs)
+      sync.unlock(&cp.lock)
+      try send_json(res, 500, json_err(expanded.error))
+      return
+    }
+    if subj.len > 0 {
+      deny := manifest_change_denial(subj, &active, &loaded.cluster, &expanded.cluster)
+      if deny.len > 0 {
+        cp_drop_change_locked(cp, cs)
+        record_audit(cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
+        sync.unlock(&cp.lock)
+        try send_json(res, 403, json_err(deny))
+        return
+      }
+    }
+    fold_secret_hashes(cp.store, &expanded.cluster)
+    nodes := list_nodes(cp.store) catch []
+    now := now_unix_secs()
+    ttl := cp.cloud_cfg.node_ttl_secs
+    if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
+    sched := schedule_cluster(&expanded.cluster, nodes, now, ttl)
+    if !sched.ok {
+      cp_drop_change_locked(cp, cs)
+      sync.unlock(&cp.lock)
+      try send_json(res, 409, json_err(sched.error))
+      return
     }
 
     delete_all_assignments(cp.store) catch {}
@@ -530,776 +1267,21 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       }
       upsert_assignment(cp.store, &a) catch {}
     }
-
     clear_dns_records(cp.store) catch {}
-    dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
+    dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
     for d in dns_recs {
       upsert_dns_record(cp.store, &d) catch {}
     }
-
-    rev_id := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
-    record_audit(arena, cp.store, auth.subject, "apply", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", rev_id, sched.placements.len)) catch {}
-
-    // Reconcile declared CSI persistent volumes (provision, online expand, attach where a volume
-    // is attached nowhere) before the placements they follow are published. A volume attached to
-    // another node is moved (fenced and attached) after the change is published; until it is
-    // there, its node is not sent the replica (`placement_volume_wait`). What is done on the
-    // backend is recorded whatever becomes of the change (see `VolumeLedger`); a volume that
-    // could not be reconciled fails the apply.
-    vl := cp_volume_ledger(arena, cp, true)
-    vl.plan_only = attempt == 0
-    vl.defer_moves = true
-    vol_err := if expanded.cluster.volumes.len > 0 { reconcile_cluster_volumes(arena, cp.store, &vl, &expanded.cluster, sched.placements) } else { "" }
-    if vl.needs_work {
-      // The backend is needed: not inside this change, which holds cp.lock throughout. It is
-      // dropped, the volumes are reconciled with cp.lock let go around each claim and backend
-      // call, and the change is planned again on what they became (a volume that still needs work
-      // then, say after a node was lost meanwhile, is reconciled inside it).
-      cp_drop_change_locked(arena, cp, cs)
-      rl := cp_volume_ledger_releasing(arena, cp)
-      rl.defer_moves = true
-      vol_err = reconcile_cluster_volumes(arena, cp.store, &rl, &expanded.cluster, sched.placements)
-      if vol_err.len > 0 {
-        if rl.outcome != VolumeWritten { cp_reload_shared_locked(arena, cp) }
-        sync.unlock(&cp.lock)
-        status: u16 = if rl.outcome != VolumeWritten { volume_claim_status(rl.outcome) } else { 500 }
-        try send_json(res, status, json_err(arena, vol_err))
-        return
-      }
-      sync.unlock(&cp.lock)
-      continue
-    }
-    if vol_err.len > 0 {
-      store_rollback(cp.store)
-      volume_ledger_flush(cp.store, &vl)
-      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-      if vl.outcome != VolumeWritten { cp_reload_shared_locked(arena, cp) }
-      sync.unlock(&cp.lock)
-      status: u16 = if vl.outcome != VolumeWritten { volume_claim_status(vl.outcome) } else { 500 }
-      try send_json(res, status, json_err(arena, vol_err))
-      return
-    }
-    change := cp_finish_change_locked(arena, cp, .{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs.written.items)
-    volume_ledger_flush(cp.store, &vl)
-    if change != ChangeKept {
-      cp_keep_operator_secrets_locked(arena, cp, cs.operator.items)
-      sync.unlock(&cp.lock)
-      try send_json(res, change_status(change), json_err(arena, change_error(change)))
-      return
-    }
-    if prev_rev.id > 0 && prev_rev.cluster_hash != loaded.cluster.cluster_hash && sched.placements.len > 0 {
-      max_to: i64 = 30
-      for w in expanded.cluster.workloads {
-        s := #cast(i64, w.rollout.ready_timeout_ns / 1000000000)
-        if s > max_to { max_to = s }
-      }
-      if max_to < 5 { max_to = 5 }
-      if max_to > 600 { max_to = 600 }
-      cp.pending_rollout_rev = rev_id
-      if cp.prev_healthy_rev == 0 { cp.prev_healthy_rev = prev_rev.id }
-      cp.rollout_started_at = now
-      cp.rollout_timeout_secs = max_to
-      cp.last_rollout_state = "progressing"
-    } else if prev_rev.id == 0 {
-      cp.pending_rollout_rev = 0
-      cp.prev_healthy_rev = rev_id
-      cp.last_rollout_state = "complete"
-    }
-    sync.unlock(&cp.lock)
-    if vl.moves_deferred > 0 { cp_move_published_volumes(arena, cp, "") }
-
-    b := strings.Builder{ arena: arena }
-    strings.push_format(
-      &b,
-      "{{\"revision\":{},\"cluster\":{},\"hash\":{},\"placements\":[",
-      rev_id,
-      json.write_string(arena, loaded.cluster.name),
-      json.write_string(arena, loaded.cluster.cluster_hash),
-    )
-    for i in 0..sched.placements.len {
-      if i > 0 { strings.push(&b, ",") }
-      p := &sched.placements[i]
-      strings.push_format(
-        &b,
-        "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"port\":{}}}",
-        json.write_string(arena, p.instance_id),
-        json.write_string(arena, p.node_name),
-        json.write_string(arena, p.namespace),
-        json.write_string(arena, p.workload),
-        p.replica_index,
-        p.port,
-      )
-    }
-    strings.push(&b, "]}")
-    console.println("desk server: applied '{}' rev {} ({} placement(s))", loaded.cluster.name, rev_id, sched.placements.len)
-    try send_json(res, 200, strings.text(&b))
-  }
-}
-
-fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
-  if !ns_filter_any(&nsf) {
-    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
-    return
-  }
-  sync.lock(&cp.lock)
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, cp.store) catch empty_rev
-  assignments := list_assignments(arena, cp.store) catch []
-  ready: usize = 0
-  for a in assignments {
-    if a.healthy || a.status == "completed" { ready += 1 }
-  }
-  st := cp.last_rollout_state
-  if st.len == 0 { st = "idle" }
-  pend := cp.pending_rollout_rev
-  prev_ok := cp.prev_healthy_rev
-  elapsed: i64 = if pend > 0 { now_unix_secs() - cp.rollout_started_at } else { 0 }
-  to_s := cp.rollout_timeout_secs
-  sync.unlock(&cp.lock)
-
-  body := strings.format(
-    arena,
-    "{{\"state\":{},\"current_revision\":{},\"pending_revision\":{},\"prev_healthy_revision\":{},\"ready\":{},\"total\":{},\"elapsed_secs\":{},\"timeout_secs\":{}}}",
-    json.write_string(arena, st),
-    rev.id,
-    pend,
-    prev_ok,
-    ready,
-    assignments.len,
-    elapsed,
-    to_s,
-  )
-  try send_json(res, 200, body)
-}
-
-fn cp_check_rollout_locked(arena: *mem.Arena, cp: *ControlPlane) {
-  if cp.pending_rollout_rev == 0 { return }
-  assignments := list_assignments(arena, cp.store) catch []
-  if assignments.len == 0 { return }
-  ready: usize = 0
-  for a in assignments {
-    if a.healthy || a.status == "completed" { ready += 1 }
-  }
-  if ready == assignments.len {
-    cp.prev_healthy_rev = cp.pending_rollout_rev
-    cp.pending_rollout_rev = 0
-    cp.last_rollout_state = "complete"
-    record_event(cp.store, "system", "rollout", "rollout", strings.format(arena, "rev {} healthy ({}/{} ready)", cp.prev_healthy_rev, ready, assignments.len)) catch {}
-    return
-  }
-  now := now_unix_secs()
-  if (now - cp.rollout_started_at) < cp.rollout_timeout_secs { return }
-
-  // Rollout timed out with unhealthy replicas — automatically roll back to previous healthy revision!
-  target_rev := cp.prev_healthy_rev
-  failed_rev := cp.pending_rollout_rev
-  cp.pending_rollout_rev = 0
-  if target_rev <= 0 {
-    cp.last_rollout_state = "failed"
-    return
-  }
-  rev := get_revision(arena, cp.store, target_rev) catch {
-    cp.last_rollout_state = "failed"
-    return
-  }
-  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "auto_rollback.dcf")
-  if !loaded.ok {
-    cp.last_rollout_state = "failed"
-    return
-  }
-  // The secrets the expansion stores are part of the rollback, and shared with it.
-  if !store_begin(cp.store) { return }
-  cs := cp_change_secrets(arena)
-  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
-  if !expanded.ok {
-    cp_drop_change_locked(arena, cp, cs)
-    cp.last_rollout_state = "failed"
-    return
-  }
-  fold_secret_hashes(arena, cp.store, &expanded.cluster)
-  nodes := list_nodes(arena, cp.store) catch []
-  sched := schedule_cluster(arena, &expanded.cluster, nodes, now, cp.cloud_cfg.node_ttl_secs)
-  if !sched.ok {
-    cp_drop_change_locked(arena, cp, cs)
-    cp.last_rollout_state = "failed"
-    return
-  }
-  delete_all_assignments(cp.store) catch {}
-  for p in sched.placements {
-    a := AssignmentRecord{
-      instance_id: p.instance_id,
-      node_name: p.node_name,
-      namespace: p.namespace,
-      workload: p.workload,
-      replica_index: p.replica_index,
-      spec_hash: p.spec_hash,
-      workload_dcf: p.workload_dcf,
-      status: "scheduled",
-      healthy: false,
-      port: p.port,
-      gpu_indices: p.gpu_indices,
-      updated_at: now,
-    }
-    upsert_assignment(cp.store, &a) catch {}
-  }
-  clear_dns_records(cp.store) catch {}
-  dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
-  for d in dns_recs {
-    upsert_dns_record(cp.store, &d) catch {}
-  }
-  note := strings.format(arena, "auto-rollback to rev {} (rev {} failed readiness timeout)", target_rev, failed_rev)
-  _ = save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
-  record_event(cp.store, "system", "rollout", "auto-rollback", note) catch {}
-  if cp_finish_expanded_change_locked(arena, cp, .{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs) != ChangeKept {
-    // Lost to another replica's change (or not stored), which supersedes the failed rollout.
-    cp.last_rollout_state = "failed"
-    return
-  }
-  cp.last_rollout_state = "rolled_back"
-  console.eprintln("desk server: {}", note)
-}
-
-fn cp_status(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
-  if !ns_filter_any(&nsf) {
-    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
-    return
-  }
-  sync.lock(&cp.lock)
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, cp.store) catch empty_rev
-  nodes := list_nodes(arena, cp.store) catch []
-  assignments := list_assignments(arena, cp.store) catch []
-  dns_recs := list_dns_records(arena, cp.store) catch []
-  pvs := list_persistent_volumes(arena, cp.store) catch []
-  sync.unlock(&cp.lock)
-
-  // Without cluster-wide read, count only what the caller can see: nodes running one of its
-  // namespaces' replicas and DNS records of its namespaces.
-  node_count := nodes.len
-  dns_count := dns_recs.len
-  if !nsf.all {
-    node_count = 0
-    for n in nodes {
-      for a in assignments {
-        if a.node_name == n.name && ns_filter_has(&nsf, a.namespace) {
-          node_count += 1
-          break
-        }
-      }
-    }
-    dns_count = 0
-    for d in dns_recs {
-      if ns_filter_has(&nsf, d.namespace) { dns_count += 1 }
-    }
-  }
-
-  b := strings.Builder{ arena: arena }
-  strings.push_format(
-    &b,
-    "{{\"cluster\":{},\"revision\":{},\"hash\":{},\"nodes\":{},\"dns_count\":{},\"assignments\":[",
-    json.write_string(arena, rev.cluster_name),
-    rev.id,
-    json.write_string(arena, rev.cluster_hash),
-    node_count,
-    dns_count,
-  )
-  n_out: usize = 0
-  for i in 0..assignments.len {
-    a := &assignments[i]
-    if !ns_filter_has(&nsf, a.namespace) { continue }
-    if n_out > 0 { strings.push(&b, ",") }
-    n_out += 1
-    hl_s := if a.healthy { "true" } else { "false" }
-    // A placement held back for its volume says so, and why, from the volume as it is now.
-    st := a.status
-    why := placement_volume_wait(arena, pvs, a, a.node_name)
-    if why.len > 0 {
-      st = PlacementWaitingForVolume
-      hl_s = "false"
-    } else if st == PlacementWaitingForVolume {
-      st = "scheduled"
-    }
-    strings.push_format(
-      &b,
-      "{{\"instance_id\":{},\"node\":{},\"namespace\":{},\"workload\":{},\"replica_index\":{},\"status\":{},\"reason\":{},\"healthy\":{},\"port\":{},\"gpu_indices\":{}}}",
-      json.write_string(arena, a.instance_id),
-      json.write_string(arena, a.node_name),
-      json.write_string(arena, a.namespace),
-      json.write_string(arena, a.workload),
-      a.replica_index,
-      json.write_string(arena, st),
-      json.write_string(arena, why),
-      hl_s,
-      a.port,
-      json.write_string(arena, a.gpu_indices),
-    )
-  }
-  strings.push(&b, "]}")
-  try send_json(res, 200, strings.text(&b))
-}
-
-// Evaluates Pod Disruption Budgets (`min_available`) before draining `draining_node`.
-// Returns an empty string if safe to drain, or a clear human-readable violation message.
-pub fn check_disruption_budget(
-  arena: *mem.Arena,
-  cluster: *const ClusterSpec,
-  assignments: []const AssignmentRecord,
-  draining_node: str,
-) str {
-  for w in cluster.workloads {
-    if w.min_available == 0 { continue }
-    on_draining: u32 = 0
-    surviving_healthy: u32 = 0
-    for a in assignments {
-      if a.namespace == w.namespace && a.workload == w.name {
-        if a.node_name == draining_node {
-          on_draining += 1
-        } else if a.status == "running" && a.healthy {
-          surviving_healthy += 1
-        }
-      }
-    }
-    if on_draining > 0 && surviving_healthy < w.min_available {
-      return strings.format(
-        arena,
-        "disruption budget violated for {}/{}: draining '{}' leaves {} healthy replica(s), below min_available={} (use --force to override)",
-        w.namespace,
-        w.name,
-        draining_node,
-        surviving_healthy,
-        w.min_available,
-      )
-    }
-  }
-  return ""
-}
-
-fn cp_down(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  if !rbac_allows_cluster_verb(arena, cp, &auth, req, "admin") {
-    try send_json(res, 403, json_err(arena, "RBAC denied: cluster-wide admin permission required"))
-    return
-  }
-  sync.lock(&cp.lock)
-  cp_catch_up_locked(arena, cp)
-  existing := list_assignments(arena, cp.store) catch []
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
-    return
-  }
-  delete_all_assignments(cp.store) catch {}
-  clear_dns_records(cp.store) catch {}
-  record_audit(arena, cp.store, auth.subject, "down", "cluster", "ok", strings.format(arena, "cleared={}", existing.len)) catch {}
-  change := cp_finish_change_locked(arena, cp, .{}, [])
-  if change != ChangeKept {
-    sync.unlock(&cp.lock)
-    try send_json(res, change_status(change), json_err(arena, change_error(change)))
-    return
-  }
-  sync.unlock(&cp.lock)
-  console.println("desk server: cleared {} assignment(s) (workers will drain on next heartbeat)", existing.len)
-  try send_json(res, 200, strings.format(arena, "{{\"cleared\":{}}}", existing.len))
-}
-
-fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  ns := json.get<str>(parsed, "namespace") catch "default"
-  wl := json.get<str>(parsed, "workload") catch ""
-  replicas := json.get<u32>(parsed, "replicas") catch 1
-  if wl.len == 0 {
-    try send_json(res, 400, json_err(arena, "missing workload"))
-    return
-  }
-  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
-    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
-    return
-  }
-
-  sync.lock(&cp.lock)
-  cp_catch_up_locked(arena, cp)
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(arena, cp.store) catch empty_rev
-  if rev.id == 0 || rev.canonical_dcf.len == 0 {
-    sync.unlock(&cp.lock)
-    try send_json(res, 404, json_err(arena, "no active cluster revision"))
-    return
-  }
-  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "remote_scale.dcf")
-  if !loaded.ok {
-    sync.unlock(&cp.lock)
-    try send_json(res, 500, json_err(arena, loaded.error))
-    return
-  }
-  if find_workload(&loaded.cluster, ns, wl) == nil {
-    sync.unlock(&cp.lock)
-    try send_json(res, 404, json_err(arena, strings.format(arena, "workload '{}/{}' not found", ns, wl)))
-    return
-  }
-  // Change only `replicas` in the stored canonical manifest so rbac, quotas, policies, network
-  // policies, volumes, gitops, ... all survive the scale.
-  updated_dcf := set_workload_replicas_dcf(arena, rev.canonical_dcf, ns, wl, replicas)
-  if updated_dcf.len == 0 {
-    sync.unlock(&cp.lock)
-    try send_json(res, 500, json_err(arena, strings.format(arena, "cannot rewrite replicas of '{}/{}'", ns, wl)))
-    return
-  }
-  next_loaded := parse_stored_cluster_source(arena, updated_dcf, "remote_scale_next.dcf")
-  if !next_loaded.ok {
-    sync.unlock(&cp.lock)
-    try send_json(res, 500, json_err(arena, next_loaded.error))
-    return
-  }
-  // The secrets the expansion stores are part of the scale, and shared with it.
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
-    return
-  }
-  cs := cp_change_secrets(arena)
-  expanded := cp_expand_in_change_locked(arena, cp, &next_loaded.cluster, cs)
-  if !expanded.ok {
-    cp_drop_change_locked(arena, cp, cs)
-    sync.unlock(&cp.lock)
-    try send_json(res, 500, json_err(arena, expanded.error))
-    return
-  }
-  quota_err := check_namespace_quotas(arena, &expanded.cluster)
-  if quota_err.len > 0 {
-    cp_drop_change_locked(arena, cp, cs)
-    record_audit(arena, cp.store, auth.subject, "scale", strings.format(arena, "{}/{}", ns, wl), "denied_quota", quota_err) catch {}
-    sync.unlock(&cp.lock)
-    try send_json(res, 422, json_err(arena, quota_err))
-    return
-  }
-  fold_secret_hashes(arena, cp.store, &expanded.cluster)
-  nodes := list_nodes(arena, cp.store) catch []
-  now := now_unix_secs()
-  ttl := cp.cloud_cfg.node_ttl_secs
-  if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
-  sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
-  if !sched.ok {
-    cp_drop_change_locked(arena, cp, cs)
-    sync.unlock(&cp.lock)
-    try send_json(res, 409, json_err(arena, sched.error))
-    return
-  }
-  delete_all_assignments(cp.store) catch {}
-  for p in sched.placements {
-    a := AssignmentRecord{
-      instance_id: p.instance_id,
-      node_name: p.node_name,
-      namespace: p.namespace,
-      workload: p.workload,
-      replica_index: p.replica_index,
-      spec_hash: p.spec_hash,
-      workload_dcf: p.workload_dcf,
-      status: "scheduled",
-      healthy: false,
-      port: p.port,
-      gpu_indices: p.gpu_indices,
-      updated_at: now,
-    }
-    upsert_assignment(cp.store, &a) catch {}
-  }
-  clear_dns_records(cp.store) catch {}
-  dns_recs := build_dns_records(arena, next_loaded.cluster.dns_domain, sched.placements, now)
-  for d in dns_recs {
-    upsert_dns_record(cp.store, &d) catch {}
-  }
-  note := strings.format(arena, "scale {}/{} -> {}", ns, wl, replicas)
-  rev_id := save_revision(cp.store, next_loaded.cluster.name, next_loaded.cluster.cluster_hash, next_loaded.cluster.canonical_dcf, note) catch 0
-  record_event(cp.store, ns, wl, "scale", note) catch {}
-  change := cp_finish_expanded_change_locked(arena, cp, .{ name: next_loaded.cluster.name, canonical_dcf: next_loaded.cluster.canonical_dcf }, cs)
-  if change != ChangeKept {
-    sync.unlock(&cp.lock)
-    try send_json(res, change_status(change), json_err(arena, change_error(change)))
-    return
-  }
-  sync.unlock(&cp.lock)
-  try send_json(res, 200, strings.format(arena, "{{\"revision\":{},\"namespace\":{},\"workload\":{},\"replicas\":{},\"placements\":{}}}", rev_id, json.write_string(arena, ns), json.write_string(arena, wl), replicas, sched.placements.len))
-}
-
-fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  ns := json.get<str>(parsed, "namespace") catch "default"
-  wl := json.get<str>(parsed, "workload") catch ""
-  if wl.len == 0 {
-    try send_json(res, 400, json_err(arena, "missing workload"))
-    return
-  }
-  if !rbac_permits(arena, cp, &auth, req, ns, "apply") {
-    try send_json(res, 403, json_err(arena, strings.format(arena, "RBAC denied: apply permission required in namespace '{}'", ns)))
-    return
-  }
-
-  sync.lock(&cp.lock)
-  cp_catch_up_locked(arena, cp)
-  all := list_assignments(arena, cp.store) catch []
-  now := now_unix_secs()
-  restarted: usize = 0
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
-    return
-  }
-  delete_all_assignments(cp.store) catch {}
-  for a in all {
-    next_a := a
-    if a.namespace == ns && a.workload == wl {
-      // Fresh instance_id forces worker agent to stop the old replica and launch a fresh one!
-      next_a.instance_id = strings.format(arena, "desk-{}-{}-{}-r{}", a.namespace, a.workload, a.replica_index, now)
-      next_a.status = "scheduled"
-      next_a.healthy = false
-      next_a.updated_at = now
-      restarted += 1
-    }
-    upsert_assignment(cp.store, &next_a) catch {}
-  }
-  if restarted > 0 {
-    record_event(cp.store, ns, wl, "restart", strings.format(arena, "remote restart ({} replica(s))", restarted)) catch {}
-  }
-  if restarted == 0 {
-    _ = store_commit(cp.store)
-  } else {
-    change := cp_finish_change_locked(arena, cp, .{}, [])
+    note := strings.format("rollback to rev {}", rev_num)
+    new_rev := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
+    record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format("rev={} placements={}", new_rev, sched.placements.len)) catch {}
+    change := cp_finish_expanded_change_locked(cp, .{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs)
     if change != ChangeKept {
       sync.unlock(&cp.lock)
-      try send_json(res, change_status(change), json_err(arena, change_error(change)))
+      try send_json(res, change_status(change), json_err(change_error(change)))
       return
     }
-  }
-  sync.unlock(&cp.lock)
-
-  if restarted == 0 {
-    try send_json(res, 404, json_err(arena, strings.format(arena, "no scheduled instances for '{}/{}'", ns, wl)))
-    return
-  }
-  try send_json(res, 200, strings.format(arena, "{{\"restarted\":{},\"namespace\":{},\"workload\":{}}}", restarted, json.write_string(arena, ns), json.write_string(arena, wl)))
-}
-
-fn cp_history(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  nsf := rbac_ns_filter(arena, cp, &auth, req, "read")
-  if !ns_filter_any(&nsf) {
-    try send_json(res, 403, json_err(arena, "RBAC denied: read permission required"))
-    return
-  }
-  sync.lock(&cp.lock)
-  revs := list_revisions(arena, cp.store, 30) catch []
-  sync.unlock(&cp.lock)
-
-  b := strings.Builder{ arena: arena }
-  strings.push(&b, "{\"revisions\":[")
-  for i in 0..revs.len {
-    if i > 0 { strings.push(&b, ",") }
-    r := &revs[i]
-    if !nsf.all {
-      // Notes name other namespaces' workloads ("scale prod/db -> 3"); a namespace-scoped reader
-      // sees only when revisions happened.
-      strings.push_format(&b, "{{\"id\":{},\"created_at\":{}}}", r.id, r.created_at)
-      continue
-    }
-    strings.push_format(
-      &b,
-      "{{\"id\":{},\"cluster\":{},\"hash\":{},\"created_at\":{},\"note\":{}}}",
-      r.id,
-      json.write_string(arena, r.cluster_name),
-      json.write_string(arena, r.cluster_hash),
-      r.created_at,
-      json.write_string(arena, r.note),
-    )
-  }
-  strings.push(&b, "]}")
-  try send_json(res, 200, strings.text(&b))
-}
-
-fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  ra := acquire_request_arena(res)
-  defer release_request_arena(ra)
-  arena := ra.arena
-  auth := auth_subject(arena, req, cp)
-  if !auth.ok {
-    try send_json(res, 401, json_err(arena, "unauthorized"))
-    return
-  }
-  if auth.node.len > 0 {
-    try send_json(res, 403, json_err(arena, "node credentials cannot roll back"))
-    return
-  }
-  subj := effective_rbac_subject(&auth, req)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  target_rev := json.get<i64>(parsed, "revision") catch 0
-
-  sync.lock(&cp.lock)
-  cp_catch_up_locked(arena, cp)
-  rev_num := target_rev
-  if rev_num <= 0 {
-    revs := list_revisions(arena, cp.store, 2) catch []
-    if revs.len < 2 {
-      sync.unlock(&cp.lock)
-      try send_json(res, 400, json_err(arena, "no previous revision available to roll back to"))
-      return
-    }
-    rev_num = revs[1].id
-  }
-  rev := get_revision(arena, cp.store, rev_num) catch {
     sync.unlock(&cp.lock)
-    try send_json(res, 404, json_err(arena, strings.format(arena, "revision {} not found", rev_num)))
-    return
+    try send_json(res, 200, strings.format("{{\"revision\":{},\"rolled_back_to\":{},\"placements\":{}}}", new_rev, rev_num, sched.placements.len))
   }
-  loaded := parse_stored_cluster_source(arena, rev.canonical_dcf, "remote_rollback.dcf")
-  if !loaded.ok {
-    sync.unlock(&cp.lock)
-    try send_json(res, 500, json_err(arena, loaded.error))
-    return
-  }
-  // A rollback replaces the active manifest, so it is authorized exactly like an apply of the
-  // target revision, and before any resource of it is expanded (expansion has side effects).
-  empty_active := RevisionRecord{ id: 0 }
-  active := latest_revision(arena, cp.store) catch empty_active
-  if subj.len > 0 {
-    deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &loaded.cluster)
-    if deny.len > 0 {
-      record_audit(arena, cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
-      sync.unlock(&cp.lock)
-      try send_json(res, 403, json_err(arena, deny))
-      return
-    }
-  }
-  refusal := server_secret_ref_refusal(arena, &loaded.cluster, cp.store.state_dir, cp.store.protected_file)
-  if refusal.len > 0 {
-    record_audit(arena, cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
-    sync.unlock(&cp.lock)
-    try send_json(res, 403, json_err(arena, refusal))
-    return
-  }
-  // The secrets the expansion stores are part of the rollback, and shared with it.
-  if !store_begin(cp.store) {
-    sync.unlock(&cp.lock)
-    try send_json(res, 503, json_err(arena, change_error(ChangeNotStarted)))
-    return
-  }
-  cs := cp_change_secrets(arena)
-  expanded := cp_expand_in_change_locked(arena, cp, &loaded.cluster, cs)
-  if !expanded.ok {
-    cp_drop_change_locked(arena, cp, cs)
-    sync.unlock(&cp.lock)
-    try send_json(res, 500, json_err(arena, expanded.error))
-    return
-  }
-  if subj.len > 0 {
-    deny := manifest_change_denial(arena, subj, &active, &loaded.cluster, &expanded.cluster)
-    if deny.len > 0 {
-      cp_drop_change_locked(arena, cp, cs)
-      record_audit(arena, cp.store, subj, "rollback", loaded.cluster.name, "denied_rbac", deny) catch {}
-      sync.unlock(&cp.lock)
-      try send_json(res, 403, json_err(arena, deny))
-      return
-    }
-  }
-  fold_secret_hashes(arena, cp.store, &expanded.cluster)
-  nodes := list_nodes(arena, cp.store) catch []
-  now := now_unix_secs()
-  ttl := cp.cloud_cfg.node_ttl_secs
-  if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
-  sched := schedule_cluster(arena, &expanded.cluster, nodes, now, ttl)
-  if !sched.ok {
-    cp_drop_change_locked(arena, cp, cs)
-    sync.unlock(&cp.lock)
-    try send_json(res, 409, json_err(arena, sched.error))
-    return
-  }
-
-  delete_all_assignments(cp.store) catch {}
-  for p in sched.placements {
-    a := AssignmentRecord{
-      instance_id: p.instance_id,
-      node_name: p.node_name,
-      namespace: p.namespace,
-      workload: p.workload,
-      replica_index: p.replica_index,
-      spec_hash: p.spec_hash,
-      workload_dcf: p.workload_dcf,
-      status: "scheduled",
-      healthy: false,
-      port: p.port,
-      gpu_indices: p.gpu_indices,
-      updated_at: now,
-    }
-    upsert_assignment(cp.store, &a) catch {}
-  }
-  clear_dns_records(cp.store) catch {}
-  dns_recs := build_dns_records(arena, loaded.cluster.dns_domain, sched.placements, now)
-  for d in dns_recs {
-    upsert_dns_record(cp.store, &d) catch {}
-  }
-  note := strings.format(arena, "rollback to rev {}", rev_num)
-  new_rev := save_revision(cp.store, loaded.cluster.name, loaded.cluster.cluster_hash, loaded.cluster.canonical_dcf, note) catch 0
-  record_audit(arena, cp.store, auth.subject, "rollback", loaded.cluster.name, "ok", strings.format(arena, "rev={} placements={}", new_rev, sched.placements.len)) catch {}
-  change := cp_finish_expanded_change_locked(arena, cp, .{ name: loaded.cluster.name, canonical_dcf: loaded.cluster.canonical_dcf }, cs)
-  if change != ChangeKept {
-    sync.unlock(&cp.lock)
-    try send_json(res, change_status(change), json_err(arena, change_error(change)))
-    return
-  }
-  sync.unlock(&cp.lock)
-  try send_json(res, 200, strings.format(arena, "{{\"revision\":{},\"rolled_back_to\":{},\"placements\":{}}}", new_rev, rev_num, sched.placements.len))
 }
