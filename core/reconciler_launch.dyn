@@ -21,10 +21,12 @@ fn run_stop_task(t: *StopTask) {
   }
 }
 
-fn parallel_stop_instances(store: *const StateStore, instances: []const InstanceRecord, drain_ns: u64) usize in region {
+fn parallel_stop_instances(store: *const StateStore, instances: []const InstanceRecord, drain_ns: u64) usize {
   if instances.len == 0 { return 0 }
   if instances.len == 1 {
-    runtime_stop(&instances[0], drain_ns) catch {}
+    region scratch {
+      runtime_stop(&instances[0], drain_ns) catch {}
+    }
     delete_instance(store, instances[0].id) catch {}
     return 1
   }
@@ -33,21 +35,23 @@ fn parallel_stop_instances(store: *const StateStore, instances: []const Instance
     end := offset + MaxParallelWorkers
     if end > instances.len { end = instances.len }
     batch_len := end - offset
-    tasks := #alloc([]StopTask, batch_len)
-    threads := #alloc([]*posix.Thread, batch_len)
-    for i in 0..batch_len {
-      tasks[i] = .{
-        inst: &instances[offset + i],
-        drain_ns: drain_ns,
+    region scratch {
+      tasks := #alloc([]StopTask, batch_len)
+      threads := #alloc([]*posix.Thread, batch_len)
+      for i in 0..batch_len {
+        tasks[i] = .{
+          inst: &instances[offset + i],
+          drain_ns: drain_ns,
+        }
+        no_t: *posix.Thread = nil
+        th := posix.spawn<StopTask>(run_stop_task, &tasks[i], .{ stack_size: 256 * 1024 }) catch no_t
+        threads[i] = th
+        if th == nil { run_stop_task(&tasks[i]) }
       }
-      no_t: *posix.Thread = nil
-      th := posix.spawn<StopTask>(run_stop_task, &tasks[i], .{ stack_size: 256 * 1024 }) catch no_t
-      threads[i] = th
-      if th == nil { run_stop_task(&tasks[i]) }
-    }
-    for i in 0..batch_len {
-      if threads[i] != nil {
-        posix.join(threads[i]) catch {}
+      for i in 0..batch_len {
+        if threads[i] != nil {
+          posix.join(threads[i]) catch {}
+        }
       }
     }
     offset = end
@@ -213,12 +217,13 @@ fn parallel_launch_replicas(
   db_lock := #alloc(sync.Mutex)
   db_lock.* = sync.mutex()
   offset: usize = 0
+  threads: [MaxParallelWorkers]*posix.Thread
   for offset < indices.len {
     end := offset + MaxParallelWorkers
     if end > indices.len { end = indices.len }
     batch_len := end - offset
     tasks := #alloc([]LaunchTask, batch_len)
-    threads := #alloc([]*posix.Thread, batch_len)
+    for i in 0..batch_len { threads[i] = nil }
 
     for i in 0..batch_len {
       ridx := indices[offset + i]
@@ -283,7 +288,9 @@ fn parallel_launch_replicas(
         detail := #clone(t.out.probe_detail)
         if t.job_failed {
           update_instance_exit(store, t.req.instance_id, "failed", false, t.exit_code) catch {}
-          record_event(store, w.namespace, w.name, "job_failed", strings.format("job {} exited with code {}", t.req.instance_id, t.exit_code)) catch {}
+          region scratch {
+            record_event(store, w.namespace, w.name, "job_failed", strings.format("job {} exited with code {}", t.req.instance_id, t.exit_code)) catch {}
+          }
           if batch_err.len == 0 {
             batch_err = strings.format("job {}/{} failed: {}", w.namespace, w.name, detail)
           }
@@ -482,7 +489,7 @@ fn launch_replica_opts(store: *const StateStore, w: *const WorkloadSpec, replica
 
 // Waits for an instance to become ready. For one-shot jobs it waits for the job to exit and stores
 // its exit code in `exit_code`: a non-zero exit fails the probe so dependents never start.
-fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, exit_code: *i64) ProbeResult in region {
+fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, exit_code: *i64) ProbeResult in region out {
   if w.health.kind == .None {
     if w.mode == "job" {
       // Wait for one-shot jobs (e.g. DB migrations) to complete cleanly before dependents start!
@@ -491,13 +498,15 @@ fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, e
       j_deadline := time.deadline_after(j_timeout_ns)
       for {
         time.sleep(50 * time.Millisecond)
-        insp := runtime_inspect(inst)
-        if !insp.running {
-          exit_code.* = insp.exit_code
-          if insp.exit_code != 0 {
-            return .{ ok: false, detail: strings.format("job exited with code {}", insp.exit_code) }
+        region scratch {
+          insp := runtime_inspect(inst)
+          if !insp.running {
+            exit_code.* = insp.exit_code
+            if insp.exit_code != 0 {
+              in out { return .{ ok: false, detail: strings.format("job exited with code {}", insp.exit_code) } }
+            }
+            return .{ ok: true, detail: "completed" }
           }
-          return .{ ok: true, detail: "completed" }
         }
         if time.deadline_expired(&j_deadline) { return .{ ok: true, detail: "running" } }
       }
@@ -512,16 +521,18 @@ fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, e
   timeout_ns := #cast(i64, w.rollout.ready_timeout_ns)
   if timeout_ns <= 0 { timeout_ns = 15 * time.Second }
   deadline := time.deadline_after(timeout_ns)
-  last := ProbeResult{ ok: false, detail: "probe pending" }
 
   for {
-    insp := runtime_inspect(inst)
-    if !insp.running { return .{ ok: false, detail: "instance exited before becoming healthy" } }
-    // The same target as the agent's refresh pass: the published host port, or inside the
-    // container for an unpublished port and for exec probes (see `run_instance_probe`).
-    last = run_instance_probe(inst, w)
-    if last.ok { return last }
-    if time.deadline_expired(&deadline) { return last }
+    region scratch {
+      insp := runtime_inspect(inst)
+      if !insp.running { return .{ ok: false, detail: "instance exited before becoming healthy" } }
+      // The same target as the agent's refresh pass: the published host port, or inside the
+      // container for an unpublished port and for exec probes (see `run_instance_probe`).
+      last := run_instance_probe(inst, w)
+      if last.ok || time.deadline_expired(&deadline) {
+        in out { return .{ ok: last.ok, detail: #clone(last.detail) } }
+      }
+    }
     time.sleep(150 * time.Millisecond)
   }
 }

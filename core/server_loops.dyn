@@ -26,30 +26,34 @@ fn cp_check_dial_secret_rotations_locked(cp: *ControlPlane) usize in region {
   now := now_unix_secs()
   for i in 0..expanded.cluster.workloads.len {
     w := &expanded.cluster.workloads[i]
-    fp := compute_workload_dial_secret_fingerprint(w)
-    if fp.len == 0 { continue }
-    prev := get_secret_version_fp(cp.store, w.namespace, w.name)
-    if prev.len == 0 {
+    region scratch {
+      fp := compute_workload_dial_secret_fingerprint(w)
+      if fp.len == 0 { continue }
+      prev := get_secret_version_fp(cp.store, w.namespace, w.name)
+      if prev.len == 0 {
+        put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
+        continue
+      }
+      if prev == fp { continue }
       put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
-      continue
+      for j in 0..assigns.len {
+        if assigns[j].namespace != w.namespace || assigns[j].workload != w.name { continue }
+        region inner {
+          a := assigns[j]
+          nh := sha256_hex(strings.format("{}:{}", a.spec_hash, fp))
+          if nh.len > 16 { nh = nh[..16] }
+          a.spec_hash = nh
+          a.status = "scheduled"
+          a.healthy = false
+          a.updated_at = now
+          upsert_assignment(cp.store, &a) catch {}
+        }
+      }
+      msg := strings.format("dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
+      record_event(cp.store, w.namespace, w.name, "secret_rotated", msg) catch {}
+      record_audit(cp.store, "dial-watch", "secret_rotated", strings.format("{}/{}", w.namespace, w.name), "ok", msg) catch {}
+      rolled += 1
     }
-    if prev == fp { continue }
-    put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
-    for j in 0..assigns.len {
-      a := assigns[j]
-      if a.namespace != w.namespace || a.workload != w.name { continue }
-      nh := sha256_hex(strings.format("{}:{}", a.spec_hash, fp))
-      if nh.len > 16 { nh = nh[..16] }
-      a.spec_hash = nh
-      a.status = "scheduled"
-      a.healthy = false
-      a.updated_at = now
-      upsert_assignment(cp.store, &a) catch {}
-    }
-    msg := strings.format("dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
-    record_event(cp.store, w.namespace, w.name, "secret_rotated", msg) catch {}
-    record_audit(cp.store, "dial-watch", "secret_rotated", strings.format("{}/{}", w.namespace, w.name), "ok", msg) catch {}
-    rolled += 1
   }
   if rolled == 0 && cs.written.len == 0 {
     _ = store_commit(cp.store)
@@ -141,6 +145,7 @@ fn find_schedule_cmd(cluster: *const ClusterSpec, ns: str, wl: str, name: str) [
 fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
   alerts: [..]CronAlert
   queued: usize = 0
+  scratch: region
   sync.lock(&cp.lock)
   alert_url := cp.store.alert_webhook_url
   if alert_url.len == 0 { alert_url = cp.store.audit_webhook_url }
@@ -190,7 +195,8 @@ fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
     // Every unfinished run, so old ones are closed out too (failed) rather than left open.
     open := runs_list_open_locked(cp)
     for r in open {
-      region scratch {
+      #clear(&scratch)
+      in scratch {
         fail_msg: str = ""
         req_id := cron_req_id(cp, r.id)
         if r.dispatched_at > 0 {
@@ -236,7 +242,9 @@ fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
   jobs_prune_locked(cp, now_unix)
   sync.unlock(&cp.lock)
   for al in alerts[..] {
-    alert_schedule_failure(alert_url, al.namespace, al.workload, al.name, al.msg)
+    region alert_mem {
+      alert_schedule_failure(alert_url, al.namespace, al.workload, al.name, al.msg)
+    }
   }
   return queued
 }

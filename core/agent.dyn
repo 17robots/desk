@@ -589,7 +589,6 @@ fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desir
     return
   }
   job.ready_lock = sync.mutex()
-  sync.lock(&job.ready_lock)
   no_t: *posix.Thread = nil
   job.thread = nil
   in job.mem {
@@ -602,6 +601,9 @@ fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desir
     job.node_name = #clone(cfg.node_name)
     job.req_id = #clone(req_id)
     job.workdir = #clone(w_ptr.workdir)
+  }
+  sync.lock(&job.ready_lock)
+  in job.mem {
     job.thread = posix.spawn<AgentCronJob>(agent_cron_job_entry, job, .{ stack_size: 256 * 1024 }) catch no_t
   }
   if job.thread != nil {
@@ -619,59 +621,83 @@ fn execute_pending_execs(
   parsed: *const json.Value,
   local_insts: []const InstanceRecord,
   desired: []const DesiredAssignment,
-) in region {
+) {
   pe := json.object_get(parsed, "pending_execs")
   if !json.is_array(pe) { return }
   item := pe.first
   for item != nil {
     if json.is_object(item) {
-      req_id := json.get<str>(item, "req_id") catch ""
-      iid := json.get<str>(item, "instance_id") catch ""
-      cmd_arr: [..]str
-      cv := json.object_get(item, "cmd")
-      if json.is_array(cv) {
-        ci := cv.first
-        for ci != nil {
-          if json.is_string(ci) { #push(&cmd_arr, ci.text) }
-          ci = ci.next
-        }
-      }
-      if req_id.len > 0 && cmd_arr.len > 0 && (json.get<bool>(item, "hook") catch false) {
-        start_agent_cron_job(store, cfg, desired, req_id, iid, cmd_arr[..])
-      } else if req_id.len > 0 && cmd_arr.len > 0 {
-        inst := find_local_inst(local_insts, iid)
-        exit_code: i32 = -1
-        out_str: str = ""
-        if inst == nil {
-          out_str = strings.format("instance '{}' not found on node '{}'", iid, cfg.node_name)
-        } else {
-          cap_ok := true
-          empty_cap := process.Captured{}
-          cap := runtime_exec(inst, cmd_arr[..]) catch empty_cap
-          if !cap.exit.finished && !cap.timed_out && cap.output.len == 0 && cap.errors.len == 0 {
-            cap_ok = false
-            out_str = "failed to execute command on worker node"
-          }
-          if cap_ok {
-            if cap.exit.finished {
-              exit_code = #cast(i32, cap.exit.code)
-            } else if cap.timed_out {
-              exit_code = 124
-            }
-            if cap.errors.len > 0 && cap.output.len > 0 {
-              out_str = strings.format("{}{}", process.output_str(&cap), process.errors_str(&cap))
-            } else if cap.output.len > 0 {
-              out_str = process.output_str(&cap)
-            } else {
-              out_str = process.errors_str(&cap)
-            }
+      region scratch {
+        req_id := json.get<str>(item, "req_id") catch ""
+        iid := json.get<str>(item, "instance_id") catch ""
+        cmd_arr: [..]str
+        cv := json.object_get(item, "cmd")
+        if json.is_array(cv) {
+          ci := cv.first
+          for ci != nil {
+            if json.is_string(ci) { #push(&cmd_arr, ci.text) }
+            ci = ci.next
           }
         }
-        report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, exit_code, out_str)
+        if req_id.len > 0 && cmd_arr.len > 0 && (json.get<bool>(item, "hook") catch false) {
+          start_agent_cron_job(store, cfg, desired, req_id, iid, cmd_arr[..])
+        } else if req_id.len > 0 && cmd_arr.len > 0 {
+          inst := find_local_inst(local_insts, iid)
+          exit_code: i32 = -1
+          out_str: str = ""
+          if inst == nil {
+            out_str = strings.format("instance '{}' not found on node '{}'", iid, cfg.node_name)
+          } else {
+            cap_ok := true
+            empty_cap := process.Captured{}
+            cap := runtime_exec(inst, cmd_arr[..]) catch empty_cap
+            if !cap.exit.finished && !cap.timed_out && cap.output.len == 0 && cap.errors.len == 0 {
+              cap_ok = false
+              out_str = "failed to execute command on worker node"
+            }
+            if cap_ok {
+              if cap.exit.finished {
+                exit_code = #cast(i32, cap.exit.code)
+              } else if cap.timed_out {
+                exit_code = 124
+              }
+              if cap.errors.len > 0 && cap.output.len > 0 {
+                out_str = strings.format("{}{}", process.output_str(&cap), process.errors_str(&cap))
+              } else if cap.output.len > 0 {
+                out_str = process.output_str(&cap)
+              } else {
+                out_str = process.errors_str(&cap)
+              }
+            }
+          }
+          report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, exit_code, out_str)
+        }
       }
     }
     item = item.next
   }
+}
+
+fn clone_json_kv_object(obj: *const json.Value) []KvPair in region {
+  if !json.is_object(obj) { return [] }
+  n: usize = 0
+  it := obj.first
+  for it != nil {
+    if json.is_string(it) && it.key.len > 0 { n += 1 }
+    it = it.next
+  }
+  if n == 0 { return [] }
+  out := #alloc([]KvPair, n)
+  i: usize = 0
+  it = obj.first
+  for it != nil {
+    if json.is_string(it) && it.key.len > 0 {
+      out[i] = .{ key: #clone(it.key), value: #clone(it.text) }
+      i += 1
+    }
+    it = it.next
+  }
+  return out
 }
 
 fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *AgentCache) !io.IoErr in region {
@@ -767,35 +793,8 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
         item := arr.first
         for item != nil {
           if json.is_object(item) {
-            rsecs: [..]KvPair
-            rs_obj := json.object_get(item, "resolved_secrets")
-            if json.is_object(rs_obj) {
-              sc := rs_obj.first
-              for sc != nil {
-                if json.is_string(sc) && sc.key.len > 0 {
-                  #push(&rsecs, .{
-                    key: #clone(sc.key),
-                    value: #clone(sc.text),
-                  })
-                }
-                sc = sc.next
-              }
-            }
-
-            rfiles: [..]KvPair
-            rf_obj := json.object_get(item, "resolved_files")
-            if json.is_object(rf_obj) {
-              fc := rf_obj.first
-              for fc != nil {
-                if json.is_string(fc) && fc.key.len > 0 {
-                  #push(&rfiles, .{
-                    key: #clone(fc.key),
-                    value: #clone(fc.text),
-                  })
-                }
-                fc = fc.next
-              }
-            }
+            rsecs := clone_json_kv_object(json.object_get(item, "resolved_secrets"))
+            rfiles := clone_json_kv_object(json.object_get(item, "resolved_files"))
 
             w_dcf := #clone(json.get<str>(item, "workload_dcf") catch "")
             loaded_w := parse_workload_source(w_dcf)

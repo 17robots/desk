@@ -116,8 +116,10 @@ fn reconcile_cluster_impl(
 
   clear_custom_resources(store) catch {}
   for cr in expanded.resources {
-    upsert_custom_resource(store, &cr) catch {}
-    record_event(store, cr.namespace, cr.name, "resource", strings.format("{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
+    region scratch {
+      upsert_custom_resource(store, &cr) catch {}
+      record_event(store, cr.namespace, cr.name, "resource", strings.format("{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
+    }
   }
 
   current := refresh_instances(store) catch {
@@ -155,7 +157,9 @@ fn reconcile_cluster_impl(
       current[i].healthy = false
       current[i].exit_code = code
       update_instance_exit(store, current[i].id, "failed", false, code) catch {}
-      record_event(store, current[i].namespace, current[i].workload, "job_failed", strings.format("job {} exited with code {}", current[i].id, code)) catch {}
+      region scratch {
+        record_event(store, current[i].namespace, current[i].workload, "job_failed", strings.format("job {} exited with code {}", current[i].id, code)) catch {}
+      }
     }
   }
   quota_err := check_namespace_quotas(cluster)
@@ -171,9 +175,11 @@ fn reconcile_cluster_impl(
   for inst in current {
     if inst.status == "running" || inst.status == "completed" { continue }
     if is_failed_job_row(cluster, &inst) { continue }
-    if hold.len > 0 && key_in(hold, workload_key(inst.namespace, inst.workload)) { continue }
-    runtime_stop(&inst, 2000000000) catch {}
-    delete_instance(store, inst.id) catch {}
+    region scratch {
+      if hold.len > 0 && key_in(hold, workload_key(inst.namespace, inst.workload)) { continue }
+      runtime_stop(&inst, 2000000000) catch {}
+      delete_instance(store, inst.id) catch {}
+    }
   }
 
   for act in plan.actions {
@@ -306,38 +312,42 @@ fn reconcile_cluster_impl(
 
           if use_recreate {
             for old in old_instances {
-              runtime_stop(&old, w.rollout.drain_timeout_ns) catch {}
-              delete_instance(store, old.id) catch {}
+              region stop_mem {
+                runtime_stop(&old, w.rollout.drain_timeout_ns) catch {}
+                delete_instance(store, old.id) catch {}
+              }
               stopped += 1
             }
             for idx in 0..w.replicas {
-              inst := launch_replica_opts(store, w, idx, false) catch {
-                in out {
-                  return .{
-                    ok: false,
-                    plan: plan,
-                    started: started,
-                    stopped: stopped,
-                    error: strings.format("failed to launch updated {}/{}", w.namespace, w.name),
+              region rep_mem {
+                inst := launch_replica_opts(store, w, idx, false) catch {
+                  in out {
+                    return .{
+                      ok: false,
+                      plan: plan,
+                      started: started,
+                      stopped: stopped,
+                      error: strings.format("failed to launch updated {}/{}", w.namespace, w.name),
+                    }
                   }
                 }
-              }
-              u_exit: i64 = 0
-              probe := wait_instance_ready_ex(&inst, w, &u_exit)
-              if !probe.ok {
-                finish_failed_launch(store, &inst, w, u_exit)
-                in out {
-                  return .{
-                    ok: false,
-                    plan: plan,
-                    started: started,
-                    stopped: stopped,
-                    error: strings.format("updated {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
+                u_exit: i64 = 0
+                probe := wait_instance_ready_ex(&inst, w, &u_exit)
+                if !probe.ok {
+                  finish_failed_launch(store, &inst, w, u_exit)
+                  in out {
+                    return .{
+                      ok: false,
+                      plan: plan,
+                      started: started,
+                      stopped: stopped,
+                      error: strings.format("updated {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
+                    }
                   }
                 }
+                final_st := if probe.detail == "completed" { "completed" } else { "running" }
+                update_instance_health(store, inst.id, final_st, true) catch {}
               }
-              final_st := if probe.detail == "completed" { "completed" } else { "running" }
-              update_instance_health(store, inst.id, final_st, true) catch {}
               started += 1
             }
           } else {
@@ -348,8 +358,10 @@ fn reconcile_cluster_impl(
               inst := launch_replica_opts(store, w, idx, oci_zero_dt) catch {
                 // Rollback newly started instances on error.
                 for ni in new_instances[..] {
-                  runtime_stop(&ni, 2000000000) catch {}
-                  delete_instance(store, ni.id) catch {}
+                  region stop_mem {
+                    runtime_stop(&ni, 2000000000) catch {}
+                    delete_instance(store, ni.id) catch {}
+                  }
                 }
                 in out {
                   return .{
@@ -364,10 +376,14 @@ fn reconcile_cluster_impl(
               r_exit: i64 = 0
               probe := wait_instance_ready_ex(&inst, w, &r_exit)
               if !probe.ok {
-                finish_failed_launch(store, &inst, w, r_exit)
-                for ni in new_instances[..] {
-                  runtime_stop(&ni, 2000000000) catch {}
-                  delete_instance(store, ni.id) catch {}
+                region fail_mem {
+                  finish_failed_launch(store, &inst, w, r_exit)
+                  for ni in new_instances[..] {
+                    region stop_mem {
+                      runtime_stop(&ni, 2000000000) catch {}
+                      delete_instance(store, ni.id) catch {}
+                    }
+                  }
                 }
                 in out {
                   return .{
@@ -385,8 +401,10 @@ fn reconcile_cluster_impl(
               started += 1
             }
             for old in old_instances {
-              runtime_stop(&old, w.rollout.drain_timeout_ns) catch {}
-              delete_instance(store, old.id) catch {}
+              region stop_mem {
+                runtime_stop(&old, w.rollout.drain_timeout_ns) catch {}
+                delete_instance(store, old.id) catch {}
+              }
               stopped += 1
             }
           }
@@ -446,12 +464,16 @@ pub fn teardown_cluster(store: *const StateStore) usize!io.IoErr in region {
   if stopped > 0 {
     _ = store_begin(store)
     for inst in instances {
-      record_event(store, inst.namespace, inst.workload, "down", strings.format("stopped {}", inst.id)) catch {}
+      region scratch {
+        record_event(store, inst.namespace, inst.workload, "down", strings.format("stopped {}", inst.id)) catch {}
+      }
     }
     _ = store_commit(store)
     files_root := config_files_root(store.state_dir)
     for inst in instances {
-      remove_workload_config_files(files_root, inst.namespace, inst.workload)
+      region scratch {
+        remove_workload_config_files(files_root, inst.namespace, inst.workload)
+      }
     }
   }
   return stopped
@@ -503,7 +525,7 @@ pub fn scale_workload(store: *const StateStore, ns: str, name: str, desired_repl
 }
 
 // Gracefully restarts all running instances of a workload and verifies health probes.
-pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileResult in region {
+pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileResult in region out {
   latest := latest_revision(store) catch {
     return .{ ok: false, error: "no active cluster revision in state store" }
   }
@@ -518,23 +540,31 @@ pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileR
   existing := list_workload_instances(store, ns, name) catch []
   stopped: usize = 0
   for inst in existing {
-    runtime_stop(&inst, w.rollout.drain_timeout_ns) catch {}
-    delete_instance(store, inst.id) catch {}
+    region scratch {
+      runtime_stop(&inst, w.rollout.drain_timeout_ns) catch {}
+      delete_instance(store, inst.id) catch {}
+    }
     stopped += 1
   }
   started: usize = 0
   for idx in 0..w.replicas {
-    inst := launch_replica_opts(store, w, idx, false) catch {
-      return .{ ok: false, started: started, stopped: stopped, error: strings.format("failed to restart {}/{}", ns, name) }
+    region scratch {
+      inst := launch_replica_opts(store, w, idx, false) catch {
+        in out {
+          return .{ ok: false, started: started, stopped: stopped, error: strings.format("failed to restart {}/{}", ns, name) }
+        }
+      }
+      rs_exit: i64 = 0
+      probe := wait_instance_ready_ex(&inst, w, &rs_exit)
+      if !probe.ok {
+        finish_failed_launch(store, &inst, w, rs_exit)
+        in out {
+          return .{ ok: false, started: started, stopped: stopped, error: strings.format("restarted {}/{} failed health check: {}", ns, name, probe.detail) }
+        }
+      }
+      final_st := if probe.detail == "completed" { "completed" } else { "running" }
+      update_instance_health(store, inst.id, final_st, true) catch {}
     }
-    rs_exit: i64 = 0
-    probe := wait_instance_ready_ex(&inst, w, &rs_exit)
-    if !probe.ok {
-      finish_failed_launch(store, &inst, w, rs_exit)
-      return .{ ok: false, started: started, stopped: stopped, error: strings.format("restarted {}/{} failed health check: {}", ns, name, probe.detail) }
-    }
-    final_st := if probe.detail == "completed" { "completed" } else { "running" }
-    update_instance_health(store, inst.id, final_st, true) catch {}
     started += 1
   }
   record_event(store, ns, name, "restart", strings.format("restarted {} instance(s)", started)) catch {}
