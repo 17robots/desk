@@ -416,7 +416,7 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
 }
 
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region {
+  region out {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -497,10 +497,67 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     assigned := ready
     dns_recs := list_dns_records(cp.store) catch []
     all_nodes := list_nodes(cp.store) catch []
+    state_dir := cp.store.state_dir
+    protected_file := cp.store.protected_file
+    sync.unlock(&cp.lock)
+    ha_share_heartbeat(cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes[..])
+
+    // Build mesh topology, parse assigned workload DCFs, and collect needed secrets OUTSIDE cp.lock.
     peers := build_mesh_topology(all_nodes)
+    refs_per_assign := #alloc([][]KvPair, assigned.len)
+    stored_keys: [..]SecretRef
+    for i in 0..assigned.len {
+      a := &assigned[i]
+      region scratch {
+        pw := parse_workload_source(a.workload_dcf)
+        if pw.ok {
+          raw_refs := workload_secret_refs(&pw.workload)
+          if raw_refs.len > 0 {
+            in out {
+              cloned := #alloc([]KvPair, raw_refs.len)
+              for j in 0..raw_refs.len {
+                cloned[j] = .{ key: #clone(raw_refs[j].key), value: #clone(raw_refs[j].value) }
+                ref := parse_secret_ref(a.namespace, cloned[j].value)
+                if !is_external_secret_ref(ref.name) {
+                  seen := false
+                  for sk in stored_keys[..] {
+                    if sk.namespace == ref.namespace && sk.name == ref.name {
+                      seen = true
+                      break
+                    }
+                  }
+                  if !seen { #push(&stored_keys, ref) }
+                }
+              }
+              refs_per_assign[i] = cloned
+            }
+          }
+        }
+      }
+    }
+
+    // Fetch only the unique stored secrets referenced by this node's assignments under a brief lock.
+    stored_vals := #alloc([]str, stored_keys.len)
+    stored_ok := #alloc([]bool, stored_keys.len)
+    if stored_keys.len > 0 {
+      sync.lock(&cp.lock)
+      for k in 0..stored_keys.len {
+        sk := stored_keys[k]
+        ok_s := true
+        empty_val: str = ""
+        val := get_stored_secret(cp.store, sk.namespace, sk.name) catch {
+          ok_s = false
+          break empty_val
+        }
+        stored_vals[k] = val
+        stored_ok[k] = ok_s
+      }
+      sync.unlock(&cp.lock)
+    }
+
     // Secrets are resolved only for the workloads assigned to THIS node (the caller proved it is that
     // node), with the same `ns/name` parsing as local mode. On the server a bare or `ns/name` reference
-    // comes only from desk's own store (`resolve_server_secret`): never from the server's environment
+    // comes only from desk's own store (`get_stored_secret`): never from the server's environment
     // or files. A secret that cannot be resolved is reported in `secret_error` (and as the assignment's
     // status) so the agent refuses to start the replica instead of silently omitting it.
     // Secret-backed config files (`files { "/x" { secret = ... } }`) resolve the same way into
@@ -508,6 +565,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     resolved_sec_json := #alloc([]str, assigned.len)
     resolved_files_json := #alloc([]str, assigned.len)
     secret_errs := #alloc([]str, assigned.len)
+    has_err_updates := false
     for i in 0..assigned.len {
       a := &assigned[i]
       sb := strings.Builder{}
@@ -515,9 +573,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       fb := strings.Builder{}
       strings.push(&fb, "{")
       secret_errs[i] = ""
-      pw := parse_workload_source(a.workload_dcf)
-      refs: []KvPair
-      if pw.ok { refs = workload_secret_refs(&pw.workload) }
+      refs := refs_per_assign[i]
       if refs.len > 0 {
         first_s := true
         first_f := true
@@ -525,16 +581,35 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
           ref := parse_secret_ref(a.namespace, s.value)
           missing := false
           refused := false
-          empty_val: str = ""
-          val := resolve_server_secret(cp.store, ref.namespace, ref.name) catch err {
-            missing = true
-            if err == .PermissionDenied { refused = true }
-            break empty_val
+          val: str = ""
+          if is_external_secret_ref(ref.name) {
+            if server_secret_ref_denial(ref.name, state_dir, protected_file).len > 0 {
+              missing = true
+              refused = true
+            } else {
+              empty_val: str = ""
+              val = resolve_explicit_external_secret(ref.namespace, ref.name) catch {
+                missing = true
+                break empty_val
+              }
+            }
+          } else {
+            found_k := false
+            for k in 0..stored_keys.len {
+              if stored_keys[k].namespace == ref.namespace && stored_keys[k].name == ref.name {
+                if stored_ok[k] {
+                  val = stored_vals[k]
+                  found_k = true
+                }
+                break
+              }
+            }
+            if !found_k { missing = true }
           }
           if missing {
             if secret_errs[i].len == 0 {
               if refused {
-                secret_errs[i] = server_secret_ref_denial(ref.name, cp.store.state_dir, cp.store.protected_file)
+                secret_errs[i] = server_secret_ref_denial(ref.name, state_dir, protected_file)
               } else if is_external_secret_ref(ref.name) {
                 secret_errs[i] = strings.format("secret {} not found (for {})", ref.name, s.key)
               } else {
@@ -563,11 +638,19 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       resolved_sec_json[i] = strings.text(&sb)
       resolved_files_json[i] = strings.text(&fb)
       if secret_errs[i].len > 0 && a.status != secret_errs[i] {
-        update_node_assignment_status(cp.store, node_name, a.instance_id, secret_errs[i], false) catch {}
+        has_err_updates = true
       }
     }
-    sync.unlock(&cp.lock)
-    ha_share_heartbeat(cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes[..])
+    if has_err_updates {
+      sync.lock(&cp.lock)
+      for i in 0..assigned.len {
+        a := &assigned[i]
+        if secret_errs[i].len > 0 && a.status != secret_errs[i] {
+          update_node_assignment_status(cp.store, node_name, a.instance_id, secret_errs[i], false) catch {}
+        }
+      }
+      sync.unlock(&cp.lock)
+    }
 
     b := strings.Builder{}
     strings.push_format(&b, "{{\"version\":{},\"pending_execs\":{},\"assignments\":[", cur_ver, pending_execs_json)
@@ -853,6 +936,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       if vl.moves_deferred > 0 { cp_move_published_volumes(cp, node_name) }
       console.println("desk server: drained node '{}' ({} placement(s) rescheduled onto remaining nodes)", node_name, sched.placements.len)
       try send_json(res, 200, strings.format("{{\"node\":{},\"status\":\"cordoned\",\"placements\":{}}}", json.write_string(node_name), sched.placements.len))
+      return
     }
   }
 }

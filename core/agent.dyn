@@ -464,6 +464,7 @@ fn agent_poll_instance_log_tail(cache: *AgentCache, inst: *const InstanceRecord)
 fn assignment_env(store: *const StateStore, w: *const WorkloadSpec, d: *const DesiredAssignment) []KvPair in region {
   base_env := resolve_workload_env(store, w) catch w.env
   merged_env: [..]KvPair
+  #reserve(&merged_env, base_env.len + d.resolved_secrets.len + 3)
   for kv in base_env { #push(&merged_env, kv) }
   for skv in d.resolved_secrets {
     replaced_s := false
@@ -715,10 +716,12 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
         }
         oci_idx += 1
       } else {
-        pm := collect_instance_metrics(inst)
-        if pm.ok {
-          cpu_pct = pm.cpu_pct
-          mem_mib = pm.mem_mib
+        region scratch {
+          pm := collect_instance_metrics(inst)
+          if pm.ok {
+            cpu_pct = pm.cpu_pct
+            mem_mib = pm.mem_mib
+          }
         }
       }
     }
@@ -965,195 +968,197 @@ fn agent_reconcile_desired(
 
   // 4. Start or restart desired assignments that are missing or stopped
   for d in desired_slice {
-    existing := find_local_inst(local_insts, d.instance_id)
-    w: *const WorkloadSpec = &d.workload_spec
-    fallback_w := WorkloadLoadResult{}
-    if !d.parsed_attempted {
-      fallback_w = parse_workload_source(d.workload_dcf)
-      if !fallback_w.ok {
-        console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, fallback_w.error)
+    region scratch {
+      existing := find_local_inst(local_insts, d.instance_id)
+      w: *const WorkloadSpec = &d.workload_spec
+      fallback_w := WorkloadLoadResult{}
+      if !d.parsed_attempted {
+        fallback_w = parse_workload_source(d.workload_dcf)
+        if !fallback_w.ok {
+          console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, fallback_w.error)
+          continue
+        }
+        w = &fallback_w.workload
+      } else if !d.parsed_ok {
+        console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, d.parsed_err)
         continue
       }
-      w = &fallback_w.workload
-    } else if !d.parsed_ok {
-      console.eprintln("desk agent [{}]: invalid assignment {}: {}", cfg.node_name, d.instance_id, d.parsed_err)
-      continue
-    }
 
-    // One-shot Job (`mode = job`): once finished it is never restarted; exit code 0 -> completed,
-    // anything else -> failed (reported to the control plane, which keeps the rollout unready).
-    if existing != nil && w.mode == "job" && existing.spec_hash == d.spec_hash {
-      if existing.status == "stopped" {
-        // Container runtimes report the job's real exit status through their own CLI (as in
-        // local mode); a code that cannot be read is -1, i.e. failed, never "completed".
-        ec := existing.exit_code
-        if existing.runtime != "process" {
-          insp := runtime_inspect(existing)
-          if !insp.running && insp.exit_code >= 0 { ec = insp.exit_code }
-        }
-        if ec == 0 {
-          update_instance_exit(store, existing.id, "completed", true, 0) catch {}
-        } else {
-          update_instance_exit(store, existing.id, "failed", false, ec) catch {}
-          if ec < 0 {
-            console.eprintln("desk agent [{}]: job {} failed (exit status unknown)", cfg.node_name, existing.id)
+      // One-shot Job (`mode = job`): once finished it is never restarted; exit code 0 -> completed,
+      // anything else -> failed (reported to the control plane, which keeps the rollout unready).
+      if existing != nil && w.mode == "job" && existing.spec_hash == d.spec_hash {
+        if existing.status == "stopped" {
+          // Container runtimes report the job's real exit status through their own CLI (as in
+          // local mode); a code that cannot be read is -1, i.e. failed, never "completed".
+          ec := existing.exit_code
+          if existing.runtime != "process" {
+            insp := runtime_inspect(existing)
+            if !insp.running && insp.exit_code >= 0 { ec = insp.exit_code }
+          }
+          if ec == 0 {
+            update_instance_exit(store, existing.id, "completed", true, 0) catch {}
           } else {
-            console.eprintln("desk agent [{}]: job {} failed (exit code {})", cfg.node_name, existing.id, ec)
+            update_instance_exit(store, existing.id, "failed", false, ec) catch {}
+            if ec < 0 {
+              console.eprintln("desk agent [{}]: job {} failed (exit status unknown)", cfg.node_name, existing.id)
+            } else {
+              console.eprintln("desk agent [{}]: job {} failed (exit code {})", cfg.node_name, existing.id, ec)
+            }
           }
         }
+        continue
       }
-      continue
-    }
 
-    if existing != nil && existing.status == "running" && existing.spec_hash == d.spec_hash {
-      // Refresh probe health if configured, at the same target as the start path: the published
-      // host port, or inside the container (unpublished ports, exec probes).
-      if w.health.kind != .None {
-        pr := run_instance_probe(existing, w)
-        update_instance_health(store, existing.id, "running", pr.ok) catch {}
+      if existing != nil && existing.status == "running" && existing.spec_hash == d.spec_hash {
+        // Refresh probe health if configured, at the same target as the start path: the published
+        // host port, or inside the container (unpublished ports, exec probes).
+        if w.health.kind != .None {
+          pr := run_instance_probe(existing, w)
+          update_instance_health(store, existing.id, "running", pr.ok) catch {}
+        }
+        for b in backoffs {
+          if b.key == d.instance_id && now_s - b.last_failure_at >= CrashBackoffResetSecs {
+            clear_crash_backoff(store, b.key)
+          }
+        }
+        continue
       }
-      for b in backoffs {
-        if b.key == d.instance_id && now_s - b.last_failure_at >= CrashBackoffResetSecs {
-          clear_crash_backoff(store, b.key)
+
+      // A replica that crashed (same spec) or cannot get its secrets is retried with exponential
+      // backoff instead of being restarted on every tick.
+      crashed := existing != nil && existing.spec_hash == d.spec_hash
+      if crashed || d.secret_error.len > 0 {
+        held := false
+        for b in backoffs {
+          if b.key == d.instance_id && b.next_restart_at > now_s { held = true }
+        }
+        if held { continue }
+        reason := if d.secret_error.len > 0 { "secret" } else { "crashed" }
+        nb := record_crash_failure(store, d.instance_id, d.namespace, d.workload, reason, now_s)
+        if d.secret_error.len > 0 {
+          console.eprintln("desk agent [{}]: not starting {}: {} (retry in {}s)", cfg.node_name, d.instance_id, d.secret_error, nb.next_restart_at - now_s)
+          continue
+        }
+        if nb.restarts > 1 {
+          console.eprintln("desk agent [{}]: {} crashed (exit code {}); restart #{} (next retry no sooner than {}s)", cfg.node_name, d.instance_id, existing.exit_code, nb.restarts, nb.next_restart_at - now_s)
         }
       }
-      continue
-    }
 
-    // A replica that crashed (same spec) or cannot get its secrets is retried with exponential
-    // backoff instead of being restarted on every tick.
-    crashed := existing != nil && existing.spec_hash == d.spec_hash
-    if crashed || d.secret_error.len > 0 {
-      held := false
-      for b in backoffs {
-        if b.key == d.instance_id && b.next_restart_at > now_s { held = true }
+      if existing != nil {
+        runtime_stop(existing, 3000000000) catch {}
+        delete_instance(store, existing.id) catch {}
       }
-      if held { continue }
-      reason := if d.secret_error.len > 0 { "secret" } else { "crashed" }
-      nb := record_crash_failure(store, d.instance_id, d.namespace, d.workload, reason, now_s)
-      if d.secret_error.len > 0 {
-        console.eprintln("desk agent [{}]: not starting {}: {} (retry in {}s)", cfg.node_name, d.instance_id, d.secret_error, nb.next_restart_at - now_s)
+
+      env := assignment_env(store, w, &d)
+
+      // Execute init_cmd if declared (like K8s initContainer)
+      if w.init_cmd.len > 0 {
+        ir := run_rollout_hook(w.init_cmd, env, w.workdir)
+        if !ir.ok {
+          console.eprintln("desk agent [{}]: init_cmd failed for {}: {}", cfg.node_name, d.instance_id, ir.output)
+          continue
+        }
+      }
+
+      // Execute before_switch hook if declared
+      if w.rollout.before_switch.len > 0 {
+        hr := run_rollout_hook(w.rollout.before_switch, env, w.workdir)
+        if !hr.ok {
+          console.eprintln("desk agent [{}]: before_switch hook failed for {}: {}", cfg.node_name, d.instance_id, hr.output)
+          continue
+        }
+      }
+
+      log_dir := store.state_dir
+      if log_dir == ":memory:" || log_dir.len == 0 { log_dir = "/tmp/desk-agent-logs" }
+      log_path := strings.format("{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, d.instance_id)
+
+      // Config files, per assignment revision (the server's spec hash, which folds in secret values,
+      // so a rotated secret file gets a fresh directory). Revisions this node still runs are kept.
+      file_mounts: []FileMount
+      if w.files.len > 0 {
+        keep: [..]str
+        for li in local_insts {
+          if li.namespace == w.namespace && li.workload == w.name { #push(&keep, li.spec_hash) }
+        }
+        for od in desired_slice {
+          if od.namespace == w.namespace && od.workload == w.name { #push(&keep, od.spec_hash) }
+        }
+        files_failed := false
+        no_mounts: []FileMount
+        rev := d.spec_hash
+        if rev.len == 0 { rev = w.spec_hash }
+        file_mounts = write_config_files(config_files_root(store.state_dir), w.namespace, w.name, rev, w.files, d.resolved_files, keep[..]) catch {
+          files_failed = true
+          break no_mounts
+        }
+        if files_failed {
+          console.eprintln("desk agent [{}]: not starting {}: could not write its config files", cfg.node_name, d.instance_id)
+          continue
+        }
+      }
+
+      req := StartRequest{
+        instance_id: d.instance_id,
+        namespace: w.namespace,
+        workload: w.name,
+        replica_index: d.replica_index,
+        runtime: w.runtime,
+        image: w.image,
+        cmd: w.cmd,
+        workdir: w.workdir,
+        oci_network: w.network,
+        oci_networks: w.networks,
+        extra_hosts: dns_hosts_slice,
+        env: env,
+        ports: w.ports,
+        volumes: w.volumes,
+        files: file_mounts,
+        log_path: log_path,
+        cpu_millicores: w.cpu_millicores,
+        memory_bytes: w.memory_bytes,
+        gpus: w.gpus,
+        gpu_indices: d.gpu_indices,
+        gpu_mig: w.gpu_mig,
+        devices: w.devices,
+        security: w.security,
+        exit_file: job_exit_file_for(w, log_path),
+      }
+      started := runtime_start(&req) catch {
+        console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
         continue
       }
-      if nb.restarts > 1 {
-        console.eprintln("desk agent [{}]: {} crashed (exit code {}); restart #{} (next retry no sooner than {}s)", cfg.node_name, d.instance_id, existing.exit_code, nb.restarts, nb.next_restart_at - now_s)
+      ts := now_unix_secs()
+      inst_port := if started.host_port > 0 { started.host_port } else { d.port }
+      rec := InstanceRecord{
+        id: d.instance_id,
+        namespace: w.namespace,
+        workload: w.name,
+        replica_index: d.replica_index,
+        runtime: runtime_name(w.runtime),
+        container_id: started.runtime_id,
+        pid: started.pid,
+        pid_start: started.pid_start,
+        spec_hash: d.spec_hash,
+        status: "starting",
+        healthy: w.health.kind == .None,
+        port: inst_port,
+        log_path: log_path,
+        started_at: ts,
+        updated_at: ts,
       }
-    }
-
-    if existing != nil {
-      runtime_stop(existing, 3000000000) catch {}
-      delete_instance(store, existing.id) catch {}
-    }
-
-    env := assignment_env(store, w, &d)
-
-    // Execute init_cmd if declared (like K8s initContainer)
-    if w.init_cmd.len > 0 {
-      ir := run_rollout_hook(w.init_cmd, env, w.workdir)
-      if !ir.ok {
-        console.eprintln("desk agent [{}]: init_cmd failed for {}: {}", cfg.node_name, d.instance_id, ir.output)
-        continue
+      upsert_instance(store, &rec) catch {}
+      job_exit: i64 = 0
+      probe := wait_instance_ready_ex(&rec, w, &job_exit)
+      final_st := if probe.detail == "completed" { "completed" } else { "running" }
+      if w.mode == "job" && job_exit != 0 {
+        final_st = "failed"
+        update_instance_exit(store, rec.id, final_st, false, job_exit) catch {}
+      } else {
+        update_instance_health(store, rec.id, final_st, probe.ok) catch {}
       }
+      console.println("desk agent [{}]: started {} (pid={}, status={}, healthy={})", cfg.node_name, rec.id, rec.pid, final_st, probe.ok)
     }
-
-    // Execute before_switch hook if declared
-    if w.rollout.before_switch.len > 0 {
-      hr := run_rollout_hook(w.rollout.before_switch, env, w.workdir)
-      if !hr.ok {
-        console.eprintln("desk agent [{}]: before_switch hook failed for {}: {}", cfg.node_name, d.instance_id, hr.output)
-        continue
-      }
-    }
-
-    log_dir := store.state_dir
-    if log_dir == ":memory:" || log_dir.len == 0 { log_dir = "/tmp/desk-agent-logs" }
-    log_path := strings.format("{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, d.instance_id)
-
-    // Config files, per assignment revision (the server's spec hash, which folds in secret values,
-    // so a rotated secret file gets a fresh directory). Revisions this node still runs are kept.
-    file_mounts: []FileMount
-    if w.files.len > 0 {
-      keep: [..]str
-      for li in local_insts {
-        if li.namespace == w.namespace && li.workload == w.name { #push(&keep, li.spec_hash) }
-      }
-      for od in desired_slice {
-        if od.namespace == w.namespace && od.workload == w.name { #push(&keep, od.spec_hash) }
-      }
-      files_failed := false
-      no_mounts: []FileMount
-      rev := d.spec_hash
-      if rev.len == 0 { rev = w.spec_hash }
-      file_mounts = write_config_files(config_files_root(store.state_dir), w.namespace, w.name, rev, w.files, d.resolved_files, keep[..]) catch {
-        files_failed = true
-        break no_mounts
-      }
-      if files_failed {
-        console.eprintln("desk agent [{}]: not starting {}: could not write its config files", cfg.node_name, d.instance_id)
-        continue
-      }
-    }
-
-    req := StartRequest{
-      instance_id: d.instance_id,
-      namespace: w.namespace,
-      workload: w.name,
-      replica_index: d.replica_index,
-      runtime: w.runtime,
-      image: w.image,
-      cmd: w.cmd,
-      workdir: w.workdir,
-      oci_network: w.network,
-      oci_networks: w.networks,
-      extra_hosts: dns_hosts_slice,
-      env: env,
-      ports: w.ports,
-      volumes: w.volumes,
-      files: file_mounts,
-      log_path: log_path,
-      cpu_millicores: w.cpu_millicores,
-      memory_bytes: w.memory_bytes,
-      gpus: w.gpus,
-      gpu_indices: d.gpu_indices,
-      gpu_mig: w.gpu_mig,
-      devices: w.devices,
-      security: w.security,
-      exit_file: job_exit_file_for(w, log_path),
-    }
-    started := runtime_start(&req) catch {
-      console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
-      continue
-    }
-    ts := now_unix_secs()
-    inst_port := if started.host_port > 0 { started.host_port } else { d.port }
-    rec := InstanceRecord{
-      id: d.instance_id,
-      namespace: w.namespace,
-      workload: w.name,
-      replica_index: d.replica_index,
-      runtime: runtime_name(w.runtime),
-      container_id: started.runtime_id,
-      pid: started.pid,
-      pid_start: started.pid_start,
-      spec_hash: d.spec_hash,
-      status: "starting",
-      healthy: w.health.kind == .None,
-      port: inst_port,
-      log_path: log_path,
-      started_at: ts,
-      updated_at: ts,
-    }
-    upsert_instance(store, &rec) catch {}
-    job_exit: i64 = 0
-    probe := wait_instance_ready_ex(&rec, w, &job_exit)
-    final_st := if probe.detail == "completed" { "completed" } else { "running" }
-    if w.mode == "job" && job_exit != 0 {
-      final_st = "failed"
-      update_instance_exit(store, rec.id, final_st, false, job_exit) catch {}
-    } else {
-      update_instance_health(store, rec.id, final_st, probe.ok) catch {}
-    }
-    console.println("desk agent [{}]: started {} (pid={}, status={}, healthy={})", cfg.node_name, rec.id, rec.pid, final_st, probe.ok)
   }
 }
 
