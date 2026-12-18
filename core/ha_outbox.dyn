@@ -15,7 +15,6 @@
 use "core/io"
 use "heap/strings"
 use "std/console"
-use "std/sync"
 use sq "vendor/sqlite"
 
 // A token revocation: `a` the jti, `b` who revoked it, `c` the reason.
@@ -166,7 +165,8 @@ pub fn superseded_secret_message(e: *const OutboxEntry, r: *const OutboxResult) 
 }
 
 // Records what became of entry `e` and takes it off the queue; false when the state store failed.
-fn outbox_settle(store: *const StateStore, e: *const OutboxEntry, r: *const OutboxResult) bool in region {
+// `superseded_msg` must be pre-formatted outside any lock when `r.state == OutboxSuperseded`.
+fn outbox_settle_msg(store: *const StateStore, e: *const OutboxEntry, r: *const OutboxResult, superseded_msg: str) bool {
   began := store_begin(store)
   if outbox_is_secret(e.kind) {
     if r.state == OutboxSent && r.seq > 0 {
@@ -180,9 +180,8 @@ fn outbox_settle(store: *const StateStore, e: *const OutboxEntry, r: *const Outb
         put_secret_ciphertext(store, e.a, e.b, r.ciphertext) catch {}
       }
       note_secret_shared_seq(store, e.a, e.b, r.seq) catch {}
-      msg := superseded_secret_message(e, r)
-      console.eprintln("desk ha: {}", msg)
-      record_event(store, e.a, e.b, "secret_write_superseded", msg) catch {}
+      console.eprintln("desk ha: {}", superseded_msg)
+      record_event(store, e.a, e.b, "secret_write_superseded", superseded_msg) catch {}
     }
   }
   removed := true
@@ -226,24 +225,57 @@ pub fn outbox_pending(store: *const StateStore, id: i64) bool {
 // while the state store is read or written, never while `send` runs. One flush at a time: the
 // caller serializes them. The ids of the entries superseded are added to `superseded` (unless
 // nil). Returns how many entries are left queued.
-pub fn outbox_flush(store: *const StateStore, guard: *sync.Mutex, send: OutboxSendFn, ctx: rawptr, superseded: *[..]i64) i64 in region {
+pub fn outbox_flush(store: *const StateStore, guard: *sq.Gate, send: OutboxSendFn, ctx: rawptr, superseded: *[..]i64) i64 in region out {
   for {
-    sync.lock(guard)
-    // One at a time: settling an entry can rebase the ones after it.
-    next := outbox_list(store, 1)
-    sync.unlock(guard)
-    if next.len == 0 { return 0 }
-    e := next[0]
-    r := send(ctx, &e)
-    sync.lock(guard)
-    settled := r.state != OutboxFailed && outbox_settle(store, &e, &r)
-    if !settled {
-      left := outbox_depth(store)
-      sync.unlock(guard)
-      return left
+    region scratch {
+      // One at a time: settling an entry can rebase the ones after it.
+      sq.checkout(guard)
+      next := outbox_list(store, 1)
+      sq.checkin(guard)
+      if next.len == 0 { return 0 }
+      e := next[0]
+      r := send(ctx, &e)
+      sup_msg := if r.state == OutboxSuperseded && outbox_is_secret(e.kind) { superseded_secret_message(&e, &r) } else { "" }
+      sq.checkout(guard)
+      settled := r.state != OutboxFailed && outbox_settle_msg(store, &e, &r, sup_msg)
+      if !settled {
+        left := outbox_depth(store)
+        sq.checkin(guard)
+        return left
+      }
+      sq.checkin(guard)
+      if r.state == OutboxSuperseded && superseded != nil {
+        in out { #push(superseded, e.id) }
+      }
     }
-    sync.unlock(guard)
-    if r.state == OutboxSuperseded && superseded != nil { #push(superseded, e.id) }
+  }
+  return 0
+}
+
+// Like `outbox_flush`, but checks for a single watched entry id without allocating in a caller
+// region (so callers serializing flushes under a mutex stay allocation-free).
+pub fn outbox_flush_watch(store: *const StateStore, guard: *sq.Gate, send: OutboxSendFn, ctx: rawptr, watch_id: i64, was_superseded: *bool) i64 {
+  for {
+    region scratch {
+      sq.checkout(guard)
+      next := outbox_list(store, 1)
+      sq.checkin(guard)
+      if next.len == 0 { return 0 }
+      e := next[0]
+      r := send(ctx, &e)
+      sup_msg := if r.state == OutboxSuperseded && outbox_is_secret(e.kind) { superseded_secret_message(&e, &r) } else { "" }
+      sq.checkout(guard)
+      settled := r.state != OutboxFailed && outbox_settle_msg(store, &e, &r, sup_msg)
+      if !settled {
+        left := outbox_depth(store)
+        sq.checkin(guard)
+        return left
+      }
+      sq.checkin(guard)
+      if r.state == OutboxSuperseded && watch_id > 0 && e.id == watch_id && was_superseded != nil {
+        was_superseded.* = true
+      }
+    }
   }
   return 0
 }

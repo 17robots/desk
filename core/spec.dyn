@@ -2,6 +2,7 @@
 // DCF loading from files, stored revisions and embedded schemas.
 
 use "core/io"
+use "core/sync/atomic"
 use "heap/strings"
 use "std/fs"
 use "std/sync"
@@ -334,40 +335,31 @@ nocopy struct EmbeddedSchemaCache {
 g_embedded_schema_lock: sync.Mutex
 g_cluster_schema_cache: EmbeddedSchemaCache
 g_federation_schema_cache: EmbeddedSchemaCache
+g_cluster_schema_ptr: atomic.AtomicUsize
+g_federation_schema_ptr: atomic.AtomicUsize
 
-fn ensure_embedded_schema(cache: *EmbeddedSchemaCache, src: str, path: str, problem: *dcf.Problem) bool {
-  if cache.schema != nil { return true }
+fn ensure_embedded_schema_compiled(src: str, path: str, out_cache: *EmbeddedSchemaCache, problem: *dcf.Problem) bool {
   ok := true
-  in cache.mem {
+  in out_cache.mem {
     loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
     compiled := dcf.schema_with_loader(src, path, &loader, problem) catch {
       ok = false
       break nil
     }
     if ok {
-      cache.schema = compiled
+      out_cache.schema = compiled
     }
   }
-  return ok && cache.schema != nil
+  return ok && out_cache.schema != nil
 }
 
-fn check_and_resolve_with_cache(
-  cache: *EmbeddedSchemaCache,
-  src: str,
-  schema_path: str,
+fn check_and_resolve_with_schema(
+  schema: *const dcf.Schema,
   raw_val: *const dcf.Value,
-  err_prefix: str,
   out_err: *str,
 ) *const dcf.Value in region {
   problem: dcf.Problem
-  sync.lock(&g_embedded_schema_lock)
-  loaded := ensure_embedded_schema(cache, src, schema_path, &problem)
-  sync.unlock(&g_embedded_schema_lock)
-  if !loaded {
-    out_err.* = strings.format("{}: {}", err_prefix, dcf.describe(&problem))
-    return nil
-  }
-  problems := dcf.check_all(raw_val, cache.schema)
+  problems := dcf.check_all(raw_val, schema)
   if problems.len > 0 {
     out := strings.Builder{}
     for i in 0..problems.len {
@@ -377,7 +369,7 @@ fn check_and_resolve_with_cache(
     out_err.* = strings.text(&out)
     return nil
   }
-  resolved := dcf.resolve(raw_val, cache.schema, &problem) catch {
+  resolved := dcf.resolve(raw_val, schema, &problem) catch {
     out_err.* = dcf.describe(&problem)
     return nil
   }
@@ -385,11 +377,45 @@ fn check_and_resolve_with_cache(
 }
 
 fn check_and_resolve_cluster_schema(raw_val: *const dcf.Value, out_err: *str) *const dcf.Value in region {
-  return check_and_resolve_with_cache(&g_cluster_schema_cache, schemas.ClusterSchemaSrc, "embedded/cluster.schema.dcf", raw_val, "internal schema error", out_err)
+  ptr := atomic.load_usize(&g_cluster_schema_ptr, atomic.Acquire)
+  if ptr == 0 {
+    problem: dcf.Problem
+    next := EmbeddedSchemaCache{}
+    if !ensure_embedded_schema_compiled(schemas.ClusterSchemaSrc, "embedded/cluster.schema.dcf", &next, &problem) {
+      out_err.* = strings.format("internal schema error: {}", dcf.describe(&problem))
+      return nil
+    }
+    sync.lock(&g_embedded_schema_lock)
+    ptr = atomic.load_usize(&g_cluster_schema_ptr, atomic.Acquire)
+    if ptr == 0 {
+      ptr = #cast(usize, next.schema)
+      g_cluster_schema_cache = #take(&next)
+      atomic.store_usize(&g_cluster_schema_ptr, ptr, atomic.Release)
+    }
+    sync.unlock(&g_embedded_schema_lock)
+  }
+  return check_and_resolve_with_schema(#cast(*const dcf.Schema, ptr), raw_val, out_err)
 }
 
 fn check_and_resolve_federation_schema(raw_val: *const dcf.Value, out_err: *str) *const dcf.Value in region {
-  return check_and_resolve_with_cache(&g_federation_schema_cache, schemas.FederationSchemaSrc, "embedded/federation.schema.dcf", raw_val, "internal federation schema error", out_err)
+  ptr := atomic.load_usize(&g_federation_schema_ptr, atomic.Acquire)
+  if ptr == 0 {
+    problem: dcf.Problem
+    next := EmbeddedSchemaCache{}
+    if !ensure_embedded_schema_compiled(schemas.FederationSchemaSrc, "embedded/federation.schema.dcf", &next, &problem) {
+      out_err.* = strings.format("internal federation schema error: {}", dcf.describe(&problem))
+      return nil
+    }
+    sync.lock(&g_embedded_schema_lock)
+    ptr = atomic.load_usize(&g_federation_schema_ptr, atomic.Acquire)
+    if ptr == 0 {
+      ptr = #cast(usize, next.schema)
+      g_federation_schema_cache = #take(&next)
+      atomic.store_usize(&g_federation_schema_ptr, ptr, atomic.Release)
+    }
+    sync.unlock(&g_embedded_schema_lock)
+  }
+  return check_and_resolve_with_schema(#cast(*const dcf.Schema, ptr), raw_val, out_err)
 }
 
 pub struct ImageOverride {
@@ -411,18 +437,44 @@ fn override_matches_workload(target: str, ns: str, name: str) bool {
   return target == name
 }
 
-fn clone_table_with_image(tbl: *const dcf.Value, new_image: str) *dcf.Value in region {
-  out := #alloc(dcf.Value)
-  out.* = tbl.*
+fn clone_dcf_node_shallow(src: *const dcf.Value) *dcf.Value in region {
+  copy := #alloc(dcf.Value)
+  copy.* = .{
+    text: src.text,
+    key: src.key,
+    magnitude: src.magnitude,
+    float: src.float,
+    count: src.count,
+    first: src.first,
+    last: src.last,
+    next: nil,
+    ext: src.ext,
+    line: src.line,
+    column: src.column,
+    key_line: src.key_line,
+    key_column: src.key_column,
+    kind: src.kind,
+    negative: src.negative,
+    boolean: src.boolean,
+    flags: src.flags,
+  }
+  return copy
+}
+
+fn clone_dcf_container_empty(src: *const dcf.Value) *dcf.Value in region {
+  out := clone_dcf_node_shallow(src)
   out.first = nil
   out.last = nil
   out.count = 0
+  return out
+}
+
+fn clone_table_with_image(tbl: *const dcf.Value, new_image: str) *dcf.Value in region {
+  out := clone_dcf_container_empty(tbl)
   replaced := false
   it := tbl.first
   for it != nil {
-    child := #alloc(dcf.Value)
-    child.* = it.*
-    child.next = nil
+    child := clone_dcf_node_shallow(it)
     if child.key == "image" {
       child.kind = .String
       child.text = new_image
@@ -459,16 +511,10 @@ fn clone_workloads_with_override(
   ov: *const ImageOverride,
   matched: *usize,
 ) *dcf.Value in region {
-  out := #alloc(dcf.Value)
-  out.* = w_node.*
-  out.first = nil
-  out.last = nil
-  out.count = 0
+  out := clone_dcf_container_empty(w_node)
   it := w_node.first
   for it != nil {
-    child := #alloc(dcf.Value)
-    child.* = it.*
-    child.next = nil
+    child := clone_dcf_node_shallow(it)
     if dcf.kind(w_node) == .List && dcf.kind(it) == .Table {
       wname := val_str(dcf.get(it, "name"), "")
       wns := val_str(dcf.get(it, "namespace"), default_ns)
@@ -509,21 +555,16 @@ fn clone_workloads_with_override(
 }
 
 fn clone_root_with_workloads(root: *const dcf.Value, new_w: *dcf.Value) *const dcf.Value in region {
-  out := #alloc(dcf.Value)
-  out.* = root.*
-  out.first = nil
-  out.last = nil
-  out.count = 0
+  out := clone_dcf_container_empty(root)
   it := root.first
   for it != nil {
-    child := #alloc(dcf.Value)
+    child: *dcf.Value = nil
     if it.key == "workloads" {
-      child.* = new_w.*
+      child = clone_dcf_node_shallow(new_w)
       child.key = it.key
     } else {
-      child.* = it.*
+      child = clone_dcf_node_shallow(it)
     }
-    child.next = nil
     if out.last != nil {
       out.last.next = child
       out.last = child

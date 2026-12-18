@@ -9,6 +9,7 @@ use "heap/strings"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/sync"
+use sq "vendor/sqlite"
 
 fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
@@ -22,9 +23,7 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
       try send_json(res, 403, json_err("RBAC denied: read permission required"))
       return
     }
-    sync.lock(&cp.lock)
-    items := list_secrets(cp.store) catch []
-    sync.unlock(&cp.lock)
+    items := locked_list_secrets(cp)
 
     b := strings.Builder{}
     strings.push(&b, "{\"secrets\":[")
@@ -49,9 +48,9 @@ fn cp_list_secrets(res: *http.Response, req: *const http.Request, cp: *ControlPl
 // this replica knows.
 fn cp_unloaded_secret_seq(cp: *ControlPlane, ns: str, name: str) i64 in region {
   if !cp.ha.enabled { return 0 }
-  sync.lock(&cp.lock)
+  sq.checkout(&cp.lock)
   known := secret_shared_seq(cp.store, ns, name)
-  sync.unlock(&cp.lock)
+  sq.checkin(&cp.lock)
   if known > 0 { return 0 }
   return ha_read_secret_seq(&cp.ha, ns, name)
 }
@@ -79,87 +78,101 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       return
     }
     shared_seq := cp_unloaded_secret_seq(cp, ns, name)
-    sync.lock(&cp.lock)
-    cp_catch_up_locked(cp)
+    cp_catch_up(cp)
+    cipher := encrypt_secret_for_store(cp.store, ns, name, val) catch {
+      try send_json(res, 500, json_err("failed to encrypt secret"))
+      return
+    }
+    audit_target := strings.format("{}/{}", ns, name)
     // The secret and (under --pg-url) the queued write that shares it are one local transaction.
+    sq.checkout(&cp.lock)
     if !store_begin(cp.store) {
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
       return
     }
     queued: i64 = 0
-    put_secret(cp.store, ns, name, val) catch { queued = -1 }
+    put_secret_ciphertext(cp.store, ns, name, cipher) catch { queued = -1 }
     if queued == 0 && cp.ha.enabled {
-      cipher := get_secret_ciphertext(cp.store, ns, name) catch ""
-      queued = -1
-      if cipher.len > 0 { queued = outbox_add_based(cp.store, OutboxSecretPut, ns, name, cipher, shared_seq) catch -1 }
+      queued = outbox_add_based(cp.store, OutboxSecretPut, ns, name, cipher, shared_seq) catch -1
     }
     if queued < 0 || !store_commit(cp.store) {
       if queued < 0 { store_rollback(cp.store) }
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 500, json_err("failed to store encrypted secret"))
       return
     }
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     // Shared (or queued) before the replicas that use it restart: a value another replica's newer
     // write superseded is never rolled out.
     shared := cp_share_queued(cp, queued)
     if shared == ShareSuperseded {
-      sync.lock(&cp.lock)
-      record_audit(cp.store, auth.subject, "secret_set", strings.format("{}/{}", ns, name), "superseded", "") catch {}
+      sq.checkout(&cp.lock)
+      record_audit(cp.store, auth.subject, "secret_set", audit_target, "superseded", "") catch {}
       cp_bump_version_locked(cp)
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 409, json_err(superseded_secret_error("stored", ns, name)))
       return
     }
-    sync.lock(&cp.lock)
-    // Automatically roll any active assignments referencing the rotated secret!
+    // Automatically roll any active assignments referencing the rotated secret (planned outside cp.lock)!
     rotated: usize = 0
     roll_change := ChangeKept
-    empty_rev := RevisionRecord{ id: 0 }
-    rev := latest_revision(cp.store) catch empty_rev
+    rev := locked_latest_revision(cp)
     if rev.id > 0 && rev.canonical_dcf.len > 0 {
       loaded := parse_stored_cluster_source(rev.canonical_dcf, "secret_rotate.dcf")
       if loaded.ok {
-        roll_change = ChangeNotStarted
-        if store_begin(cp.store) {
-          roll_change = ChangeKept
-          cs := cp_change_secrets()
-          expanded := cp_expand_in_change_locked(cp, &loaded.cluster, cs)
-          if expanded.ok {
-            fold_secret_hashes(cp.store, &expanded.cluster)
-            cur_asgn := list_assignments(cp.store) catch []
-            now := now_unix_secs()
-            for a in cur_asgn {
-              for w in expanded.cluster.workloads {
-                if w.namespace == a.namespace && w.name == a.workload && w.spec_hash != a.spec_hash {
-                  updated := a
-                  updated.spec_hash = w.spec_hash
-                  updated.status = "scheduled"
-                  updated.healthy = false
-                  updated.updated_at = now
-                  upsert_assignment(cp.store, &updated) catch {}
-                  rotated += 1
-                  break
-                }
+        cs := cp_change_secrets()
+        expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, cs, &loaded.cluster, false)
+        updates: [..]AssignmentRecord
+        if expanded.ok {
+          fold_secret_hashes_guarded(cp.store, &cp.lock, &expanded.cluster, cs.written[..])
+          cur_asgn := locked_list_assignments(cp)
+          now := now_unix_secs()
+          for a in cur_asgn {
+            for w in expanded.cluster.workloads {
+              if w.namespace == a.namespace && w.name == a.workload && w.spec_hash != a.spec_hash {
+                updated := a
+                updated.spec_hash = w.spec_hash
+                updated.status = "scheduled"
+                updated.healthy = false
+                updated.updated_at = now
+                #push(&updates, updated)
+                rotated += 1
+                break
               }
             }
           }
-          if rotated > 0 {
-            record_event(cp.store, ns, name, "secret_rotated", strings.format("rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated)) catch {}
-            roll_change = cp_finish_expanded_change_locked(cp, .{}, cs)
-          } else if cs.written.len > 0 {
-            // Nothing to restart, but the expansion stored secrets: shared as a change of their own.
-            roll_change = cp_finish_expanded_change_locked(cp, .{}, cs)
-          } else {
-            _ = store_commit(cp.store)
+        }
+        if rotated > 0 {
+          evs: [1]ChangeEvent = [.{
+            namespace: ns,
+            workload: name,
+            kind: "secret_rotated",
+            message: strings.format("rotated secret '{}/{}' -> rolling {} instance(s)", ns, name, rotated),
+          }]
+          plan := PlannedChange{
+            upsert_assigns_only: true,
+            assigns: updates[..],
+            secrets: cs.written[..],
+            operator_secrets: cs.operator[..],
+            events: evs[..],
           }
+          roll_change = cp_commit_change(cp, &plan, nil)
+        } else if cs.written.len > 0 {
+          // Nothing to restart, but the expansion stored secrets: shared as a change of their own.
+          plan := PlannedChange{
+            secrets: cs.written[..],
+            operator_secrets: cs.operator[..],
+          }
+          roll_change = cp_commit_change(cp, &plan, nil)
         }
       }
     }
-    record_audit(cp.store, auth.subject, "secret_set", strings.format("{}/{}", ns, name), "ok", strings.format("reloaded={}", rotated)) catch {}
+    audit_detail := strings.format("reloaded={}", rotated)
+    sq.checkout(&cp.lock)
+    record_audit(cp.store, auth.subject, "secret_set", audit_target, "ok", audit_detail) catch {}
     if rotated == 0 { cp_bump_version_locked(cp) }
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     if roll_change == ChangeRefused {
       try send_json(res, 409, json_err(strings.format("secret {}/{} was stored, but restarting the replicas that use it lost to a change on another control-plane replica; run `desk restart` for them", ns, name)))
       return
@@ -194,25 +207,26 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
       return
     }
     shared_seq := cp_unloaded_secret_seq(cp, ns, name)
-    sync.lock(&cp.lock)
-    cp_catch_up_locked(cp)
+    cp_catch_up(cp)
+    audit_target := strings.format("{}/{}", ns, name)
+    sq.checkout(&cp.lock)
     if !store_begin(cp.store) {
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
       return
     }
     queued: i64 = 0
     delete_secret(cp.store, ns, name) catch { queued = -1 }
-    record_audit(cp.store, auth.subject, "secret_rm", strings.format("{}/{}", ns, name), "ok", "") catch {}
+    record_audit(cp.store, auth.subject, "secret_rm", audit_target, "ok", "") catch {}
     if queued == 0 && cp.ha.enabled { queued = outbox_add_based(cp.store, OutboxSecretDelete, ns, name, "", shared_seq) catch -1 }
     if queued < 0 || !store_commit(cp.store) {
       if queued < 0 { store_rollback(cp.store) }
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 500, json_err("failed to delete secret"))
       return
     }
     cp_bump_version_locked(cp)
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     shared := cp_share_queued(cp, queued)
     if shared == ShareSuperseded {
       try send_json(res, 409, json_err(superseded_secret_error("deleted", ns, name)))
@@ -356,6 +370,49 @@ fn cp_publish_log_delta(cp: *ControlPlane, ns: str, wl: str, iid: str, node: str
   }
 }
 
+fn copy_str_append(buf: []u8, pos: *usize, s: str) str {
+  avail := buf.len - pos.*
+  n := if s.len <= avail { s.len } else { avail }
+  start := pos.*
+  for i in 0..n { buf[start + i] = s[i] }
+  pos.* += n
+  return #cast(str, buf[start..start + n])
+}
+
+// Snapshots live log tails for `(ns, wl)` without allocating while holding `cp.metrics_lock`.
+fn snapshot_workload_logs(cp: *ControlPlane, ns: str, wl: str) []LogSnapshotItem in region {
+  match_cnt: usize = 0
+  total_bytes: usize = 0
+  sync.lock(&cp.metrics_lock)
+  for m in cp.metrics_cache.items[..] {
+    if m.namespace == ns && m.workload == wl {
+      match_cnt += 1
+      total_bytes += m.instance_id.len + m.node_name.len + m.log_tail.len
+    }
+  }
+  sync.unlock(&cp.metrics_lock)
+  if match_cnt == 0 { return [] }
+  cap_cnt := match_cnt + 4
+  items := #alloc([]LogSnapshotItem, cap_cnt)
+  buf := #alloc([]u8, total_bytes + 4096)
+  written: usize = 0
+  pos: usize = 0
+  sync.lock(&cp.metrics_lock)
+  for m in cp.metrics_cache.items[..] {
+    if m.namespace != ns || m.workload != wl { continue }
+    if written >= items.len { break }
+    items[written] = .{
+      instance_id: copy_str_append(buf, &pos, m.instance_id),
+      node: copy_str_append(buf, &pos, m.node_name),
+      text: copy_str_append(buf, &pos, m.log_tail),
+      offset: m.log_offset,
+    }
+    written += 1
+  }
+  sync.unlock(&cp.metrics_lock)
+  return items[..written]
+}
+
 fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
     auth := auth_subject(req, cp)
@@ -389,23 +446,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
           headers: hdrs[..],
         }, topic)
 
-        snaps: [..]LogSnapshotItem
-        sync.lock(&cp.metrics_lock)
-        match_cnt: usize = 0
-        for m in cp.metrics_cache.items[..] {
-          if m.namespace == ns && m.workload == wl { match_cnt += 1 }
-        }
-        #reserve(&snaps, match_cnt)
-        for m in cp.metrics_cache.items[..] {
-          if m.namespace != ns || m.workload != wl { continue }
-          #push(&snaps, .{
-            instance_id: #clone(m.instance_id),
-            node: #clone(m.node_name),
-            text: #clone(m.log_tail),
-            offset: m.log_offset,
-          })
-        }
-        sync.unlock(&cp.metrics_lock)
+        snaps := snapshot_workload_logs(cp, ns, wl)
 
         open_ev := strings.format(
           "event: open\ndata: {{\"namespace\":{},\"workload\":{},\"instances\":{}}}\n\n",
@@ -419,7 +460,7 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
         sync.unlock(&cp.stream_lock)
         if workers.len > 0 {
           evented.send(workers, peer, open_ev, false) catch {}
-          for item in snaps[..] {
+          for item in snaps {
             region scratch {
               ev := format_log_sse_event(item.instance_id, item.node, item.text, true, item.offset)
               evented.send(workers, peer, ev, false) catch {}
@@ -432,28 +473,12 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
 
     if has_query_param(req.target, "since") {
       since_val := parse.value<u64>(parse_query_param(req.target, "since")) catch 0
-      snaps: [..]LogSnapshotItem
-      sync.lock(&cp.metrics_lock)
-      match_cnt: usize = 0
-      for m in cp.metrics_cache.items[..] {
-        if m.namespace == ns && m.workload == wl { match_cnt += 1 }
-      }
-      #reserve(&snaps, match_cnt)
-      for m in cp.metrics_cache.items[..] {
-        if m.namespace != ns || m.workload != wl { continue }
-        #push(&snaps, .{
-          instance_id: #clone(m.instance_id),
-          node: #clone(m.node_name),
-          text: #clone(m.log_tail),
-          offset: m.log_offset,
-        })
-      }
-      sync.unlock(&cp.metrics_lock)
+      snaps := snapshot_workload_logs(cp, ns, wl)
       b := strings.Builder{}
       strings.push(&b, "{\"logs\":[")
       cnt: usize = 0
       max_off: u64 = since_val
-      for m in snaps[..] {
+      for m in snaps {
         if cnt > 0 { strings.push(&b, ",") }
         delta_txt: str = m.text
         is_reset := false
@@ -488,27 +513,11 @@ fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
       return
     }
 
-    snaps: [..]LogSnapshotItem
-    sync.lock(&cp.metrics_lock)
-    match_cnt: usize = 0
-    for m in cp.metrics_cache.items[..] {
-      if m.namespace == ns && m.workload == wl { match_cnt += 1 }
-    }
-    #reserve(&snaps, match_cnt)
-    for m in cp.metrics_cache.items[..] {
-      if m.namespace != ns || m.workload != wl { continue }
-      #push(&snaps, .{
-        instance_id: #clone(m.instance_id),
-        node: #clone(m.node_name),
-        text: #clone(m.log_tail),
-        offset: m.log_offset,
-      })
-    }
-    sync.unlock(&cp.metrics_lock)
+    snaps := snapshot_workload_logs(cp, ns, wl)
     b := strings.Builder{}
     strings.push(&b, "{\"logs\":[")
     cnt: usize = 0
-    for m in snaps[..] {
+    for m in snaps {
       if cnt > 0 { strings.push(&b, ",") }
       strings.push_format(
         &b,
@@ -550,8 +559,7 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
     }
 
     // Pick a running assignment for (ns, wl)
-    sync.lock(&cp.lock)
-    asgns := list_assignments(cp.store) catch []
+    asgns := locked_list_assignments(cp)
     target_node: str = ""
     target_iid: str = ""
     for a in asgns {
@@ -564,12 +572,9 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
       }
     }
     if target_iid.len == 0 || target_node.len == 0 {
-      sync.unlock(&cp.lock)
       try send_json(res, 404, json_err(strings.format("no scheduled instance found for {}/{}", ns, wl)))
       return
     }
-
-    sync.unlock(&cp.lock)
 
     cmd_list: [..]str
     ci := cmd_arr.first
@@ -586,9 +591,7 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
       cmd: cmd_list[..],
       created_at: now_unix_secs(),
     }
-    cp_jobs_lock(cp)
-    queued := req_id_out.len > 0 && jobs_enqueue_locked(cp, &job)
-    cp_jobs_unlock(cp)
+    queued := req_id_out.len > 0 && jobs_enqueue(cp, &job)
     if !queued {
       try send_json(res, 503, json_err("cannot queue the exec job in the state store"))
       return
@@ -626,9 +629,7 @@ fn cp_exec_poll(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     }
     ident := exec_identity(&auth, req)
     is_master := is_master_caller(&auth, req)
-    cp_jobs_lock(cp)
-    j := jobs_get_locked(cp, req_id)
-    cp_jobs_unlock(cp)
+    j := jobs_get(cp, req_id)
     // Exec output belongs to whoever ran the command, a cron run's to the cluster: other subjects
     // see the same 404 as for unknown jobs.
     if j.req_id.len == 0 || (!is_master && (j.cron_run > 0 || j.creator != ident)) {
@@ -681,9 +682,7 @@ fn cp_exec_result(res: *http.Response, req: *const http.Request, cp: *ControlPla
     if is_cron_req_id(req_id) {
       found = cp_record_cron_result(cp, node_name, req_id, exit_code, output)
     } else {
-      cp_jobs_lock(cp)
-      found = jobs_finish_locked(cp, req_id, node_name, exit_code, output)
-      cp_jobs_unlock(cp)
+      found = jobs_finish(cp, req_id, node_name, exit_code, output)
     }
     try send_json(res, 200, strings.format("{{\"ok\":{}}}", found))
   }
@@ -715,9 +714,7 @@ fn cp_list_operators(res: *http.Response, req: *const http.Request, cp: *Control
       try send_json(res, denied, operator_auth_error(denied))
       return
     }
-    sync.lock(&cp.lock)
-    ops := list_operators(cp.store) catch []
-    sync.unlock(&cp.lock)
+    ops := locked_list_operators(cp)
     b := strings.Builder{}
     strings.push(&b, "{\"operators\":[")
     for i in 0..ops.len {
@@ -764,18 +761,24 @@ fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *Cont
       try send_json(res, 503, json_err("the operator registration could not be confirmed through PostgreSQL (it may or may not have been taken); retry"))
       return
     }
-    sync.lock(&cp.lock)
     if cp.ha.enabled {
-      cp_catch_up_locked(cp)
+      cp_catch_up(cp)
+      sq.checkout(&cp.lock)
+      record_audit(cp.store, auth.subject, "operator_register", kind, "ok", endpoint) catch {}
+      sq.checkin(&cp.lock)
     } else {
-      upsert_operator(cp.store, &rec) catch {
-        sync.unlock(&cp.lock)
+      stored_ok := true
+      sq.checkout(&cp.lock)
+      upsert_operator(cp.store, &rec) catch { stored_ok = false }
+      if stored_ok {
+        record_audit(cp.store, auth.subject, "operator_register", kind, "ok", endpoint) catch {}
+      }
+      sq.checkin(&cp.lock)
+      if !stored_ok {
         try send_json(res, 500, json_err("failed to store the operator registration"))
         return
       }
     }
-    record_audit(cp.store, auth.subject, "operator_register", kind, "ok", endpoint) catch {}
-    sync.unlock(&cp.lock)
     try send_json(res, 200, strings.format("{{\"registered\":true,\"operator\":{}}}", operator_json(&rec)))
   }
 }
@@ -793,11 +796,8 @@ fn cp_delete_operator(res: *http.Response, req: *const http.Request, cp: *Contro
       try send_json(res, 400, json_err("missing operator kind"))
       return
     }
-    sync.lock(&cp.lock)
-    cp_catch_up_locked(cp)
-    no_op := OperatorRecord{}
-    known := get_operator(cp.store, kind) catch no_op
-    sync.unlock(&cp.lock)
+    cp_catch_up(cp)
+    known := locked_get_operator(cp, kind)
     if known.kind.len == 0 {
       try send_json(res, 404, json_err(strings.format("no operator is registered for kind '{}'", printable_name(kind))))
       return
@@ -806,18 +806,24 @@ fn cp_delete_operator(res: *http.Response, req: *const http.Request, cp: *Contro
       try send_json(res, 503, json_err("the operator removal could not be confirmed through PostgreSQL (it may or may not have been taken); retry"))
       return
     }
-    sync.lock(&cp.lock)
     if cp.ha.enabled {
-      cp_catch_up_locked(cp)
+      cp_catch_up(cp)
+      sq.checkout(&cp.lock)
+      record_audit(cp.store, auth.subject, "operator_rm", kind, "ok", known.endpoint) catch {}
+      sq.checkin(&cp.lock)
     } else {
-      delete_operator(cp.store, kind) catch {
-        sync.unlock(&cp.lock)
+      removed_ok := true
+      sq.checkout(&cp.lock)
+      delete_operator(cp.store, kind) catch { removed_ok = false }
+      if removed_ok {
+        record_audit(cp.store, auth.subject, "operator_rm", kind, "ok", known.endpoint) catch {}
+      }
+      sq.checkin(&cp.lock)
+      if !removed_ok {
         try send_json(res, 500, json_err("failed to remove the operator registration"))
         return
       }
     }
-    record_audit(cp.store, auth.subject, "operator_rm", kind, "ok", known.endpoint) catch {}
-    sync.unlock(&cp.lock)
     try send_json(res, 200, strings.format("{{\"removed\":true,\"kind\":{}}}", json.write_string(kind)))
   }
 }

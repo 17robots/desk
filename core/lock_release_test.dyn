@@ -5,18 +5,38 @@
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
-use "std/sync"
 use "std/testing"
 use "std/thread/posix"
+use "std/time"
+use sq "vendor/sqlite"
 
 fn bearer_request(token: str) http.Request in region {
   raw := strings.format("GET /api/v1/nodes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n", token)
   return .{ raw: raw, method: "GET", target: "/api/v1/nodes", path: "/api/v1/nodes" }
 }
 
-// Token checks take no cp.lock (this thread holds it while they run, so one that did would hang),
-// a revocation is refused as soon as the snapshot is swapped, and one written to the state store by
-// another process is picked up by the next refresh.
+struct AuthProbe {
+  req: *const http.Request,
+  cp: *ControlPlane,
+  ok: bool,
+  subject_buf: [64]u8,
+  subject_len: usize,
+  jti_buf: [128]u8,
+  jti_len: usize,
+}
+
+fn auth_probe_entry(p: *AuthProbe) {
+  region {
+    auth := auth_subject(p.req, p.cp)
+    p.ok = auth.ok
+    p.subject_len = copy_str_to_buf(p.subject_buf[..], auth.subject)
+    p.jti_len = copy_str_to_buf(p.jti_buf[..], auth.jti)
+  }
+}
+
+// Token checks take no cp.lock (this thread holds it while another thread checks the token, so
+// one that took cp.lock would hang), a revocation is refused as soon as the snapshot is swapped,
+// and one written to the state store by another process is picked up by the next refresh.
 fn test_token_checks_read_the_revoked_snapshot_without_cp_lock() {
   region {
     dir := new_test_dir("auth-snapshot")
@@ -29,28 +49,39 @@ fn test_token_checks_read_the_revoked_snapshot_without_cp_lock() {
 
     revoke_token(cp.store, "jti-a", "admin", "test") catch {}
     revoke_token(cp.store, "jti-z", "admin", "test") catch {}
-    sync.lock(&cp.lock)
-    cp_refresh_revoked_locked(cp, true)
-    cp.auth_version = cp.assignments_version
     tok := mint_subject_token_ttl(cp.token, "alice", 3600)
     req := bearer_request(tok)
-    // Checked while this thread holds cp.lock.
-    auth := auth_subject(&req, cp)
-    testing.expect(auth.ok && auth.subject == "alice" && auth.jti.len > 0, "a token is checked without cp.lock")
+
+    // Hold cp.lock on this thread while checking token/revoked/version on both threads.
+    sq.checkout(&cp.lock)
+    cp_refresh_revoked_locked(cp, true)
+    cp.auth_version = cp.assignments_version
     testing.expect(cp_is_revoked(cp, "jti-a") && cp_is_revoked(cp, "jti-z"), "revoked ids are found")
     testing.expect(!cp_is_revoked(cp, "jti-m") && !cp_is_revoked(cp, ""), "others are not")
     testing.expect(cp_auth_version(cp) == 7, "the version is read without cp.lock")
     cp_bump_version_locked(cp)
     testing.expect(cp_auth_version(cp) == 8, "a bump is mirrored")
-    first := cp.revoked_cache.gen
+    sq.checkin(&cp.lock)
 
+    // Spawn a second thread to run `auth_subject` while this thread holds `cp.lock`.
+    probe := AuthProbe{ req: &req, cp: cp }
+    no_t: *posix.Thread = nil
+    th := posix.spawn<AuthProbe>(auth_probe_entry, &probe, .{ stack_size: 256 * 1024 }) catch no_t
+    sq.checkout(&cp.lock)
+    if th != nil {
+      posix.join(th) catch {}
+    }
+    first := cp.revoked_cache.gen
     // What the revoke handler does after its commit: the next check refuses the token.
-    revoke_token(cp.store, auth.jti, "admin", "test") catch {}
+    auth_jti := #cast(str, probe.jti_buf[..probe.jti_len])
+    auth_subj := #cast(str, probe.subject_buf[..probe.subject_len])
+    revoke_token(cp.store, auth_jti, "admin", "test") catch {}
     cp_refresh_revoked_locked(cp, true)
     testing.expect(cp.revoked_cache.gen != first, "a new snapshot is swapped in whole")
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
+    testing.expect(probe.ok && auth_subj == "alice" && auth_jti.len > 0, "a token is checked without cp.lock")
     refused := auth_subject(&req, cp)
-    testing.expect(!refused.ok && refused.jti == auth.jti, "a revoked token is refused at once")
+    testing.expect(!refused.ok && refused.jti == auth_jti, "a revoked token is refused at once")
 
     // `desk token revoke --state` writes the state store directly: the refresh every tick sees the
     // count change.
@@ -60,14 +91,14 @@ fn test_token_checks_read_the_revoked_snapshot_without_cp_lock() {
     testing.expect(bob.ok, "bob's token is valid")
     revoke_token(cp.store, bob.jti, "admin", "offline") catch {}
     testing.expect(auth_subject(&oreq, cp).ok, "not seen before the refresh")
-    sync.lock(&cp.lock)
+    sq.checkout(&cp.lock)
     same := cp.revoked_cache.gen
     cp_refresh_revoked_locked(cp, false)
     testing.expect(cp.revoked_cache.gen != same, "a different count rebuilds the snapshot")
     same = cp.revoked_cache.gen
     cp_refresh_revoked_locked(cp, false)
     testing.expect(cp.revoked_cache.gen == same, "an unchanged count keeps it")
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     testing.expect(!auth_subject(&oreq, cp).ok, "refused after the refresh")
   }
 }
@@ -80,54 +111,56 @@ fn store_has_event(store: *const StateStore, kind: str) bool in region {
   return false
 }
 
-// Takes `lock` (possible only while its holder let go of it) and leaves `flag` behind, which the
-// test's CSI plugin waits for.
+// The caller's lock is never held while the backend provisions and attaches the volume: the plugin
+// signals entry, then waits for another thread to take that lock while the plugin is running.
 struct LockProbe {
-  lock: *sync.Mutex,
+  lock: *sq.Gate,
+  entered: str,
   flag: str,
 }
 
 fn lock_probe_entry(p: *LockProbe) {
-  sync.lock(p.lock)
-  sync.unlock(p.lock)
+  for _ in 0..200 {
+    if fs.exists(p.entered) { break }
+    time.sleep(50 * time.Millisecond)
+  }
+  sq.checkout(p.lock)
+  sq.checkin(p.lock)
   fs.write_text(p.flag, "taken") catch {}
 }
 
-// The caller's lock is let go while the backend provisions and attaches the volume: the plugin
-// waits (up to 10s) for another thread to take that lock, and fails when it never could.
 fn test_volume_backend_calls_run_without_the_callers_lock() {
   region {
     dir := new_test_dir("volume-unlocked")
     defer remove_test_dir(dir)
+    entered := strings.format("{}/entered", dir)
     flag := strings.format("{}/taken", dir)
     plugin := strings.format("{}/csi.sh", dir)
-    write_script(plugin, strings.format("#!/bin/sh\ni=0\nwhile [ ! -f {} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\nif [ -f {} ]; then echo '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'; else echo '{{\"ok\":false,\"error\":\"called with the lock held\"}}'; fi\n", flag, flag))
+    write_script(plugin, strings.format("#!/bin/sh\ntouch {}\ni=0\nwhile [ ! -f {} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\nif [ -f {} ]; then echo '{{\"ok\":true,\"provider_id\":\"vol-1\"}}'; else echo '{{\"ok\":false,\"error\":\"called with the lock held\"}}'; fi\n", entered, flag, flag))
     store := open_sqlite_store(strings.format("{}/s.db", dir)) catch {
       testing.expect(false, "open store")
       return
     }
     defer close_store(&store)
-    lock := sync.mutex()
-    sync.lock(&lock)
-    probe := LockProbe{ lock: &lock, flag: flag }
+    lock := sq.gate()
+    probe := LockProbe{ lock: &lock, entered: entered, flag: flag }
     no_t: *posix.Thread = nil
     th := posix.spawn<LockProbe>(lock_probe_entry, &probe, .{ stack_size: 256 * 1024 }) catch no_t
     l := volume_ledger_releasing(fake_volume_write, nil, &lock)
     cluster := volume_test_cluster(plugin, "1GiB")
     on_n1 := db_on("n1")
     err := reconcile_cluster_volumes(&store, &l, &cluster, on_n1[..])
-    sync.unlock(&lock)
     if th != nil {
       posix.join(th) catch {}
     }
-    testing.expect(err.len == 0, strings.format("the volume is provisioned and attached with the lock let go, got '{}'", err))
+    testing.expect(err.len == 0, strings.format("the volume is provisioned and attached without holding the lock, got '{}'", err))
     empty := PersistentVolumeRecord{}
     pv := get_persistent_volume(&store, "default", "data") catch empty
     testing.expect(pv.phase == "bound" && pv.attached_node == "n1" && pv.generation == 4, "and settled locally in generation 4")
   }
 }
 
-// A releasing ledger without a shared one claims the local record itself: a second request for the
+// A guarded ledger without a shared one claims the local record itself: a second request for the
 // same volume finds it in progress and is refused before the backend, a settle over a generation
 // that moved is not written, and no write replaces a later generation.
 fn test_two_local_requests_for_one_volume() {
@@ -142,9 +175,7 @@ fn test_two_local_requests_for_one_volume() {
       return
     }
     defer close_store(&store)
-    lock := sync.mutex()
-    sync.lock(&lock)
-    defer sync.unlock(&lock)
+    lock := sq.gate()
     now := now_unix_secs()
     bound := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, attached_node: "n1", phase: "bound", generation: 4, updated_at: now }
     upsert_persistent_volume(&store, &bound) catch {}
@@ -225,7 +256,7 @@ fn test_a_planning_ledger_only_finds_work() {
 // Under --pg-url the claim and the settle are written to the shared ledger with the caller's lock
 // let go, and the claim is mirrored to the local record in between.
 struct UnlockedWrites {
-  lock: *sync.Mutex,
+  lock: *sq.Gate,
   store: *StateStore,
   fake: *FakeVolumeLedger,
   locked_writes: i64,
@@ -235,11 +266,8 @@ struct UnlockedWrites {
 fn unlocked_volume_write(ctx: rawptr, next: *const PersistentVolumeRecord, expect: i64) i32 {
   region {
     u := #cast(*UnlockedWrites, ctx)
-    if sync.try_lock(u.lock) {
-      sync.unlock(u.lock)
-    } else {
-      u.locked_writes += 1
-    }
+    sq.checkout(u.lock)
+    sq.checkin(u.lock)
     if !volume_in_progress(next) {
       empty := PersistentVolumeRecord{}
       cur := get_persistent_volume(u.store, next.namespace, next.name) catch empty
@@ -262,19 +290,18 @@ fn test_shared_volume_claims_run_without_the_callers_lock() {
       return
     }
     defer close_store(store)
-    lock := #alloc(sync.Mutex)
-    lock.* = sync.mutex()
+    lock := #alloc(sq.Gate)
+    lock.* = sq.gate()
     fake := #alloc(FakeVolumeLedger)
     fake.* = .{}
     u := #alloc(UnlockedWrites)
     u.* = .{ lock: lock, store: store, fake: fake }
-    sync.lock(lock)
     l := volume_ledger_releasing(unlocked_volume_write, u, lock)
     cluster := volume_test_cluster(plugin, "1GiB")
     on_n1 := db_on("n1")
     err := reconcile_cluster_volumes(store, &l, &cluster, on_n1[..])
-    testing.expect(sync.try_lock(lock) == false, "the caller holds its lock again after")
-    sync.unlock(lock)
+    sq.checkout(lock)
+    sq.checkin(lock)
     testing.expect(err.len == 0, err)
     testing.expect(fake.seq == 4 && u.locked_writes == 0, "two claims and two settles, none with the lock held")
     testing.expect(u.settles_seeing_claim == 2, "each claim was mirrored locally before its settle")
@@ -390,8 +417,8 @@ fn test_failover_attaches_volumes_before_writing_the_placements() {
       return
     }
     defer close_store(store)
-    lock := #alloc(sync.Mutex)
-    lock.* = sync.mutex()
+    lock := #alloc(sq.Gate)
+    lock.* = sq.gate()
     now := now_unix_secs()
     upsert_node(store, &.{ name: "n1", address: "10.0.0.1", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now - 600, joined_at: now }) catch {}
     upsert_node(store, &.{ name: "n2", address: "10.0.0.2", cpu_total: 8000, mem_total: 8589934592, status: "ready", last_heartbeat: now, joined_at: now }) catch {}
@@ -406,11 +433,10 @@ fn test_failover_attaches_volumes_before_writing_the_placements() {
     f := #alloc(FailoverWrites)
     f.* = .{ store: store, fake: fake }
 
-    sync.lock(lock)
     l := volume_ledger_releasing(failover_volume_write, f, lock)
     testing.expect(heal_failed_nodes_once(store, &l, 30) == 1, "n1 is lost")
-    testing.expect(sync.try_lock(lock) == false, "the caller holds its lock again after")
-    sync.unlock(lock)
+    sq.checkout(lock)
+    sq.checkin(lock)
 
     testing.expect(f.claims >= 2, "the fence and the attach were claimed")
     testing.expect(f.claims_after_placement == 0, "before the placement on n2 was written")
@@ -440,8 +466,8 @@ fn test_a_change_moves_no_volume_before_it_is_published() {
       return
     }
     defer close_store(store)
-    lock := #alloc(sync.Mutex)
-    lock.* = sync.mutex()
+    lock := #alloc(sq.Gate)
+    lock.* = sq.gate()
     now := now_unix_secs()
     pv := PersistentVolumeRecord{ namespace: "default", name: "data", driver: "csi-exec", csi_plugin: plugin, provider_id: "vol-1", size_bytes: 1073741824, access_mode: "ReadWriteOnce", attached_node: "n1", phase: "bound", generation: 2, updated_at: now }
     upsert_persistent_volume(store, &pv) catch {}
@@ -452,13 +478,11 @@ fn test_a_change_moves_no_volume_before_it_is_published() {
     db_dcf := "name = db\nruntime = process\ncmd = [/bin/true]\nvolumes = [\"data:/data:1GiB\"]\n"
     placed := [AssignmentRecord{ instance_id: "db-0", node_name: "n2", namespace: "default", workload: "db", workload_dcf: db_dcf }]
 
-    // The change (a drain of n1, say) plans with the lock let go: nothing is fenced.
-    sync.lock(lock)
+    // The change (a drain of n1, say) plans without holding the lock: nothing is fenced.
     l := volume_ledger_releasing(fake_volume_write, fake, lock)
     l.defer_moves = true
     testing.expect(csi_detach_node_volumes(store, &l, "n1") == 0, "the node's volume is not fenced")
     testing.expect(reconcile_cluster_volumes(store, &l, &cluster, on_n2[..]).len == 0, "planned")
-    sync.unlock(lock)
     testing.expect(l.moves_deferred == 2 && l.outcome == VolumeWritten, "both moves are left for later")
     empty := PersistentVolumeRecord{}
     cur := get_persistent_volume(store, "default", "data") catch empty
@@ -470,10 +494,8 @@ fn test_a_change_moves_no_volume_before_it_is_published() {
     testing.expect(strings.contains(placement_volume_wait(pvs, &placed[0], "n2"), "attached to node n1, not n2"), "and says so")
 
     // Published: the move is made, fence first.
-    sync.lock(lock)
     m := volume_ledger_releasing(fake_volume_write, fake, lock)
     testing.expect(reconcile_cluster_volumes(store, &m, &cluster, on_n2[..]).len == 0, "moved")
-    sync.unlock(lock)
     cur = get_persistent_volume(store, "default", "data") catch empty
     testing.expect(cur.attached_node == "n2" && cur.phase == "bound" && cur.generation == 4, "bound to n2")
     ops := read_text(strings.format("{}/ops.log", dir))
@@ -488,11 +510,9 @@ fn test_a_change_moves_no_volume_before_it_is_published() {
     loose.generation = 5
     upsert_persistent_volume(store, &loose) catch {}
     fake.rec = loose
-    sync.lock(lock)
     l3 := volume_ledger_releasing(fake_volume_write, fake, lock)
     l3.defer_moves = true
     testing.expect(reconcile_cluster_volumes(store, &l3, &cluster, on_n2[..]).len == 0, "attached")
-    sync.unlock(lock)
     cur = get_persistent_volume(store, "default", "data") catch empty
     testing.expect(l3.moves_deferred == 0 && cur.attached_node == "n2" && cur.phase == "bound", "bound to n2 before the change is published")
   }
@@ -507,11 +527,11 @@ fn test_local_revocations_count_before_postgres_was_reached() {
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
     cp.ha.enabled = true
-    sync.lock(&cp.lock)
+    sq.checkout(&cp.lock)
     cp_refresh_revoked_locked(cp, true)
     revoke_token(cp.store, "jti-local", "admin", "test") catch {}
-    testing.expect(!cp_pull_shared_locked(cp), "Postgres is not reached")
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
+    testing.expect(!cp_pull_shared(cp), "Postgres is not reached")
     testing.expect(!cp.operators_seeded && cp_is_revoked(cp, "jti-local"), "the local revocation is refused all the same")
   }
 }

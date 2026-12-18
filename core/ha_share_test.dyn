@@ -6,6 +6,7 @@ use "std/fs"
 use "std/sync"
 use "std/testing"
 use pgdb "std/db/postgres"
+use sq "vendor/sqlite"
 
 // A change that is rolled back (as one refused by another replica is) leaves no revision, event,
 // audit entry, secret or assignment behind; one that is finished keeps all of them.
@@ -15,8 +16,6 @@ fn test_rolled_back_change_leaves_no_trace() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
 
     revs_before := (list_revisions(cp.store, 100) catch []).len
     events_before := (list_events(cp.store, 100) catch []).len
@@ -70,8 +69,6 @@ fn test_change_outcome_follows_the_shared_commit() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
     fake := #alloc(FakePublish)
     fake.* = .{}
     cp.ha.enabled = true
@@ -83,22 +80,24 @@ fn test_change_outcome_follows_the_shared_commit() {
     wants: [4]i32 = [ChangeKept, ChangeRefused, ChangeUnshared, ChangeUnknown]
     statuses: [4]u16 = [0, 409, 503, 503]
     for i in 0..outcomes.len {
-      fake.outcome = outcomes[i]
-      revs_before := (list_revisions(cp.store, 100) catch []).len
-      testing.expect(store_begin(cp.store), "the change starts")
-      _ = save_revision(cp.store, "c", strings.format("h{}", i), "name = c\n", strings.format("change {}", i)) catch 0
-      got := cp_finish_change_locked(cp, .{}, [])
-      testing.expect(got == wants[i], strings.format("publish outcome {} gives change outcome {}, got {}", outcomes[i], wants[i], got))
-      revs_after := (list_revisions(cp.store, 100) catch []).len
-      if got == ChangeKept {
-        testing.expect(revs_after == revs_before + 1, "a change that landed is committed here")
-      } else {
-        testing.expect(revs_after == revs_before, "a change that did not land (or may not have) leaves no trace")
-        testing.expect(change_status(got) == statuses[i], "and answers with its status")
+      region scratch {
+        fake.outcome = outcomes[i]
+        revs_before := (list_revisions(cp.store, 100) catch []).len
+        testing.expect(store_begin(cp.store), "the change starts")
+        _ = save_revision(cp.store, "c", strings.format("h{}", i), "name = c\n", strings.format("change {}", i)) catch 0
+        got := cp_finish_change_locked(cp, .{}, [])
+        testing.expect(got == wants[i], strings.format("publish outcome {} gives change outcome {}, got {}", outcomes[i], wants[i], got))
+        revs_after := (list_revisions(cp.store, 100) catch []).len
+        if got == ChangeKept {
+          testing.expect(revs_after == revs_before + 1, "a change that landed is committed here")
+        } else {
+          testing.expect(revs_after == revs_before, "a change that did not land (or may not have) leaves no trace")
+          testing.expect(change_status(got) == statuses[i], "and answers with its status")
+        }
+        // The state store is usable again afterwards: no transaction is left open.
+        testing.expect(store_begin(cp.store), "no transaction is left open")
+        store_rollback(cp.store)
       }
-      // The state store is usable again afterwards: no transaction is left open.
-      testing.expect(store_begin(cp.store), "no transaction is left open")
-      store_rollback(cp.store)
     }
     testing.expect(fake.calls == 4, "every change was published")
     testing.expect(change_status(ChangeNotStored) == 500 && change_status(ChangeNotStarted) == 503, "a local store failure is a server error")
@@ -132,7 +131,9 @@ fn test_event_retention_and_copy_order() {
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
     for i in 0..10 {
-      record_event(cp.store, "default", "db", "test", strings.format("event {}", i)) catch {}
+      region scratch {
+        record_event(cp.store, "default", "db", "test", strings.format("event {}", i)) catch {}
+      }
     }
     all := list_events(cp.store, 100) catch []
     testing.expect(all.len == 10, "ten events")
@@ -183,7 +184,9 @@ fn test_audit_copy_order_and_chain_check() {
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
     for i in 0..5 {
-      record_audit(cp.store, "alice", "scale", strings.format("default/db-{}", i), "ok", "") catch {}
+      region scratch {
+        record_audit(cp.store, "alice", "scale", strings.format("default/db-{}", i), "ok", "") catch {}
+      }
     }
     all := list_audit_after(cp.store, 0, 100)
     testing.expect(all.len == 5 && all[0].target == "default/db-0", "oldest first")
@@ -348,8 +351,6 @@ fn test_volume_work_outlives_a_rolled_back_change() {
     write_script(plugin, "#!/bin/sh\necho '{\"ok\":true,\"provider_id\":\"vol-9\"}'\n")
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
     cluster := volume_test_cluster(plugin, "1GiB")
     on_n1 := db_on("n1")
     events_before := (list_events(cp.store, 100) catch []).len
@@ -377,10 +378,10 @@ fn test_origin_and_copy_positions() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
     for i in 0..3 {
-      record_audit(cp.store, "alice", "apply", "c", "ok", strings.format("{}", i)) catch {}
+      region scratch {
+        record_audit(cp.store, "alice", "apply", "c", "ok", strings.format("{}", i)) catch {}
+      }
     }
     record_event(cp.store, "default", "db", "scale", "before the upgrade") catch {}
 
@@ -413,12 +414,12 @@ fn test_copy_batches_are_bounded_and_checks_stream() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
     testing.expect(store_begin(cp.store), "one transaction for the backlog")
     for i in 0..(CopyBatchSize + 20) {
-      record_audit(cp.store, "alice", "scale", strings.format("default/db-{}", i), "ok", "") catch {}
-      record_event(cp.store, "default", "db", "scale", strings.format("{}", i)) catch {}
+      region scratch {
+        record_audit(cp.store, "alice", "scale", strings.format("default/db-{}", i), "ok", "") catch {}
+        record_event(cp.store, "default", "db", "scale", strings.format("{}", i)) catch {}
+      }
     }
     testing.expect(store_commit(cp.store), "the backlog is written")
 
@@ -618,8 +619,6 @@ fn test_a_change_shares_only_the_secrets_it_wrote() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
     fake := #alloc(FakePublish)
     fake.* = .{ outcome: PublishOk }
     cp.ha.enabled = true
@@ -641,7 +640,8 @@ fn test_a_change_shares_only_the_secrets_it_wrote() {
   }
 }
 
-struct FakeOutboxSink {
+nocopy struct FakeOutboxSink {
+  mem: region,
   // How many more sends succeed (then every one fails).
   accept: i64,
   sent: str,
@@ -651,7 +651,10 @@ fn fake_outbox_send(ctx: rawptr, e: *const OutboxEntry) OutboxResult in region {
   f := #cast(*FakeOutboxSink, ctx)
   if f.accept <= 0 { return .{ state: OutboxFailed } }
   f.accept -= 1
-  f.sent = strings.format("{}{}:{};", f.sent, e.kind, e.b)
+  next_sent := strings.format("{}{}:{};", f.sent, e.kind, e.b)
+  in f.mem {
+    f.sent = #clone(next_sent)
+  }
   return .{ state: OutboxSent }
 }
 
@@ -679,15 +682,14 @@ fn test_outbox_sends_in_order_until_confirmed() {
     testing.expect(store_commit(cp.store), "and is committed with its queued writes")
     testing.expect(outbox_depth(cp.store) == 3, "three writes are queued")
 
-    sink := #alloc(FakeOutboxSink)
-    sink.* = .{ accept: 1 }
-    guard := sync.mutex()
-    left := outbox_flush(cp.store, &guard, fake_outbox_send, sink, nil)
+    sink := FakeOutboxSink{ accept: 1 }
+    guard := sq.gate()
+    left := outbox_flush(cp.store, &guard, fake_outbox_send, &sink, nil)
     testing.expect(left == 2 && sink.sent == "revoke:admin;", strings.format("the first is sent, the rest wait for the failed one: left {}, sent '{}'", left, sink.sent))
     testing.expect(outbox_pending(cp.store, put) && outbox_pending(cp.store, del), "the put and the delete stay queued")
 
     sink.accept = 100
-    testing.expect(outbox_flush(cp.store, &guard, fake_outbox_send, sink, nil) == 0, "a later flush sends the rest")
+    testing.expect(outbox_flush(cp.store, &guard, fake_outbox_send, &sink, nil) == 0, "a later flush sends the rest")
     testing.expect(sink.sent == "revoke:admin;secret_put:api-key;secret_delete:api-key;", strings.format("in the order they were queued, got '{}'", sink.sent))
     testing.expect(!outbox_pending(cp.store, del) && outbox_depth(cp.store) == 0, "and nothing is left")
   }
@@ -876,7 +878,8 @@ fn test_a_failed_attach_after_a_fence_is_recorded_detached() {
 
 // The shared `desk_secrets` row of one secret, taking queued writes as `ha_send_secret_write` does:
 // only while the row has not moved past the version the write was based on.
-struct FakeSecretShare {
+nocopy struct FakeSecretShare {
+  mem: region,
   down: bool,
   // Takes the next write, then answers as if the connection broke.
   lose_answer: bool,
@@ -893,10 +896,10 @@ fn fake_secret_send(ctx: rawptr, e: *const OutboxEntry) OutboxResult in region {
   is_put := e.kind == OutboxSecretPut
   if f.exists && f.row_seq > e.base {
     if (is_put && !f.row_deleted && f.row_cipher == e.c) || (!is_put && f.row_deleted) { return .{ state: OutboxSent, seq: f.row_seq } }
-    return .{ state: OutboxSuperseded, seq: f.row_seq, deleted: f.row_deleted, ciphertext: f.row_cipher }
+    return .{ state: OutboxSuperseded, seq: f.row_seq, deleted: f.row_deleted, ciphertext: #clone(f.row_cipher) }
   }
   if !is_put && !f.exists { return .{ state: OutboxSent } }
-  fake_secret_write(f, is_put, #clone(e.c))
+  fake_secret_write(f, is_put, e.c)
   if f.lose_answer {
     f.lose_answer = false
     return .{ state: OutboxFailed }
@@ -911,7 +914,11 @@ fn fake_secret_write(f: *FakeSecretShare, is_put: bool, cipher: str) {
   f.row_seq = f.seq
   f.row_deleted = !is_put
   f.row_cipher = ""
-  if is_put { f.row_cipher = cipher }
+  if is_put {
+    in f.mem {
+      f.row_cipher = #clone(cipher)
+    }
+  }
 }
 
 fn superseded_events(store: *const StateStore) i64 in region {
@@ -942,10 +949,9 @@ fn test_a_queued_secret_write_never_overwrites_a_newer_one() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    guard := sync.mutex()
-    share := #alloc(FakeSecretShare)
-    share.* = .{ seq: 4 }
-    fake_secret_write(share, true, "v1-cipher")
+    guard := sq.gate()
+    share := FakeSecretShare{ seq: 4 }
+    fake_secret_write(&share, true, "v1-cipher")
     // R2 pulls v1 (shared version 5).
     rows: [1]pgdb.Row = [pg_test_row(["default", "api-key", "v1-cipher", "f", "1", "5"])]
     _ = apply_secret_rows(cp.store, rows[..], 0)
@@ -954,15 +960,15 @@ fn test_a_queued_secret_write_never_overwrites_a_newer_one() {
     // Postgres is out of reach; R2 rotates the secret to v2, queued on top of version 5.
     share.down = true
     v2 := queue_secret_put(cp.store, "v2")
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, nil) == 1, "v2 waits")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, nil) == 1, "v2 waits")
     // Meanwhile R3 rotates it to v3 (version 6). A re-pull of version 5 leaves R2's newer v2 alone.
-    fake_secret_write(share, true, "v3-cipher")
+    fake_secret_write(&share, true, "v3-cipher")
     _ = apply_secret_rows(cp.store, rows[..], 0)
     testing.expect((get_secret_ciphertext(cp.store, "default", "api-key") catch "") == v2, "a re-pulled older version does not replace a queued write")
 
     share.down = false
     superseded := #alloc([..]i64)
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, superseded) == 0, "the queue drains")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, superseded) == 0, "the queue drains")
     testing.expect(superseded.len == 1, "the write is reported superseded")
     testing.expect(share.row_seq == 6 && share.row_cipher == "v3-cipher", "v2 did not overwrite R3's newer v3")
     testing.expect((get_secret_ciphertext(cp.store, "default", "api-key") catch "") == "v3-cipher", "R2 takes v3")
@@ -973,7 +979,7 @@ fn test_a_queued_secret_write_never_overwrites_a_newer_one() {
     _ = queue_secret_put(cp.store, "v4")
     v5 := queue_secret_put(cp.store, "v5")
     share.down = false
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, nil) == 0, "both are sent")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, nil) == 0, "both are sent")
     testing.expect(share.row_seq == 8 && share.row_cipher == v5, "the later one is the shared value")
     testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 8 && superseded_events(cp.store) == 1, "with no false supersede")
 
@@ -983,9 +989,9 @@ fn test_a_queued_secret_write_never_overwrites_a_newer_one() {
     delete_secret(cp.store, "default", "api-key") catch {}
     _ = outbox_add(cp.store, OutboxSecretDelete, "default", "api-key", "") catch 0
     testing.expect(store_commit(cp.store), "committed with its queued write")
-    fake_secret_write(share, true, "v6-cipher")
+    fake_secret_write(&share, true, "v6-cipher")
     share.down = false
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, nil) == 0, "the delete is settled")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, nil) == 0, "the delete is settled")
     testing.expect(!share.row_deleted && share.row_cipher == "v6-cipher", "the shared secret is not deleted")
     testing.expect((get_secret_ciphertext(cp.store, "default", "api-key") catch "") == "v6-cipher", "R2 has v6 again")
     testing.expect(superseded_events(cp.store) == 2, "and records it")
@@ -993,8 +999,8 @@ fn test_a_queued_secret_write_never_overwrites_a_newer_one() {
     // A write whose answer was lost is sent again and found already there: not a supersede.
     v7 := queue_secret_put(cp.store, "v7")
     share.lose_answer = true
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, nil) == 1, "the lost answer keeps it queued")
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, nil) == 0, "the resend settles it")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, nil) == 1, "the lost answer keeps it queued")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, nil) == 0, "the resend settles it")
     testing.expect(share.row_seq == 10 && share.row_cipher == v7, "written once")
     testing.expect(superseded_events(cp.store) == 2 && (get_secret_ciphertext(cp.store, "default", "api-key") catch "") == v7, "R2 keeps v7, nothing reported")
   }
@@ -1033,9 +1039,7 @@ fn test_a_rollback_shares_the_secrets_it_generates() {
     defer remove_test_dir(dir)
 
     kept := rollback_test_plane(dir, "kept", PublishOk)
-    sync.lock(&kept.lock)
-    cp_check_rollout_locked(kept)
-    sync.unlock(&kept.lock)
+    cp_check_rollout(kept)
     fake := #cast(*FakePublish, kept.publish_ctx)
     testing.expect(kept.last_rollout_state == "rolled_back", strings.format("rolled back, got '{}'", kept.last_rollout_state))
     shared := false
@@ -1048,9 +1052,7 @@ fn test_a_rollback_shares_the_secrets_it_generates() {
     close_test_control_plane(kept)
 
     refused := rollback_test_plane(dir, "refused", PublishConflict)
-    sync.lock(&refused.lock)
-    cp_check_rollout_locked(refused)
-    sync.unlock(&refused.lock)
+    cp_check_rollout(refused)
     testing.expect(refused.last_rollout_state == "failed", "a refused rollback fails")
     testing.expect((get_stored_secret(refused.store, "default", "pg-db-password") catch "").len == 0, "and leaves no unshared password behind")
     refused.ha.enabled = false
@@ -1068,11 +1070,10 @@ fn test_a_write_to_a_secret_never_loaded_is_based_on_the_shared_version() {
     defer remove_test_dir(dir)
     cp := open_test_control_plane(strings.format("{}/state.db", dir))
     defer close_test_control_plane(cp)
-    guard := sync.mutex()
-    share := #alloc(FakeSecretShare)
-    share.* = .{ seq: 4 }
+    guard := sq.gate()
+    share := FakeSecretShare{ seq: 4 }
     // R3 created the secret (version 5); this replica never pulled it.
-    fake_secret_write(share, true, "r3-cipher")
+    fake_secret_write(&share, true, "r3-cipher")
     testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 0, "no version known here")
 
     testing.expect(store_begin(cp.store), "a write starts")
@@ -1081,21 +1082,20 @@ fn test_a_write_to_a_secret_never_loaded_is_based_on_the_shared_version() {
     _ = outbox_add_based(cp.store, OutboxSecretPut, "default", "api-key", mine, share.row_seq) catch 0
     testing.expect(store_commit(cp.store), "committed with its queued write")
     superseded := #alloc([..]i64)
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share, superseded) == 0, "sent")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share, superseded) == 0, "sent")
     testing.expect(superseded.len == 0 && share.row_cipher == mine && share.row_seq == 6, "the write lands on version 5")
     testing.expect(secret_shared_seq(cp.store, "default", "api-key") == 6, "and its version is noted")
 
     // Another secret R3 created, written here while Postgres could not be asked: based on 0.
-    share2 := #alloc(FakeSecretShare)
-    share2.* = .{ seq: 8 }
-    fake_secret_write(share2, true, "r3-other")
+    share2 := FakeSecretShare{ seq: 8 }
+    fake_secret_write(&share2, true, "r3-other")
     testing.expect(store_begin(cp.store), "a second write starts")
     put_secret(cp.store, "default", "other", "mine-too") catch {}
     other := get_secret_ciphertext(cp.store, "default", "other") catch ""
     _ = outbox_add_based(cp.store, OutboxSecretPut, "default", "other", other, 0) catch 0
     testing.expect(store_commit(cp.store), "committed")
     #clear(superseded)
-    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, share2, superseded) == 0, "settled")
+    testing.expect(outbox_flush(cp.store, &guard, fake_secret_send, &share2, superseded) == 0, "settled")
     testing.expect(superseded.len == 1 && share2.row_cipher == "r3-other", "based on no version, it does not overwrite R3's")
   }
 }

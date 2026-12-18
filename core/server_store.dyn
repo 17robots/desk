@@ -1,0 +1,563 @@
+// Control-plane store wrappers and atomic change commits using `sq.Gate` (`cp.lock`).
+// SQLite checkouts serialize access to the single-connection handle while callers scan directly
+// into their own region; crypto, DCF parsing, scheduling, and Postgres I/O run outside `cp.lock`.
+
+use "core/fmt"
+use "heap/strings"
+use "std/console"
+use kit "../deps/kit"
+use sq "vendor/sqlite"
+
+fn locked_latest_revision(cp: *ControlPlane) RevisionRecord in region {
+  return guarded_latest_revision(cp.store, &cp.lock)
+}
+
+fn locked_get_revision(cp: *ControlPlane, rev_id: i64) RevisionRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  empty := RevisionRecord{ id: 0 }
+  return get_revision(cp.store, rev_id) catch empty
+}
+
+fn locked_list_revisions(cp: *ControlPlane, limit: i64) []RevisionRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_revisions(cp.store, limit) catch []
+}
+
+fn locked_list_nodes(cp: *ControlPlane) []NodeRecord in region {
+  return guarded_list_nodes(cp.store, &cp.lock)
+}
+
+fn locked_list_assignments(cp: *ControlPlane) []AssignmentRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_assignments(cp.store) catch []
+}
+
+fn locked_list_node_assignments(cp: *ControlPlane, node_name: str) []AssignmentRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_node_assignments(cp.store, node_name) catch []
+}
+
+fn locked_list_dns_records(cp: *ControlPlane) []DnsRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_dns_records(cp.store) catch []
+}
+
+fn locked_get_persistent_volume(cp: *ControlPlane, ns: str, name: str) PersistentVolumeRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  empty := PersistentVolumeRecord{}
+  return get_persistent_volume(cp.store, ns, name) catch empty
+}
+
+fn locked_list_persistent_volumes(cp: *ControlPlane) []PersistentVolumeRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_persistent_volumes(cp.store) catch []
+}
+
+fn locked_list_custom_resources(cp: *ControlPlane) []CustomResourceRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_custom_resources(cp.store) catch []
+}
+
+fn locked_list_events(cp: *ControlPlane, limit: i64) []EventRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_events(cp.store, limit) catch []
+}
+
+fn locked_list_audit_records(cp: *ControlPlane, limit: i64) []AuditRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_audit_records(cp.store, limit) catch []
+}
+
+fn locked_list_secrets(cp: *ControlPlane) []SecretMeta in region {
+  return guarded_list_secrets(cp.store, &cp.lock)
+}
+
+fn locked_get_stored_secret(cp: *ControlPlane, ns: str, name: str, ok_out: *bool) str in region {
+  return guarded_get_stored_secret(cp.store, &cp.lock, ns, name, ok_out)
+}
+
+fn locked_list_operators(cp: *ControlPlane) []OperatorRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_operators(cp.store) catch []
+}
+
+fn locked_get_operator(cp: *ControlPlane, kind: str) OperatorRecord in region {
+  return guarded_get_operator(cp.store, &cp.lock, kind)
+}
+
+fn locked_verify_audit_chain(cp: *ControlPlane) AuditVerifyResult in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return verify_audit_chain(cp.store)
+}
+
+// Copies the next batch of local events and audit records to Postgres without holding `cp.lock`
+// during Postgres I/O.
+fn cp_copy_batch(cp: *ControlPlane) CopyBatch in region {
+  if !cp.ha.enabled { return .{} }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  if cp.event_origin.len == 0 { return .{} }
+  return .{
+    origin: #clone(cp.event_origin),
+    events: list_events_after(cp.store, cp.events_shared_upto, CopyBatchSize),
+    audit: list_audit_after(cp.store, cp.audit_shared_upto, CopyBatchSize),
+  }
+}
+
+fn cp_copy_now(cp: *ControlPlane) in region {
+  b := cp_copy_batch(cp)
+  if b.events.len == 0 && b.audit.len == 0 { return }
+  r := cp_copy_push(cp, &b)
+  sq.checkout(&cp.lock)
+  cp_copy_done_locked(cp, &b, r)
+  sq.checkin(&cp.lock)
+}
+
+// All Postgres network I/O runs outside `cp.lock`; SQLite reads/writes and in-memory state updates
+// run under short `cp.lock` checkouts.
+fn cp_seed_operators(cp: *ControlPlane) bool in region {
+  if !cp.ha.enabled { return true }
+  sq.checkout(&cp.lock)
+  already := cp.operators_seeded
+  if !already && local_meta_get(cp.store, "ha_operators_seeded") == "1" {
+    cp.operators_seeded = true
+    already = true
+  }
+  ops: []OperatorRecord = if already { [] } else { list_operators(cp.store) catch [] }
+  sq.checkin(&cp.lock)
+  if already { return true }
+  seed := ha_seed_operators_list(&cp.ha, ops)
+  if !seed.reached { return false }
+  cp_stop_if_refused(cp, seed.conflict)
+  sq.checkout(&cp.lock)
+  local_meta_set(cp.store, "ha_operators_seeded", "1")
+  cp.operators_seeded = true
+  sq.checkin(&cp.lock)
+  return true
+}
+
+fn cp_pull_shared(cp: *ControlPlane) bool in region {
+  if !cp.ha.enabled { return false }
+  if !cp_seed_operators(cp) {
+    sq.checkout(&cp.lock)
+    cp_refresh_revoked_locked(cp, false)
+    sq.checkin(&cp.lock)
+    return false
+  }
+  batch := ha_fetch_sync_batch(&cp.ha)
+  sq.checkout(&cp.lock)
+  changed := ha_apply_sync_batch_locked(&cp.ha, cp.store, &batch)
+  cp_refresh_revoked_locked(cp, false)
+  if changed { cp_bump_version_locked(cp) }
+  sq.checkin(&cp.lock)
+  return changed
+}
+
+fn cp_catch_up(cp: *ControlPlane) in region {
+  if !cp.ha.enabled { return }
+  _ = cp_pull_shared(cp)
+}
+
+fn cp_reload_shared(cp: *ControlPlane) in region {
+  if !cp.ha.enabled { return }
+  ha_force_resync(&cp.ha)
+  _ = cp_pull_shared(cp)
+  sq.checkout(&cp.lock)
+  cp_bump_version_locked(cp)
+  sq.checkin(&cp.lock)
+}
+
+fn cp_keep_origin(cp: *ControlPlane, tick: u64) in region {
+  if !cp.ha.enabled { return }
+  sq.checkout(&cp.lock)
+  cand := #clone(cp.origin_candidate)
+  ev_orig := #clone(cp.event_origin)
+  nonce := #clone(cp.origin_nonce)
+  holder := #clone(cp.origin_holder)
+  restarted := cp.origin_restarted
+  sq.checkin(&cp.lock)
+  if cand.len == 0 { return }
+  now := now_unix_secs()
+  if ev_orig.len > 0 {
+    if tick % 5 != 0 { return }
+    if ha_renew_origin(&cp.ha, ev_orig, nonce, now) == 0 {
+      console.eprintln("desk ha: another process took over this replica's origin '{}'; copying events and audit records under a new one", ev_orig)
+      cp_mint_origin(cp, false)
+    }
+    return
+  }
+  claim := ha_claim_origin(&cp.ha, cand, nonce, holder, restarted, now)
+  if !claim.ok { return }
+  if !claim.claimed {
+    console.eprintln("desk ha: another live process holds origin '{}' (one started from a copy of this state store); using a new origin", cand)
+    cp_mint_origin(cp, true)
+    return
+  }
+  ids := ha_origin_ids(&cp.ha, cand)
+  if !ids.ok { return }
+  sq.checkout(&cp.lock)
+  local_max_au := max_audit_id(cp.store)
+  local_max_ev := max_event_id(cp.store)
+  stale := ids.audit > local_max_au || ids.events > local_max_ev
+  if !stale && cp.origin_candidate == cand {
+    cp.event_origin = cp.origin_candidate
+  }
+  sq.checkin(&cp.lock)
+  if stale {
+    console.eprintln("desk ha: PostgreSQL holds records of origin '{}' this state store does not (it was restored from an older copy); using a new origin", cand)
+    cp_mint_origin(cp, true)
+  }
+}
+
+fn cp_mint_origin(cp: *ControlPlane, skip_existing: bool) {
+  region scratch {
+    origin := kit.random_hex(12) catch "000000000000000000000000"
+    sq.checkout(&cp.lock)
+    cp_mint_origin_with_locked(cp, origin, skip_existing)
+    sq.checkin(&cp.lock)
+  }
+}
+
+// --- Optional-guard store readers (guard == nil runs unlocked for CLI/single-threaded tests) ---
+
+fn guarded_latest_revision(store: *const StateStore, guard: *sq.Gate) RevisionRecord in region {
+  if guard != nil { sq.checkout(guard) }
+  defer if guard != nil { sq.checkin(guard) }
+  empty := RevisionRecord{ id: 0 }
+  return latest_revision(store) catch empty
+}
+
+fn guarded_list_nodes(store: *const StateStore, guard: *sq.Gate) []NodeRecord in region {
+  if guard != nil { sq.checkout(guard) }
+  defer if guard != nil { sq.checkin(guard) }
+  return list_nodes(store) catch []
+}
+
+fn guarded_get_operator(store: *const StateStore, guard: *sq.Gate, kind: str) OperatorRecord in region {
+  if guard != nil { sq.checkout(guard) }
+  defer if guard != nil { sq.checkin(guard) }
+  empty := OperatorRecord{}
+  return get_operator(store, kind) catch empty
+}
+
+fn guarded_list_secrets(store: *const StateStore, guard: *sq.Gate) []SecretMeta in region {
+  if guard != nil { sq.checkout(guard) }
+  defer if guard != nil { sq.checkin(guard) }
+  return list_secrets(store) catch []
+}
+
+fn guarded_get_secret_ciphertext(store: *const StateStore, guard: *sq.Gate, ns: str, name: str, found_out: *bool) str in region {
+  if guard != nil { sq.checkout(guard) }
+  found := true
+  cipher := get_secret_ciphertext(store, ns, name) catch {
+    found = false
+    break ""
+  }
+  if guard != nil { sq.checkin(guard) }
+  found_out.* = found
+  return cipher
+}
+
+fn guarded_get_stored_secret(store: *const StateStore, guard: *sq.Gate, ns: str, name: str, ok_out: *bool) str in region {
+  found := false
+  cipher := guarded_get_secret_ciphertext(store, guard, ns, name, &found)
+  if !found {
+    ok_out.* = false
+    return ""
+  }
+  plain := decrypt_secret_for_store(store, ns, name, cipher) catch {
+    ok_out.* = false
+    return ""
+  }
+  ok_out.* = true
+  return plain
+}
+
+// Folds SHA-256 of each workload's referenced secret values into `spec_hash` OUTSIDE `guard`.
+// Checks `pending_secrets` (secrets just generated by this change, not yet committed) before
+// reading ciphertext from SQLite under a brief `guard` checkout and decrypting outside.
+fn fold_secret_hashes_guarded(
+  store: *const StateStore,
+  guard: *sq.Gate,
+  cluster: *ClusterSpec,
+  pending_secrets: []const SecretCipher,
+) in region out {
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    region scratch {
+      refs := workload_secret_refs(w)
+      if refs.len == 0 { continue }
+      sb := strings.Builder{}
+      strings.push(&sb, w.spec_hash)
+      for s in refs {
+        ref := parse_secret_ref(w.namespace, s.value)
+        val: str = ""
+        if is_external_secret_ref(ref.name) {
+          if server_secret_ref_denial(ref.name, store.state_dir, store.protected_file).len == 0 {
+            val = resolve_explicit_external_secret(ref.namespace, ref.name) catch ""
+          }
+        } else {
+          from_pending := false
+          p_idx := pending_secrets.len
+          for p_idx > 0 {
+            p_idx -= 1
+            if pending_secrets[p_idx].namespace == ref.namespace && pending_secrets[p_idx].name == ref.name {
+              val = decrypt_secret_for_store(store, ref.namespace, ref.name, pending_secrets[p_idx].ciphertext) catch ""
+              from_pending = true
+              break
+            }
+          }
+          if !from_pending {
+            ok_s := false
+            val = guarded_get_stored_secret(store, guard, ref.namespace, ref.name, &ok_s)
+          }
+        }
+        strings.push_format(&sb, "|{}:{}={}", s.key, s.value, val)
+      }
+      in out {
+        w.spec_hash = short_hash(strings.bytes(&sb))
+      }
+    }
+  }
+}
+
+// --- Atomic Control-Plane Change Commit (zero Postgres I/O inside cp.lock) ---
+
+struct ChangeEvent {
+  namespace: str,
+  workload: str,
+  kind: str,
+  message: str,
+}
+
+struct ChangeAudit {
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+}
+
+struct SecretFpUpdate {
+  namespace: str,
+  workload: str,
+  fp: str,
+}
+
+struct PlannedChange {
+  replace_crs: bool,
+  crs: []const CustomResourceRecord,
+  replace_assigns: bool,
+  upsert_assigns_only: bool,
+  assigns: []const AssignmentRecord,
+  replace_dns: bool,
+  dns: []const DnsRecord,
+  rev_name: str,
+  rev_hash: str,
+  rev_dcf: str,
+  rev_note: str,
+  cordon_node: str,
+  fp_updates: []const SecretFpUpdate,
+  secrets: []const SecretCipher,
+  operator_secrets: []const SecretCipher,
+  events: []const ChangeEvent,
+  audits: []const ChangeAudit,
+  // Optional rollout-tracker update applied atomically with the commit (`cp_apply`).
+  update_rollout: bool,
+  prev_rev_id: i64,
+  prev_rev_hash: str,
+  rollout_timeout_secs: i64,
+  rollout_now: i64,
+}
+
+fn assignments_from_placements(placements: []const Placement, now: i64) []AssignmentRecord in region {
+  out := #alloc([]AssignmentRecord, placements.len)
+  for i in 0..placements.len {
+    p := &placements[i]
+    out[i] = .{
+      instance_id: p.instance_id,
+      node_name: p.node_name,
+      namespace: p.namespace,
+      workload: p.workload,
+      replica_index: p.replica_index,
+      spec_hash: p.spec_hash,
+      workload_dcf: p.workload_dcf,
+      status: "scheduled",
+      healthy: false,
+      port: p.port,
+      gpu_indices: p.gpu_indices,
+      updated_at: now,
+    }
+  }
+  return out
+}
+
+fn merge_updated_assignments(existing: []const AssignmentRecord, updates: []const AssignmentRecord) []AssignmentRecord in region {
+  out := #alloc([]AssignmentRecord, existing.len)
+  for i in 0..existing.len {
+    out[i] = existing[i]
+    for u in updates {
+      if u.instance_id == out[i].instance_id {
+        out[i] = u
+        break
+      }
+    }
+  }
+  return out
+}
+
+// Publishes a planned change to Postgres (under --pg-url) OUTSIDE `cp.lock`, then commits all
+// rows into SQLite in a single `cp.lock` transaction. On HA conflict/failure nothing is written
+// locally, operator secrets are kept, and shared state is reloaded outside `cp.lock`.
+fn cp_commit_change(cp: *ControlPlane, plan: *const PlannedChange, rev_id_out: *i64) i32 in region {
+  seqs := #alloc([]i64, plan.secrets.len)
+  for k in 0..seqs.len { seqs[k] = 0 }
+
+  if cp.ha.enabled {
+    ha_assigns: []const AssignmentRecord = if plan.replace_assigns {
+      plan.assigns
+    } else if plan.upsert_assigns_only {
+      merge_updated_assignments(locked_list_assignments(cp), plan.assigns)
+    } else {
+      locked_list_assignments(cp)
+    }
+    ha_dns: []const DnsRecord = if plan.replace_dns { plan.dns } else { locked_list_dns_records(cp) }
+    ha_crs: []const CustomResourceRecord = if plan.replace_crs { plan.crs } else { locked_list_custom_resources(cp) }
+    ha_rev := HaRevision{ name: plan.rev_name, canonical_dcf: plan.rev_dcf }
+    published := cp_publish_locked(cp, ha_assigns, ha_dns, ha_crs, ha_rev, plan.secrets, seqs)
+    if published != PublishOk {
+      if plan.operator_secrets.len > 0 {
+        sq.checkout(&cp.lock)
+        cp_keep_operator_secrets_locked(cp, plan.operator_secrets)
+        sq.checkin(&cp.lock)
+      }
+      cp_reload_shared(cp)
+      if published == PublishConflict { return ChangeRefused }
+      if published == PublishUnknown { return ChangeUnknown }
+      return ChangeUnshared
+    }
+  }
+
+  sq.checkout(&cp.lock)
+  if !store_begin(cp.store) {
+    sq.checkin(&cp.lock)
+    if cp.ha.enabled {
+      console.eprintln("desk server: a change shared through PostgreSQL could not start a local transaction; reloading the shared state")
+      cp_reload_shared(cp)
+      return ChangeNotStored
+    }
+    return ChangeNotStarted
+  }
+  if plan.cordon_node.len > 0 {
+    set_node_status(cp.store, plan.cordon_node, "cordoned") catch {}
+  }
+  for k in 0..plan.secrets.len {
+    s := &plan.secrets[k]
+    put_secret_ciphertext(cp.store, s.namespace, s.name, s.ciphertext) catch {}
+    if cp.ha.enabled && k < seqs.len {
+      note_secret_shared_seq(cp.store, s.namespace, s.name, seqs[k]) catch {}
+    }
+  }
+  if plan.replace_crs {
+    clear_custom_resources(cp.store) catch {}
+    for cr in plan.crs {
+      upsert_custom_resource(cp.store, &cr) catch {}
+    }
+  }
+  if plan.replace_assigns {
+    delete_all_assignments(cp.store) catch {}
+    for a in plan.assigns {
+      upsert_assignment(cp.store, &a) catch {}
+    }
+  } else if plan.upsert_assigns_only {
+    for a in plan.assigns {
+      upsert_assignment(cp.store, &a) catch {}
+    }
+  }
+  if plan.replace_dns {
+    clear_dns_records(cp.store) catch {}
+    for d in plan.dns {
+      upsert_dns_record(cp.store, &d) catch {}
+    }
+  }
+  for fp in plan.fp_updates {
+    put_secret_version_fp(cp.store, fp.namespace, fp.workload, fp.fp) catch {}
+  }
+  rev_id: i64 = 0
+  if plan.rev_name.len > 0 {
+    rev_id = save_revision(cp.store, plan.rev_name, plan.rev_hash, plan.rev_dcf, plan.rev_note) catch 0
+    if rev_id_out != nil { rev_id_out.* = rev_id }
+  }
+  for ev in plan.events {
+    record_event(cp.store, ev.namespace, ev.workload, ev.kind, ev.message) catch {}
+  }
+  for au in plan.audits {
+    if rev_id > 0 && (au.action == "apply" || au.action == "rollback") && au.outcome == "ok" {
+      det_buf: [128]u8
+      det := fmt.format_to(det_buf[..], "rev={} {}", rev_id, au.detail) catch au.detail
+      record_audit(cp.store, au.subject, au.action, au.target, au.outcome, det) catch {}
+    } else {
+      record_audit(cp.store, au.subject, au.action, au.target, au.outcome, au.detail) catch {}
+    }
+  }
+  committed := store_commit(cp.store)
+  if committed {
+    cp_bump_version_locked(cp)
+    if plan.update_rollout {
+      if plan.prev_rev_id > 0 && plan.prev_rev_hash != plan.rev_hash && plan.assigns.len > 0 {
+        cp.pending_rollout_rev = rev_id
+        if cp.prev_healthy_rev == 0 { cp.prev_healthy_rev = plan.prev_rev_id }
+        cp.rollout_started_at = plan.rollout_now
+        cp.rollout_timeout_secs = plan.rollout_timeout_secs
+        cp.last_rollout_state = "progressing"
+      } else if plan.prev_rev_id == 0 {
+        cp.pending_rollout_rev = 0
+        cp.prev_healthy_rev = rev_id
+        cp.last_rollout_state = "complete"
+      }
+    }
+  }
+  sq.checkin(&cp.lock)
+  if !committed {
+    if plan.operator_secrets.len > 0 {
+      sq.checkout(&cp.lock)
+      cp_keep_operator_secrets_locked(cp, plan.operator_secrets)
+      sq.checkin(&cp.lock)
+    }
+    if cp.ha.enabled {
+      console.eprintln("desk server: a change shared through PostgreSQL could not be committed to the local state store; reloading the shared state")
+      cp_reload_shared(cp)
+    }
+    return ChangeNotStored
+  }
+  return ChangeKept
+}
+
+// Bumps assignments version and publishes local assignments/DNS/CRs to Postgres outside `cp.lock`.
+fn cp_assignments_changed(cp: *ControlPlane) bool in region {
+  sq.checkout(&cp.lock)
+  cp_bump_version_locked(cp)
+  if !cp.ha.enabled {
+    sq.checkin(&cp.lock)
+    return true
+  }
+  assigns := list_assignments(cp.store) catch []
+  dns := list_dns_records(cp.store) catch []
+  crs := list_custom_resources(cp.store) catch []
+  sq.checkin(&cp.lock)
+  if cp_publish_locked(cp, assigns, dns, crs, .{}, [], []) == PublishOk { return true }
+  cp_reload_shared(cp)
+  return false
+}

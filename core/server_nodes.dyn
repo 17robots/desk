@@ -9,6 +9,7 @@ use "std/console"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/sync"
+use sq "vendor/sqlite"
 
 // Applies the `statuses` array of node `node_name`'s heartbeat. Only instances in `own_assigned`
 // (the assignments of that node) are accepted; namespace and workload come from the assignment, not
@@ -20,7 +21,24 @@ struct StatusChange {
   healthy: bool,
 }
 
-fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64, changes: *[..]StatusChange) usize in region {
+struct LiveMetricUpdate {
+  instance_id: str,
+  namespace: str,
+  workload: str,
+  cpu_pct: u32,
+  mem_mib: u64,
+  log_tail: str,
+}
+
+// Parses the `statuses` array of node `node_name`'s heartbeat OUTSIDE `cp.lock` so JSON walking,
+// map construction, and dynamic array pushes never contend on `cp.lock`.
+fn collect_node_statuses(
+  statuses: *const json.Value,
+  own_assigned: []const AssignmentRecord,
+  all_updates: *[..]StatusChange,
+  changes: *[..]StatusChange,
+  metric_updates: *[..]LiveMetricUpdate,
+) usize in region {
   ignored_n: usize = 0
   if !json.is_array(statuses) { return 0 }
   own_map: map[str]usize
@@ -40,11 +58,18 @@ fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json
       idx := own_map[iid] catch own_assigned.len
       if iid.len > 0 && idx < own_assigned.len {
         owner := &own_assigned[idx]
-        update_node_assignment_status(cp.store, node_name, iid, st, hl) catch {}
+        #push(all_updates, .{ instance_id: iid, status: st, healthy: hl })
         if owner.status != st || owner.healthy != hl {
           #push(changes, .{ instance_id: iid, status: st, healthy: hl })
         }
-        upsert_live_metric(cp, iid, node_name, owner.namespace, owner.workload, cpu_m, mem_m, log_t, now)
+        #push(metric_updates, .{
+          instance_id: iid,
+          namespace: owner.namespace,
+          workload: owner.workload,
+          cpu_pct: cpu_m,
+          mem_mib: mem_m,
+          log_tail: log_t,
+        })
       } else if iid.len > 0 {
         ignored_n += 1
       }
@@ -52,6 +77,35 @@ fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json
     item = item.next
   }
   return ignored_n
+}
+
+fn ingest_node_statuses_collect(
+  cp: *ControlPlane,
+  node_name: str,
+  statuses: *const json.Value,
+  own_assigned: []const AssignmentRecord,
+  changes: *[..]StatusChange,
+  metric_updates: *[..]LiveMetricUpdate,
+) usize in region {
+  all_updates: [..]StatusChange
+  ignored_n := collect_node_statuses(statuses, own_assigned, &all_updates, changes, metric_updates)
+  for u in all_updates[..] {
+    update_node_assignment_status(cp.store, node_name, u.instance_id, u.status, u.healthy) catch {}
+  }
+  return ignored_n
+}
+
+fn flush_live_metric_updates(cp: *ControlPlane, node_name: str, updates: []const LiveMetricUpdate, now: i64) {
+  for u in updates {
+    upsert_live_metric(cp, u.instance_id, node_name, u.namespace, u.workload, u.cpu_pct, u.mem_mib, u.log_tail, now)
+  }
+}
+
+fn ingest_node_statuses(cp: *ControlPlane, node_name: str, statuses: *const json.Value, own_assigned: []const AssignmentRecord, now: i64, changes: *[..]StatusChange) usize in region {
+  updates: [..]LiveMetricUpdate
+  ignored := ingest_node_statuses_collect(cp, node_name, statuses, own_assigned, changes, &updates)
+  flush_live_metric_updates(cp, node_name, updates[..], now)
+  return ignored
 }
 
 fn extract_persistent_vol_names(workload_dcf: str) []str in region out {
@@ -87,68 +141,92 @@ fn clone_str_slice(src: []const str) []str in region {
   return out
 }
 
-fn cp_assignment_vol_names_locked(cp: *ControlPlane, a: *const AssignmentRecord) []str in region {
-  if cp == nil { return extract_persistent_vol_names(a.workload_dcf) }
-  if !cp.vol_reqs_cache.initialized || cp.vol_reqs_cache.ver != cp.assignments_version {
-    cp.vol_reqs_cache = CpVolReqsCache{ ver: cp.assignments_version, initialized: true }
-  }
-  empty_vr := CachedVolReq{}
-  if (a.instance_id in cp.vol_reqs_cache.reqs) && (cp.vol_reqs_cache.reqs[a.instance_id] catch empty_vr).spec_hash == a.spec_hash {
-    return clone_str_slice((cp.vol_reqs_cache.reqs[a.instance_id] catch empty_vr).vol_names)
-  }
-  vols := extract_persistent_vol_names(a.workload_dcf)
-  in cp.vol_reqs_cache.mem {
-    cp.vol_reqs_cache.reqs[#clone(a.instance_id)] = .{
-      spec_hash: #clone(a.spec_hash),
-      vol_names: clone_str_slice(vols),
-    }
-  }
-  return vols
-}
-
 // The placements of `own` (node `node`'s) that may be handed to it now (`placement_volume_wait`).
 // Each one held back is recorded as `waiting_for_volume`, and one handed out again as `scheduled`
 // (until its agent reports it); the status changes are added to `changes` for the other replicas.
-fn hold_back_waiting_placements(store: *const StateStore, node: str, own: []const AssignmentRecord, changes: *[..]StatusChange) []AssignmentRecord in region {
-  return hold_back_waiting_placements_cached(nil, store, node, own, changes)
+fn hold_back_waiting_placements(store: *const StateStore, node: str, own: []const AssignmentRecord, changes: *[..]StatusChange) []const AssignmentRecord in region {
+  pvs: []PersistentVolumeRecord = if count_persistent_volumes(store) > 0 { list_persistent_volumes(store) catch [] } else { [] }
+  vol_updates: [..]StatusChange
+  ready := plan_waiting_placements(pvs, node, own, changes, &vol_updates)
+  for vu in vol_updates[..] {
+    update_node_assignment_status(store, node, vu.instance_id, vu.status, vu.healthy) catch {}
+  }
+  return ready
 }
 
-fn hold_back_waiting_placements_cached(cp: *ControlPlane, store: *const StateStore, node: str, own: []const AssignmentRecord, changes: *[..]StatusChange) []AssignmentRecord in region {
+// Computes which placements of `own` may be handed to `node` now OUTSIDE `cp.lock`, returning
+// ready placements and any status transitions to write back under a brief allocation-free lock.
+fn plan_waiting_placements(
+  pvs: []const PersistentVolumeRecord,
+  node: str,
+  own: []const AssignmentRecord,
+  changes: *[..]StatusChange,
+  vol_updates: *[..]StatusChange,
+) []const AssignmentRecord in region {
   if own.len == 0 { return [] }
-  pvs := list_persistent_volumes(store) catch []
+  if pvs.len == 0 {
+    has_waiting := false
+    for i in 0..own.len {
+      if own[i].status == PlacementWaitingForVolume {
+        has_waiting = true
+        break
+      }
+    }
+    if !has_waiting {
+      for c in changes[..] {
+        if c.status == PlacementWaitingForVolume {
+          has_waiting = true
+          break
+        }
+      }
+    }
+    if !has_waiting {
+      return own
+    }
+    chg_map: map[str]str
+    #reserve(&chg_map, changes.len)
+    for c in changes[..] {
+      chg_map[c.instance_id] = c.status
+    }
+    for i in 0..own.len {
+      a := &own[i]
+      st := chg_map[a.instance_id] catch a.status
+      if st == PlacementWaitingForVolume {
+        #push(vol_updates, .{ instance_id: a.instance_id, status: "scheduled", healthy: false })
+        #push(changes, .{ instance_id: a.instance_id, status: "scheduled", healthy: false })
+      }
+    }
+    return own
+  }
   chg_map: map[str]str
   #reserve(&chg_map, changes.len)
   for c in changes[..] {
     chg_map[c.instance_id] = c.status
   }
-  if pvs.len == 0 {
-    ready := #alloc([]AssignmentRecord, own.len)
-    for i in 0..own.len {
-      a := &own[i]
-      ready[i] = a.*
-      st := chg_map[a.instance_id] catch a.status
-      if st == PlacementWaitingForVolume {
-        update_node_assignment_status(store, node, a.instance_id, "scheduled", false) catch {}
-        #push(changes, .{ instance_id: a.instance_id, status: "scheduled", healthy: false })
-      }
-    }
-    return ready
-  }
   pv_map: map[str]usize
   #reserve(&pv_map, pvs.len)
+  pv_kcap: usize = 0
+  for i in 0..pvs.len { pv_kcap += pvs[i].namespace.len + 1 + pvs[i].name.len }
+  pv_kbuf := #alloc([]u8, pv_kcap)
+  pv_kpos: usize = 0
   for i in 0..pvs.len {
-    k := strings.format("{}\x00{}", pvs[i].namespace, pvs[i].name)
+    need := pvs[i].namespace.len + 1 + pvs[i].name.len
+    k := ns_name_key_buf(pv_kbuf[pv_kpos..pv_kpos + need], pvs[i].namespace, pvs[i].name)
+    pv_kpos += need
     pv_map[k] = i
   }
   ready := #alloc([]AssignmentRecord, own.len)
   ready_n: usize = 0
   for i in 0..own.len {
     a := &own[i]
-    // A status the agent just reported counts, not the one read before it.
     st := chg_map[a.instance_id] catch a.status
     next := ""
-    vol_names := cp_assignment_vol_names_locked(cp, a)
-    if placement_volume_wait_indexed(pvs, &pv_map, a.namespace, vol_names, node).len == 0 {
+    wait_len: usize = 0
+    region scratch {
+      vol_names := extract_persistent_vol_names(a.workload_dcf)
+      wait_len = placement_volume_wait_indexed(pvs, &pv_map, a.namespace, vol_names, node).len
+    }
+    if wait_len == 0 {
       ready[ready_n] = a.*
       ready_n += 1
       if st == PlacementWaitingForVolume { next = "scheduled" }
@@ -156,7 +234,7 @@ fn hold_back_waiting_placements_cached(cp: *ControlPlane, store: *const StateSto
       next = PlacementWaitingForVolume
     }
     if next.len > 0 {
-      update_node_assignment_status(store, node, a.instance_id, next, false) catch {}
+      #push(vol_updates, .{ instance_id: a.instance_id, status: next, healthy: false })
       #push(changes, .{ instance_id: a.instance_id, status: next, healthy: false })
     }
   }
@@ -179,60 +257,129 @@ fn live_metric_set_log(m: *LiveMetric, log_tail: str) in region {
 }
 
 fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
-  region scratch {
-    push_delta: str = ""
-    push_reset := false
-    push_offset: u64 = 0
+  push_delta: str = ""
+  push_reset := false
+  push_offset: u64 = 0
 
-    sync.lock(&cp.metrics_lock)
-    idx := cp.metrics_cache.index[iid] catch cp.metrics_cache.items.len
-    if idx < cp.metrics_cache.items.len {
-      m := &cp.metrics_cache.items[idx]
+  // Fast path: update an existing entry in-place with zero allocations when its log buffer fits.
+  handled := false
+  sync.lock(&cp.metrics_lock)
+  idx := cp.metrics_cache.index[iid] catch cp.metrics_cache.items.len
+  if idx < cp.metrics_cache.items.len {
+    m := &cp.metrics_cache.items[idx]
+    if log_tail.len == 0 || m.log_tail == log_tail || log_tail.len <= m.log_buf.len {
       m.cpu_pct = cpu
       m.mem_mib = mem_m
       if log_tail.len > 0 && m.log_tail != log_tail {
         d := compute_log_delta(m.log_tail, log_tail)
         if d.delta.len > 0 {
-          push_delta = #clone(d.delta)
+          push_delta = d.delta
           push_reset = d.reset
         }
-        in cp.metrics_cache.mem {
-          live_metric_set_log(m, log_tail)
-        }
+        _ = slice_ops.copy(m.log_buf[..log_tail.len], log_tail)
+        m.log_tail = #cast(str, m.log_buf[..log_tail.len])
         m.log_offset += d.delta.len
         m.log_dirty = true
         if push_delta.len > 0 { push_offset = m.log_offset }
       }
       m.updated_at = now
-    } else {
-      in cp.metrics_cache.mem {
-        lm := LiveMetric{
-          instance_id: #clone(iid),
-          node_name: #clone(node),
-          namespace: #clone(ns),
-          workload: #clone(wl),
-          cpu_pct: cpu,
-          mem_mib: mem_m,
-          log_offset: log_tail.len,
-          updated_at: now,
-          log_dirty: log_tail.len > 0,
-        }
-        live_metric_set_log(&lm, log_tail)
-        new_i := cp.metrics_cache.items.len
-        #push(&cp.metrics_cache.items, lm)
-        cp.metrics_cache.index[cp.metrics_cache.items[new_i].instance_id] = new_i
-      }
-      if log_tail.len > 0 {
-        push_delta = #clone(log_tail)
-        push_reset = true
-        push_offset = log_tail.len
-      }
+      handled = true
     }
-    sync.unlock(&cp.metrics_lock)
+  }
+  sync.unlock(&cp.metrics_lock)
 
-    if push_delta.len > 0 {
-      cp_publish_log_delta(cp, ns, wl, iid, node, push_delta, push_reset, push_offset)
+  if !handled {
+    // Slow path: brand-new instance or log_buf needs growth. Rebuild outside metrics_lock via CoW.
+    for _ in 0..8 {
+      swapped := false
+      old := CpMetricsCache{}
+      region scratch {
+        snap_gen: u64 = 0
+        snap := snapshot_metrics_cache(cp, &snap_gen)
+        next := CpMetricsCache{ gen: snap_gen + 1 }
+        found := false
+        cand_delta: str = ""
+        cand_reset := false
+        cand_offset: u64 = 0
+        in next.mem {
+          #reserve(&next.items, snap.len + 1)
+          #reserve(&next.index, snap.len + 1)
+          for i in 0..snap.len {
+            m := &snap[i]
+            if m.instance_id == iid {
+              found = true
+              lm := LiveMetric{
+                instance_id: #clone(m.instance_id),
+                node_name: #clone(m.node_name),
+                namespace: #clone(m.namespace),
+                workload: #clone(m.workload),
+                cpu_pct: cpu,
+                mem_mib: mem_m,
+                log_offset: m.log_offset,
+                updated_at: now,
+                log_dirty: m.log_dirty,
+              }
+              if log_tail.len > 0 && m.log_tail != log_tail {
+                d := compute_log_delta(m.log_tail, log_tail)
+                if d.delta.len > 0 {
+                  cand_delta = d.delta
+                  cand_reset = d.reset
+                }
+                live_metric_set_log(&lm, log_tail)
+                lm.log_offset += d.delta.len
+                lm.log_dirty = true
+                if cand_delta.len > 0 { cand_offset = lm.log_offset }
+              } else {
+                live_metric_set_log(&lm, m.log_tail)
+              }
+              new_i := next.items.len
+              #push(&next.items, lm)
+              next.index[next.items[new_i].instance_id] = new_i
+            } else {
+              metrics_cache_push_cloned(&next, m)
+            }
+          }
+          if !found {
+            entry := LiveMetric{
+              instance_id: iid,
+              node_name: node,
+              namespace: ns,
+              workload: wl,
+              cpu_pct: cpu,
+              mem_mib: mem_m,
+              log_tail: log_tail,
+              log_offset: log_tail.len,
+              updated_at: now,
+              log_dirty: log_tail.len > 0,
+            }
+            metrics_cache_push_cloned(&next, &entry)
+            if log_tail.len > 0 {
+              cand_delta = log_tail
+              cand_reset = true
+              cand_offset = log_tail.len
+            }
+          }
+        }
+        sync.lock(&cp.metrics_lock)
+        if cp.metrics_cache.gen == snap_gen {
+          old = #take(&cp.metrics_cache)
+          cp.metrics_cache = #take(&next)
+          swapped = true
+        }
+        sync.unlock(&cp.metrics_lock)
+        if swapped {
+          push_delta = cand_delta
+          push_reset = cand_reset
+          push_offset = cand_offset
+        }
+      }
+      _ = &old
+      if swapped { break }
     }
+  }
+
+  if push_delta.len > 0 {
+    cp_publish_log_delta(cp, ns, wl, iid, node, push_delta, push_reset, push_offset)
   }
 }
 
@@ -247,9 +394,7 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       try send_json(res, 403, json_err("RBAC denied: cluster-wide read permission required"))
       return
     }
-    sync.lock(&cp.lock)
-    nodes := list_nodes(cp.store) catch []
-    sync.unlock(&cp.lock)
+    nodes := locked_list_nodes(cp)
     now := now_unix_secs()
     b := strings.Builder{}
     strings.push(&b, "{\"nodes\":[")
@@ -315,10 +460,7 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
       if !may_join && cp.bootstrap_subject.len > 0 {
         // Before the first apply there is no RBAC policy yet: the bootstrap subject may join nodes so
         // that its first manifest can be scheduled.
-        sync.lock(&cp.lock)
-        empty_rev := RevisionRecord{ id: 0 }
-        active := latest_revision(cp.store) catch empty_rev
-        sync.unlock(&cp.lock)
+        active := locked_latest_revision(cp)
         may_join = is_bootstrap_subject(cp.bootstrap_subject, effective_rbac_subject(&auth, req), active.id)
       }
     }
@@ -329,8 +471,7 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     node_token: str = if cp.node_key.len > 0 { mint_node_credential(cp.node_key, name) } else { "" }
 
     now := now_unix_secs()
-    sync.lock(&cp.lock)
-    existing_nodes := list_nodes(cp.store) catch []
+    existing_nodes := locked_list_nodes(cp)
     overlay_ip := assign_overlay_ip(existing_nodes, name)
     // Re-registration (e.g. an agent restart) must not un-cordon a node: like heartbeats, it keeps
     // `cordoned`; only `desk uncordon` makes the node schedulable again.
@@ -355,14 +496,19 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
       wg_pubkey: wg_pubkey,
       overlay_ip: overlay_ip,
     }
-    upsert_node(cp.store, &node) catch {
-      sync.unlock(&cp.lock)
+    join_msg := strings.format("node {} ({}, overlay {}) joined", name, address, overlay_ip)
+    upserted := true
+    sq.checkout(&cp.lock)
+    upsert_node(cp.store, &node) catch { upserted = false }
+    if upserted {
+      cp_bump_version_locked(cp)
+      record_event(cp.store, "system", name, "node_join", join_msg) catch {}
+    }
+    sq.checkin(&cp.lock)
+    if !upserted {
       try send_json(res, 500, json_err("failed to register node"))
       return
     }
-    cp_bump_version_locked(cp)
-    record_event(cp.store, "system", name, "node_join", strings.format("node {} ({}, overlay {}) joined", name, address, overlay_ip)) catch {}
-    sync.unlock(&cp.lock)
     if cp.ha.enabled {
       ha_upsert_node(&cp.ha, &node)
     }
@@ -389,35 +535,48 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
   for c in changes {
     ha_set_assignment_status(&cp.ha, node_name, c.instance_id, c.status, c.healthy, now)
   }
-  reported: [..]LiveMetric
-  sync.lock(&cp.metrics_lock)
   rep_n: usize = 0
+  rep_bytes: usize = 0
+  sync.lock(&cp.metrics_lock)
   for i in 0..cp.metrics_cache.items.len {
     m := &cp.metrics_cache.items[i]
-    if m.updated_at == now && m.node_name == node_name { rep_n += 1 }
+    if m.updated_at == now && m.node_name == node_name {
+      rep_n += 1
+      rep_bytes += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+      if m.log_dirty { rep_bytes += m.log_tail.len }
+    }
   }
-  #reserve(&reported, rep_n)
+  sync.unlock(&cp.metrics_lock)
+  if rep_n == 0 { return }
+  reported := #alloc([]LiveMetric, rep_n + 4)
+  rep_buf := #alloc([]u8, rep_bytes + 4096)
+  written: usize = 0
+  rpos: usize = 0
+  sync.lock(&cp.metrics_lock)
   for i in 0..cp.metrics_cache.items.len {
     m := &cp.metrics_cache.items[i]
     if m.updated_at != now || m.node_name != node_name { continue }
-    lt: str = if m.log_dirty { #clone(m.log_tail) } else { "" }
+    if written >= reported.len { break }
+    lt: str = if m.log_dirty { copy_str_append(rep_buf, &rpos, m.log_tail) } else { "" }
     m.log_dirty = false
-    #push(&reported, .{
-      instance_id: #clone(m.instance_id),
-      node_name: #clone(m.node_name),
-      namespace: #clone(m.namespace),
-      workload: #clone(m.workload),
+    reported[written] = .{
+      instance_id: copy_str_append(rep_buf, &rpos, m.instance_id),
+      node_name: copy_str_append(rep_buf, &rpos, m.node_name),
+      namespace: copy_str_append(rep_buf, &rpos, m.namespace),
+      workload: copy_str_append(rep_buf, &rpos, m.workload),
       cpu_pct: m.cpu_pct,
       mem_mib: m.mem_mib,
       log_tail: lt,
       updated_at: m.updated_at,
-    })
+    }
+    written += 1
   }
   sync.unlock(&cp.metrics_lock)
-  if ha_share_live_metrics(&cp.ha, reported[..]) { return }
+  if written == 0 { return }
+  if ha_share_live_metrics(&cp.ha, reported[..written]) { return }
   // Not written: send the log tails again with the next heartbeat.
   sync.lock(&cp.metrics_lock)
-  for r in reported[..] {
+  for r in reported[..written] {
     if r.log_tail.len == 0 { continue }
     idx := cp.metrics_cache.index[r.instance_id] catch cp.metrics_cache.items.len
     if idx < cp.metrics_cache.items.len { cp.metrics_cache.items[idx].log_dirty = true }
@@ -455,28 +614,31 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     // Jobs are claimed in the shared store, so a node gets them through whichever replica it asks.
     pending_execs_json := cp_take_pending_execs(cp, node_name)
 
-    sync.lock(&cp.lock)
     // A job is for a replica the replica that queued it had already placed, which this one may not
     // have pulled yet (a cron run due the minute of an apply): the node is sent the assignments with
     // it, so they are caught up first, or it would refuse the job as one for a replica it does not hold.
-    if pending_execs_json.len > 2 { cp_catch_up_locked(cp) }
+    if pending_execs_json.len > 2 { cp_catch_up(cp) }
+
+    // Fetch this node's assignments and parse reported statuses OUTSIDE cp.lock.
+    now_hb := now_unix_secs()
+    own_assigned := locked_list_node_assignments(cp, node_name)
+    all_status_updates: [..]StatusChange
+    status_changes: [..]StatusChange
+    metric_updates: [..]LiveMetricUpdate
+    ignored_n := collect_node_statuses(json.object_get(parsed, "statuses"), own_assigned, &all_status_updates, &status_changes, &metric_updates)
+
+    sq.checkout(&cp.lock)
     if !store_begin(cp.store) {
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
       return
     }
     touch_node_heartbeat_full(cp.store, node_name, cpu_used, mem_used, gpu_used, wg_pubkey) catch {}
-
-    // Update status & live CPU/RAM metrics of the instances this worker reports, in one batched
-    // transaction. Only instances assigned to THIS node are accepted, and their namespace and workload
-    // come from the assignment, never from the payload, so a node cannot forge another node's or
-    // namespace's status, logs or CPU metrics (which drive the autoscaler).
-    now_hb := now_unix_secs()
-    own_assigned := list_node_assignments(cp.store, node_name) catch []
-    status_changes: [..]StatusChange
-    ignored_n := ingest_node_statuses(cp, node_name, json.object_get(parsed, "statuses"), own_assigned, now_hb, &status_changes)
+    for u in all_status_updates[..] {
+      update_node_assignment_status(cp.store, node_name, u.instance_id, u.status, u.healthy) catch {}
+    }
     if !store_commit(cp.store) {
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 500, json_err("the heartbeat could not be saved to this server's state store"))
       return
     }
@@ -487,17 +649,29 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
         console.eprintln("desk server: ignored {} heartbeat status(es) from node '{}' for instances not assigned to it (logged once; see desk_ignored_heartbeat_statuses_total)", ignored_n, node_name)
       }
     }
+    pv_cnt := count_persistent_volumes(cp.store)
+    base_ver := cp.assignments_version
+    state_dir := cp.store.state_dir
+    protected_file := cp.store.protected_file
+    sq.checkin(&cp.lock)
 
     // Placements whose persistent volume is not ready on this node yet (being attached or moved,
     // say right after a failover) are held back from it. While one is, the node is told version 0,
-    // so its next heartbeat gets the full set again rather than "unchanged". A held-back placement
-    // is recorded as `waiting_for_volume` (the status API adds the reason), and as `scheduled`
-    // again once it is handed out, until the agent reports it.
-    ready := hold_back_waiting_placements_cached(cp, cp.store, node_name, own_assigned, &status_changes)
+    // so its next heartbeat gets the full set again rather than "unchanged".
+    pvs := if pv_cnt > 0 { locked_list_persistent_volumes(cp) } else { [] }
+    vol_updates: [..]StatusChange
+    ready := plan_waiting_placements(pvs, node_name, own_assigned, &status_changes, &vol_updates)
+    if vol_updates.len > 0 {
+      sq.checkout(&cp.lock)
+      for vu in vol_updates[..] {
+        update_node_assignment_status(cp.store, node_name, vu.instance_id, vu.status, vu.healthy) catch {}
+      }
+      sq.checkin(&cp.lock)
+    }
     held_back := own_assigned.len - ready.len
-    cur_ver: u64 = if held_back > 0 { 0 } else { cp.assignments_version }
+    cur_ver: u64 = if held_back > 0 { 0 } else { base_ver }
     if client_ver > 0 && client_ver == cur_ver {
-      sync.unlock(&cp.lock)
+      flush_live_metric_updates(cp, node_name, metric_updates[..], now_hb)
       ha_share_heartbeat(cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes[..])
       try send_json(res, 200, strings.format("{{\"unchanged\":true,\"version\":{},\"pending_execs\":{}}}", cur_ver, pending_execs_json))
       return
@@ -505,11 +679,9 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 
     // Return all desired assignments currently scheduled to this node + least-privilege resolved secrets + DNS + WireGuard mesh peers.
     assigned := ready
-    dns_recs := list_dns_records(cp.store) catch []
-    all_nodes := list_nodes(cp.store) catch []
-    state_dir := cp.store.state_dir
-    protected_file := cp.store.protected_file
-    sync.unlock(&cp.lock)
+    dns_recs := locked_list_dns_records(cp)
+    all_nodes := locked_list_nodes(cp)
+    flush_live_metric_updates(cp, node_name, metric_updates[..], now_hb)
     ha_share_heartbeat(cp, node_name, cpu_used, mem_used, gpu_used, wg_pubkey, now_hb, status_changes[..])
 
     // Build mesh topology, parse assigned workload DCFs, and collect needed secrets OUTSIDE cp.lock.
@@ -518,6 +690,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     stored_keys: [..]SecretRef
     for i in 0..assigned.len {
       a := &assigned[i]
+      if !strings.contains(a.workload_dcf, "secret") { continue }
       region scratch {
         pw := parse_workload_source(a.workload_dcf)
         if pw.ok {
@@ -546,23 +719,15 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       }
     }
 
-    // Fetch only the unique stored secrets referenced by this node's assignments under a brief lock.
+    // Fetch only the unique stored secrets referenced by this node's assignments (copying ciphertexts
+    // under a brief allocation-free lock and decrypting outside cp.lock).
     stored_vals := #alloc([]str, stored_keys.len)
     stored_ok := #alloc([]bool, stored_keys.len)
-    if stored_keys.len > 0 {
-      sync.lock(&cp.lock)
-      for k in 0..stored_keys.len {
-        sk := stored_keys[k]
-        ok_s := true
-        empty_val: str = ""
-        val := get_stored_secret(cp.store, sk.namespace, sk.name) catch {
-          ok_s = false
-          break empty_val
-        }
-        stored_vals[k] = val
-        stored_ok[k] = ok_s
-      }
-      sync.unlock(&cp.lock)
+    for k in 0..stored_keys.len {
+      sk := stored_keys[k]
+      ok_s := false
+      stored_vals[k] = locked_get_stored_secret(cp, sk.namespace, sk.name, &ok_s)
+      stored_ok[k] = ok_s
     }
 
     // Secrets are resolved only for the workloads assigned to THIS node (the caller proved it is that
@@ -578,12 +743,17 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     has_err_updates := false
     for i in 0..assigned.len {
       a := &assigned[i]
+      secret_errs[i] = ""
+      refs := refs_per_assign[i]
+      if refs.len == 0 {
+        resolved_sec_json[i] = "{}"
+        resolved_files_json[i] = "{}"
+        continue
+      }
       sb := strings.Builder{}
       strings.push(&sb, "{")
       fb := strings.Builder{}
       strings.push(&fb, "{")
-      secret_errs[i] = ""
-      refs := refs_per_assign[i]
       if refs.len > 0 {
         first_s := true
         first_f := true
@@ -652,14 +822,14 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       }
     }
     if has_err_updates {
-      sync.lock(&cp.lock)
+      sq.checkout(&cp.lock)
       for i in 0..assigned.len {
         a := &assigned[i]
         if secret_errs[i].len > 0 && a.status != secret_errs[i] {
           update_node_assignment_status(cp.store, node_name, a.instance_id, secret_errs[i], false) catch {}
         }
       }
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
     }
 
     b := strings.Builder{}
@@ -733,11 +903,12 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
       try send_json(res, 400, json_err("missing node name"))
       return
     }
-    sync.lock(&cp.lock)
+    cordon_msg := strings.format("cordoned node '{}'", node_name)
+    sq.checkout(&cp.lock)
     set_node_status(cp.store, node_name, "cordoned") catch {}
-    record_event(cp.store, "system", node_name, "node_cordon", strings.format("cordoned node '{}'", node_name)) catch {}
+    record_event(cp.store, "system", node_name, "node_cordon", cordon_msg) catch {}
     record_audit(cp.store, auth.subject, "cordon", node_name, "ok", "status=cordoned") catch {}
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     ha_set_node_status(&cp.ha, node_name, "cordoned")
     console.println("desk server: cordoned node '{}'", node_name)
     try send_json(res, 200, strings.format("{{\"node\":{},\"status\":\"cordoned\"}}", json.write_string(node_name)))
@@ -760,11 +931,12 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 400, json_err("missing node name"))
       return
     }
-    sync.lock(&cp.lock)
+    uncordon_msg := strings.format("uncordoned node '{}'", node_name)
+    sq.checkout(&cp.lock)
     set_node_status(cp.store, node_name, "ready") catch {}
-    record_event(cp.store, "system", node_name, "node_uncordon", strings.format("uncordoned node '{}'", node_name)) catch {}
+    record_event(cp.store, "system", node_name, "node_uncordon", uncordon_msg) catch {}
     record_audit(cp.store, auth.subject, "uncordon", node_name, "ok", "status=ready") catch {}
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     ha_set_node_status(&cp.ha, node_name, "ready")
     console.println("desk server: uncordoned node '{}'", node_name)
     try send_json(res, 200, strings.format("{{\"node\":{},\"status\":\"ready\"}}", json.write_string(node_name)))
@@ -801,95 +973,74 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     attach_err := ""
     for attempt in 0..2 {
       region attempt_mem {
-        sync.lock(&cp.lock)
-        cp_catch_up_locked(cp)
-        empty_rev := RevisionRecord{ id: 0 }
-        rev := latest_revision(cp.store) catch empty_rev
+        cp_catch_up(cp)
+        rev := locked_latest_revision(cp)
         if rev.id == 0 || rev.canonical_dcf.len == 0 {
+          drain_ev := strings.format("drained node '{}' (no active revision)", node_name)
+          sq.checkout(&cp.lock)
           set_node_status(cp.store, node_name, "cordoned") catch {}
-          record_event(cp.store, "system", node_name, "node_drain", strings.format("drained node '{}' (no active revision)", node_name)) catch {}
+          record_event(cp.store, "system", node_name, "node_drain", drain_ev) catch {}
           record_audit(cp.store, auth.subject, "drain", node_name, "ok", "moved=0") catch {}
-          sync.unlock(&cp.lock)
+          sq.checkin(&cp.lock)
           ha_set_node_status(&cp.ha, node_name, "cordoned")
           try send_json(res, 200, strings.format("{{\"node\":{},\"status\":\"cordoned\",\"moved\":0}}", json.write_string(node_name)))
           return
         }
         loaded := parse_stored_cluster_source(rev.canonical_dcf, "drain.dcf")
         if !loaded.ok {
-          sync.unlock(&cp.lock)
           try send_json(res, 500, json_err(loaded.error))
           return
         }
-        // Cordoning, the secrets the expansion stores, the new placements, the event and the audit
-        // entry are one change: kept together, or rolled back when it is refused.
-        if !store_begin(cp.store) {
-          sync.unlock(&cp.lock)
-          try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
-          return
-        }
         cs := cp_change_secrets()
-        expanded := cp_expand_in_change_locked(cp, &loaded.cluster, cs)
+        expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, cs, &loaded.cluster, false)
         if !expanded.ok {
-          cp_drop_change_locked(cp, cs)
-          sync.unlock(&cp.lock)
+          if cs.operator.len > 0 {
+            sq.checkout(&cp.lock)
+            cp_keep_operator_secrets_locked(cp, cs.operator[..])
+            sq.checkin(&cp.lock)
+          }
           try send_json(res, 500, json_err(expanded.error))
           return
         }
         if !force_drain {
-          cur_assigns := list_assignments(cp.store) catch []
+          cur_assigns := locked_list_assignments(cp)
           pdb_err := check_disruption_budget(&expanded.cluster, cur_assigns, node_name)
           if pdb_err.len > 0 {
-            cp_drop_change_locked(cp, cs)
+            sq.checkout(&cp.lock)
+            cp_keep_operator_secrets_locked(cp, cs.operator[..])
             record_audit(cp.store, auth.subject, "drain", node_name, "denied_pdb", pdb_err) catch {}
-            sync.unlock(&cp.lock)
+            sq.checkin(&cp.lock)
             try send_json(res, 409, json_err(pdb_err))
             return
           }
         }
-        set_node_status(cp.store, node_name, "cordoned") catch {}
-        fold_secret_hashes(cp.store, &expanded.cluster)
-        nodes := list_nodes(cp.store) catch []
+        fold_secret_hashes_guarded(cp.store, &cp.lock, &expanded.cluster, cs.written[..])
+        nodes := locked_list_nodes(cp)
+        // Schedule as if `node_name` is cordoned, without writing the cordon until commit!
+        sched_nodes := #alloc([]NodeRecord, nodes.len)
+        for ni in 0..nodes.len {
+          sched_nodes[ni] = nodes[ni]
+          if sched_nodes[ni].name == node_name { sched_nodes[ni].status = "cordoned" }
+        }
         now := now_unix_secs()
+        sq.checkout(&cp.lock)
         ttl := cp.cloud_cfg.node_ttl_secs
+        sq.checkin(&cp.lock)
         if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
-        sched := schedule_cluster(&expanded.cluster, nodes, now, ttl)
+        sched := schedule_cluster(&expanded.cluster, sched_nodes, now, ttl)
         if !sched.ok {
-          cp_drop_change_locked(cp, cs)
-          sync.unlock(&cp.lock)
+          if cs.operator.len > 0 {
+            sq.checkout(&cp.lock)
+            cp_keep_operator_secrets_locked(cp, cs.operator[..])
+            sq.checkin(&cp.lock)
+          }
           try send_json(res, 409, json_err(strings.format("cannot drain '{}': {}", node_name, sched.error)))
           return
         }
 
-        delete_all_assignments(cp.store) catch {}
-        for p in sched.placements {
-          a := AssignmentRecord{
-            instance_id: p.instance_id,
-            node_name: p.node_name,
-            namespace: p.namespace,
-            workload: p.workload,
-            replica_index: p.replica_index,
-            spec_hash: p.spec_hash,
-            workload_dcf: p.workload_dcf,
-            status: "scheduled",
-            healthy: false,
-            port: p.port,
-            gpu_indices: p.gpu_indices,
-            updated_at: now,
-          }
-          upsert_assignment(cp.store, &a) catch {}
-        }
-        clear_dns_records(cp.store) catch {}
-        dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
-        for d in dns_recs {
-          upsert_dns_record(cp.store, &d) catch {}
-        }
-        record_event(cp.store, "system", node_name, "node_drain", strings.format("drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len)) catch {}
-        record_audit(cp.store, auth.subject, "drain", node_name, "ok", strings.format("placements={}", sched.placements.len)) catch {}
         // The volumes the new placements need that are attached nowhere are attached before the
-        // drain is published; the node's own are fenced and moved after (`VolumeLedger.defer_moves`),
-        // and no agent is sent a replica before its volume is there (`placement_volume_wait`). What is
-        // done on the backend is recorded whatever becomes of the drain (see `VolumeLedger`).
-        vl := cp_volume_ledger(cp, true)
+        // drain is published; the node's own are fenced and moved after (`VolumeLedger.defer_moves`).
+        vl := cp_volume_ledger_releasing(cp)
         vl.plan_only = attempt == 0
         vl.defer_moves = true
         _ = csi_detach_node_volumes(cp.store, &vl, node_name)
@@ -901,9 +1052,11 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           ""
         }
         if vl.needs_work {
-          // Not inside this change: dropped, the volumes are fenced and attached with cp.lock let go
-          // around each claim and backend call, and the drain is planned again on what they became.
-          cp_drop_change_locked(cp, cs)
+          if cs.operator.len > 0 {
+            sq.checkout(&cp.lock)
+            cp_keep_operator_secrets_locked(cp, cs.operator[..])
+            sq.checkin(&cp.lock)
+          }
           rl := cp_volume_ledger_releasing(cp)
           rl.defer_moves = true
           _ = csi_detach_node_volumes(cp.store, &rl, node_name)
@@ -911,38 +1064,60 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
             vol_err = reconcile_cluster_volumes(cp.store, &rl, &expanded.cluster, sched.placements)
           }
           if rl.outcome != VolumeWritten {
-            cp_reload_shared_locked(cp)
-            sync.unlock(&cp.lock)
+            cp_reload_shared(cp)
             msg := HaConflictError
             if rl.outcome != VolumeConflict { msg = "the shared volume records could not be reached; the node was not drained, retry it" }
             try send_json(res, volume_claim_status(rl.outcome), json_err(msg))
             return
           }
           in req_mem { attach_err = #clone(vol_err) }
-          sync.unlock(&cp.lock)
           continue
         }
         if vl.outcome != VolumeWritten {
-          // Another replica changed a volume first (or the shared records could not be reached): the
-          // drain is planned on a stale copy, so it is not applied.
-          cp_drop_change_locked(cp, cs)
-          volume_ledger_flush(cp.store, &vl)
-          cp_reload_shared_locked(cp)
-          sync.unlock(&cp.lock)
+          if cs.operator.len > 0 {
+            sq.checkout(&cp.lock)
+            cp_keep_operator_secrets_locked(cp, cs.operator[..])
+            sq.checkin(&cp.lock)
+          }
+          cp_reload_shared(cp)
           msg := HaConflictError
           if vl.outcome != VolumeConflict { msg = "the shared volume records could not be reached; the node was not drained, retry it" }
           try send_json(res, volume_claim_status(vl.outcome), json_err(msg))
           return
         }
         if vol_err.len > 0 { console.eprintln("desk server: drain of '{}': {}", node_name, vol_err) }
-        change := cp_finish_expanded_change_locked(cp, .{}, cs)
-        volume_ledger_flush(cp.store, &vl)
+
+        assigns := assignments_from_placements(sched.placements, now)
+        dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
+        evs: [1]ChangeEvent = [.{
+          namespace: "system",
+          workload: node_name,
+          kind: "node_drain",
+          message: strings.format("drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len),
+        }]
+        audits: [1]ChangeAudit = [.{
+          subject: auth.subject,
+          action: "drain",
+          target: node_name,
+          outcome: "ok",
+          detail: strings.format("placements={}", sched.placements.len),
+        }]
+        plan := PlannedChange{
+          replace_assigns: true,
+          assigns: assigns,
+          replace_dns: true,
+          dns: dns_recs,
+          cordon_node: node_name,
+          secrets: cs.written[..],
+          operator_secrets: cs.operator[..],
+          events: evs[..],
+          audits: audits[..],
+        }
+        change := cp_commit_change(cp, &plan, nil)
         if change != ChangeKept {
-          sync.unlock(&cp.lock)
           try send_json(res, change_status(change), json_err(change_error(change)))
           return
         }
-        sync.unlock(&cp.lock)
         ha_set_node_status(&cp.ha, node_name, "cordoned")
         if vl.moves_deferred > 0 { cp_move_published_volumes(cp, node_name) }
         console.println("desk server: drained node '{}' ({} placement(s) rescheduled onto remaining nodes)", node_name, sched.placements.len)

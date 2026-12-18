@@ -66,24 +66,38 @@ fn parse_ipv4_octets(ip_str: str, out: *[4]u8) bool {
   return true
 }
 
-// Decodes a DNS QNAME starting at `offset` in `pkt`; returns (name, next_offset).
-fn dns_decode_qname(pkt: []const u8, offset: usize, next_out: *usize) str in region {
-  b := strings.Builder{}
+// Allocation-free DNS QNAME decoder into a caller-supplied buffer.
+fn dns_decode_qname_into(pkt: []const u8, offset: usize, dst: []u8, next_out: *usize) str {
   pos := offset
+  out_n: usize = 0
   first := true
   for pos < pkt.len {
     l := #cast(usize, pkt[pos])
     pos += 1
     if l == 0 {
       next_out.* = pos
-      return strings.text(&b)
+      return #cast(str, dst[..out_n])
     }
     if (l & 0xc0) != 0 || pos + l > pkt.len {
       next_out.* = pkt.len
       return ""
     }
-    if !first { strings.push(&b, ".") }
-    strings.push_bytes(&b, pkt[pos..pos + l])
+    if !first {
+      if out_n >= dst.len {
+        next_out.* = pkt.len
+        return ""
+      }
+      dst[out_n] = '.'
+      out_n += 1
+    }
+    if out_n + l > dst.len {
+      next_out.* = pkt.len
+      return ""
+    }
+    for i in 0..l {
+      dst[out_n] = pkt[pos + i]
+      out_n += 1
+    }
     pos += l
     first = false
   }
@@ -91,18 +105,28 @@ fn dns_decode_qname(pkt: []const u8, offset: usize, next_out: *usize) str in reg
   return ""
 }
 
-fn push_u16_be(b: *strings.Builder, v: u16) in region {
-  strings.push_bytes(b, [#cast(u8, (v >> 8) & 0xff), #cast(u8, v & 0xff)])
+fn buf_push_bytes(dst: []u8, pos: *usize, src: []const u8) bool {
+  if pos.* + src.len > dst.len { return false }
+  for i in 0..src.len {
+    dst[pos.* + i] = src[i]
+  }
+  pos.* += src.len
+  return true
 }
 
-fn push_u32_be(b: *strings.Builder, v: u32) in region {
+fn buf_push_u16_be(dst: []u8, pos: *usize, v: u16) bool {
+  tmp: [2]u8 = [#cast(u8, (v >> 8) & 0xff), #cast(u8, v & 0xff)]
+  return buf_push_bytes(dst, pos, tmp[..])
+}
+
+fn buf_push_u32_be(dst: []u8, pos: *usize, v: u32) bool {
   tmp: [4]u8 = [
     #cast(u8, (v >> 24) & 0xff),
     #cast(u8, (v >> 16) & 0xff),
     #cast(u8, (v >> 8) & 0xff),
     #cast(u8, v & 0xff),
   ]
-  strings.push_bytes(b, tmp[..])
+  return buf_push_bytes(dst, pos, tmp[..])
 }
 
 fn push_dns_name(b: *strings.Builder, name: str) in region {
@@ -120,79 +144,121 @@ fn push_dns_name(b: *strings.Builder, name: str) in region {
   strings.push_byte(b, 0)
 }
 
-// Pure RFC 1035 DNS query processor: answers Type A (1) and Type SRV (33) with round-robin rotation.
-pub fn handle_dns_query_packet(pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64) []const u8 in region {
-  if pkt.len < 12 { return [] }
+fn encode_dns_name_into(dst: []u8, name: str) usize {
+  out_n: usize = 0
+  pos: usize = 0
+  for pos < name.len {
+    end := pos
+    for end < name.len && name[end] != '.' { end += 1 }
+    seg := name[pos..end]
+    if seg.len > 0 && seg.len <= 63 && out_n + 1 + seg.len < dst.len {
+      dst[out_n] = #cast(u8, seg.len)
+      out_n += 1
+      for i in 0..seg.len {
+        dst[out_n] = seg[i]
+        out_n += 1
+      }
+    }
+    pos = end + 1
+  }
+  if out_n < dst.len {
+    dst[out_n] = 0
+    out_n += 1
+  }
+  return out_n
+}
+
+// Allocation-free RFC 1035 DNS query processor into `out` (returns bytes written).
+fn handle_dns_query_packet_into(pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64, out: []u8) usize {
+  if pkt.len < 12 || out.len < 12 { return 0 }
   qdcount := (#cast(u16, pkt[4]) << 8) | #cast(u16, pkt[5])
-  if qdcount == 0 { return [] }
+  if qdcount == 0 { return 0 }
+  qname_buf: [256]u8
   qend: usize = 0
-  qname := dns_decode_qname(pkt, 12, &qend)
-  if qname.len == 0 || qend + 4 > pkt.len { return [] }
+  qname := dns_decode_qname_into(pkt, 12, qname_buf[..], &qend)
+  if qname.len == 0 || qend + 4 > pkt.len { return 0 }
   qtype := (#cast(u16, pkt[qend]) << 8) | #cast(u16, pkt[qend + 1])
   qclass := (#cast(u16, pkt[qend + 2]) << 8) | #cast(u16, pkt[qend + 3])
   _ = qclass
   question_end := qend + 4
 
-  // Match against fqdn, <wl>.<ns>, or <wl>
-  matched: [..]LiveDnsEntry
-  for e in entries {
+  // Match against fqdn, <wl>.<ns>, or <wl> (bounded stack array; UDP DNS fits <= 32 answers).
+  matched_idx: [32]usize
+  matched_n: usize = 0
+  for i in 0..entries.len {
+    e := &entries[i]
     if strings.equal_ascii_fold(qname, e.fqdn) || strings.equal_ascii_fold(qname, e.short_ns) || strings.equal_ascii_fold(qname, e.short_name) {
-      #push(&matched, e)
-    }
-  }
-
-  b := strings.Builder{}
-  // Copy transaction ID
-  strings.push_bytes(&b, pkt[0..2])
-  // Flags: QR=1, AA=1, RD copied, RCODE = 0 (OK) or 3 (NXDOMAIN)
-  rd := pkt[2] & 1
-  flags_hi: u8 = 0x84 | rd
-  flags_lo: u8 = 0x00
-  if matched.len == 0 { flags_lo = 0x03 }
-  strings.push_bytes(&b, [flags_hi, flags_lo])
-
-  ancount: u16 = 0
-  if matched.len > 0 && (qtype == 1 || qtype == 33 || qtype == 255) {
-    ancount = #cast(u16, matched.len)
-  }
-  push_u16_be(&b, 1) // QDCOUNT
-  push_u16_be(&b, ancount) // ANCOUNT
-  push_u16_be(&b, 0) // NSCOUNT
-  push_u16_be(&b, 0) // ARCOUNT
-  // Echo Question section verbatim
-  strings.push_bytes(&b, pkt[12..question_end])
-
-  if ancount > 0 {
-    start := #cast(usize, rr_tick.* % matched.len)
-    rr_tick.* += 1
-    for i in 0..matched.len {
-      e := &matched[(start + i) % matched.len]
-      // Pointer to QNAME at offset 12 (0xC00C)
-      push_u16_be(&b, 0xc00c)
-      if qtype == 33 {
-        // SRV record: priority=10, weight=10, port=e.port, target=e.fqdn
-        push_u16_be(&b, 33)
-        push_u16_be(&b, 1)
-        push_u32_be(&b, 10) // 10s TTL
-        tgt_b := strings.Builder{}
-        push_dns_name(&tgt_b, e.fqdn)
-        tgt_bytes := strings.bytes(&tgt_b)
-        push_u16_be(&b, #cast(u16, 6 + tgt_bytes.len))
-        push_u16_be(&b, 10) // priority
-        push_u16_be(&b, 10) // weight
-        push_u16_be(&b, e.port)
-        strings.push_bytes(&b, tgt_bytes)
-      } else {
-        // A record
-        push_u16_be(&b, 1)
-        push_u16_be(&b, 1)
-        push_u32_be(&b, 10) // 10s TTL
-        push_u16_be(&b, 4)
-        strings.push_bytes(&b, e.ip[..])
+      if matched_n < matched_idx.len {
+        matched_idx[matched_n] = i
+        matched_n += 1
       }
     }
   }
-  return strings.bytes(&b)
+
+  pos: usize = 0
+  if !buf_push_bytes(out, &pos, pkt[0..2]) { return 0 }
+  rd := pkt[2] & 1
+  flags_hi: u8 = 0x84 | rd
+  flags_lo: u8 = if matched_n == 0 { 0x03 } else { 0x00 }
+  flags: [2]u8 = [flags_hi, flags_lo]
+  if !buf_push_bytes(out, &pos, flags[..]) { return 0 }
+
+  ancount: u16 = 0
+  if matched_n > 0 && (qtype == 1 || qtype == 33 || qtype == 255) {
+    ancount = #cast(u16, matched_n)
+  }
+  if !buf_push_u16_be(out, &pos, 1) { return 0 }
+  if !buf_push_u16_be(out, &pos, ancount) { return 0 }
+  if !buf_push_u16_be(out, &pos, 0) { return 0 }
+  if !buf_push_u16_be(out, &pos, 0) { return 0 }
+  if !buf_push_bytes(out, &pos, pkt[12..question_end]) { return 0 }
+
+  if ancount > 0 {
+    start := #cast(usize, rr_tick.* % matched_n)
+    rr_tick.* += 1
+    written_ans: u16 = 0
+    tgt_buf: [260]u8
+    for i in 0..matched_n {
+      e := &entries[matched_idx[(start + i) % matched_n]]
+      saved := pos
+      ok := buf_push_u16_be(out, &pos, 0xc00c)
+      if ok {
+        if qtype == 33 {
+          tgt_len := encode_dns_name_into(tgt_buf[..], e.fqdn)
+          ok = buf_push_u16_be(out, &pos, 33) &&
+            buf_push_u16_be(out, &pos, 1) &&
+            buf_push_u32_be(out, &pos, 10) &&
+            buf_push_u16_be(out, &pos, #cast(u16, 6 + tgt_len)) &&
+            buf_push_u16_be(out, &pos, 10) &&
+            buf_push_u16_be(out, &pos, 10) &&
+            buf_push_u16_be(out, &pos, e.port) &&
+            buf_push_bytes(out, &pos, tgt_buf[..tgt_len])
+        } else {
+          ok = buf_push_u16_be(out, &pos, 1) &&
+            buf_push_u16_be(out, &pos, 1) &&
+            buf_push_u32_be(out, &pos, 10) &&
+            buf_push_u16_be(out, &pos, 4) &&
+            buf_push_bytes(out, &pos, e.ip[..])
+        }
+      }
+      if !ok {
+        pos = saved
+        break
+      }
+      written_ans += 1
+    }
+    out[6] = (written_ans >> 8) & 0xff
+    out[7] = written_ans & 0xff
+  }
+  return pos
+}
+
+// Pure RFC 1035 DNS query processor: answers Type A (1) and Type SRV (33) with round-robin rotation.
+pub fn handle_dns_query_packet(pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64) []const u8 in region {
+  buf: [1024]u8
+  n := handle_dns_query_packet_into(pkt, entries, rr_tick, buf[..])
+  if n == 0 { return [] }
+  return #clone(buf[..n])
 }
 
 fn dns_server_loop(srv: *DnsServer) {
@@ -200,6 +266,7 @@ fn dns_server_loop(srv: *DnsServer) {
   fd := srv.sock_fd
   sync.unlock(&srv.lock)
   req_buf: [1024]u8
+  resp_buf: [1024]u8
   peer_buf: [128]u8
   for atomic.load_u32(&srv.running, atomic.SeqCst) != 0 {
     peer_len: u32 = 128
@@ -209,13 +276,11 @@ fn dns_server_loop(srv: *DnsServer) {
       continue
     }
     if n < 12 { continue }
-    region q_mem {
-      sync.lock(&srv.lock)
-      resp := handle_dns_query_packet(req_buf[..n], srv.entries_cache.entries, &srv.rr_tick)
-      sync.unlock(&srv.lock)
-      if resp.len > 0 && peer_len > 0 && #cast(usize, peer_len) <= peer_buf.len {
-        _ = socket.send_to(fd, resp, 0, peer_buf[..peer_len]) catch 0
-      }
+    sync.lock(&srv.lock)
+    resp_len := handle_dns_query_packet_into(req_buf[..n], srv.entries_cache.entries, &srv.rr_tick, resp_buf[..])
+    sync.unlock(&srv.lock)
+    if resp_len > 0 && peer_len > 0 && #cast(usize, peer_len) <= peer_buf.len {
+      _ = socket.send_to(fd, resp_buf[..resp_len], 0, peer_buf[..peer_len]) catch 0
     }
   }
 }
@@ -232,13 +297,11 @@ pub fn start_dns_server(port: u16) *DnsServer!io.IoErr in region {
 
   srv := #alloc(DnsServer)
   srv.lock = sync.mutex()
-  sync.lock(&srv.lock)
   srv.sock_fd = fd
   srv.port = port
   atomic.store_u32(&srv.running, 1, atomic.SeqCst)
   no_t: *posix.Thread = nil
   srv.thread = posix.spawn<DnsServer>(dns_server_loop, srv, .{ stack_size: 256 * 1024 }) catch no_t
-  sync.unlock(&srv.lock)
   if srv.thread == nil {
     socket.close(fd)
     fail .InvalidInput

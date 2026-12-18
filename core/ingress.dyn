@@ -196,7 +196,7 @@ fn proxy_stream_to_endpoints_ka(
   chosen_port: u16 = 0
   upstream := net.Connection{}
   from_pool := false
-  resp_buf := #alloc([]u8, 16384)
+  resp_buf: [16384]u8
   resp_total: usize = 0
   resp_hdr_end: usize = 0
   pipelined_after_stream := false
@@ -434,17 +434,28 @@ fn collect_local_endpoints(proxy: *IngressProxy, route: *const IngressRoute) []R
       }
       sync.unlock(&proxy.inst_store_lock)
     }
+    local_ports: [64]u16
+    local_healthy: [64]bool
+    local_n: usize = 0
     sync.lock(&proxy.lock)
     for inst in proxy.inst_cache.items {
       if inst.namespace == route.namespace && inst.workload == route.workload && inst.status == "running" && inst.port > 0 && inst.port <= 65535 {
-        #push(&eps, .{
-          address: "127.0.0.1",
-          port: #cast(u16, inst.port),
-          healthy: inst.healthy,
-        })
+        if local_n < local_ports.len {
+          local_ports[local_n] = #cast(u16, inst.port)
+          local_healthy[local_n] = inst.healthy
+          local_n += 1
+        }
       }
     }
     sync.unlock(&proxy.lock)
+    #reserve(&eps, local_n)
+    for i in 0..local_n {
+      #push(&eps, .{
+        address: "127.0.0.1",
+        port: local_ports[i],
+        healthy: local_healthy[i],
+      })
+    }
   }
   if eps.len == 0 {
     one := #alloc([]RemoteEndpoint, 1)
@@ -514,10 +525,14 @@ fn local_stream_serve_conn(
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
         keep_conn := allow_ka && body_complete
+        cn_buf: [128]u8
+        cn_len: usize = 0
         sync.lock(&proxy.lock)
         rc := proxy.routes_cache.routes.len
-        cn := #clone(proxy.cluster_name)
+        cn_len = if proxy.cluster_name.len <= cn_buf.len { proxy.cluster_name.len } else { cn_buf.len }
+        for k in 0..cn_len { cn_buf[k] = proxy.cluster_name[k] }
         sync.unlock(&proxy.lock)
+        cn := #cast(str, cn_buf[..cn_len])
         write_http_response_ka(
           client,
           200,
@@ -538,20 +553,37 @@ fn local_stream_serve_conn(
         continue
       }
 
+      ns_buf: [128]u8
+      wl_buf: [128]u8
+      host_buf: [256]u8
+      path_buf: [256]u8
+      ns_len: usize = 0
+      wl_len: usize = 0
+      host_len: usize = 0
+      path_len: usize = 0
+      route_port: u16 = 0
       sync.lock(&proxy.lock)
       matched := match_ingress_route(proxy.routes_cache.routes, parsed.host, parsed.path)
       has_route := matched != nil
-      route_copy := IngressRoute{}
       if matched != nil {
-        route_copy = .{
-          namespace: #clone(matched.namespace),
-          workload: #clone(matched.workload),
-          host: #clone(matched.host),
-          path: #clone(matched.path),
-          port: matched.port,
-        }
+        ns_len = if matched.namespace.len <= ns_buf.len { matched.namespace.len } else { ns_buf.len }
+        for k in 0..ns_len { ns_buf[k] = matched.namespace[k] }
+        wl_len = if matched.workload.len <= wl_buf.len { matched.workload.len } else { wl_buf.len }
+        for k in 0..wl_len { wl_buf[k] = matched.workload[k] }
+        host_len = if matched.host.len <= host_buf.len { matched.host.len } else { host_buf.len }
+        for k in 0..host_len { host_buf[k] = matched.host[k] }
+        path_len = if matched.path.len <= path_buf.len { matched.path.len } else { path_buf.len }
+        for k in 0..path_len { path_buf[k] = matched.path[k] }
+        route_port = matched.port
       }
       sync.unlock(&proxy.lock)
+      route_copy := IngressRoute{
+        namespace: #cast(str, ns_buf[..ns_len]),
+        workload: #cast(str, wl_buf[..wl_len]),
+        host: #cast(str, host_buf[..host_len]),
+        path: #cast(str, path_buf[..path_len]),
+        port: route_port,
+      }
       if !has_route {
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
@@ -669,14 +701,16 @@ fn local_dispatch_worker(slot: *LocalConnSlot) {
   dispatch := slot.dispatch
   _ = atomic.fetch_add_u32(&dispatch.active_workers, 1, atomic.SeqCst)
   region worker_mem {
-    wb := ingress_buf_pool_acquire(dispatch.buf_pool)
+    wb := ingress_buf_pool_try_acquire(dispatch.buf_pool)
+    from_pool := wb.recv_buf.len > 0
+    recv_buf := if from_pool { wb.recv_buf } else { #alloc([]u8, IngressRecvBufSize) }
     defer {
       net.connection_close(&slot.client)
-      ingress_buf_pool_release(dispatch.buf_pool, wb)
+      if from_pool { ingress_buf_pool_release(dispatch.buf_pool, wb) }
       _ = atomic.fetch_sub_u32(&dispatch.active_workers, 1, atomic.SeqCst)
       local_dispatch_release_slot(dispatch, slot.slot_idx)
     }
-    local_stream_serve_conn(wb.recv_buf, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
+    local_stream_serve_conn(recv_buf, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
   }
 }
 
