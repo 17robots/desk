@@ -32,7 +32,7 @@ pub struct Plan {
   unchanged: usize,
 }
 
-fn resolve_dep_ref(default_ns: str, dep: str, out_ns: *str, out_name: *str, explicit_ns: *bool) in region {
+fn resolve_dep_ref_into(default_ns: str, dep: str, name_buf: []u8, out_ns: *str, out_name: *str, explicit_ns: *bool) {
   ns := default_ns
   rest := dep
   slash := dep.len
@@ -49,29 +49,49 @@ fn resolve_dep_ref(default_ns: str, dep: str, out_ns: *str, out_name: *str, expl
   }
   if strings.starts_with(rest, "postgres.") && rest.len > 9 {
     out_ns.* = ns
-    out_name.* = strings.format("pg-{}", rest[9..])
-    return
+    suffix := rest[9..]
+    if 3 + suffix.len <= name_buf.len {
+      name_buf[0] = 'p'
+      name_buf[1] = 'g'
+      name_buf[2] = '-'
+      for i in 0..suffix.len { name_buf[3 + i] = suffix[i] }
+      out_name.* = #cast(str, name_buf[..3 + suffix.len])
+      return
+    }
   }
   if strings.starts_with(rest, "redis.") && rest.len > 6 {
     out_ns.* = ns
-    out_name.* = strings.format("redis-{}", rest[6..])
-    return
+    suffix := rest[6..]
+    if 6 + suffix.len <= name_buf.len {
+      prefix := "redis-"
+      for i in 0..6 { name_buf[i] = prefix[i] }
+      for i in 0..suffix.len { name_buf[6 + i] = suffix[i] }
+      out_name.* = #cast(str, name_buf[..6 + suffix.len])
+      return
+    }
   }
   out_ns.* = ns
   out_name.* = rest
 }
 
 fn find_wl_index_indexed(
+  workloads: []const WorkloadSpec,
   by_key: *const map[str]usize,
   by_name: *const map[str]usize,
   ns: str,
   name: str,
   explicit_ns: bool,
-) isize in region {
-  key_buf: [256]u8
-  k := ns_name_key(key_buf[..], ns, name)
-  found := by_key.*[k] catch #max(usize)
-  if found != #max(usize) { return #cast(isize, found) }
+) isize {
+  key_buf: [512]u8
+  k := ns_name_key_buf(key_buf[..], ns, name)
+  if k.len > 0 {
+    found := by_key.*[k] catch #max(usize)
+    if found != #max(usize) { return #cast(isize, found) }
+  } else {
+    for i in 0..workloads.len {
+      if workloads[i].namespace == ns && workloads[i].name == name { return #cast(isize, i) }
+    }
+  }
   if !explicit_ns {
     by_n := by_name.*[name] catch #max(usize)
     if by_n != #max(usize) { return #cast(isize, by_n) }
@@ -90,22 +110,31 @@ fn order_workloads_by_deps(workloads: []const WorkloadSpec) []usize in region {
   }
   by_key: map[str]usize
   by_name: map[str]usize
+  #reserve(&by_key, n)
+  #reserve(&by_name, n)
+  key_cap: usize = 0
+  for i in 0..n { key_cap += workloads[i].namespace.len + 1 + workloads[i].name.len }
+  key_storage := #alloc([]u8, key_cap)
+  key_pos: usize = 0
   for i in 0..n {
-    k := strings.format("{}\x00{}", workloads[i].namespace, workloads[i].name)
+    need := workloads[i].namespace.len + 1 + workloads[i].name.len
+    k := ns_name_key_buf(key_storage[key_pos..key_pos + need], workloads[i].namespace, workloads[i].name)
+    key_pos += need
     if !(k in by_key) { by_key[k] = i }
     if !(workloads[i].name in by_name) { by_name[workloads[i].name] = i }
   }
   // adj[dep * n + target] = true means `dep` must start before `target`
   adj := #alloc([]bool, n * n)
   indeg := #alloc([]usize, n)
+  dep_buf: [256]u8
   for i in 0..n {
     w := &workloads[i]
     for dep in w.depends_on {
       dns: str = ""
       dname: str = ""
       exp_ns := false
-      resolve_dep_ref(w.namespace, dep, &dns, &dname, &exp_ns)
-      di := find_wl_index_indexed(&by_key, &by_name, dns, dname, exp_ns)
+      resolve_dep_ref_into(w.namespace, dep, dep_buf[..], &dns, &dname, &exp_ns)
+      di := find_wl_index_indexed(workloads, &by_key, &by_name, dns, dname, exp_ns)
       if di >= 0 && #cast(usize, di) != i {
         u := #cast(usize, di)
         if !adj[u * n + i] {
@@ -118,8 +147,8 @@ fn order_workloads_by_deps(workloads: []const WorkloadSpec) []usize in region {
       dns: str = ""
       dname: str = ""
       exp_ns := false
-      resolve_dep_ref(w.namespace, b, &dns, &dname, &exp_ns)
-      di := find_wl_index_indexed(&by_key, &by_name, dns, dname, exp_ns)
+      resolve_dep_ref_into(w.namespace, b, dep_buf[..], &dns, &dname, &exp_ns)
+      di := find_wl_index_indexed(workloads, &by_key, &by_name, dns, dname, exp_ns)
       if di >= 0 && #cast(usize, di) != i {
         u := #cast(usize, di)
         if !adj[u * n + i] {
@@ -175,9 +204,15 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
   inst_tail: map[str]usize
   #reserve(&inst_head, current.len)
   #reserve(&inst_tail, current.len)
+  cur_key_cap: usize = 0
+  for i in 0..current.len { cur_key_cap += current[i].namespace.len + 1 + current[i].workload.len }
+  cur_key_buf := #alloc([]u8, cur_key_cap)
+  cur_key_pos: usize = 0
   for i in 0..current.len {
     next_inst[i] = -1
-    k := strings.format("{}\x00{}", current[i].namespace, current[i].workload)
+    need := current[i].namespace.len + 1 + current[i].workload.len
+    k := ns_name_key_buf(cur_key_buf[cur_key_pos..cur_key_pos + need], current[i].namespace, current[i].workload)
+    cur_key_pos += need
     prev_tail := inst_tail[k] catch current.len
     if prev_tail < current.len {
       next_inst[prev_tail] = #cast(isize, i)
@@ -190,20 +225,26 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
 
   desired_keys: map[str]bool
   #reserve(&desired_keys, cluster.workloads.len)
+  des_key_cap: usize = 0
+  for w in cluster.workloads { des_key_cap += w.namespace.len + 1 + w.name.len }
+  des_key_buf := #alloc([]u8, des_key_cap)
+  des_key_pos: usize = 0
   for w in cluster.workloads {
-    k := strings.format("{}\x00{}", w.namespace, w.name)
+    need := w.namespace.len + 1 + w.name.len
+    k := ns_name_key_buf(des_key_buf[des_key_pos..des_key_pos + need], w.namespace, w.name)
+    des_key_pos += need
     desired_keys[k] = true
   }
 
   // 1. Evaluate every desired workload in topological dependency order (`depends_on` + `bind`).
   wl_order := order_workloads_by_deps(cluster.workloads)
-  key_buf: [256]u8
+  key_buf: [512]u8
   for wi in wl_order {
     w := cluster.workloads[wi]
     running_count: u32 = 0
     matching_hash_count: u32 = 0
     old_hash: str = ""
-    wk := ns_name_key(key_buf[..], w.namespace, w.name)
+    wk := ns_name_key_buf(key_buf[..], w.namespace, w.name)
     cur_idx := inst_head[wk] catch current.len
     for cur_idx < current.len {
       inst := &current[cur_idx]
@@ -280,15 +321,18 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
   // 2. Find managed workloads present in state that are no longer in the manifest.
   seen_deleted: map[str]bool
   #reserve(&seen_deleted, current.len)
-  for inst in current {
-    k := ns_name_key(key_buf[..], inst.namespace, inst.workload)
-    if k in desired_keys { continue }
-    if k in seen_deleted { continue }
-    owned_k := strings.format("{}\x00{}", inst.namespace, inst.workload)
-    seen_deleted[owned_k] = true
+  del_key_pos: usize = 0
+  for i in 0..current.len {
+    inst := current[i]
+    need := inst.namespace.len + 1 + inst.workload.len
+    ks := #cast(str, cur_key_buf[del_key_pos..del_key_pos + need])
+    del_key_pos += need
+    if ks in desired_keys { continue }
+    if ks in seen_deleted { continue }
+    seen_deleted[ks] = true
 
     count: u32 = 0
-    ci := inst_head[owned_k] catch current.len
+    ci := inst_head[ks] catch current.len
     for ci < current.len {
       count += 1
       nxt := next_inst[ci]

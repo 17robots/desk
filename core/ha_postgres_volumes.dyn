@@ -193,8 +193,13 @@ fn ha_volume_claim_readback(ha: *HaPostgres, next: *const PersistentVolumeRecord
 fn ha_queue_volume_release(ha: *HaPostgres, claim: *const PersistentVolumeRecord, nonce: str) {
   sync.lock(&ha.lock)
   defer sync.unlock(&ha.lock)
-  in ha.releases_state.mem {
-    #push(&ha.releases_state.releases, .{ namespace: #clone(claim.namespace), name: #clone(claim.name), generation: claim.generation, nonce: #clone(nonce) })
+  if ha.releases_state.len < MaxPendingVolumeReleases {
+    idx := ha.releases_state.len
+    ha.releases_state.items[idx].namespace_len = copy_str_to_buf(ha.releases_state.items[idx].namespace[..], claim.namespace)
+    ha.releases_state.items[idx].name_len = copy_str_to_buf(ha.releases_state.items[idx].name[..], claim.name)
+    ha.releases_state.items[idx].generation = claim.generation
+    ha.releases_state.items[idx].nonce_len = copy_str_to_buf(ha.releases_state.items[idx].nonce[..], nonce)
+    ha.releases_state.len += 1
   }
 }
 
@@ -205,43 +210,47 @@ fn ha_queue_volume_release(ha: *HaPostgres, claim: *const PersistentVolumeRecord
 // (it died) is taken over by another replica once it is stale. Returns how many are still queued.
 pub fn ha_release_volume_claims(ha: *HaPostgres) usize in region {
   if !ha.enabled { return 0 }
-  // Copied out (cloned into caller region) so lock is not held during Postgres calls.
-  todo: [..]VolumeRelease
+  // Copied out into fixed pre-allocated slice so lock is allocation-free and not held during Postgres calls.
   sync.lock(&ha.lock)
-  #reserve(&todo, ha.releases_state.releases.len)
-  for r in ha.releases_state.releases[..] {
-    #push(&todo, .{ namespace: #clone(r.namespace), name: #clone(r.name), generation: r.generation, nonce: #clone(r.nonce) })
+  cnt := ha.releases_state.len
+  sync.unlock(&ha.lock)
+  if cnt == 0 { return 0 }
+  todo := #alloc([]VolumeReleaseSlot, cnt)
+  actual: usize = 0
+  sync.lock(&ha.lock)
+  actual = if ha.releases_state.len < todo.len { ha.releases_state.len } else { todo.len }
+  for i in 0..actual {
+    todo[i] = ha.releases_state.items[i]
   }
   sync.unlock(&ha.lock)
-  if todo.len == 0 { return 0 }
+  if actual == 0 { return 0 }
   done: usize = 0
-  for r in todo[..] {
-    region scratch {
-      sql := strings.format("UPDATE desk_volumes SET {}, claim = '', generation = generation + 1, updated_at = GREATEST($5::bigint, updated_at + 1), seq = nextval('desk_volumes_seq') WHERE namespace = $1 AND name = $2 AND generation = $3::bigint AND claim = $4 AND {}", PgVolumeRollback, PgVolumeInProgress)
-      if !pg_seq_write(ha, DeskVolumesLockId, sql, [r.namespace, r.name, strings.format("{}", r.generation), r.nonce, strings.format("{}", now_unix_secs())]) { break }
+  scratch: region
+  sql := strings.format("UPDATE desk_volumes SET {}, claim = '', generation = generation + 1, updated_at = GREATEST($5::bigint, updated_at + 1), seq = nextval('desk_volumes_seq') WHERE namespace = $1 AND name = $2 AND generation = $3::bigint AND claim = $4 AND {}", PgVolumeRollback, PgVolumeInProgress)
+  for i in 0..actual {
+    #clear(&scratch)
+    in scratch {
+      ns := #cast(str, todo[i].namespace[..todo[i].namespace_len])
+      vname := #cast(str, todo[i].name[..todo[i].name_len])
+      nonce := #cast(str, todo[i].nonce[..todo[i].nonce_len])
+      gen_buf: [24]u8
+      now_buf: [24]u8
+      if !pg_seq_write(ha, DeskVolumesLockId, sql, [ns, vname, format_i64_into(gen_buf[..], todo[i].generation), nonce, format_i64_into(now_buf[..], now_unix_secs())]) { break }
       done += 1
     }
   }
   sync.lock(&ha.lock)
   defer sync.unlock(&ha.lock)
-  if done >= ha.releases_state.releases.len {
-    ha.releases_state = HaReleasesState{}
+  if done >= ha.releases_state.len {
+    ha.releases_state.len = 0
     return 0
   }
-  next := HaReleasesState{}
-  in next.mem {
-    for k in done..ha.releases_state.releases.len {
-      #push(&next.releases, .{
-        namespace: #clone(ha.releases_state.releases[k].namespace),
-        name: #clone(ha.releases_state.releases[k].name),
-        generation: ha.releases_state.releases[k].generation,
-        nonce: #clone(ha.releases_state.releases[k].nonce),
-      })
-    }
+  rem := ha.releases_state.len - done
+  for k in 0..rem {
+    ha.releases_state.items[k] = ha.releases_state.items[done + k]
   }
-  left := next.releases.len
-  ha.releases_state = #take(&next)
-  return left
+  ha.releases_state.len = rem
+  return rem
 }
 
 // Writes the local volume records `vols` that are ahead of the shared ones: what the backend

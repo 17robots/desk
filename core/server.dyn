@@ -15,6 +15,7 @@ use "std/sync"
 use "std/thread/posix"
 use "std/time"
 use kit "../deps/kit"
+use sq "vendor/sqlite"
 
 struct LiveMetric {
   instance_id: str,
@@ -44,6 +45,7 @@ nocopy struct CpFedCache {
 
 nocopy struct CpMetricsCache {
   mem: region,
+  gen: u64,
   items: [..]LiveMetric,
   index: map[str]usize,
 }
@@ -168,7 +170,7 @@ nocopy struct ControlPlane {
   // HA: this replica's operator registrations were uploaded to Postgres (see core/ha_operators.dyn);
   // nothing is pulled before.
   operators_seeded: bool,
-  lock: sync.Mutex,
+  lock: sq.Gate,
 }
 
 // Stands in for `ha_publish_placements` in tests; returns one of its Publish* outcomes.
@@ -321,11 +323,9 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
   region {
     suite := kit.suite_links_from_env()
     suite_json := kit.suite_links_json(&suite)
-    sync.lock(&cp.lock)
-    defer sync.unlock(&cp.lock)
-    nodes := list_nodes(cp.store) catch []
-    empty_rev := RevisionRecord{ id: 0 }
-    rev := latest_revision(cp.store) catch empty_rev
+    sq.checkout(&cp.lock)
+    node_count := count_nodes(cp.store)
+    rev := latest_revision_summary(cp.store)
     ha_role: str = "standalone"
     if cp.ha.enabled {
       if ha_is_leader(&cp.ha) {
@@ -334,51 +334,125 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
         ha_role = "standby"
       }
     }
-    body := strings.format(
-      "{{\"status\":\"ok\",\"version\":{},\"ha_role\":{},\"nodes\":{},\"revision\":{},\"cluster\":{},\"suite\":{}}}",
-      json.write_string(desk_version()),
-      json.write_string(ha_role),
-      nodes.len,
-      rev.id,
-      json.write_string(rev.cluster_name),
-      suite_json,
-    )
-    try send_json(res, 200, body)
+    sq.checkin(&cp.lock)
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "status", "ok")
+    json.field(&w, "version", desk_version())
+    json.field(&w, "ha_role", ha_role)
+    json.field(&w, "nodes", node_count)
+    json.field(&w, "revision", rev.id)
+    json.field(&w, "cluster", rev.cluster_name)
+    json.key(&w, "suite")
+    json.raw(&w, suite_json)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
-fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
-  // Compact live metrics region under dedicated metrics_lock.
-  old := CpMetricsCache{}
+// Snapshots all live metrics into a caller-owned region without allocating while holding
+// `cp.metrics_lock`. Also returns the cache generation for optimistic CAS swaps.
+fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in region {
   sync.lock(&cp.metrics_lock)
-  if cp.metrics_cache.items.len > 0 {
-    next := CpMetricsCache{}
-    in next.mem {
-      for i in 0..cp.metrics_cache.items.len {
-        m := &cp.metrics_cache.items[i]
-        if now - m.updated_at > 600 { continue }
-        lm := LiveMetric{
-          instance_id: #clone(m.instance_id),
-          node_name: #clone(m.node_name),
-          namespace: #clone(m.namespace),
-          workload: #clone(m.workload),
-          cpu_pct: m.cpu_pct,
-          mem_mib: m.mem_mib,
-          log_offset: m.log_offset,
-          updated_at: m.updated_at,
-          log_dirty: m.log_dirty,
-        }
-        live_metric_set_log(&lm, m.log_tail)
-        new_i := next.items.len
-        #push(&next.items, lm)
-        next.index[next.items[new_i].instance_id] = new_i
+  n := cp.metrics_cache.items.len
+  byte_need: usize = 0
+  for i in 0..n {
+    m := &cp.metrics_cache.items[i]
+    byte_need += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
+  }
+  gen := cp.metrics_cache.gen
+  sync.unlock(&cp.metrics_lock)
+  if n == 0 {
+    out_gen.* = gen
+    return []
+  }
+  items := #alloc([]LiveMetric, n + 4)
+  buf := #alloc([]u8, byte_need + 1024)
+  pos: usize = 0
+  fit := true
+  sync.lock(&cp.metrics_lock)
+  out_gen.* = cp.metrics_cache.gen
+  cur_n := cp.metrics_cache.items.len
+  if cur_n > items.len {
+    fit = false
+  } else {
+    for i in 0..cur_n {
+      m := &cp.metrics_cache.items[i]
+      need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
+      if pos + need > buf.len {
+        fit = false
+        break
+      }
+      items[i] = .{
+        instance_id: copy_str_append(buf, &pos, m.instance_id),
+        node_name: copy_str_append(buf, &pos, m.node_name),
+        namespace: copy_str_append(buf, &pos, m.namespace),
+        workload: copy_str_append(buf, &pos, m.workload),
+        cpu_pct: m.cpu_pct,
+        mem_mib: m.mem_mib,
+        log_tail: copy_str_append(buf, &pos, m.log_tail),
+        log_offset: m.log_offset,
+        updated_at: m.updated_at,
+        log_dirty: m.log_dirty,
       }
     }
-    old = #take(&cp.metrics_cache)
-    cp.metrics_cache = #take(&next)
   }
   sync.unlock(&cp.metrics_lock)
-  _ = &old
+  if fit { return items[..cur_n] }
+  return snapshot_metrics_cache(cp, out_gen)
+}
+
+fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in region {
+  lm := LiveMetric{
+    instance_id: #clone(m.instance_id),
+    node_name: #clone(m.node_name),
+    namespace: #clone(m.namespace),
+    workload: #clone(m.workload),
+    cpu_pct: m.cpu_pct,
+    mem_mib: m.mem_mib,
+    log_offset: m.log_offset,
+    updated_at: m.updated_at,
+    log_dirty: m.log_dirty,
+  }
+  live_metric_set_log(&lm, m.log_tail)
+  new_i := cache.items.len
+  #push(&cache.items, lm)
+  cache.index[cache.items[new_i].instance_id] = new_i
+}
+
+fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
+  // Compact live metrics region outside `metrics_lock` via generation-checked CoW swap.
+  sync.lock(&cp.metrics_lock)
+  has_items := cp.metrics_cache.items.len > 0
+  sync.unlock(&cp.metrics_lock)
+  if !has_items { return }
+
+  for _ in 0..4 {
+    swapped := false
+    old := CpMetricsCache{}
+    region scratch {
+      snap_gen: u64 = 0
+      snap := snapshot_metrics_cache(cp, &snap_gen)
+      next := CpMetricsCache{ gen: snap_gen + 1 }
+      in next.mem {
+        #reserve(&next.items, snap.len)
+        #reserve(&next.index, snap.len)
+        for i in 0..snap.len {
+          if now - snap[i].updated_at > 600 { continue }
+          metrics_cache_push_cloned(&next, &snap[i])
+        }
+      }
+      sync.lock(&cp.metrics_lock)
+      if cp.metrics_cache.gen == snap_gen {
+        old = #take(&cp.metrics_cache)
+        cp.metrics_cache = #take(&next)
+        swapped = true
+      }
+      sync.unlock(&cp.metrics_lock)
+    }
+    _ = &old
+    if swapped { return }
+  }
 }
 
 // Bumps `assignments_version` (cached RBAC policies and agents' views are rebuilt) and its mirror
@@ -507,12 +581,11 @@ struct DevAgentParams {
   db_path: str,
   node_name: str,
   address: str,
-  ready_lock: sync.Mutex,
+  ready: sync.Semaphore,
 }
 
 fn cp_dev_agent_loop(p: *DevAgentParams) {
-  sync.lock(&p.ready_lock)
-  sync.unlock(&p.ready_lock)
+  sync.semaphore_wait(&p.ready)
   // Give the HTTP listener a brief moment to bind so first registration succeeds cleanly.
   time.sleep(250 * time.Millisecond)
   region {
@@ -646,7 +719,7 @@ pub fn serve_control_plane_opts(
       rbac_lock: sync.mutex(),
       outbox_lock: sync.mutex(),
       auth_lock: sync.mutex(),
-      lock: sync.mutex(),
+      lock: sq.gate(),
     }
     defer oidc_verifier_release(&cp.oidc)
     if cp.oidc.enabled {
@@ -665,7 +738,7 @@ pub fn serve_control_plane_opts(
       // Load the shared state before serving: a change made from a cache that has not seen the
       // shared placement set would only be refused as a conflict.
       region sync_mem {
-        _ = cp_pull_shared_locked(&cp)
+        _ = cp_pull_shared(&cp)
       }
       cp_init_event_sharing(&cp)
     }
@@ -705,16 +778,13 @@ pub fn serve_control_plane_opts(
           db_path: agent_db,
           node_name: "local",
           address: #clone(display_host),
-          ready_lock: sync.mutex(),
+          ready: sync.semaphore(0),
         }
-        sync.lock(&dev_params.ready_lock)
         dev_th := posix.spawn<DevAgentParams>(cp_dev_agent_loop, dev_params, .{ stack_size: 1024 * 1024 }) catch no_t
         if dev_th != nil {
           detach_posix_thread(dev_th)
-          sync.unlock(&dev_params.ready_lock)
-        } else {
-          sync.unlock(&dev_params.ready_lock)
         }
+        sync.semaphore_post(&dev_params.ready)
       }
     }
 

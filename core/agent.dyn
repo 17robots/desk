@@ -105,16 +105,20 @@ fn parse_server_url(url: str) ParsedUrl {
   return .{ host: host, port: port, prefix: prefix, tls: is_tls, ok: true }
 }
 
+const CaPathBufLen: usize = 512
+
 nocopy struct CachedCaRoots {
   mem: region,
   loaded: bool,
-  path_buf: [512]u8,
+  path_buf: [CaPathBufLen]u8,
   path_len: usize,
   roots: []const []const u8,
 }
 
 g_ca_roots_lock: sync.Mutex
 g_ca_roots: CachedCaRoots
+g_ca_roots_slice_ptr: atomic.AtomicUsize
+g_ca_roots_slice_len: atomic.AtomicUsize
 
 fn clone_der_roots(src: []const []const u8) []const []const u8 in region {
   if src.len == 0 { return [] }
@@ -129,43 +133,65 @@ fn get_cached_system_roots() []const []const u8 in region {
   return tls13.load_system_roots() catch []
 }
 
-fn load_cached_ca_roots_into(cache: *CachedCaRoots, ca_path: str) []const []const u8 in region {
-  if cache.loaded && ca_path.len == cache.path_len && #cast(str, cache.path_buf[..cache.path_len]) == ca_path {
-    return clone_der_roots(cache.roots)
+fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
+  if ca_path.len == 0 { return [] }
+  sync.lock(&g_ca_roots_lock)
+  hit := g_ca_roots.loaded && ca_path.len == g_ca_roots.path_len && #cast(str, g_ca_roots.path_buf[..g_ca_roots.path_len]) == ca_path
+  already_loaded := g_ca_roots.loaded
+  sync.unlock(&g_ca_roots_lock)
+  if hit {
+    ptr := atomic.load_usize(&g_ca_roots_slice_ptr, atomic.Acquire)
+    cnt := atomic.load_usize(&g_ca_roots_slice_len, atomic.Acquire)
+    if ptr != 0 && cnt > 0 {
+      return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt))
+    }
+    return []
   }
-  if !cache.loaded && ca_path.len <= cache.path_buf.len {
+  if !already_loaded && ca_path.len <= CaPathBufLen {
+    next := CachedCaRoots{}
     ok := false
-    in cache.mem {
+    in next.mem {
       empty_b: []u8
       ca_pem := fs.read_all(ca_path, 2 * (1024 * 1024)) catch empty_b
       if ca_pem.len > 0 {
         roots := tls13.load_pem_roots(ca_pem) catch []
         if roots.len > 0 {
-          cache.roots = roots
-          _ = slice_ops.copy(cache.path_buf[..ca_path.len], ca_path)
-          cache.path_len = ca_path.len
-          cache.loaded = true
+          next.roots = roots
+          _ = slice_ops.copy(next.path_buf[..ca_path.len], ca_path)
+          next.path_len = ca_path.len
+          next.loaded = true
           ok = true
         }
       }
     }
-    if ok { return clone_der_roots(cache.roots) }
-    #clear(&cache.mem)
-    return []
+    if !ok { return [] }
+    installed := false
+    sync.lock(&g_ca_roots_lock)
+    if !g_ca_roots.loaded {
+      r_ptr := if next.roots.len > 0 { #cast(usize, &next.roots[0]) } else { 0 }
+      r_len := next.roots.len
+      g_ca_roots = #take(&next)
+      atomic.store_usize(&g_ca_roots_slice_len, r_len, atomic.Release)
+      atomic.store_usize(&g_ca_roots_slice_ptr, r_ptr, atomic.Release)
+      installed = true
+    } else if ca_path.len == g_ca_roots.path_len && #cast(str, g_ca_roots.path_buf[..g_ca_roots.path_len]) == ca_path {
+      installed = true
+    }
+    sync.unlock(&g_ca_roots_lock)
+    if installed {
+      ptr := atomic.load_usize(&g_ca_roots_slice_ptr, atomic.Acquire)
+      cnt := atomic.load_usize(&g_ca_roots_slice_len, atomic.Acquire)
+      if ptr != 0 && cnt > 0 {
+        return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt))
+      }
+      return []
+    }
+    return clone_der_roots(next.roots)
   }
   empty_b: []u8
   ca_pem := fs.read_all(ca_path, 2 * (1024 * 1024)) catch empty_b
   if ca_pem.len == 0 { return [] }
   return tls13.load_pem_roots(ca_pem) catch []
-}
-
-// Loads CA roots from `ca_path`, caching the first path in a program-lived region and cloning into
-// the caller's active region.
-fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
-  if ca_path.len == 0 { return [] }
-  sync.lock(&g_ca_roots_lock)
-  defer sync.unlock(&g_ca_roots_lock)
-  return load_cached_ca_roots_into(&g_ca_roots, ca_path)
 }
 
 // Performs an authenticated HTTP or HTTPS (TLS 1.3) JSON request against `desk server`.
@@ -502,7 +528,7 @@ nocopy struct AgentCronJob {
   env: []KvPair,
   workdir: str,
   thread: *posix.Thread,
-  ready_lock: sync.Mutex,
+  ready: sync.Semaphore,
 }
 
 g_agent_cron_lock: sync.Mutex
@@ -547,8 +573,7 @@ fn report_exec_result(server_url: str, node_token: str, node_name: str, req_id: 
 }
 
 fn agent_cron_job_entry(job: *AgentCronJob) {
-  sync.lock(&job.ready_lock)
-  sync.unlock(&job.ready_lock)
+  sync.semaphore_wait(&job.ready)
   defer release_agent_cron_slot(job)
   region {
     hr := run_rollout_hook(job.cmd, job.env, job.workdir)
@@ -588,7 +613,7 @@ fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desir
     report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent cron worker slots busy")
     return
   }
-  job.ready_lock = sync.mutex()
+  job.ready = sync.semaphore(0)
   no_t: *posix.Thread = nil
   job.thread = nil
   in job.mem {
@@ -601,16 +626,13 @@ fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desir
     job.node_name = #clone(cfg.node_name)
     job.req_id = #clone(req_id)
     job.workdir = #clone(w_ptr.workdir)
-  }
-  sync.lock(&job.ready_lock)
-  in job.mem {
     job.thread = posix.spawn<AgentCronJob>(agent_cron_job_entry, job, .{ stack_size: 256 * 1024 }) catch no_t
   }
   if job.thread != nil {
     detach_posix_thread(job.thread)
-    sync.unlock(&job.ready_lock)
+    sync.semaphore_post(&job.ready)
   } else {
-    sync.unlock(&job.ready_lock)
+    sync.semaphore_post(&job.ready)
     agent_cron_job_entry(job)
   }
 }
@@ -698,6 +720,30 @@ fn clone_json_kv_object(obj: *const json.Value) []KvPair in region {
     it = it.next
   }
   return out
+}
+
+fn decode_desired_assignment(item: *const json.Value) DesiredAssignment in region {
+  rsecs := clone_json_kv_object(json.object_get(item, "resolved_secrets"))
+  rfiles := clone_json_kv_object(json.object_get(item, "resolved_files"))
+  w_dcf := #clone(json.get<str>(item, "workload_dcf") catch "")
+  loaded_w := parse_workload_source(w_dcf)
+  return .{
+    instance_id: #clone(json.get<str>(item, "instance_id") catch ""),
+    namespace: #clone(json.get<str>(item, "namespace") catch "default"),
+    workload: #clone(json.get<str>(item, "workload") catch ""),
+    replica_index: json.get<i64>(item, "replica_index") catch 0,
+    spec_hash: #clone(json.get<str>(item, "spec_hash") catch ""),
+    workload_dcf: w_dcf,
+    port: json.get<i64>(item, "port") catch 0,
+    gpu_indices: #clone(json.get<str>(item, "gpu_indices") catch ""),
+    resolved_secrets: rsecs[..],
+    resolved_files: rfiles[..],
+    secret_error: #clone(json.get<str>(item, "secret_error") catch ""),
+    parsed_attempted: true,
+    parsed_ok: loaded_w.ok,
+    parsed_err: loaded_w.error,
+    workload_spec: loaded_w.workload,
+  }
 }
 
 fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *AgentCache) !io.IoErr in region {
@@ -793,28 +839,7 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
         item := arr.first
         for item != nil {
           if json.is_object(item) {
-            rsecs := clone_json_kv_object(json.object_get(item, "resolved_secrets"))
-            rfiles := clone_json_kv_object(json.object_get(item, "resolved_files"))
-
-            w_dcf := #clone(json.get<str>(item, "workload_dcf") catch "")
-            loaded_w := parse_workload_source(w_dcf)
-            #push(&next_desired, .{
-              instance_id: #clone(json.get<str>(item, "instance_id") catch ""),
-              namespace: #clone(json.get<str>(item, "namespace") catch "default"),
-              workload: #clone(json.get<str>(item, "workload") catch ""),
-              replica_index: json.get<i64>(item, "replica_index") catch 0,
-              spec_hash: #clone(json.get<str>(item, "spec_hash") catch ""),
-              workload_dcf: w_dcf,
-              port: json.get<i64>(item, "port") catch 0,
-              gpu_indices: #clone(json.get<str>(item, "gpu_indices") catch ""),
-              resolved_secrets: rsecs[..],
-              resolved_files: rfiles[..],
-              secret_error: #clone(json.get<str>(item, "secret_error") catch ""),
-              parsed_attempted: true,
-              parsed_ok: loaded_w.ok,
-              parsed_err: loaded_w.error,
-              workload_spec: loaded_w.workload,
-            })
+            #push(&next_desired, decode_desired_assignment(item))
           }
           item = item.next
         }
@@ -1226,6 +1251,7 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     defer {
       http.pool_close(&cache.http_pool)
     }
+    rereg_tok_buf: [256]u8
     for {
       region tick_mem {
         agent_tick_cached(store, &acfg, &cache) catch {}
@@ -1237,8 +1263,11 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
         agent_reset_log_states(&cache)
         http.pool_close(&cache.http_pool)
         console.eprintln("desk agent [{}]: heartbeat was rejected; registering again", cfg.node_name)
-        rr := agent_register_until_ok(cfg, reg_body)
-        acfg.node_token = rr.node_token
+        region rereg_mem {
+          rr := agent_register_until_ok(cfg, reg_body)
+          tn := copy_str_to_buf(rereg_tok_buf[..], rr.node_token)
+          acfg.node_token = #cast(str, rereg_tok_buf[..tn])
+        }
       }
       time.sleep(interval_ns)
     }

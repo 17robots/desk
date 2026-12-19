@@ -7,6 +7,7 @@ use "heap/strings"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/sync"
+use sq "vendor/sqlite"
 
 fn auth_subject(req: *const http.Request, cp: *ControlPlane) AuthSubject in region {
   if cp.token.len == 0 && !cp.oidc.enabled { return .{ ok: true, is_admin: true, subject: "admin" } }
@@ -26,9 +27,10 @@ fn auth_subject(req: *const http.Request, cp: *ControlPlane) AuthSubject in regi
   }
   if !res.ok {
     if res.expires_at > 0 && res.subject.len > 0 {
-      sync.lock(&cp.lock)
-      record_audit(cp.store, res.subject, "auth", req.target, "expired_token", strings.format("jti={} expired", res.jti)) catch {}
-      sync.unlock(&cp.lock)
+      exp_detail := strings.format("jti={} expired", res.jti)
+      sq.checkout(&cp.lock)
+      record_audit(cp.store, res.subject, "auth", req.target, "expired_token", exp_detail) catch {}
+      sq.checkin(&cp.lock)
     }
     return res
   }
@@ -39,9 +41,10 @@ fn auth_subject(req: *const http.Request, cp: *ControlPlane) AuthSubject in regi
       revoked = ha_is_token_revoked(&cp.ha, res.jti)
     }
     if revoked {
-      sync.lock(&cp.lock)
-      record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", strings.format("jti={} revoked", res.jti)) catch {}
-      sync.unlock(&cp.lock)
+      rev_detail := strings.format("jti={} revoked", res.jti)
+      sq.checkout(&cp.lock)
+      record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", rev_detail) catch {}
+      sq.checkin(&cp.lock)
       return .{ ok: false, subject: res.subject, jti: res.jti }
     }
   }
@@ -95,9 +98,9 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
     if actor.len == 0 { actor = "admin" }
     // The revocation, its audit entry and (under --pg-url) the queued write that shares it are one
     // local transaction: a revocation this replica answered for always reaches the others.
-    sync.lock(&cp.lock)
+    sq.checkout(&cp.lock)
     if !store_begin(cp.store) {
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
       return
     }
@@ -108,13 +111,13 @@ fn cp_revoke_token(res: *http.Response, req: *const http.Request, cp: *ControlPl
     if stored && cp.ha.enabled { queued = outbox_add(cp.store, OutboxRevoke, jti, actor, reason) catch -1 }
     if !stored || queued < 0 || !store_commit(cp.store) {
       if !stored || queued < 0 { store_rollback(cp.store) }
-      sync.unlock(&cp.lock)
+      sq.checkin(&cp.lock)
       try send_json(res, 500, json_err("failed to revoke token"))
       return
     }
     // Token checks refuse it from here on, before this answer is sent.
     cp_refresh_revoked_locked(cp, true)
-    sync.unlock(&cp.lock)
+    sq.checkin(&cp.lock)
     // A revocation only adds, so no newer write can supersede it.
     if cp_share_queued(cp, queued) != ShareDone {
       try send_json(res, 202, strings.format("{{\"status\":\"revoked\",\"jti\":{},\"shared\":false,\"message\":{}}}", json.write_string(jti), json.write_string(strings.format("token revoked on this server, but {}", NotYetSharedNote))))
@@ -135,14 +138,14 @@ fn effective_rbac_subject(auth: *const AuthSubject, req: *const http.Request) st
 
 // Refreshes the cached RBAC policy of the active revision (keyed by assignments_version) so
 // high-QPS API traffic never re-reads SQLite or re-parses DCF manifests on every request.
-// Caller holds `cp.rbac_lock`. Takes cp.lock only to read a revision that changed.
-fn rbac_refresh_locked(cp: *ControlPlane) in region {
+// Parses DCF outside both `cp.lock` and `cp.rbac_lock`.
+fn rbac_ensure_fresh(cp: *ControlPlane) in region {
   cur_ver := cp_auth_version(cp)
-  if cp.rbac_cache.ver == cur_ver && cp.rbac_cache.initialized { return }
-  sync.lock(&cp.lock)
-  empty_rev := RevisionRecord{ id: 0 }
-  rev := latest_revision(cp.store) catch empty_rev
-  sync.unlock(&cp.lock)
+  sync.lock(&cp.rbac_lock)
+  fresh := cp.rbac_cache.ver == cur_ver && cp.rbac_cache.initialized
+  sync.unlock(&cp.rbac_lock)
+  if fresh { return }
+  rev := locked_latest_revision(cp)
   next := CpRbacCache{ ver: cur_ver, initialized: true }
   in next.mem {
     if rev.id > 0 && rev.canonical_dcf.len > 0 {
@@ -163,7 +166,14 @@ fn rbac_refresh_locked(cp: *ControlPlane) in region {
       }
     }
   }
-  cp.rbac_cache = #take(&next)
+  old := CpRbacCache{}
+  sync.lock(&cp.rbac_lock)
+  if !cp.rbac_cache.initialized || cp.rbac_cache.ver < cur_ver {
+    old = #take(&cp.rbac_cache)
+    cp.rbac_cache = #take(&next)
+  }
+  sync.unlock(&cp.rbac_lock)
+  _ = &old
 }
 
 // Enforces RBAC against the active revision's policy: true when the caller may perform `verb` in
@@ -173,17 +183,17 @@ fn rbac_permits(cp: *ControlPlane, auth: *const AuthSubject, req: *const http.Re
   if auth.node.len > 0 { return false }
   subj := effective_rbac_subject(auth, req)
   if subj.len == 0 { return auth.is_admin }
+  rbac_ensure_fresh(cp)
   sync.lock(&cp.rbac_lock)
-  rbac_refresh_locked(cp)
   has_pol := cp.rbac_cache.has_policy
   allowed := has_pol && rbac_allows(&cp.rbac_cache.policy, subj, ns, verb)
   sync.unlock(&cp.rbac_lock)
   if allowed { return true }
   detail: str = strings.format("missing permission '{}' in namespace '{}'", verb, ns)
   if !has_pol { detail = "no cluster RBAC policy" }
-  sync.lock(&cp.lock)
+  sq.checkout(&cp.lock)
   record_audit(cp.store, subj, verb, req.target, "denied_rbac", detail) catch {}
-  sync.unlock(&cp.lock)
+  sq.checkin(&cp.lock)
   return false
 }
 
@@ -214,10 +224,12 @@ fn rbac_ns_filter(cp: *ControlPlane, auth: *const AuthSubject, req: *const http.
   if auth.node.len > 0 { return .{} }
   subj := effective_rbac_subject(auth, req)
   if subj.len == 0 { return .{ all: auth.is_admin } }
-  out: [..]str
+  rbac_ensure_fresh(cp)
+  ns_bufs: [64][64]u8
+  ns_lens: [64]usize
+  ns_n: usize = 0
   all := false
   sync.lock(&cp.rbac_lock)
-  rbac_refresh_locked(cp)
   if cp.rbac_cache.has_policy {
     if rbac_allows(&cp.rbac_cache.policy, subj, "*", verb) {
       all = true
@@ -225,24 +237,28 @@ fn rbac_ns_filter(cp: *ControlPlane, auth: *const AuthSubject, req: *const http.
       for ns in cp.rbac_cache.namespaces {
         if !rbac_allows(&cp.rbac_cache.policy, subj, ns, verb) { continue }
         dup := false
-        for e in out[..] {
-          if e == ns {
+        for i in 0..ns_n {
+          if #cast(str, ns_bufs[i][..ns_lens[i]]) == ns {
             dup = true
             break
           }
         }
-        if !dup { #push(&out, #clone(ns)) }
+        if !dup && ns_n < ns_bufs.len {
+          ns_lens[ns_n] = copy_str_to_buf(ns_bufs[ns_n][..], ns)
+          ns_n += 1
+        }
       }
     }
   }
   sync.unlock(&cp.rbac_lock)
-  ns_slice := #alloc([]str, out.len)
-  for i in 0..out.len { ns_slice[i] = out[i] }
+  ns_slice := #alloc([]str, ns_n)
+  for i in 0..ns_n { ns_slice[i] = #clone(#cast(str, ns_bufs[i][..ns_lens[i]])) }
   f := NsFilter{ all: all, namespaces: ns_slice }
   if !ns_filter_any(&f) {
-    sync.lock(&cp.lock)
-    record_audit(cp.store, subj, verb, req.target, "denied_rbac", strings.format("missing permission '{}' in every namespace", verb)) catch {}
-    sync.unlock(&cp.lock)
+    deny_detail := strings.format("missing permission '{}' in every namespace", verb)
+    sq.checkout(&cp.lock)
+    record_audit(cp.store, subj, verb, req.target, "denied_rbac", deny_detail) catch {}
+    sq.checkin(&cp.lock)
   }
   return f
 }

@@ -247,7 +247,7 @@ fn attach_sni_callback(ctx: kittls.Context, holder: *TlsContextHolder) {
   _ = kittls.ssl_ctx_ctrl(ctx, SslCtrlSetTlsextServernameArg, 0, #cast(rawptr, holder))
 }
 
-fn sni_dir_fingerprint(tls_dir: str) str in region {
+fn sni_dir_fingerprint(tls_dir: str) str in region out {
   if tls_dir.len == 0 { return "" }
   entries := fs.list(tls_dir) catch { return "" }
   b := strings.Builder{}
@@ -260,10 +260,12 @@ fn sni_dir_fingerprint(tls_dir: str) str in region {
       kpath := strings.format("{}/{}.key", tls_dir, base)
       if !fs.exists(kpath) { continue }
       fp := tls_cert_fingerprint(cpath, kpath)
-      strings.push(&b, base)
-      strings.push(&b, ":")
-      strings.push(&b, fp)
-      strings.push(&b, ";")
+      in out {
+        strings.push(&b, base)
+        strings.push(&b, ":")
+        strings.push(&b, fp)
+        strings.push(&b, ";")
+      }
     }
   }
   raw := strings.bytes(&b)
@@ -387,7 +389,7 @@ fn tls_proxy_stream_to_endpoints(
   chosen_port: u16 = 0
   upstream := net.Connection{}
   from_pool := false
-  resp_buf := #alloc([]u8, 16384)
+  resp_buf: [16384]u8
   resp_total: usize = 0
   resp_hdr_end: usize = 0
 
@@ -582,7 +584,7 @@ nocopy struct RemoteTlsStreamConnCtx {
   from_pool: bool,
   in_use: bool,
   thread: *posix.Thread,
-  ready_lock: sync.Mutex,
+  ready: sync.Semaphore,
 }
 
 g_tls_stream_lock: sync.Mutex
@@ -611,8 +613,7 @@ fn release_tls_stream_slot(ctx: *RemoteTlsStreamConnCtx) {
 }
 
 fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
-  sync.lock(&ctx.ready_lock)
-  sync.unlock(&ctx.ready_lock)
+  sync.semaphore_wait(&ctx.ready)
   defer {
     net.connection_close(&ctx.client)
     _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
@@ -665,10 +666,12 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
       return
     }
     if parsed.path == "/_desk/health" {
+      cn_buf: [128]u8
       sync.lock(&ctx.proxy.lock)
       rc := ctx.proxy.routes_cache.routes.len
-      cn := #clone(ctx.proxy.routes_cache.cluster_name)
+      cn_len := copy_str_to_buf(cn_buf[..], ctx.proxy.routes_cache.cluster_name)
       sync.unlock(&ctx.proxy.lock)
+      cn := #cast(str, cn_buf[..cn_len])
       sync.lock(&ctx.proxy.upstream_pool.lock)
       ph := ctx.proxy.upstream_pool.hits
       pm := ctx.proxy.upstream_pool.misses
@@ -709,14 +712,22 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
 fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
   region chk {
     if holder.proxy != nil && holder.proxy.acme_auto && holder.tls_dir.len > 0 && holder.acme_cfg != nil && (ticks % 15) == 0 {
+      host_bufs: [64][256]u8
+      host_lens: [64]usize
+      rt_n: usize = 0
       sync.lock(&holder.proxy.lock)
-      rts := #alloc([]RemoteIngressRoute, holder.proxy.routes_cache.routes.len)
       for i in 0..holder.proxy.routes_cache.routes.len {
-        rts[i] = .{
-          base: .{ host: #clone(holder.proxy.routes_cache.routes[i].base.host) },
-        }
+        if rt_n >= host_bufs.len { break }
+        host_lens[rt_n] = copy_str_to_buf(host_bufs[rt_n][..], holder.proxy.routes_cache.routes[i].base.host)
+        rt_n += 1
       }
       sync.unlock(&holder.proxy.lock)
+      rts := #alloc([]RemoteIngressRoute, rt_n)
+      for i in 0..rt_n {
+        rts[i] = .{
+          base: .{ host: #cast(str, host_bufs[i][..host_lens[i]]) },
+        }
+      }
       _ = acme_sync_routes_to_tls_dir(rts, holder.tls_dir, holder.acme_cfg)
     }
     if holder.acme_cfg != nil && holder.acme_cfg.domain.len > 0 && (ticks % 10800) == 0 {
@@ -872,17 +883,16 @@ fn serve_remote_ingress_tls_loop(
     ctx.client = client
     ctx.proxy = proxy
     ctx.holder = holder
-    ctx.ready_lock = sync.mutex()
-    sync.lock(&ctx.ready_lock)
+    ctx.ready = sync.semaphore(0)
     ctx.thread = nil
     in ctx.mem {
       ctx.thread = posix.spawn<RemoteTlsStreamConnCtx>(remote_tls_stream_handle_conn, ctx, .{ stack_size: 256 * 1024 }) catch no_t
     }
     if ctx.thread != nil {
       detach_posix_thread(ctx.thread)
-      sync.unlock(&ctx.ready_lock)
+      sync.semaphore_post(&ctx.ready)
     } else {
-      sync.unlock(&ctx.ready_lock)
+      sync.semaphore_post(&ctx.ready)
       remote_tls_stream_handle_conn(ctx)
     }
   }
@@ -943,10 +953,12 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     proxy := app.proxy
 
     if req.path == "/_desk/health" {
+      cn_buf: [128]u8
       sync.lock(&proxy.lock)
       rc := proxy.routes_cache.routes.len
-      cn := #clone(proxy.routes_cache.cluster_name)
+      cn_len := copy_str_to_buf(cn_buf[..], proxy.routes_cache.cluster_name)
       sync.unlock(&proxy.lock)
+      cn := #cast(str, cn_buf[..cn_len])
       sync.lock(&proxy.upstream_pool.lock)
       ph := proxy.upstream_pool.hits
       pm := proxy.upstream_pool.misses

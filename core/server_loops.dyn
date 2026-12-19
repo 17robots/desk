@@ -1,65 +1,89 @@
 // Background control-plane loops: periodic health & HA synchronization loop,
 // cron schedule dispatcher, and live `dial://` secret rotation watcher.
 
+use "core/fmt"
 use "heap/strings"
 use "std/console"
-use "std/sync"
 use "std/time"
+use sq "vendor/sqlite"
 
-fn cp_check_dial_secret_rotations_locked(cp: *ControlPlane) usize in region {
-  empty_rev := RevisionRecord{}
-  rev := latest_revision(cp.store) catch empty_rev
+// Checks for `dial://` secret rotations OUTSIDE `cp.lock`, committing any rolling restarts via
+// `cp_commit_change`.
+fn cp_check_dial_secret_rotations(cp: *ControlPlane) usize in region out {
+  rev := locked_latest_revision(cp)
   if rev.canonical_dcf.len == 0 { return 0 }
   loaded := parse_stored_cluster_source(rev.canonical_dcf, "secret_watch.dcf")
   if !loaded.ok { return 0 }
-  // The secrets the expansion stores, fingerprints, restarts, events and audit entries are one
-  // change: rolled back when another replica's change wins, so the next pass rolls again.
-  if !store_begin(cp.store) { return 0 }
   cs := cp_change_secrets()
-  expanded := cp_expand_in_change_locked(cp, &loaded.cluster, cs)
+  expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, cs, &loaded.cluster, false)
   if !expanded.ok {
-    cp_drop_change_locked(cp, cs)
+    if cs.operator.len > 0 {
+      sq.checkout(&cp.lock)
+      cp_keep_operator_secrets_locked(cp, cs.operator[..])
+      sq.checkin(&cp.lock)
+    }
     return 0
   }
-  assigns := list_assignments(cp.store) catch []
+  assigns := locked_list_assignments(cp)
   rolled: usize = 0
   now := now_unix_secs()
+  fp_updates: [..]SecretFpUpdate
+  asgn_updates: [..]AssignmentRecord
+  events: [..]ChangeEvent
+  audits: [..]ChangeAudit
   for i in 0..expanded.cluster.workloads.len {
     w := &expanded.cluster.workloads[i]
     region scratch {
       fp := compute_workload_dial_secret_fingerprint(w)
       if fp.len == 0 { continue }
+      sq.checkout(&cp.lock)
       prev := get_secret_version_fp(cp.store, w.namespace, w.name)
       if prev.len == 0 {
         put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
+        sq.checkin(&cp.lock)
         continue
       }
+      sq.checkin(&cp.lock)
       if prev == fp { continue }
-      put_secret_version_fp(cp.store, w.namespace, w.name, fp) catch {}
+      in out {
+        #push(&fp_updates, .{ namespace: w.namespace, workload: w.name, fp: #clone(fp) })
+      }
       for j in 0..assigns.len {
         if assigns[j].namespace != w.namespace || assigns[j].workload != w.name { continue }
         region inner {
           a := assigns[j]
           nh := sha256_hex(strings.format("{}:{}", a.spec_hash, fp))
           if nh.len > 16 { nh = nh[..16] }
-          a.spec_hash = nh
-          a.status = "scheduled"
-          a.healthy = false
-          a.updated_at = now
-          upsert_assignment(cp.store, &a) catch {}
+          in out {
+            a.spec_hash = #clone(nh)
+            a.status = "scheduled"
+            a.healthy = false
+            a.updated_at = now
+            #push(&asgn_updates, a)
+          }
         }
       }
-      msg := strings.format("dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
-      record_event(cp.store, w.namespace, w.name, "secret_rotated", msg) catch {}
-      record_audit(cp.store, "dial-watch", "secret_rotated", strings.format("{}/{}", w.namespace, w.name), "ok", msg) catch {}
+      in out {
+        msg := strings.format("dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
+        #push(&events, .{ namespace: w.namespace, workload: w.name, kind: "secret_rotated", message: msg })
+        #push(&audits, .{ subject: "dial-watch", action: "secret_rotated", target: strings.format("{}/{}", w.namespace, w.name), outcome: "ok", detail: msg })
+      }
       rolled += 1
     }
   }
   if rolled == 0 && cs.written.len == 0 {
-    _ = store_commit(cp.store)
     return 0
   }
-  if cp_finish_expanded_change_locked(cp, .{}, cs) != ChangeKept { return 0 }
+  plan := PlannedChange{
+    upsert_assigns_only: asgn_updates.len > 0,
+    assigns: asgn_updates[..],
+    fp_updates: fp_updates[..],
+    secrets: cs.written[..],
+    operator_secrets: cs.operator[..],
+    events: events[..],
+    audits: audits[..],
+  }
+  if cp_commit_change(cp, &plan, nil) != ChangeKept { return 0 }
   return rolled
 }
 
@@ -75,9 +99,7 @@ struct CronAlert {
 
 // Where to run a schedule of `ns/wl`: a replica's instance on a ready node, preferring a running
 // replica. Returns the node ("" when no ready node holds the workload).
-fn cron_target(store: *const StateStore, ns: str, wl: str, iid_out: *str) str in region {
-  nodes := list_nodes(store) catch []
-  assigns := list_assignments(store) catch []
+fn cron_target_from(nodes: []const NodeRecord, assigns: []const AssignmentRecord, ns: str, wl: str, iid_out: *str) str {
   node: str = ""
   for a in assigns {
     if a.namespace != ns || a.workload != wl { continue }
@@ -93,6 +115,12 @@ fn cron_target(store: *const StateStore, ns: str, wl: str, iid_out: *str) str in
     }
   }
   return node
+}
+
+fn cron_target_cp(cp: *ControlPlane, ns: str, wl: str, iid_out: *str) str in region {
+  nodes := locked_list_nodes(cp)
+  assigns := locked_list_assignments(cp)
+  return cron_target_from(nodes, assigns, ns, wl, iid_out)
 }
 
 // The workloads whose schedules the control plane runs: those of `cluster` (the active revision,
@@ -134,39 +162,25 @@ fn find_schedule_cmd(cluster: *const ClusterSpec, ns: str, wl: str, name: str) [
   return []
 }
 
-// One pass of the control plane's cron, on the leader. It claims the schedule runs of the active
-// revision that are due (back to ScheduleCatchUpSecs, but not before the revision was applied),
-// as `desk dev` does, and queues each claimed run for an agent that holds the workload, which runs
-// it like a hook (never on the control plane host: a manifest may not run commands there). Runs
-// and jobs live in the shared store (node_jobs.dyn), so a run queued before a restart or a leader
-// failover is still queued after it and goes out with the node's next heartbeat to any replica;
-// one an agent received is not sent again. Runs that never reach a node in time, or whose node
-// never reports, are recorded as failed. Returns how many runs it queued.
+// One pass of the control plane's cron, on the leader, running OUTSIDE `cp.lock` (each SQLite
+// read/write takes a brief allocation-free lock). Returns how many runs it queued.
 fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
   alerts: [..]CronAlert
   queued: usize = 0
-  scratch: region
-  sync.lock(&cp.lock)
+  leader := !cp.ha.enabled || ha_is_leader(&cp.ha)
+  if !leader { return 0 }
   alert_url := cp.store.alert_webhook_url
   if alert_url.len == 0 { alert_url = cp.store.audit_webhook_url }
-  leader := !cp.ha.enabled || ha_is_leader(&cp.ha)
-  if !leader {
-    sync.unlock(&cp.lock)
-    return 0
-  }
-  empty_rev := RevisionRecord{}
-  rev := latest_revision(cp.store) catch empty_rev
+  rev := locked_latest_revision(cp)
+  sq.checkout(&cp.lock)
   cur_ver := cp.assignments_version
+  sq.checkin(&cp.lock)
   cache_hit := cp.cron_cache.initialized && cp.cron_cache.rev_id == rev.id && cp.cron_cache.ver == cur_ver
   if !cache_hit {
     assigns: []AssignmentRecord
     if rev.canonical_dcf.len > 0 {
-      assigns = list_assignments(cp.store) catch []
+      assigns = locked_list_assignments(cp)
     }
-    sync.unlock(&cp.lock)
-
-    // Parse the active revision and operator-emitted assignments OUTSIDE cp.lock so the
-    // 5-second cron tick never stalls concurrent HTTP API or heartbeat traffic.
     next := CpCronCache{ rev_id: rev.id, ver: cur_ver, initialized: true }
     if rev.canonical_dcf.len > 0 {
       in next.mem {
@@ -174,9 +188,7 @@ fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
         if loaded.ok {
           next.cluster = loaded.cluster
           if loaded.cluster.resources.len > 0 {
-            sync.lock(&cp.lock)
-            expanded := expand_cluster_resources_dry(cp.store, &loaded.cluster)
-            sync.unlock(&cp.lock)
+            expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, nil, &loaded.cluster, true)
             if expanded.ok { next.cluster = expanded.cluster }
           }
           next.cluster.workloads = cron_workloads_from_assigns(assigns, &next.cluster)
@@ -184,7 +196,6 @@ fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
         }
       }
     }
-    sync.lock(&cp.lock)
     cp.cron_cache = #take(&next)
   }
   if cp.cron_cache.has_cluster {
@@ -193,54 +204,53 @@ fn cp_cron_tick(cp: *ControlPlane, now_unix: i64) usize in region out {
     if rev.created_at > since { since = rev.created_at }
     _ = claim_due_schedules(cp.store, cluster, now_unix, since, cp_claim_schedule_run, cp)
     // Every unfinished run, so old ones are closed out too (failed) rather than left open.
-    open := runs_list_open_locked(cp)
+    open := runs_list_open(cp)
     for r in open {
-      #clear(&scratch)
-      in scratch {
+      region scratch {
+        fail_buf: [160]u8
         fail_msg: str = ""
         req_id := cron_req_id(cp, r.id)
         if r.dispatched_at > 0 {
           if now_unix - r.dispatched_at <= ScheduleResultTimeoutSecs { continue }
-          fail_msg = strings.format("no result from node '{}'", r.node)
+          fail_msg = fmt.format_to(fail_buf[..], "no result from node '{}'", r.node) catch ""
         } else if r.due_at < now_unix - ScheduleCatchUpSecs {
           // Taken off the queue first: a heartbeat can then no longer send it. The run is closed
           // only when that worked or there is no job; a job already sent is left to its node.
-          cancel := jobs_cancel_locked(cp, req_id, "no node received the run in time")
+          cancel := jobs_cancel(cp, req_id, "no node received the run in time")
           if cancel == JobCancelFailed { continue }
           if cancel == JobNotQueued {
-            job := jobs_get_locked(cp, req_id)
+            job := jobs_get(cp, req_id)
             if job.req_id.len > 0 && job.state != "done" { continue }
           }
           fail_msg = "no node received the run in time"
-        } else if jobs_get_locked(cp, req_id).req_id.len > 0 {
+        } else if jobs_get(cp, req_id).req_id.len > 0 {
           // Queued (by this process or another replica) and waiting for its node's heartbeat.
           continue
         } else {
           cmd := find_schedule_cmd(cluster, r.namespace, r.workload, r.schedule_name)
           iid: str = ""
-          node := cron_target(cp.store, r.namespace, r.workload, &iid)
+          node := cron_target_cp(cp, r.namespace, r.workload, &iid)
           if cmd.len == 0 {
             fail_msg = "the schedule is no longer declared"
           } else if node.len == 0 {
-            fail_msg = strings.format("no ready node holds {}/{}", r.namespace, r.workload)
+            fail_msg = fmt.format_to(fail_buf[..], "no ready node holds {}/{}", r.namespace, r.workload) catch ""
           } else {
             job := NodeJob{ req_id: req_id, creator: "cron", node_name: node, instance_id: iid, cmd: cmd, cron_run: r.id, created_at: now_unix }
-            if jobs_enqueue_locked(cp, &job) { queued += 1 }
+            if jobs_enqueue(cp, &job) { queued += 1 }
             continue
           }
         }
         // A run that was never delivered is only closed while it still is undelivered.
-        closed := runs_close_locked(cp, r.id, "", r.dispatched_at == 0, -1, fail_msg)
+        closed := runs_close(cp, r.id, "", r.dispatched_at == 0, -1, fail_msg)
         if !closed.ok { continue }
-        msg := record_schedule_outcome(cp.store, r.namespace, r.workload, r.schedule_name, false, -1, fail_msg)
+        msg := record_schedule_outcome_guarded(cp.store, &cp.lock, r.namespace, r.workload, r.schedule_name, false, -1, fail_msg)
         in out {
           #push(&alerts, .{ namespace: r.namespace, workload: r.workload, name: r.schedule_name, msg: #clone(msg) })
         }
       }
     }
   }
-  jobs_prune_locked(cp, now_unix)
-  sync.unlock(&cp.lock)
+  jobs_prune(cp, now_unix)
   for al in alerts[..] {
     region alert_mem {
       alert_schedule_failure(alert_url, al.namespace, al.workload, al.name, al.msg)
@@ -257,17 +267,12 @@ fn cp_record_cron_result(cp: *ControlPlane, node_name: str, req_id: str, exit_co
   if run_id <= 0 { return false }
   ok := exit_code >= 0
   stored: i64 = if !ok { -1 } else { exit_code }
-  sync.lock(&cp.lock)
-  closed := runs_close_locked(cp, run_id, node_name, false, stored, output)
-  if !closed.ok {
-    sync.unlock(&cp.lock)
-    return false
-  }
-  _ = jobs_finish_locked(cp, req_id, node_name, stored, "")
-  msg := record_schedule_outcome(cp.store, closed.namespace, closed.workload, closed.schedule_name, ok, exit_code, output)
+  closed := runs_close(cp, run_id, node_name, false, stored, output)
+  if !closed.ok { return false }
+  _ = jobs_finish(cp, req_id, node_name, stored, "")
+  msg := record_schedule_outcome_guarded(cp.store, &cp.lock, closed.namespace, closed.workload, closed.schedule_name, ok, exit_code, output)
   alert_url := cp.store.alert_webhook_url
   if alert_url.len == 0 { alert_url = cp.store.audit_webhook_url }
-  sync.unlock(&cp.lock)
   alert_schedule_failure(alert_url, closed.namespace, closed.workload, closed.schedule_name, msg)
   return true
 }
@@ -290,106 +295,110 @@ fn cp_health_loop(cp: *ControlPlane) {
     time.sleep(1 * time.Second)
     tick += 1
     region tick_mem {
-      sync.lock(&cp.lock)
       if tick % 60 == 0 {
         compact_cp_arenas_locked(cp, now_unix_secs())
       }
-      // Under --pg-url each pull does this (`cp_pull_shared_locked`).
-      if !cp.ha.enabled { cp_refresh_revoked_locked(cp, false) }
+      // Under --pg-url each pull does this (`cp_pull_shared`).
+      if !cp.ha.enabled {
+        sq.checkout(&cp.lock)
+        cp_refresh_revoked_locked(cp, false)
+        sq.checkin(&cp.lock)
+      }
       is_leader := true
       if cp.ha.enabled {
-        seeded := cp_seed_operators_locked(cp)
-        if !seeded { cp_refresh_revoked_locked(cp, false) }
+        seeded := cp_seed_operators(cp)
+        if !seeded {
+          sq.checkout(&cp.lock)
+          cp_refresh_revoked_locked(cp, false)
+          sq.checkin(&cp.lock)
+        }
         // Run Postgres leader election and incremental fetch WITHOUT holding cp.lock so slow PG
-        // round-trips never stall HTTP requests; re-acquire cp.lock for the single batched SQLite tx.
-        sync.unlock(&cp.lock)
+        // round-trips never stall HTTP requests; acquire cp.lock only for the single batched SQLite tx.
         is_leader = ha_elect_leader(&cp.ha)
         // Postgres was not reachable at start: the protocol check runs on the first connection.
         cp_stop_if_refused(cp, ha_refusal(&cp.ha))
         sync_batch := if seeded { ha_fetch_sync_batch(&cp.ha) } else { HaSyncBatch{} }
-        sync.lock(&cp.lock)
         if seeded {
+          sq.checkout(&cp.lock)
           if ha_apply_sync_batch_locked(&cp.ha, cp.store, &sync_batch) {
             cp_bump_version_locked(cp)
           }
           cp_refresh_revoked_locked(cp, false)
+          sq.checkin(&cp.lock)
         }
-        cp_keep_origin_locked(cp, tick)
-        // What only talks to Postgres runs without cp.lock: requests are not held up while records
-        // are copied, metrics pulled or Postgres pruned.
-        batch := cp_copy_batch_locked(cp)
-        // Volume records whose write to the shared ledger failed are retried (and, the first time,
-        // volumes recorded before the ledger existed are added to it).
-        vols: []PersistentVolumeRecord
-        if tick % 5 == 1 { vols = list_persistent_volumes(cp.store) catch [] }
-        sync.unlock(&cp.lock)
+        cp_keep_origin(cp, tick)
+        batch := cp_copy_batch(cp)
+        vols := if tick % 5 == 1 { locked_list_persistent_volumes(cp) } else { [] }
         copied := cp_copy_push(cp, &batch)
         cp_pull_live_metrics(cp)
         // Volume claims that may have landed although their COMMIT got no answer are released.
         _ = ha_release_volume_claims(&cp.ha)
         if vols.len > 0 { ha_push_volumes(&cp.ha, vols) }
-        _ = cp_flush_outbox(cp, nil)
+        _ = cp_flush_outbox_watch(cp, 0, nil)
         if tick % 10 == 3 { cp_stop_if_refused(cp, ha_protocol_tick(&cp.ha, is_leader, now_unix_secs())) }
         if is_leader && tick % 60 == 0 { ha_prune_shared(&cp.ha, now_unix_secs()) }
-        sync.lock(&cp.lock)
+        sq.checkout(&cp.lock)
         cp_copy_done_locked(cp, &batch, copied)
+        sq.checkin(&cp.lock)
       }
       if tick % 60 == 0 {
+        sq.checkout(&cp.lock)
         // Keep the newest EventKeepCount events, but none not yet copied to Postgres.
         keep_after: i64 = if cp.ha.enabled { cp.events_shared_upto } else { -1 }
         prune_events(cp.store, EventKeepCount, keep_after)
+        sq.checkin(&cp.lock)
       }
       if is_leader {
-        cp_check_rollout_locked(cp)
+        cp_check_rollout(cp)
         // Rescheduling fences and attaches the volumes the new placements need before it writes
-        // them, with cp.lock let go around each claim and backend call, then plans again under it
-        // (see `reschedule_active_revision`).
+        // them, running OUTSIDE `cp.lock` (`vl` acquires `cp.lock` only for allocation-free SQLite ops).
         vl := cp_volume_ledger_releasing(cp)
-        healed := heal_failed_nodes_once(cp.store, &vl, cp.cloud_cfg.node_ttl_secs)
+        sq.checkout(&cp.lock)
+        node_ttl := cp.cloud_cfg.node_ttl_secs
+        was_reheal := cp.reheal_pending
+        otlp_ep := cp.otlp_endpoint
+        sq.checkin(&cp.lock)
+        healed := heal_failed_nodes_once(cp.store, &vl, node_ttl)
         changed := healed > 0
-        if healed == 0 && cp.reheal_pending {
-          // The last rescheduling lost to another replica's change: place again on the set reloaded
-          // since, unless that set already moved everything off the dead nodes.
-          ttl := cp.cloud_cfg.node_ttl_secs
+        if healed == 0 && was_reheal {
+          ttl := node_ttl
           if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
           changed = reschedule_active_revision(cp.store, &vl, ttl)
         }
-        cp.reheal_pending = changed && !cp_assignments_changed_locked(cp)
+        reheal_next := changed && !cp_assignments_changed(cp)
+        sq.checkout(&cp.lock)
+        cp.reheal_pending = reheal_next
+        sq.checkin(&cp.lock)
         // A volume left where it was after its change was published (the move failed, or the replica
         // that published it stopped first) is moved to the replica waiting for it.
         if tick % 30 == 17 { cp_settle_held_back_volumes(cp) }
         if tick % 5 == 0 {
-          scaled := cp_autoscale_once_locked(cp)
+          scaled := cp_autoscale_once(cp)
           if scaled > 0 {
             console.println("desk server: cluster autoscaler adjusted {} workload(s)", scaled)
           }
         }
         if tick % 15 == 0 && has_dial_configured() {
-          rolled := cp_check_dial_secret_rotations_locked(cp)
+          rolled := cp_check_dial_secret_rotations(cp)
           if rolled > 0 {
             console.println("desk server: dial:// secret rotation triggered rolling restart on {} workload(s)", rolled)
           }
         }
-        if cp.otlp_endpoint.len > 0 && (tick == 2 || tick % 15 == 0) {
-          nodes := list_nodes(cp.store) catch []
+        if otlp_ep.len > 0 && (tick == 2 || tick % 15 == 0) {
+          nodes := locked_list_nodes(cp)
           ready_n: usize = 0
           for n in nodes {
             if n.status == "ready" { ready_n += 1 }
           }
-          assigns := list_assignments(cp.store) catch []
+          assigns := locked_list_assignments(cp)
           healthy_a: usize = 0
           for a in assigns {
             if a.healthy { healthy_a += 1 }
           }
-          empty_rev := RevisionRecord{}
-          rev := latest_revision(cp.store) catch empty_rev
-          otlp_ep := cp.otlp_endpoint
-          sync.unlock(&cp.lock)
+          rev := locked_latest_revision(cp)
           _ = push_otlp_metrics(otlp_ep, rev.cluster_name, nodes.len, ready_n, assigns.len, healthy_a, rev.id)
-          continue
         }
       }
-      sync.unlock(&cp.lock)
       if cp.has_federation && (tick == 1 || tick % 5 == 0) {
         _ = cp_refresh_federation_cache(cp)
       }

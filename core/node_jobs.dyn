@@ -9,14 +9,11 @@
 // but never sent stays queued and goes out with the node's next heartbeat, through whichever
 // replica receives it; one that was sent is never sent again.
 //
-// Functions ending in _locked are called with cp.lock held when HA is off (the lock guards the
-// SQLite connection); under HA they only use Postgres. Callers that do not hold cp.lock wrap them
-// in cp_jobs_lock / cp_jobs_unlock, which take it only when it is needed.
+// When HA is off, SQLite operations acquire `cp.lock` (`sq.Gate`); under HA they only use Postgres.
 
 use json "heap/encoding/json"
 use "heap/strings"
 use pgdb "std/db/postgres"
-use "std/sync"
 use kit "../deps/kit"
 use sq "vendor/sqlite"
 
@@ -43,14 +40,6 @@ pub struct NodeJob {
   exit_code: i64,
   output: str,
   created_at: i64,
-}
-
-fn cp_jobs_lock(cp: *ControlPlane) {
-  if !cp.ha.enabled { sync.lock(&cp.lock) }
-}
-
-fn cp_jobs_unlock(cp: *ControlPlane) {
-  if !cp.ha.enabled { sync.unlock(&cp.lock) }
 }
 
 // A fresh, unguessable id for a `desk exec` job ("" when the system has no randomness to give).
@@ -130,7 +119,7 @@ fn scan_node_job(stmt: *const sq.Statement) NodeJob in region {
   }
 }
 
-fn sqlite_enqueue_job(store: *const StateStore, j: *const NodeJob) bool in region {
+fn sqlite_enqueue_job_encoded(store: *const StateStore, j: *const NodeJob, cmd_json: str) bool {
   prep := sq.prepare_str(
     store.db,
     "INSERT OR IGNORE INTO node_jobs (req_id, creator, node_name, instance_id, cmd_json, cron_run, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)",
@@ -140,11 +129,21 @@ fn sqlite_enqueue_job(store: *const StateStore, j: *const NodeJob) bool in regio
   sq.bind_str(&prep.statement, 2, j.creator) catch { return false }
   sq.bind_str(&prep.statement, 3, j.node_name) catch { return false }
   sq.bind_str(&prep.statement, 4, j.instance_id) catch { return false }
-  sq.bind_str(&prep.statement, 5, encode_cmd_json(j.cmd)) catch { return false }
+  sq.bind_str(&prep.statement, 5, cmd_json) catch { return false }
   sq.bind_i64(&prep.statement, 6, j.cron_run) catch { return false }
   sq.bind_i64(&prep.statement, 7, j.created_at) catch { return false }
   _ = sq.step(&prep.statement) catch { return false }
   return sq.changes(store.db) == 1
+}
+
+fn sqlite_cancel_job(store: *const StateStore, req_id: str, reason: str) i32 {
+  prep := sq.prepare_str(store.db, "UPDATE node_jobs SET state = 'done', output = ? WHERE req_id = ? AND state = 'queued'") catch { return JobCancelFailed }
+  defer sq.finalize(&prep.statement)
+  sq.bind_str(&prep.statement, 1, reason) catch { return JobCancelFailed }
+  sq.bind_str(&prep.statement, 2, req_id) catch { return JobCancelFailed }
+  _ = sq.step(&prep.statement) catch { return JobCancelFailed }
+  if sq.changes(store.db) == 1 { return JobCancelled }
+  return JobNotQueued
 }
 
 fn sqlite_list_jobs(store: *const StateStore, where: str, key: str) []NodeJob in region {
@@ -268,100 +267,118 @@ fn pg_finish_job(ha: *HaPostgres, req_id: str, node: str, exit_code: i64, output
 
 // ---- Shared by both stores ----
 
-// Queues `j` (its req_id must be new); false when a job with that id exists or the store failed.
-fn jobs_enqueue_locked(cp: *ControlPlane, j: *const NodeJob) bool in region {
-  if cp.ha.enabled { return pg_enqueue_job(&cp.ha, j) }
-  return sqlite_enqueue_job(cp.store, j)
-}
-
-// Claims and returns the queued jobs of `node`, now marked sent.
-fn jobs_take_locked(cp: *ControlPlane, node: str) []NodeJob in region {
-  if cp.ha.enabled { return pg_take_jobs(&cp.ha, node, now_unix_secs()) }
-  return sqlite_take_jobs(cp.store, node, now_unix_secs())
-}
-
-// Records the result `node` reported for a job sent to it; false when the job is not one sent
-// to that node, or already has a result.
-fn jobs_finish_locked(cp: *ControlPlane, req_id: str, node: str, exit_code: i64, output: str) bool in region {
-  if cp.ha.enabled { return pg_finish_job(&cp.ha, req_id, node, exit_code, output) }
-  return sqlite_finish_job(cp.store, req_id, node, exit_code, output)
-}
-
-// What `jobs_cancel_locked` did.
+// What `jobs_cancel` did.
 const JobCancelled: i32 = 1
 const JobNotQueued: i32 = 0 // sent, finished, or never queued
 const JobCancelFailed: i32 = -1 // the store could not be reached or updated; nothing is known
 
+// Queues `j` (its req_id must be new); false when a job with that id exists or the store failed.
+fn jobs_enqueue(cp: *ControlPlane, j: *const NodeJob) bool in region {
+  if cp.ha.enabled { return pg_enqueue_job(&cp.ha, j) }
+  cmd_json := encode_cmd_json(j.cmd)
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return sqlite_enqueue_job_encoded(cp.store, j, cmd_json)
+}
+
+// Claims and returns the queued jobs of `node`, now marked sent.
+fn jobs_take(cp: *ControlPlane, node: str) []NodeJob in region {
+  now := now_unix_secs()
+  if cp.ha.enabled { return pg_take_jobs(&cp.ha, node, now) }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return sqlite_take_jobs(cp.store, node, now)
+}
+
+// Records the result `node` reported for a job sent to it; false when the job is not one sent
+// to that node, or already has a result.
+fn jobs_finish(cp: *ControlPlane, req_id: str, node: str, exit_code: i64, output: str) bool in region {
+  if cp.ha.enabled { return pg_finish_job(&cp.ha, req_id, node, exit_code, output) }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return sqlite_finish_job(cp.store, req_id, node, exit_code, output)
+}
+
 // Gives up a job no node has received yet, so it can never be sent.
-fn jobs_cancel_locked(cp: *ControlPlane, req_id: str, reason: str) i32 in region {
+fn jobs_cancel(cp: *ControlPlane, req_id: str, reason: str) i32 in region {
   if cp.ha.enabled {
     res := ha_query(&cp.ha, "UPDATE desk_node_jobs SET state = 'done', output = $2 WHERE req_id = $1 AND state = 'queued' RETURNING req_id", [req_id, reason])
     if !res.ok { return JobCancelFailed }
     if res.rows.len == 1 { return JobCancelled }
     return JobNotQueued
   }
-  prep := sq.prepare_str(cp.store.db, "UPDATE node_jobs SET state = 'done', output = ? WHERE req_id = ? AND state = 'queued'") catch { return JobCancelFailed }
-  defer sq.finalize(&prep.statement)
-  sq.bind_str(&prep.statement, 1, reason) catch { return JobCancelFailed }
-  sq.bind_str(&prep.statement, 2, req_id) catch { return JobCancelFailed }
-  _ = sq.step(&prep.statement) catch { return JobCancelFailed }
-  if sq.changes(cp.store.db) == 1 { return JobCancelled }
-  return JobNotQueued
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return sqlite_cancel_job(cp.store, req_id, reason)
 }
 
 // The job `req_id` (req_id "" when there is none).
-fn jobs_get_locked(cp: *ControlPlane, req_id: str) NodeJob in region {
+fn jobs_get(cp: *ControlPlane, req_id: str) NodeJob in region {
   if cp.ha.enabled { return pg_get_job(&cp.ha, req_id) }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
   jobs := sqlite_list_jobs(cp.store, "req_id = ?", req_id)
   if jobs.len == 0 { return .{} }
   return jobs[0]
 }
 
 // Drops jobs past their keep time (see NodeJobKeepSecs).
-fn jobs_prune_locked(cp: *ControlPlane, now: i64) in region {
+fn jobs_prune(cp: *ControlPlane, now: i64) in region {
   if cp.ha.enabled {
     _ = ha_query(&cp.ha, "DELETE FROM desk_node_jobs WHERE created_at < $1::bigint OR (state = 'done' AND created_at < $2::bigint)", [strings.format("{}", now - NodeJobKeepSecs), strings.format("{}", now - NodeJobDoneKeepSecs)])
     return
   }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
   sqlite_prune_jobs(cp.store, now)
 }
 
-// Claims a schedule run: in Postgres under --pg-url, shared by every replica (so a leader change
-// cannot fire it again), else in the local store.
-fn cp_claim_schedule_run(ctx: rawptr, store: *const StateStore, ns: str, wl: str, name: str, due_at: i64) i64 {
-  region {
-    cp := #cast(*ControlPlane, ctx)
-    if cp.ha.enabled { return ha_claim_schedule_run(&cp.ha, ns, wl, name, due_at) }
-    return claim_schedule_run(store, ns, wl, name, due_at)
-  }
-}
-
 // Every schedule run that has not ended, oldest first.
-fn runs_list_open_locked(cp: *ControlPlane) []OpenScheduleRun in region {
+fn runs_list_open(cp: *ControlPlane) []OpenScheduleRun in region {
   if cp.ha.enabled { return ha_list_open_schedule_runs(&cp.ha) }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
   return list_open_schedule_runs(cp.store, 0)
 }
 
 // Ends an open run (see `close_schedule_run`).
-fn runs_close_locked(cp: *ControlPlane, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun in region {
+fn runs_close(cp: *ControlPlane, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun in region {
   if cp.ha.enabled { return ha_close_schedule_run(&cp.ha, id, node, undelivered_only, exit_code, output) }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
   return close_schedule_run(cp.store, id, node, undelivered_only, exit_code, output)
+}
+
+// Claims a schedule run: in Postgres under --pg-url, shared by every replica (so a leader change
+// cannot fire it again), else in the local store under cp.lock.
+fn cp_claim_schedule_run(ctx: rawptr, store: *const StateStore, ns: str, wl: str, name: str, due_at: i64) i64 {
+  cp := #cast(*ControlPlane, ctx)
+  if cp.ha.enabled {
+    region {
+      return ha_claim_schedule_run(&cp.ha, ns, wl, name, due_at)
+    }
+  }
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return claim_schedule_run(store, ns, wl, name, due_at)
 }
 
 // Claims the jobs waiting for `node_name` (remote `desk exec` and cron runs) and returns them as
 // the heartbeat's `pending_execs` JSON array. Called without cp.lock.
 fn cp_take_pending_execs(cp: *ControlPlane, node_name: str) str in region {
-  cp_jobs_lock(cp)
-  jobs := jobs_take_locked(cp, node_name)
-  cp_jobs_unlock(cp)
-  b := strings.Builder{}
-  strings.push(&b, "[")
-  for i in 0..jobs.len {
-    j := &jobs[i]
-    if i > 0 { strings.push(&b, ",") }
-    hook_s := if j.cron_run > 0 { ",\"hook\":true" } else { "" }
-    strings.push_format(&b, "{{\"req_id\":{},\"instance_id\":{}{},\"cmd\":{}}}", json.write_string(j.req_id), json.write_string(j.instance_id), hook_s, encode_cmd_json(j.cmd))
+  jobs := jobs_take(cp, node_name)
+  if jobs.len == 0 { return "[]" }
+  w := json.region_writer(256)
+  json.array_begin(&w)
+  for j in jobs {
+    json.object_begin(&w)
+    json.field(&w, "req_id", j.req_id)
+    json.field(&w, "instance_id", j.instance_id)
+    if j.cron_run > 0 { json.field(&w, "hook", true) }
+    json.key(&w, "cmd")
+    json.raw(&w, encode_cmd_json(j.cmd))
+    json.object_end(&w)
   }
-  strings.push(&b, "]")
-  return strings.text(&b)
+  json.array_end(&w)
+  return json.finish(&w) catch "[]"
 }

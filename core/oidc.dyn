@@ -197,15 +197,27 @@ pub fn parse_jwks_json(body: str) []JwkEntry in region {
   return out[..]
 }
 
-fn oidc_refresh_jwks_locked(v: *OidcVerifier, force: bool) bool {
+fn oidc_refresh_jwks(v: *OidcVerifier, force: bool) bool {
   now := now_unix_secs()
-  if !force && v.keys_cache.keys.len > 0 && now - v.fetched_at < 300 { return true }
-  if force && v.fetched_at > 0 && now - v.fetched_at < 5 { return v.keys_cache.keys.len > 0 }
+  url_buf: [512]u8
+  url_len: usize = 0
+  sync.lock(&v.lock)
+  if !force && v.keys_cache.keys.len > 0 && now - v.fetched_at < 300 {
+    sync.unlock(&v.lock)
+    return true
+  }
+  if force && v.fetched_at > 0 && now - v.fetched_at < 5 {
+    has_keys := v.keys_cache.keys.len > 0
+    sync.unlock(&v.lock)
+    return has_keys
+  }
+  url_len = copy_str_to_buf(url_buf[..], v.keys_cache.resolved_jwks_url)
+  sync.unlock(&v.lock)
 
   next := OidcKeysCache{}
   ok := false
   in next.mem {
-    jwks_url := #clone(v.keys_cache.resolved_jwks_url)
+    jwks_url := #clone(#cast(str, url_buf[..url_len]))
     if jwks_url.len == 0 && v.cfg.issuer.len > 0 {
       iss := v.cfg.issuer
       for iss.len > 0 && iss[iss.len - 1] == '/' { iss = iss[..iss.len - 1] }
@@ -227,9 +239,77 @@ fn oidc_refresh_jwks_locked(v: *OidcVerifier, force: bool) bool {
     }
   }
   if !ok { return false }
+  old := OidcKeysCache{}
+  sync.lock(&v.lock)
+  old = #take(&v.keys_cache)
   v.keys_cache = #take(&next)
   v.fetched_at = now
+  sync.unlock(&v.lock)
+  _ = &old
   return true
+}
+
+struct JwkSnap {
+  kid: [128]u8,
+  kid_len: usize,
+  kty: [16]u8,
+  kty_len: usize,
+  alg: [16]u8,
+  alg_len: usize,
+  crv: [32]u8,
+  crv_len: usize,
+  n: [544]u8,
+  n_len: usize,
+  e: [16]u8,
+  e_len: usize,
+  x: [64]u8,
+  x_len: usize,
+  y: [64]u8,
+  y_len: usize,
+}
+
+fn copy_bytes_to_buf(dst: []u8, src: []const u8) usize {
+  n := if src.len <= dst.len { src.len } else { dst.len }
+  for i in 0..n { dst[i] = src[i] }
+  return n
+}
+
+fn snapshot_oidc_keys(v: *OidcVerifier) []JwkEntry in region {
+  sync.lock(&v.lock)
+  cnt := v.keys_cache.keys.len
+  sync.unlock(&v.lock)
+  if cnt == 0 { return [] }
+  snaps := #alloc([]JwkSnap, cnt)
+  actual: usize = 0
+  sync.lock(&v.lock)
+  take_n := if v.keys_cache.keys.len < snaps.len { v.keys_cache.keys.len } else { snaps.len }
+  for i in 0..take_n {
+    k := &v.keys_cache.keys[i]
+    snaps[i].kid_len = copy_str_to_buf(snaps[i].kid[..], k.kid)
+    snaps[i].kty_len = copy_str_to_buf(snaps[i].kty[..], k.kty)
+    snaps[i].alg_len = copy_str_to_buf(snaps[i].alg[..], k.alg)
+    snaps[i].crv_len = copy_str_to_buf(snaps[i].crv[..], k.crv)
+    snaps[i].n_len = copy_bytes_to_buf(snaps[i].n[..], k.n)
+    snaps[i].e_len = copy_bytes_to_buf(snaps[i].e[..], k.e)
+    snaps[i].x_len = copy_bytes_to_buf(snaps[i].x[..], k.x)
+    snaps[i].y_len = copy_bytes_to_buf(snaps[i].y[..], k.y)
+  }
+  actual = take_n
+  sync.unlock(&v.lock)
+  out := #alloc([]JwkEntry, actual)
+  for i in 0..actual {
+    out[i] = .{
+      kid: #cast(str, snaps[i].kid[..snaps[i].kid_len]),
+      kty: #cast(str, snaps[i].kty[..snaps[i].kty_len]),
+      alg: #cast(str, snaps[i].alg[..snaps[i].alg_len]),
+      crv: #cast(str, snaps[i].crv[..snaps[i].crv_len]),
+      n: snaps[i].n[..snaps[i].n_len],
+      e: snaps[i].e[..snaps[i].e_len],
+      x: snaps[i].x[..snaps[i].x_len],
+      y: snaps[i].y[..snaps[i].y_len],
+    }
+  }
+  return out
 }
 
 fn verify_jwt_sig_with_jwk(alg: str, signing_input: []const u8, sig: []const u8, k: *const JwkEntry) bool {
@@ -346,15 +426,15 @@ pub fn verify_jwt_with_keys(
 pub fn oidc_verify_jwt(v: *OidcVerifier, token: str) AuthSubject in region {
   if !v.enabled { return .{ ok: false } }
   now := now_unix_secs()
-  sync.lock(&v.lock)
-  _ = oidc_refresh_jwks_locked(v, false)
-  res := verify_jwt_with_keys(token, &v.cfg, v.keys_cache.keys, now)
+  _ = oidc_refresh_jwks(v, false)
+  keys := snapshot_oidc_keys(v)
+  res := verify_jwt_with_keys(token, &v.cfg, keys, now)
   if !res.ok && res.expires_at == 0 {
     // Retry once after forcing a JWKS refresh in case the IdP rotated keys.
-    if oidc_refresh_jwks_locked(v, true) {
-      res = verify_jwt_with_keys(token, &v.cfg, v.keys_cache.keys, now)
+    if oidc_refresh_jwks(v, true) {
+      keys2 := snapshot_oidc_keys(v)
+      res = verify_jwt_with_keys(token, &v.cfg, keys2, now)
     }
   }
-  sync.unlock(&v.lock)
   return res
 }

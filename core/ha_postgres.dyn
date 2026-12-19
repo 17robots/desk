@@ -58,7 +58,8 @@ pub struct PgUrl {
   why: str,
 }
 
-struct PgPoolSlot {
+nocopy struct PgPoolSlot {
+  mem: region,
   connected: bool,
   in_use: bool,
   conn: net.Connection,
@@ -66,9 +67,21 @@ struct PgPoolSlot {
   tls_sess: *kitpg.TlsSession,
 }
 
+const MaxPendingVolumeReleases: usize = 16
+
+struct VolumeReleaseSlot {
+  namespace: [64]u8,
+  namespace_len: usize,
+  name: [64]u8,
+  name_len: usize,
+  generation: i64,
+  nonce: [48]u8,
+  nonce_len: usize,
+}
+
 nocopy struct HaReleasesState {
-  mem: region,
-  releases: [..]VolumeRelease,
+  items: [MaxPendingVolumeReleases]VolumeReleaseSlot,
+  len: usize,
 }
 
 nocopy struct HaRefusalState {
@@ -76,13 +89,19 @@ nocopy struct HaRefusalState {
   refusal: str,
 }
 
-pub nocopy struct HaPostgres {
-  enabled: bool,
-  is_leader: bool,
-  pg_url: str,
+nocopy struct HaLeaderConn {
+  mem: region,
   conn: net.Connection,
   client: pgdb.Client,
   tls_sess: *kitpg.TlsSession,
+}
+
+pub nocopy struct HaPostgres {
+  enabled: bool,
+  is_leader: bool,
+  leader_conn_busy: bool,
+  pg_url: str,
+  leader: HaLeaderConn,
   connected: bool,
   schema_ready: bool,
   last_synced_ver: i64,
@@ -276,9 +295,22 @@ fn pg_close_slot_conn(slot: *PgPoolSlot) {
     net.connection_close(&slot.conn)
     slot.connected = false
   }
+  slot.client = pgdb.Client{}
 }
 
-fn pg_dial_slot(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool in region {
+fn pg_dial_slot(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
+  ok := false
+  in slot.mem {
+    ok = pg_dial_slot_in_region(pg_url, slot, init_schema)
+  }
+  if !ok {
+    slot.tls_sess = nil
+    slot.client = pgdb.Client{}
+  }
+  return ok
+}
+
+fn pg_dial_slot_in_region(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool in region {
   parsed := parse_pg_url(pg_url)
   if !parsed.ok { return false }
   if !pg_connect_transport(&parsed, &slot.conn, &slot.tls_sess, &slot.client) { return false }
@@ -322,7 +354,7 @@ fn pg_dial_slot(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool in regio
 
 // Acquires an idle PostgreSQL connection from the 8-slot pool (or dials a fresh slot).
 // Returns slot index `< PgPoolSize` on success, or `PgPoolSize` on failure.
-fn ha_pool_acquire(ha: *HaPostgres) usize in region {
+fn ha_pool_acquire(ha: *HaPostgres) usize {
   if !ha.enabled { return PgPoolSize }
   for _attempt in 0..40 {
     sync.lock(&ha.pool_lock)
@@ -352,6 +384,7 @@ fn ha_pool_acquire(ha: *HaPostgres) usize in region {
     sync.unlock(&ha.pool_lock)
 
     if free_idx < PgPoolSize {
+      #clear(&ha.pool[free_idx].mem)
       if pg_dial_slot(ha.pg_url, &ha.pool[free_idx], need_schema) {
         sync.lock(&ha.pool_lock)
         ha.pool_dials += 1
@@ -359,6 +392,7 @@ fn ha_pool_acquire(ha: *HaPostgres) usize in region {
         sync.unlock(&ha.pool_lock)
         return free_idx
       }
+      #clear(&ha.pool[free_idx].mem)
       sync.lock(&ha.pool_lock)
       ha.pool[free_idx].in_use = false
       ha.pool[free_idx].connected = false
@@ -374,6 +408,7 @@ fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
   if idx >= PgPoolSize { return }
   if !healthy {
     pg_close_slot_conn(&ha.pool[idx])
+    #clear(&ha.pool[idx].mem)
     sync.lock(&ha.pool_lock)
     ha.pool[idx].in_use = false
     sync.unlock(&ha.pool_lock)
@@ -396,7 +431,12 @@ pub fn ha_query(ha: *HaPostgres, sql: str, params: []const str) HaQueryResult in
   if !ha.enabled { return .{} }
   idx := ha_pool_acquire(ha)
   if idx >= PgPoolSize { return .{} }
+  ok := true
   res := pgdb.query_params(&ha.pool[idx].client, sql, params) catch {
+    ok = false
+    break .{ has_error: true }
+  }
+  if !ok {
     ha_pool_release(ha, idx, false)
     return .{}
   }
@@ -418,18 +458,33 @@ fn pg_i64(v: str) i64 {
 
 fn ha_disconnect_locked(ha: *HaPostgres) {
   if ha.connected {
-    pgdb.terminate(&ha.client) catch {}
-    if ha.tls_sess != nil {
-      kitpg.tls_close(ha.tls_sess)
-      ha.tls_sess = nil
+    pgdb.terminate(&ha.leader.client) catch {}
+    if ha.leader.tls_sess != nil {
+      kitpg.tls_close(ha.leader.tls_sess)
+      ha.leader.tls_sess = nil
     }
-    net.connection_close(&ha.conn)
+    net.connection_close(&ha.leader.conn)
     ha.connected = false
     ha.is_leader = false
   }
+  ha.leader.client = pgdb.Client{}
 }
 
-fn ha_ensure_connected_locked(ha: *HaPostgres) bool in region {
+fn ha_ensure_connected_locked(ha: *HaPostgres) bool {
+  if !ha.enabled { return false }
+  if ha.connected { return true }
+  ok := false
+  in ha.leader.mem {
+    ok = ha_ensure_connected_in_region(ha)
+  }
+  if !ok {
+    ha.leader.tls_sess = nil
+    ha.leader.client = pgdb.Client{}
+  }
+  return ok
+}
+
+fn ha_ensure_connected_in_region(ha: *HaPostgres) bool in region {
   if !ha.enabled { return false }
   if ha.connected { return true }
   parsed := parse_pg_url(ha.pg_url)
@@ -437,37 +492,37 @@ fn ha_ensure_connected_locked(ha: *HaPostgres) bool in region {
     console.eprintln("desk ha: invalid --pg-url: {}", parsed.why)
     return false
   }
-  if !pg_connect_transport(&parsed, &ha.conn, &ha.tls_sess, &ha.client) { return false }
-  pgdb.startup(&ha.client, parsed.user, pg_startup_database(parsed.database), parsed.password) catch {
-    if ha.tls_sess != nil {
-      kitpg.tls_close(ha.tls_sess)
-      ha.tls_sess = nil
+  if !pg_connect_transport(&parsed, &ha.leader.conn, &ha.leader.tls_sess, &ha.leader.client) { return false }
+  pgdb.startup(&ha.leader.client, parsed.user, pg_startup_database(parsed.database), parsed.password) catch {
+    if ha.leader.tls_sess != nil {
+      kitpg.tls_close(ha.leader.tls_sess)
+      ha.leader.tls_sess = nil
     }
-    net.connection_close(&ha.conn)
+    net.connection_close(&ha.leader.conn)
     return false
   }
-  if !pg_session_setup(&ha.conn, &ha.client) {
-    if ha.tls_sess != nil {
-      kitpg.tls_close(ha.tls_sess)
-      ha.tls_sess = nil
+  if !pg_session_setup(&ha.leader.conn, &ha.leader.client) {
+    if ha.leader.tls_sess != nil {
+      kitpg.tls_close(ha.leader.tls_sess)
+      ha.leader.tls_sess = nil
     }
-    net.connection_close(&ha.conn)
+    net.connection_close(&ha.leader.conn)
     return false
   }
-  res := pgdb.query(&ha.client, PgInitSchemaSql) catch {
-    if ha.tls_sess != nil {
-      kitpg.tls_close(ha.tls_sess)
-      ha.tls_sess = nil
+  res := pgdb.query(&ha.leader.client, PgInitSchemaSql) catch {
+    if ha.leader.tls_sess != nil {
+      kitpg.tls_close(ha.leader.tls_sess)
+      ha.leader.tls_sess = nil
     }
-    net.connection_close(&ha.conn)
+    net.connection_close(&ha.leader.conn)
     return false
   }
   if res.has_error {
-    if ha.tls_sess != nil {
-      kitpg.tls_close(ha.tls_sess)
-      ha.tls_sess = nil
+    if ha.leader.tls_sess != nil {
+      kitpg.tls_close(ha.leader.tls_sess)
+      ha.leader.tls_sess = nil
     }
-    net.connection_close(&ha.conn)
+    net.connection_close(&ha.leader.conn)
     return false
   }
   sync.lock(&ha.pool_lock)
@@ -475,7 +530,7 @@ fn ha_ensure_connected_locked(ha: *HaPostgres) bool in region {
   sync.unlock(&ha.pool_lock)
   if !checked {
     // Before anything else is read or written (see ha_protocol.dyn).
-    st := ha_read_protocol_state(&ha.client, now_unix_secs(), true)
+    st := ha_read_protocol_state(&ha.leader.client, now_unix_secs(), true)
     st.allow_legacy_sessions = csi_env(HaAllowLegacySessionsEnv, "") == "1"
     refusal := if st.reached { ha_protocol_refusal(HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) } else { "" }
     if refusal.len == 0 && st.legacy_session.len > 0 {
@@ -484,17 +539,23 @@ fn ha_ensure_connected_locked(ha: *HaPostgres) bool in region {
     }
     if !st.reached || refusal.len > 0 {
       if refusal.len > 0 {
-        ha.refusal_state = HaRefusalState{}
-        in ha.refusal_state.mem {
-          ha.refusal_state.refusal = #clone(refusal)
+        next_ref := HaRefusalState{}
+        in next_ref.mem {
+          next_ref.refusal = #clone(refusal)
         }
+        old_ref := HaRefusalState{}
+        sync.lock(&ha.lock)
+        old_ref = #take(&ha.refusal_state)
+        ha.refusal_state = #take(&next_ref)
+        sync.unlock(&ha.lock)
+        _ = &old_ref
       }
-      pgdb.terminate(&ha.client) catch {}
-      if ha.tls_sess != nil {
-        kitpg.tls_close(ha.tls_sess)
-        ha.tls_sess = nil
+      pgdb.terminate(&ha.leader.client) catch {}
+      if ha.leader.tls_sess != nil {
+        kitpg.tls_close(ha.leader.tls_sess)
+        ha.leader.tls_sess = nil
       }
-      net.connection_close(&ha.conn)
+      net.connection_close(&ha.leader.conn)
       return false
     }
     sync.lock(&ha.pool_lock)
@@ -508,21 +569,32 @@ fn ha_ensure_connected_locked(ha: *HaPostgres) bool in region {
 
 // Why this replica may not run on this database ("" while it may; see ha_protocol.dyn).
 pub fn ha_refusal(ha: *HaPostgres) str in region {
+  buf: [512]u8
+  n: usize = 0
   sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  return #clone(ha.refusal_state.refusal)
+  n = if ha.refusal_state.refusal.len <= buf.len { ha.refusal_state.refusal.len } else { buf.len }
+  for i in 0..n { buf[i] = ha.refusal_state.refusal[i] }
+  sync.unlock(&ha.lock)
+  if n == 0 { return "" }
+  return #clone(#cast(str, buf[..n]))
 }
 
 pub fn ha_disconnect(ha: *HaPostgres) {
+  old_ref := HaRefusalState{}
   sync.lock(&ha.lock)
-  ha_disconnect_locked(ha)
-  ha.refusal_state = HaRefusalState{}
+  if !ha.leader_conn_busy {
+    ha_disconnect_locked(ha)
+    #clear(&ha.leader.mem)
+  }
+  old_ref = #take(&ha.refusal_state)
   ha.releases_state = HaReleasesState{}
   sync.unlock(&ha.lock)
+  _ = &old_ref
   sync.lock(&ha.pool_lock)
   for i in 0..PgPoolSize {
     if ha.pool[i].connected && !ha.pool[i].in_use {
       pg_close_slot_conn(&ha.pool[i])
+      #clear(&ha.pool[i].mem)
     }
   }
   sync.unlock(&ha.pool_lock)
@@ -539,29 +611,50 @@ pub fn ha_is_leader(ha: *HaPostgres) bool {
 
 pub fn ha_elect_leader(ha: *HaPostgres) bool in region {
   if !ha.enabled { return true }
-  sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if !ha_ensure_connected_locked(ha) {
-    ha.is_leader = false
-    return false
-  }
   sql := strings.format("SELECT pg_try_advisory_lock({})", DeskLeaderLockId)
-  res := pgdb.query(&ha.client, sql) catch {
-    ha_disconnect_locked(ha)
-    return false
+  sync.lock(&ha.lock)
+  if ha.leader_conn_busy {
+    cur := ha.is_leader
+    sync.unlock(&ha.lock)
+    return cur
   }
-  if res.has_error || res.rows.len == 0 || res.rows[0].fields.len == 0 {
-    ha.is_leader = false
-    return false
+  ha.leader_conn_busy = true
+  prev_leader := ha.is_leader
+  sync.unlock(&ha.lock)
+
+  won := false
+  if !ha.connected {
+    #clear(&ha.leader.mem)
   }
-  val := res.rows[0].fields[0].value
-  won := val == "t" || val == "true" || val == "1"
-  if won && !ha.is_leader {
+  if ha_ensure_connected_locked(ha) {
+    query_ok := true
+    {
+      res := pgdb.query(&ha.leader.client, sql) catch {
+        query_ok = false
+        break .{ has_error: true }
+      }
+      if query_ok && !res.has_error && res.rows.len > 0 && res.rows[0].fields.len > 0 {
+        val := res.rows[0].fields[0].value
+        won = val == "t" || val == "true" || val == "1"
+      }
+    }
+    if !query_ok {
+      ha_disconnect_locked(ha)
+      #clear(&ha.leader.mem)
+    }
+  } else {
+    #clear(&ha.leader.mem)
+  }
+
+  if won && !prev_leader {
     console.println("desk ha: acquired PostgreSQL leader lock ({}) — role=leader (pooled row-level store active)", DeskLeaderLockId)
-  } else if !won && ha.is_leader {
+  } else if !won && prev_leader {
     console.println("desk ha: lost leader lock — role=standby")
   }
+  sync.lock(&ha.lock)
   ha.is_leader = won
+  ha.leader_conn_busy = false
+  sync.unlock(&ha.lock)
   return won
 }
 

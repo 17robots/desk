@@ -1,6 +1,8 @@
 // StateStore layer for desk: SQLite in WAL mode holding revisions, instance state,
 // AEAD-encrypted secrets and events.
 
+use "core/crypto/sha256"
+use "core/fmt"
 use "core/io"
 use "heap/strings"
 use "std/fs"
@@ -229,6 +231,45 @@ pub fn latest_revision(store: *const StateStore) RevisionRecord!io.IoErr in regi
   return scan_revision(stmt)
 }
 
+// Allocation-free node count for hot read endpoints (e.g. /api/v1/health).
+pub fn count_nodes(store: *const StateStore) i64 {
+  stmt := sq.cached_str(store.stmts, "SELECT COUNT(*) FROM nodes") catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return 0 }
+  return sq.integer(stmt, 0)
+}
+
+pub fn count_revisions(store: *const StateStore) i64 {
+  stmt := sq.cached_str(store.stmts, "SELECT COUNT(*) FROM revisions") catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return 0 }
+  return sq.integer(stmt, 0)
+}
+
+pub fn count_persistent_volumes(store: *const StateStore) i64 {
+  stmt := sq.cached_str(store.stmts, "SELECT COUNT(*) FROM persistent_volumes") catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return 0 }
+  return sq.integer(stmt, 0)
+}
+
+pub struct RevisionSummary {
+  id: i64,
+  cluster_name: str,
+}
+
+// Lightweight summary of the latest revision (omits canonical_dcf for hot endpoints like /api/v1/health).
+pub fn latest_revision_summary(store: *const StateStore) RevisionSummary in region {
+  stmt := sq.cached_str(store.stmts, "SELECT id, cluster_name FROM revisions ORDER BY id DESC LIMIT 1") catch { return .{} }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return .{} }
+  return .{ id: sq.integer(stmt, 0), cluster_name: sq.text_str(stmt, 1) }
+}
+
 pub fn get_revision(store: *const StateStore, rev_id: i64) RevisionRecord!io.IoErr in region {
   stmt := try sq.cached_str(
     store.stmts,
@@ -343,6 +384,7 @@ pub fn list_instances(store: *const StateStore) []InstanceRecord!io.IoErr in reg
   sq.done(stmt)
   defer sq.done(stmt)
   rows: [..]InstanceRecord
+  #reserve(&rows, 16)
   for try sq.next(stmt) {
     #push(&rows, scan_instance(stmt))
   }
@@ -359,6 +401,7 @@ pub fn list_workload_instances(store: *const StateStore, namespace: str, workloa
   try sq.bind_str(stmt, 1, namespace)
   try sq.bind_str(stmt, 2, workload)
   rows: [..]InstanceRecord
+  #reserve(&rows, 8)
   for try sq.next(stmt) {
     #push(&rows, scan_instance(stmt))
   }
@@ -524,6 +567,18 @@ pub fn get_secret_ciphertext(store: *const StateStore, namespace: str, name: str
   return sq.text_str(stmt, 0)
 }
 
+// Encrypts/decrypts a secret using the store's immutable master key without touching SQLite
+// (so callers can run AEAD crypto completely outside `cp.lock`).
+pub fn encrypt_secret_for_store(store: *const StateStore, namespace: str, name: str, plaintext: str) str!io.IoErr in region {
+  aad := secret_aad(namespace, name)
+  return try encrypt_secret(&store.master_key, aad, plaintext)
+}
+
+pub fn decrypt_secret_for_store(store: *const StateStore, namespace: str, name: str, cipher: str) str!io.IoErr in region {
+  aad := secret_aad(namespace, name)
+  return try decrypt_secret(&store.master_key, aad, cipher)
+}
+
 // Encrypts and stores a cluster secret at rest using ChaCha20-Poly1305.
 // Inside a change (`change_secrets` set), a secret that already holds `plaintext` is left alone, so
 // an expansion that stores the same value again (an operator returns it on every call) changes
@@ -636,6 +691,10 @@ pub fn list_events(store: *const StateStore, limit: i64) []EventRecord!io.IoErr 
   defer sq.done(stmt)
   try sq.bind_i64(stmt, 1, limit)
   rows: [..]EventRecord
+  if limit > 0 {
+    init_cap: usize = if limit > 64 { 64 } else { #cast(usize, limit) }
+    #reserve(&rows, init_cap)
+  }
   for try sq.next(stmt) {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -660,6 +719,10 @@ pub fn list_events_after(store: *const StateStore, after_id: i64, limit: i64) []
   sq.bind_i64(stmt, 1, after_id) catch { return [] }
   sq.bind_i64(stmt, 2, limit) catch { return [] }
   rows: [..]EventRecord
+  if limit > 0 {
+    init_cap: usize = if limit > 256 { 256 } else { #cast(usize, limit) }
+    #reserve(&rows, init_cap)
+  }
   for sq.next(stmt) catch false {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -722,6 +785,49 @@ pub fn local_meta_set(store: *const StateStore, k: str, v: str) {
   _ = sq.step(stmt) catch { return }
 }
 
+const AuditHexChars: str = "0123456789abcdef"
+
+fn format_i64_into(buf: []u8, val: i64) str {
+  return fmt.format_to(buf, "{}", val) catch ""
+}
+
+// Allocation-free streaming SHA-256 hex digest of an audit record into a 64-byte buffer.
+fn compute_audit_hash_into(
+  out: []u8,
+  prev_hash: str,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+) str {
+  st := sha256.make()
+  sep: [1]u8 = ['|']
+  sha256.update(&st, prev_hash)
+  sha256.update(&st, sep[..])
+  sha256.update(&st, subject)
+  sha256.update(&st, sep[..])
+  sha256.update(&st, action)
+  sha256.update(&st, sep[..])
+  sha256.update(&st, target)
+  sha256.update(&st, sep[..])
+  sha256.update(&st, outcome)
+  sha256.update(&st, sep[..])
+  sha256.update(&st, detail)
+  sha256.update(&st, sep[..])
+  ts_buf: [32]u8
+  sha256.update(&st, format_i64_into(ts_buf[..], created_at))
+  dig: [32]u8
+  _ = sha256.finish(&st, dig[..])
+  for i in 0..32 {
+    b := dig[i]
+    out[i * 2] = AuditHexChars[b >> 4]
+    out[i * 2 + 1] = AuditHexChars[b & 15]
+  }
+  return #cast(str, out[..64])
+}
+
 pub fn compute_audit_hash(
   prev_hash: str,
   subject: str,
@@ -731,57 +837,51 @@ pub fn compute_audit_hash(
   detail: str,
   created_at: i64,
 ) str in region {
-  canon := strings.format(
-    "{}|{}|{}|{}|{}|{}|{}",
-    prev_hash,
-    subject,
-    action,
-    target,
-    outcome,
-    detail,
-    created_at,
-  )
-  return sha256_hex(canon)
+  buf: [64]u8
+  return #clone(compute_audit_hash_into(buf[..], prev_hash, subject, action, target, outcome, detail, created_at))
 }
 
 pub fn record_audit(store: *const StateStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
-  region scratch {
-    prev_hash: str = "genesis"
-    {
-      q := try sq.cached_str(store.stmts, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
-      sq.done(q)
-      defer sq.done(q)
-      if try sq.next(q) {
-        h := sq.text_str(q, 0)
-        if h.len > 0 { prev_hash = h }
+  prev_buf: [64]u8
+  prev_hash: str = "genesis"
+  {
+    q := try sq.cached_str(store.stmts, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+    sq.done(q)
+    defer sq.done(q)
+    if try sq.next(q) {
+      h := sq.borrowed_str(q, 0)
+      if h.len > 0 && h.len <= prev_buf.len {
+        for i in 0..h.len { prev_buf[i] = h[i] }
+        prev_hash = #cast(str, prev_buf[..h.len])
       }
-      sq.done(q)
     }
+    sq.done(q)
+  }
 
-    subj := subject
-    if subj.len == 0 { subj = "admin" }
-    ts := now_unix_secs()
-    entry_hash := compute_audit_hash(prev_hash, subj, action, target, outcome, detail, ts)
+  subj := subject
+  if subj.len == 0 { subj = "admin" }
+  ts := now_unix_secs()
+  hash_buf: [64]u8
+  entry_hash := compute_audit_hash_into(hash_buf[..], prev_hash, subj, action, target, outcome, detail, ts)
 
-    stmt := try sq.cached_str(
-      store.stmts,
-      "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    sq.done(stmt)
-    defer sq.done(stmt)
-    try sq.bind_str(stmt, 1, subj)
-    try sq.bind_str(stmt, 2, action)
-    try sq.bind_str(stmt, 3, target)
-    try sq.bind_str(stmt, 4, outcome)
-    try sq.bind_str(stmt, 5, detail)
-    try sq.bind_i64(stmt, 6, ts)
-    try sq.bind_str(stmt, 7, prev_hash)
-    try sq.bind_str(stmt, 8, entry_hash)
-    _ = try sq.step(stmt)
+  stmt := try sq.cached_str(
+    store.stmts,
+    "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  )
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, subj)
+  try sq.bind_str(stmt, 2, action)
+  try sq.bind_str(stmt, 3, target)
+  try sq.bind_str(stmt, 4, outcome)
+  try sq.bind_str(stmt, 5, detail)
+  try sq.bind_i64(stmt, 6, ts)
+  try sq.bind_str(stmt, 7, prev_hash)
+  try sq.bind_str(stmt, 8, entry_hash)
+  _ = try sq.step(stmt)
 
-    if store.audit_webhook_url.len > 0 {
-      dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
-    }
+  if store.audit_webhook_url.len > 0 {
+    dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
   }
 }
 
@@ -796,6 +896,8 @@ pub fn list_audit_records(store: *const StateStore, limit: i64) []AuditRecord!io
   if lim <= 0 { lim = 50 }
   try sq.bind_i64(stmt, 1, lim)
   rows: [..]AuditRecord
+  init_cap: usize = if lim > 64 { 64 } else { #cast(usize, lim) }
+  #reserve(&rows, init_cap)
   for try sq.next(stmt) {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -820,6 +922,10 @@ pub fn list_audit_after(store: *const StateStore, after_id: i64, limit: i64) []A
   sq.bind_i64(stmt, 1, after_id) catch { return [] }
   sq.bind_i64(stmt, 2, limit) catch { return [] }
   rows: [..]AuditRecord
+  if limit > 0 {
+    init_cap: usize = if limit > 256 { 256 } else { #cast(usize, limit) }
+    #reserve(&rows, init_cap)
+  }
   for sq.next(stmt) catch false {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -845,7 +951,8 @@ pub struct AuditChainCheck {
   // Set once a record failed; later records are then ignored.
   broken: bool,
   broken_id: i64,
-  error: str,
+  err_buf: [256]u8,
+  err_len: usize,
 }
 
 pub fn audit_check_start() AuditChainCheck {
@@ -856,22 +963,23 @@ pub fn audit_check_start() AuditChainCheck {
   return c
 }
 
-// Checks the next record, working in `arena` (the error, when it fails, lives there until
-// `audit_check_result` copies it). Returns false once the chain is broken.
-pub fn audit_check_record(c: *AuditChainCheck, r: *const AuditRecord) bool in region {
+// Checks the next record with zero allocations (errors are formatted into `c.err_buf`).
+// Returns false once the chain is broken.
+pub fn audit_check_record(c: *AuditChainCheck, r: *const AuditRecord) bool {
   if c.broken { return false }
   expected := #cast(str, c.prev[..c.prev_len])
   if r.prev_hash != expected {
     c.broken = true
     c.broken_id = r.id
-    c.error = strings.format("audit chain broken at id={}: prev_hash mismatch (expected '{}', got '{}')", r.id, expected, r.prev_hash)
+    c.err_len = (fmt.format_to(c.err_buf[..], "audit chain broken at id={}: prev_hash mismatch (expected '{}', got '{}')", r.id, expected, r.prev_hash) catch "").len
     return false
   }
-  recomputed := compute_audit_hash(r.prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
+  hash_buf: [64]u8
+  recomputed := compute_audit_hash_into(hash_buf[..], r.prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
   if r.entry_hash != recomputed || r.entry_hash.len > c.prev.len {
     c.broken = true
     c.broken_id = r.id
-    c.error = strings.format("audit entry tampered at id={}: entry_hash mismatch (expected '{}', got '{}')", r.id, recomputed, r.entry_hash)
+    c.err_len = (fmt.format_to(c.err_buf[..], "audit entry tampered at id={}: entry_hash mismatch (expected '{}', got '{}')", r.id, recomputed, r.entry_hash) catch "").len
     return false
   }
   for k in 0..r.entry_hash.len { c.prev[k] = r.entry_hash[k] }
@@ -886,42 +994,44 @@ pub fn audit_check_result(c: *const AuditChainCheck) AuditVerifyResult in region
     checked: c.checked,
     head_hash: #clone(#cast(str, c.prev[..c.prev_len])),
     broken_id: c.broken_id,
-    error: #clone(c.error),
+    error: #clone(#cast(str, c.err_buf[..c.err_len])),
   }
 }
 
 // Verifies the cryptographic SHA-256 hash chain across every audit_log row in ascending ID order.
-// Detects modified fields, inserted rows, or deleted middle rows. Rows are read one at a time, so
-// the memory used does not grow with the log.
-pub fn verify_audit_chain(store: *const StateStore) AuditVerifyResult in region out {
+// Detects modified fields, inserted rows, or deleted middle rows. Uses borrowed SQLite column
+// slices and streaming SHA-256 so valid rows allocate zero bytes.
+pub fn verify_audit_chain(store: *const StateStore) AuditVerifyResult in region {
+  c := audit_check_start()
   prep := sq.prepare_str(
     store.db,
     "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC",
   ) catch {
-    return .{ ok: false, error: "failed to query audit_log" }
+    c.broken = true
+    c.err_len = (fmt.format_to(c.err_buf[..], "failed to query audit_log") catch "").len
+    return audit_check_result(&c)
   }
   defer sq.finalize(&prep.statement)
-  c := audit_check_start()
   for {
     has_row := sq.next(&prep.statement) catch {
-      return .{ ok: false, checked: c.checked, error: "sqlite error iterating audit_log" }
+      c.broken = true
+      c.err_len = (fmt.format_to(c.err_buf[..], "sqlite error iterating audit_log") catch "").len
+      return audit_check_result(&c)
     }
     if !has_row { break }
-    region row_mem {
-      r := AuditRecord{
-        id: sq.integer(&prep.statement, 0),
-        subject: sq.text_str(&prep.statement, 1),
-        action: sq.text_str(&prep.statement, 2),
-        target: sq.text_str(&prep.statement, 3),
-        outcome: sq.text_str(&prep.statement, 4),
-        detail: sq.text_str(&prep.statement, 5),
-        created_at: sq.integer(&prep.statement, 6),
-        prev_hash: sq.text_str(&prep.statement, 7),
-        entry_hash: sq.text_str(&prep.statement, 8),
-      }
-      if !audit_check_record(&c, &r) {
-        in out { return audit_check_result(&c) }
-      }
+    r := AuditRecord{
+      id: sq.integer(&prep.statement, 0),
+      subject: sq.borrowed_str(&prep.statement, 1),
+      action: sq.borrowed_str(&prep.statement, 2),
+      target: sq.borrowed_str(&prep.statement, 3),
+      outcome: sq.borrowed_str(&prep.statement, 4),
+      detail: sq.borrowed_str(&prep.statement, 5),
+      created_at: sq.integer(&prep.statement, 6),
+      prev_hash: sq.borrowed_str(&prep.statement, 7),
+      entry_hash: sq.borrowed_str(&prep.statement, 8),
+    }
+    if !audit_check_record(&c, &r) {
+      return audit_check_result(&c)
     }
   }
   return audit_check_result(&c)

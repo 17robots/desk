@@ -60,25 +60,13 @@ pub struct SeqPull {
 
 // Applies `desk_assignments` rows (columns as in `pg_assignment`, then `seq`) pulled from cursor
 // `from`. `changed` is set when one moves a replica or changes what it runs.
-pub fn apply_assignment_rows(store: *const StateStore, rows: []const pgdb.Row, from: i64) SeqPull in region {
+pub fn apply_assignment_rows(store: *const StateStore, rows: []const pgdb.Row, from: i64) SeqPull {
   out := SeqPull{ next: from }
   if rows.len == 0 { return out }
-  local_assigns := list_assignments(store) catch []
-  local_map: map[str]usize
-  #reserve(&local_map, local_assigns.len)
-  for i in 0..local_assigns.len {
-    local_map[local_assigns[i].instance_id] = i
-  }
   for row in rows {
     if row.fields.len < 13 { continue }
     ar := pg_assignment(row.fields)
-    same := false
-    li := local_map[ar.instance_id] catch local_assigns.len
-    if li < local_assigns.len {
-      la := &local_assigns[li]
-      same = la.node_name == ar.node_name && la.spec_hash == ar.spec_hash && la.workload_dcf == ar.workload_dcf && la.port == ar.port
-    }
-    if !same { out.changed = true }
+    if !assignment_matches_local(store, &ar) { out.changed = true }
     upsert_assignment(store, &ar) catch {}
     out.next = seq_next(out.next, &row, 12)
   }
@@ -291,7 +279,7 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
 // Applies a fetched `HaSyncBatch` into the local SQLite mirror inside a SINGLE `BEGIN IMMEDIATE ...
 // COMMIT` transaction. Caller holds `cp.lock` (or exclusive access to `store`). Checks cursor
 // freshness so a batch fetched outside `cp.lock` never overwrites a newer local change or pull.
-fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: *const HaSyncBatch) bool in region {
+fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: *const HaSyncBatch) bool {
   if !batch.ok { return false }
 
   sync.lock(&ha.lock)
@@ -337,8 +325,10 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
   if do_vols {
     for row in batch.vres.rows {
       if row.fields.len < 16 { continue }
-      sv := pg_volume(row.fields)
-      if apply_shared_volume(store, &sv) { changed = true }
+      region scratch {
+        sv := pg_volume(row.fields)
+        if apply_shared_volume(store, &sv) { changed = true }
+      }
       seq := pg_i64(row.fields[15].value)
       if seq + 1 > vol_next { vol_next = seq + 1 }
     }
@@ -369,12 +359,6 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
   }
 
   if do_nodes {
-    local_nodes := list_nodes(store) catch []
-    node_map: map[str]usize
-    #reserve(&node_map, local_nodes.len)
-    for i in 0..local_nodes.len {
-      node_map[local_nodes[i].name] = i
-    }
     for row in batch.nres.rows {
       if row.fields.len < 15 { continue }
       f := row.fields
@@ -395,12 +379,14 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
         gpu_used: pg_i64(f[13].value),
         gpu_model: f[14].value,
       }
-      ni := node_map[nr.name] catch local_nodes.len
-      if ni < local_nodes.len {
-        ln := &local_nodes[ni]
+      ln := get_node_sync_info(store, nr.name)
+      if ln.found {
         // A heartbeat this replica received itself may be newer than the shared one.
         if ln.last_heartbeat > nr.last_heartbeat { nr.last_heartbeat = ln.last_heartbeat }
-        if ln.address != nr.address || (nr.wg_pubkey.len > 0 && ln.wg_pubkey != nr.wg_pubkey) || (nr.overlay_ip.len > 0 && ln.overlay_ip != nr.overlay_ip) {
+        l_addr := #cast(str, ln.address[..ln.address_len])
+        l_wg := #cast(str, ln.wg_pubkey[..ln.wg_pubkey_len])
+        l_ov := #cast(str, ln.overlay_ip[..ln.overlay_ip_len])
+        if l_addr != nr.address || (nr.wg_pubkey.len > 0 && l_wg != nr.wg_pubkey) || (nr.overlay_ip.len > 0 && l_ov != nr.overlay_ip) {
           changed = true
         }
       } else {

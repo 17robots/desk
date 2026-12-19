@@ -270,26 +270,46 @@ fn remote_ingress_poll_loop(proxy: *RemoteIngressProxy) {
   if sleep_ms < 250 { sleep_ms = 1000 }
   poll_pool: http.ClientPool
   defer http.pool_close(&poll_pool)
+  last_cname_buf: [128]u8
+  last_cname_len: usize = 0
+  sync.lock(&proxy.lock)
+  last_cname_len = if proxy.routes_cache.cluster_name.len <= last_cname_buf.len { proxy.routes_cache.cluster_name.len } else { last_cname_buf.len }
+  for k in 0..last_cname_len { last_cname_buf[k] = proxy.routes_cache.cluster_name[k] }
+  sync.unlock(&proxy.lock)
   for {
     time.sleep(sleep_ms * time.Millisecond)
     next := RemoteRoutesCache{}
     in next.mem {
       cname: str = ""
       next.routes = fetch_remote_routes_pooled(&poll_pool, proxy.server_url, proxy.token, &cname)
-      next.cluster_name = cname
+      if cname.len > 0 {
+        next.cluster_name = cname
+        last_cname_len = if cname.len <= last_cname_buf.len { cname.len } else { last_cname_buf.len }
+        for k in 0..last_cname_len { last_cname_buf[k] = cname[k] }
+      } else if last_cname_len > 0 {
+        next.cluster_name = #clone(#cast(str, last_cname_buf[..last_cname_len]))
+      }
     }
     sync.lock(&proxy.lock)
     carry_canary_state(proxy.routes_cache.routes, next.routes)
-    if next.cluster_name.len == 0 && proxy.routes_cache.cluster_name.len > 0 {
-      in next.mem {
-        next.cluster_name = #clone(proxy.routes_cache.cluster_name)
-      }
-    }
     old := #take(&proxy.routes_cache)
     proxy.routes_cache = #take(&next)
     sync.unlock(&proxy.lock)
     _ = &old
   }
+}
+
+struct EpSnapBuf {
+  addr: [64]u8,
+  addr_len: usize,
+  port: u16,
+  healthy: bool,
+}
+
+fn copy_str_to_buf(dst: []u8, src: str) usize {
+  n := if src.len <= dst.len { src.len } else { dst.len }
+  for i in 0..n { dst[i] = src[i] }
+  return n
 }
 
 fn select_remote_endpoints(
@@ -303,6 +323,22 @@ fn select_remote_endpoints(
 ) []RemoteEndpoint in region {
   pick_out.* = .{}
   clean_host := strip_host_port(req_host)
+  ns_buf: [128]u8
+  wl_buf: [128]u8
+  ns_len: usize = 0
+  wl_len: usize = 0
+  canary_used := false
+  cp_host_buf: [256]u8
+  cp_path_buf: [256]u8
+  cp_tgt_buf: [128]u8
+  cp_host_len: usize = 0
+  cp_path_len: usize = 0
+  cp_tgt_len: usize = 0
+  cp_weight: u8 = 0
+  snaps: [128]EpSnapBuf
+  snap_n: usize = 0
+  start: usize = 0
+
   sync.lock(&proxy.lock)
   best_idx: usize = proxy.routes_cache.routes.len
   best_len: usize = 0
@@ -322,54 +358,64 @@ fn select_remote_endpoints(
   }
 
   rr := &proxy.routes_cache.routes[best_idx]
-  matched_out.* = true
-  wl_ns_out.* = #clone(rr.base.namespace)
-  wl_name_out.* = #clone(rr.base.workload)
+  ns_len = copy_str_to_buf(ns_buf[..], rr.base.namespace)
+  wl_len = copy_str_to_buf(wl_buf[..], rr.base.workload)
   pool := rr.endpoints
   if rr.canary_endpoints.len > 0 && canary_select_target(&rr.canary_state, rr.canary_weight) {
     pool = rr.canary_endpoints
     key := canary_pick_of(rr)
-    pick_out.* = .{
-      used: true,
-      namespace: #clone(key.namespace),
-      workload: #clone(key.workload),
-      host: #clone(key.host),
-      path: #clone(key.path),
-      target: #clone(key.target),
-      weight: key.weight,
-    }
+    canary_used = true
+    cp_host_len = copy_str_to_buf(cp_host_buf[..], key.host)
+    cp_path_len = copy_str_to_buf(cp_path_buf[..], key.path)
+    cp_tgt_len = copy_str_to_buf(cp_tgt_buf[..], key.target)
+    cp_weight = key.weight
   }
   healthy_cnt: usize = 0
   for ep in pool {
     if ep.healthy { healthy_cnt += 1 }
   }
   use_all := healthy_cnt == 0
-  total_cnt := if use_all { pool.len } else { healthy_cnt }
-  start: usize = 0
-  if total_cnt > 0 {
-    start = #cast(usize, proxy.rr_tick % total_cnt)
-    proxy.rr_tick += 1
-  }
-  picked := #alloc([]RemoteEndpoint, total_cnt)
-  pos: usize = 0
   for ep in pool {
     if use_all || ep.healthy {
-      picked[pos] = .{
-        address: #clone(ep.address),
-        port: ep.port,
-        healthy: ep.healthy,
+      if snap_n < snaps.len {
+        snaps[snap_n].addr_len = copy_str_to_buf(snaps[snap_n].addr[..], ep.address)
+        snaps[snap_n].port = ep.port
+        snaps[snap_n].healthy = ep.healthy
+        snap_n += 1
       }
-      pos += 1
     }
+  }
+  if snap_n > 0 {
+    start = #cast(usize, proxy.rr_tick % snap_n)
+    proxy.rr_tick += 1
   }
   sync.unlock(&proxy.lock)
 
-  if total_cnt <= 1 || start == 0 { return picked }
-  rotated := #alloc([]RemoteEndpoint, total_cnt)
-  for i in 0..total_cnt {
-    rotated[i] = picked[(start + i) % total_cnt]
+  matched_out.* = true
+  wl_ns_out.* = #clone(#cast(str, ns_buf[..ns_len]))
+  wl_name_out.* = #clone(#cast(str, wl_buf[..wl_len]))
+  if canary_used {
+    pick_out.* = .{
+      used: true,
+      namespace: wl_ns_out.*,
+      workload: wl_name_out.*,
+      host: #clone(#cast(str, cp_host_buf[..cp_host_len])),
+      path: #clone(#cast(str, cp_path_buf[..cp_path_len])),
+      target: #clone(#cast(str, cp_tgt_buf[..cp_tgt_len])),
+      weight: cp_weight,
+    }
   }
-  return rotated
+  if snap_n == 0 { return [] }
+  picked := #alloc([]RemoteEndpoint, snap_n)
+  for i in 0..snap_n {
+    s := &snaps[(start + i) % snap_n]
+    picked[i] = .{
+      address: #clone(#cast(str, s.addr[..s.addr_len])),
+      port: s.port,
+      healthy: s.healthy,
+    }
+  }
+  return picked
 }
 
 const RemoteIngressMaxWorkers: usize = 64
@@ -437,10 +483,12 @@ fn remote_stream_serve_conn(
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
         keep_conn := allow_ka && body_complete
+        cn_buf: [128]u8
         sync.lock(&proxy.lock)
         rc := proxy.routes_cache.routes.len
-        cn := #clone(proxy.routes_cache.cluster_name)
+        cn_len := copy_str_to_buf(cn_buf[..], proxy.routes_cache.cluster_name)
         sync.unlock(&proxy.lock)
+        cn := #cast(str, cn_buf[..cn_len])
         sync.lock(&proxy.upstream_pool.lock)
         ph := proxy.upstream_pool.hits
         pm := proxy.upstream_pool.misses
@@ -598,15 +646,17 @@ fn remote_dispatch_worker(slot: *RemoteConnSlot) {
   dispatch := slot.dispatch
   _ = atomic.fetch_add_u32(&dispatch.active_workers, 1, atomic.SeqCst)
   region worker_mem {
-    wb := ingress_buf_pool_acquire(dispatch.buf_pool)
+    wb := ingress_buf_pool_try_acquire(dispatch.buf_pool)
+    from_pool := wb.recv_buf.len > 0
+    recv_buf := if from_pool { wb.recv_buf } else { #alloc([]u8, IngressRecvBufSize) }
     defer {
       net.connection_close(&slot.client)
-      ingress_buf_pool_release(dispatch.buf_pool, wb)
+      if from_pool { ingress_buf_pool_release(dispatch.buf_pool, wb) }
       _ = atomic.fetch_sub_u32(&dispatch.active_workers, 1, atomic.SeqCst)
       _ = atomic.fetch_sub_u32(&slot.proxy.active_conns, 1, atomic.SeqCst)
       remote_dispatch_release_slot(dispatch, slot.slot_idx)
     }
-    remote_stream_serve_conn(wb.recv_buf, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
+    remote_stream_serve_conn(recv_buf, &slot.client, slot.proxy, &dispatch.active_workers, dispatch.max_workers)
   }
 }
 

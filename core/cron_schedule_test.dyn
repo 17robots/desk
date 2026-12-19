@@ -2,7 +2,6 @@
 // firing a run twice or losing one.
 
 use "heap/strings"
-use "std/sync"
 use "std/testing"
 use "std/time"
 use sq "vendor/sqlite"
@@ -30,7 +29,7 @@ fn open_test_control_plane(state_path: str) *ControlPlane in region {
   }
   cp := #alloc(ControlPlane)
   cp.store = store
-  cp.lock = sync.mutex()
+  cp.lock = sq.gate()
   now := now_unix_secs()
   upsert_node(store, &.{ name: "n1", address: "127.0.0.1", status: "ready", last_heartbeat: now, joined_at: now }) catch {}
   upsert_assignment(store, &.{ instance_id: "db-0", node_name: "n1", namespace: "default", workload: "db", status: "running", healthy: true, updated_at: now }) catch {}
@@ -191,16 +190,18 @@ fn test_server_cron_runs_operator_workload_schedules() {
       dt.hour,
     )
     for registered in [true, false] {
-      cp := open_test_control_plane(strings.format("{}/state-{}.db", dir, registered))
-      if registered {
-        upsert_operator(cp.store, &.{ kind: "bucket", mode: "http", endpoint: strings.format("http://127.0.0.1:{}", closed_loopback_port()), schema_dcf: "size: u32 = 1\n", registered_at: t0 }) catch {}
+      region scratch {
+        cp := open_test_control_plane(strings.format("{}/state-{}.db", dir, registered))
+        if registered {
+          upsert_operator(cp.store, &.{ kind: "bucket", mode: "http", endpoint: strings.format("http://127.0.0.1:{}", closed_loopback_port()), schema_dcf: "size: u32 = 1\n", registered_at: t0 }) catch {}
+        }
+        _ = save_revision(cp.store, loaded.cluster.name, "h1", loaded.cluster.canonical_dcf, "") catch 0
+        upsert_assignment(cp.store, &.{ instance_id: "files-sync-0", node_name: "n1", namespace: "default", workload: "files-sync", workload_dcf: emitted, status: "running", healthy: true, updated_at: t0 }) catch {}
+        testing.expect(cp_cron_tick(cp, due + 5) == 1, strings.format("the emitted workload's run is sent (operator registered: {})", registered))
+        pending := cp_take_pending_execs(cp, "n1")
+        testing.expect(strings.contains(pending, "files-sync-0") && strings.contains(pending, "sync-files"), strings.format("the agent holding it gets the run: {}", pending))
+        close_test_control_plane(cp)
       }
-      _ = save_revision(cp.store, loaded.cluster.name, "h1", loaded.cluster.canonical_dcf, "") catch 0
-      upsert_assignment(cp.store, &.{ instance_id: "files-sync-0", node_name: "n1", namespace: "default", workload: "files-sync", workload_dcf: emitted, status: "running", healthy: true, updated_at: t0 }) catch {}
-      testing.expect(cp_cron_tick(cp, due + 5) == 1, strings.format("the emitted workload's run is sent (operator registered: {})", registered))
-      pending := cp_take_pending_execs(cp, "n1")
-      testing.expect(strings.contains(pending, "files-sync-0") && strings.contains(pending, "sync-files"), strings.format("the agent holding it gets the run: {}", pending))
-      close_test_control_plane(cp)
     }
   }
 }
@@ -218,10 +219,8 @@ fn test_exec_job_queue_survives_restart() {
     job := NodeJob{ req_id: "exec-test1", creator: "alice", node_name: "n1", instance_id: "db-0", cmd: cmd[..], created_at: now }
 
     cp1 := open_test_control_plane(state)
-    sync.lock(&cp1.lock)
-    testing.expect(jobs_enqueue_locked(cp1, &job), "queued")
-    testing.expect(!jobs_enqueue_locked(cp1, &job), "an id is queued once")
-    sync.unlock(&cp1.lock)
+    testing.expect(jobs_enqueue(cp1, &job), "queued")
+    testing.expect(!jobs_enqueue(cp1, &job), "an id is queued once")
     close_test_control_plane(cp1)
 
     cp2 := open_test_control_plane(state)
@@ -229,15 +228,13 @@ fn test_exec_job_queue_survives_restart() {
     pending := cp_take_pending_execs(cp2, "n1")
     testing.expect(strings.contains(pending, "exec-test1") && strings.contains(pending, "\"cmd\":[\"/bin/echo\",\"hi\"]") && !strings.contains(pending, "hook"), strings.format("its node gets it after the restart: {}", pending))
     testing.expect(cp_take_pending_execs(cp2, "n1") == "[]", "and only once")
-    sync.lock(&cp2.lock)
-    testing.expect(!jobs_finish_locked(cp2, "exec-test1", "n2", 0, "forged"), "another node cannot answer it")
-    testing.expect(jobs_finish_locked(cp2, "exec-test1", "n1", 0, "hi\n"), "its node answers it")
-    testing.expect(!jobs_finish_locked(cp2, "exec-test1", "n1", 1, "again"), "once")
-    got := jobs_get_locked(cp2, "exec-test1")
+    testing.expect(!jobs_finish(cp2, "exec-test1", "n2", 0, "forged"), "another node cannot answer it")
+    testing.expect(jobs_finish(cp2, "exec-test1", "n1", 0, "hi\n"), "its node answers it")
+    testing.expect(!jobs_finish(cp2, "exec-test1", "n1", 1, "again"), "once")
+    got := jobs_get(cp2, "exec-test1")
     testing.expect(got.state == "done" && got.exit_code == 0 && got.output == "hi\n" && got.creator == "alice", "the result is kept for its creator")
-    jobs_prune_locked(cp2, now + 301)
-    testing.expect(jobs_get_locked(cp2, "exec-test1").req_id.len == 0, "a finished job is dropped after 5 minutes")
-    sync.unlock(&cp2.lock)
+    jobs_prune(cp2, now + 301)
+    testing.expect(jobs_get(cp2, "exec-test1").req_id.len == 0, "a finished job is dropped after 5 minutes")
     close_test_control_plane(cp2)
   }
 }
@@ -278,10 +275,8 @@ fn test_overdue_cron_job_is_cancelled_before_its_run_closes() {
     testing.expect(queued_cron_req(cp).len == 0, "the overdue job is no longer queued")
     testing.expect(cp_take_pending_execs(cp, "n1") == "[]", "so its node never gets it")
     testing.expect(count_schedule_runs(cp, "ran_at > 0 AND exit_code = -1 AND output = 'no node received the run in time'") == 1, "the run is closed as failed")
-    sync.lock(&cp.lock)
-    testing.expect(jobs_cancel_locked(cp, req, "x") == JobNotQueued, "a cancelled job is not cancelled again")
-    testing.expect(jobs_cancel_locked(cp, "cron-999", "x") == JobNotQueued, "nor a missing one")
-    sync.unlock(&cp.lock)
+    testing.expect(jobs_cancel(cp, req, "x") == JobNotQueued, "a cancelled job is not cancelled again")
+    testing.expect(jobs_cancel(cp, "cron-999", "x") == JobNotQueued, "nor a missing one")
     close_test_control_plane(cp)
   }
 }

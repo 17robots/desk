@@ -18,9 +18,9 @@ use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
-use "std/sync"
 use "std/time"
 use kit "../deps/kit"
+use sq "vendor/sqlite"
 
 pub struct CsiOpResult {
   ok: bool,
@@ -890,7 +890,7 @@ pub nocopy struct VolumeLedger {
   write: VolumeWriteFn,
   ctx: rawptr,
   defer_local: bool,
-  release: *sync.Mutex,
+  release: *sq.Gate,
   // Nothing is claimed or done: the first claim due sets `needs_work` and is refused
   // (VolumePlanned), so the caller can do the work outside its change (see `cp_apply`).
   plan_only: bool,
@@ -919,9 +919,9 @@ pub fn volume_ledger(write: VolumeWriteFn, ctx: rawptr, defer_local: bool) Volum
   return #take(&l)
 }
 
-// A ledger that lets go of `lock` (held by the caller, no transaction open) around the backend and
-// the shared ledger (see `VolumeLedger.release`).
-pub fn volume_ledger_releasing(write: VolumeWriteFn, ctx: rawptr, lock: *sync.Mutex) VolumeLedger {
+// A ledger that acquires `lock` only around short SQLite reads/writes, never around the backend
+// or shared ledger (see `VolumeLedger.release`).
+pub fn volume_ledger_releasing(write: VolumeWriteFn, ctx: rawptr, lock: *sq.Gate) VolumeLedger {
   l := VolumeLedger{
     write: write,
     ctx: ctx,
@@ -932,19 +932,17 @@ pub fn volume_ledger_releasing(write: VolumeWriteFn, ctx: rawptr, lock: *sync.Mu
   return #take(&l)
 }
 
-// Lets go of the caller's lock before a call to the backend or the shared ledger (releasing
-// ledgers only), and takes it again after.
-fn vol_unlock(l: *VolumeLedger) {
-  if l != nil && l.release != nil { sync.unlock(l.release) }
+fn vol_guard_lock(l: *VolumeLedger) {
+  if l != nil && l.release != nil { sq.checkout(l.release) }
 }
 
-fn vol_relock(l: *VolumeLedger) {
-  if l != nil && l.release != nil { sync.lock(l.release) }
+fn vol_guard_unlock(l: *VolumeLedger) {
+  if l != nil && l.release != nil { sq.checkin(l.release) }
 }
 
 // Writes the local record `pv` unless the local one is a later generation (written meanwhile by
 // another thread, or pulled from the shared ledger).
-fn vol_store_newer(store: *const StateStore, pv: *const PersistentVolumeRecord) {
+fn vol_store_newer_nolock(store: *const StateStore, pv: *const PersistentVolumeRecord) {
   region scratch {
     empty := PersistentVolumeRecord{}
     cur := get_persistent_volume(store, pv.namespace, pv.name) catch empty
@@ -953,9 +951,17 @@ fn vol_store_newer(store: *const StateStore, pv: *const PersistentVolumeRecord) 
   }
 }
 
+fn vol_store_newer(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord) {
+  vol_guard_lock(l)
+  vol_store_newer_nolock(store, pv)
+  vol_guard_unlock(l)
+}
+
 // Without a shared ledger, writes `next` to the local record only while it has generation `expect`
 // (0: there is none): how a releasing ledger claims a volume.
-fn vol_store_claim(store: *const StateStore, next: *const PersistentVolumeRecord, expect: i64) i32 {
+fn vol_store_claim(store: *const StateStore, l: *VolumeLedger, next: *const PersistentVolumeRecord, expect: i64) i32 {
+  vol_guard_lock(l)
+  defer vol_guard_unlock(l)
   region scratch {
     empty := PersistentVolumeRecord{}
     cur := get_persistent_volume(store, next.namespace, next.name) catch empty
@@ -969,7 +975,7 @@ fn vol_store_claim(store: *const StateStore, next: *const PersistentVolumeRecord
 // Writes the local records and events queued while `defer_local` was set (a record only over an
 // earlier generation).
 pub fn volume_ledger_flush(store: *const StateStore, l: *VolumeLedger) {
-  for pv in l.pending[..] { vol_store_newer(store, &pv) }
+  for pv in l.pending[..] { vol_store_newer_nolock(store, &pv) }
   for e in l.events[..] {
     record_event(store, e.namespace, e.name, e.kind, e.message) catch {}
   }
@@ -987,6 +993,8 @@ fn vol_get(store: *const StateStore, l: *VolumeLedger, ns: str, name: str) Persi
       if p.namespace == ns && p.name == name { return p }
     }
   }
+  vol_guard_lock(l)
+  defer vol_guard_unlock(l)
   empty := PersistentVolumeRecord{}
   return get_persistent_volume(store, ns, name) catch empty
 }
@@ -997,7 +1005,7 @@ fn vol_put(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolu
     return
   }
   if l != nil && l.release != nil {
-    vol_store_newer(store, pv)
+    vol_store_newer(store, l, pv)
     return
   }
   upsert_persistent_volume(store, pv) catch {}
@@ -1008,12 +1016,15 @@ fn vol_event(store: *const StateStore, l: *VolumeLedger, ns: str, name: str, kin
     #push(&l.events, .{ namespace: ns, name: name, kind: kind, message: msg })
     return
   }
+  vol_guard_lock(l)
   record_event(store, ns, name, kind, msg) catch {}
+  vol_guard_unlock(l)
 }
 
 // Writes `next` to the shared ledger if the ledger's record has generation `expect` (see
-// `VolumeWriteFn`); always VolumeWritten without one, unless the ledger releases the caller's lock
+// `VolumeWriteFn`); always VolumeWritten without one, unless the ledger guards a mutex
 // (the local record is then claimed the same way). A failed claim is kept in `l.outcome`.
+// Caller must NOT hold `l.release`: it is acquired only around short allocation-free SQLite ops.
 pub fn volume_claim(store: *const StateStore, l: *VolumeLedger, next: *const PersistentVolumeRecord, expect: i64) i32 {
   if l == nil { return VolumeWritten }
   r := VolumeWritten
@@ -1021,13 +1032,11 @@ pub fn volume_claim(store: *const StateStore, l: *VolumeLedger, next: *const Per
     l.needs_work = true
     r = VolumePlanned
   } else if l.ctx != nil {
-    vol_unlock(l)
     r = l.write(l.ctx, next, expect)
-    vol_relock(l)
     // Mirrored, so a local request for the volume finds it in progress.
-    if r == VolumeWritten && l.release != nil { vol_store_newer(store, next) }
+    if r == VolumeWritten && l.release != nil { vol_store_newer(store, l, next) }
   } else if l.release != nil {
-    r = vol_store_claim(store, next, expect)
+    r = vol_store_claim(store, l, next, expect)
   }
   if r != VolumeWritten && l.outcome == VolumeWritten { l.outcome = r }
   return r
@@ -1076,12 +1085,10 @@ fn volume_claim_of(pv: *const PersistentVolumeRecord, phase: str, intent: str, n
 fn vol_settle(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, claimed: i64) in region {
   r := VolumeWritten
   if l != nil && l.ctx != nil {
-    vol_unlock(l)
     r = l.write(l.ctx, pv, claimed)
-    vol_relock(l)
   } else if l != nil && l.release != nil {
     // The claim is the local record: settled only over it.
-    r = vol_store_claim(store, pv, claimed)
+    r = vol_store_claim(store, l, pv, claimed)
     if r == VolumeWritten { return }
   }
   if r == VolumeConflict {
@@ -1183,9 +1190,7 @@ pub fn stale_claim_settled_message(pv: *const PersistentVolumeRecord, rec: *cons
 fn vol_take_over(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, now: i64) PersistentVolumeRecord in region {
   st := CsiVolumeStatus{}
   if l == nil || !l.plan_only {
-    vol_unlock(l)
     st = csi_volume_status(pv)
-    vol_relock(l)
   }
   if st.known {
     rec := volume_settled_from_status(pv, &st, now)
@@ -1280,9 +1285,7 @@ pub fn reconcile_cluster_volumes(
         console.eprintln("desk server: volume {}/{}: {}", claim.namespace, claim.name, orphan)
         vol_event(store, l, claim.namespace, claim.name, kind, orphan)
       }
-      vol_unlock(l)
       pr := csi_provision_volume(store.state_dir, &claim, next.intent)
-      vol_relock(l)
       done := next
       done.generation = next.generation + 1
       done.updated_at = now_unix_secs()
@@ -1303,9 +1306,7 @@ pub fn reconcile_cluster_volumes(
       c := volume_claim_of(&pv, "expanding", strings.format("{}", claim.size_bytes), now)
       r := volume_claim(store, l, &c, pv.generation)
       if r != VolumeWritten { return vol_claim_error(r, claim.namespace, claim.name) }
-      vol_unlock(l)
       er := csi_expand_volume(&pv, #cast(i64, claim.size_bytes))
-      vol_relock(l)
       done := pv
       done.generation = c.generation + 1
       done.updated_at = now_unix_secs()
@@ -1369,20 +1370,14 @@ pub fn volume_wait_reason(pv: *const PersistentVolumeRecord, node: str) str in r
 // (`volume_ready_on`). A placement written before its volume was attached, or while the volume is
 // being moved off the node, is held back until the volume settles. A named volume desk does not
 // manage (no record) does not hold it back.
-// Builds a `"ns\0name"` lookup key in `stack_buf` when it fits, or in `arena` otherwise.
-fn ns_name_key(stack_buf: []u8, ns: str, name: str) str in region {
+// Builds a `"ns\0name"` lookup key into `stack_buf` without allocating (returns "" if it does not fit).
+fn ns_name_key_buf(stack_buf: []u8, ns: str, name: str) str {
   need := ns.len + 1 + name.len
-  if need <= stack_buf.len {
-    for i in 0..ns.len { stack_buf[i] = ns[i] }
-    stack_buf[ns.len] = 0
-    for i in 0..name.len { stack_buf[ns.len + 1 + i] = name[i] }
-    return #cast(str, stack_buf[..need])
-  }
-  out := #alloc([]u8, need)
-  for i in 0..ns.len { out[i] = ns[i] }
-  out[ns.len] = 0
-  for i in 0..name.len { out[ns.len + 1 + i] = name[i] }
-  return #cast(str, out)
+  if need > stack_buf.len { return "" }
+  for i in 0..ns.len { stack_buf[i] = ns[i] }
+  stack_buf[ns.len] = 0
+  for i in 0..name.len { stack_buf[ns.len + 1 + i] = name[i] }
+  return #cast(str, stack_buf[..need])
 }
 
 pub fn placement_volume_wait_indexed(
@@ -1393,10 +1388,18 @@ pub fn placement_volume_wait_indexed(
   node: str,
 ) str in region {
   if pvs.len == 0 || vol_names.len == 0 { return "" }
-  key_buf: [256]u8
+  key_buf: [512]u8
   for vname in vol_names {
-    k := ns_name_key(key_buf[..], ns, vname)
-    idx := pv_index.*[k] catch pvs.len
+    k := ns_name_key_buf(key_buf[..], ns, vname)
+    idx := if k.len > 0 { pv_index.*[k] catch pvs.len } else { pvs.len }
+    if idx >= pvs.len && k.len == 0 {
+      for j in 0..pvs.len {
+        if pvs[j].namespace == ns && pvs[j].name == vname {
+          idx = j
+          break
+        }
+      }
+    }
     if idx < pvs.len {
       why := volume_wait_reason(&pvs[idx], node)
       if why.len > 0 { return why }
@@ -1473,9 +1476,7 @@ fn vol_attach_to(store: *const StateStore, l: *VolumeLedger, pv: *const Persiste
   c := volume_claim_of(pv, "attaching", target_node, now)
   r := volume_claim(store, l, &c, pv.generation)
   if r != VolumeWritten { return vol_claim_error(r, pv.namespace, pv.name) }
-  vol_unlock(l)
   ar := csi_attach_volume(pv, target_node)
-  vol_relock(l)
   done := pv.*
   done.generation = c.generation + 1
   done.updated_at = now_unix_secs()
@@ -1506,7 +1507,9 @@ fn vol_attach_to(store: *const StateStore, l: *VolumeLedger, pv: *const Persiste
 // or that another replica is changing (attached to the node, or being attached to it), is left
 // alone (see `l.outcome`); a stale change is taken over first. Returns how many were fenced.
 pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_name: str) usize in region {
+  vol_guard_lock(l)
   vols := list_persistent_volumes(store) catch []
+  vol_guard_unlock(l)
   detached: usize = 0
   now := now_unix_secs()
   for v0 in vols {
@@ -1527,9 +1530,7 @@ pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_
     c := volume_claim_of(&v, "detaching", "", now)
     if volume_claim(store, l, &c, v.generation) != VolumeWritten { continue }
     // A fence stands even when the backend did not confirm the detach: the node is gone or going.
-    vol_unlock(l)
     _ = csi_detach_volume(&v)
-    vol_relock(l)
     upd := v
     upd.attached_node = ""
     upd.phase = "available"

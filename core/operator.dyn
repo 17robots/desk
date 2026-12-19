@@ -6,6 +6,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use dcf "../deps/dcf"
+use sq "vendor/sqlite"
 
 pub const PostgresCrdSchema: str = "version: string = \"16\" min 1\nreplicas: u32 = 1 min 1 max 9\nstorage: size = 10GB min 100MiB\nport: u16 = 5432 min 1\ndatabase: string = app min 1\nuser: string = app min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\nbackups?: { retention: duration = 7d min 1h }\n"
 
@@ -42,10 +43,67 @@ pub fn register_http_operator(store: *const StateStore, kind: str, endpoint: str
   return rec
 }
 
+// Records or writes a secret during resource expansion:
+// - When `cs != nil`, encrypts OUTSIDE any lock and appends to `cs.written` (and `cs.operator`
+//   when `is_operator` is true), skipping writes whose existing stored plaintext already matches.
+// - When `cs == nil && guard != nil`, encrypts outside `guard` and writes under a brief lock.
+// - When `cs == nil && guard == nil`, uses `put_secret` directly (CLI / single-threaded callers).
+fn operator_put_secret(
+  store: *const StateStore,
+  guard: *sq.Gate,
+  cs: *ChangeSecrets,
+  ns: str,
+  name: str,
+  plaintext: str,
+  is_operator: bool,
+) in region {
+  if cs != nil {
+    ok_s := false
+    have := guarded_get_stored_secret(store, guard, ns, name, &ok_s)
+    if ok_s && have.len > 0 && have == plaintext {
+      if is_operator {
+        found_c := false
+        cipher := guarded_get_secret_ciphertext(store, guard, ns, name, &found_c)
+        if found_c && cipher.len > 0 {
+          #push(&cs.operator, .{ namespace: #clone(ns), name: #clone(name), ciphertext: cipher })
+        }
+      }
+      return
+    }
+    cipher := encrypt_secret_for_store(store, ns, name, plaintext) catch { return }
+    sc := SecretCipher{ namespace: #clone(ns), name: #clone(name), ciphertext: cipher }
+    #push(&cs.written, sc)
+    if is_operator { #push(&cs.operator, sc) }
+    return
+  }
+  if guard != nil {
+    cipher := encrypt_secret_for_store(store, ns, name, plaintext) catch { return }
+    sq.checkout(guard)
+    put_secret_ciphertext(store, ns, name, cipher) catch {}
+    sq.checkin(guard)
+    return
+  }
+  put_secret(store, ns, name, plaintext) catch {}
+  if is_operator && store.operator_secrets != nil {
+    cipher := get_secret_ciphertext(store, ns, name) catch ""
+    if cipher.len > 0 { #push(store.operator_secrets, .{ namespace: #clone(ns), name: #clone(name), ciphertext: cipher }) }
+  }
+}
+
 // `dry_run` computes what would be created without side effects: no generated secret is stored and
 // no out-of-process operator is called (its resources are reported as phase "Pending (dry run)").
 pub fn reconcile_custom_resources_opts(
   store: *const StateStore,
+  cluster: *const ClusterSpec,
+  dry_run: bool,
+) OperatorReconcileResult in region {
+  return reconcile_custom_resources_guarded(store, nil, nil, cluster, dry_run)
+}
+
+fn reconcile_custom_resources_guarded(
+  store: *const StateStore,
+  guard: *sq.Gate,
+  cs: *ChangeSecrets,
   cluster: *const ClusterSpec,
   dry_run: bool,
 ) OperatorReconcileResult in region {
@@ -54,21 +112,19 @@ pub fn reconcile_custom_resources_opts(
 
   for res in cluster.resources {
     if res.kind == "postgres" {
-      pg := reconcile_builtin_postgres(store, &res, cluster.name, cluster.oci_network, dry_run)
+      pg := reconcile_builtin_postgres(store, guard, cs, &res, cluster.name, cluster.oci_network, dry_run)
       if !pg.ok { return pg }
       for w in pg.emitted_workloads { #push(&emitted, w) }
       for r in pg.resources { #push(&records, r) }
       continue
     }
     if res.kind == "redis" {
-      has_custom_redis := true
-      empty_op := OperatorRecord{}
-      _ = get_operator(store, "redis") catch {
-        has_custom_redis = false
-        break empty_op
+      has_custom_redis := false
+      region scratch {
+        has_custom_redis = guarded_get_operator(store, guard, "redis").kind.len > 0
       }
       if !has_custom_redis {
-        rd := reconcile_builtin_redis(store, &res, cluster.oci_network, dry_run)
+        rd := reconcile_builtin_redis(store, guard, cs, &res, cluster.oci_network, dry_run)
         if !rd.ok { return rd }
         for w in rd.emitted_workloads { #push(&emitted, w) }
         for r in rd.resources { #push(&records, r) }
@@ -77,7 +133,8 @@ pub fn reconcile_custom_resources_opts(
     }
 
     // Look up registered out-of-process HTTP operator for `res.kind`.
-    op := get_operator(store, res.kind) catch {
+    op := guarded_get_operator(store, guard, res.kind)
+    if op.kind.len == 0 {
       return .{
         ok: false,
         error: strings.format(
@@ -101,7 +158,7 @@ pub fn reconcile_custom_resources_opts(
       })
       continue
     }
-    ext := reconcile_http_operator(store, &op, &res)
+    ext := reconcile_http_operator(store, guard, cs, &op, &res)
     if !ext.ok { return ext }
     for w in ext.emitted_workloads { #push(&emitted, w) }
     for r in ext.resources { #push(&records, r) }
@@ -147,6 +204,8 @@ fn ascii_upper(s: str) str in region {
 // auto-injecting host/port/db/user/secret env vars without manual env/secrets boilerplate.
 fn apply_workload_bindings(
   store: *const StateStore,
+  guard: *sq.Gate,
+  cs: *ChangeSecrets,
   cluster: *const ClusterSpec,
   w: *WorkloadSpec,
 ) in region out {
@@ -232,7 +291,7 @@ fn apply_workload_bindings(
         _ => {
           // Generic / Crossplane CRD binding: attach every stored secret named `<res.name>-<key>`
           region scratch {
-            all_secs := list_secrets(store) catch []
+            all_secs := guarded_list_secrets(store, guard)
             prefix := strings.format("{}-", res.name)
             for s in all_secs {
               if s.namespace != target_ns { continue }
@@ -244,6 +303,20 @@ fn apply_workload_bindings(
                   #push(&secs, .{ key: #clone(env_key), value: sec_ref })
                 }
                 mutated = true
+              }
+            }
+            if cs != nil {
+              for sc in cs.written[..] {
+                if sc.namespace != target_ns { continue }
+                if !strings.starts_with(sc.name, prefix) { continue }
+                env_key := ascii_upper(sc.name)
+                if !kv_has_key(secs[..], env_key) {
+                  in out {
+                    sec_ref := if res.namespace != w.namespace { strings.format("{}/{}", res.namespace, sc.name) } else { #clone(sc.name) }
+                    #push(&secs, .{ key: #clone(env_key), value: sec_ref })
+                  }
+                  mutated = true
+                }
               }
             }
           }
@@ -278,14 +351,24 @@ pub fn expand_cluster_resources_opts(
   cluster: *const ClusterSpec,
   dry_run: bool,
 ) ExpandResult in region {
+  return expand_cluster_resources_guarded(store, nil, nil, cluster, dry_run)
+}
+
+fn expand_cluster_resources_guarded(
+  store: *const StateStore,
+  guard: *sq.Gate,
+  cs: *ChangeSecrets,
+  cluster: *const ClusterSpec,
+  dry_run: bool,
+) ExpandResult in region {
   if cluster.resources.len == 0 { return .{ cluster: cluster.*, resources: [], ok: true } }
-  op_res := reconcile_custom_resources_opts(store, cluster, dry_run)
+  op_res := reconcile_custom_resources_guarded(store, guard, cs, cluster, dry_run)
   if !op_res.ok { return .{ cluster: cluster.*, resources: [], ok: false, error: op_res.error } }
   merged: [..]WorkloadSpec
   #reserve(&merged, cluster.workloads.len + op_res.emitted_workloads.len)
   for w in cluster.workloads {
     w_bound := w
-    apply_workload_bindings(store, cluster, &w_bound)
+    apply_workload_bindings(store, guard, cs, cluster, &w_bound)
     #push(&merged, w_bound)
   }
   for cw in op_res.emitted_workloads {
@@ -302,7 +385,7 @@ pub fn expand_cluster_resources_opts(
   return .{ cluster: out, resources: op_res.resources, ok: true }
 }
 
-fn reconcile_builtin_postgres(store: *const StateStore, res: *const ResourceSpec, cluster_name: str, oci_network: str, dry_run: bool) OperatorReconcileResult in region {
+fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *ChangeSecrets, res: *const ResourceSpec, cluster_name: str, oci_network: str, dry_run: bool) OperatorReconcileResult in region {
   problem: dcf.Problem
   crd_schema := dcf.schema(PostgresCrdSchema, &problem) catch {
     return .{ ok: false, error: "internal postgres CRD schema error" }
@@ -332,13 +415,14 @@ fn reconcile_builtin_postgres(store: *const StateStore, res: *const ResourceSpec
 
   // Auto-provision an AEAD-encrypted password secret if not already present.
   sec_name := strings.format("pg-{}-password", res.name)
-  existing_sec := get_stored_secret(store, res.namespace, sec_name) catch ""
-  if existing_sec.len == 0 && !dry_run {
+  ok_pg_sec := false
+  existing_sec := guarded_get_stored_secret(store, guard, res.namespace, sec_name, &ok_pg_sec)
+  if (!ok_pg_sec || existing_sec.len == 0) && !dry_run {
     raw_k := generate_key() catch {
       return .{ ok: false, error: "failed to generate postgres password" }
     }
     pw := hex_encode(raw_k[..16])
-    put_secret(store, res.namespace, sec_name, pw) catch {}
+    operator_put_secret(store, guard, cs, res.namespace, sec_name, pw, false)
   }
 
   child_name := strings.format("pg-{}", res.name)
@@ -401,7 +485,7 @@ fn reconcile_builtin_postgres(store: *const StateStore, res: *const ResourceSpec
   return .{ emitted_workloads: emitted, resources: recs, ok: true }
 }
 
-fn reconcile_builtin_redis(store: *const StateStore, res: *const ResourceSpec, oci_network: str, dry_run: bool) OperatorReconcileResult in region {
+fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *ChangeSecrets, res: *const ResourceSpec, oci_network: str, dry_run: bool) OperatorReconcileResult in region {
   problem: dcf.Problem
   crd_schema := dcf.schema(RedisCrdSchema, &problem) catch {
     return .{ ok: false, error: "internal redis CRD schema error" }
@@ -428,13 +512,14 @@ fn reconcile_builtin_redis(store: *const StateStore, res: *const ResourceSpec, o
   custom_cmd := decode_string_list(dcf.get(resolved, "cmd"))
 
   sec_name := strings.format("redis-{}-password", res.name)
-  existing_sec := get_stored_secret(store, res.namespace, sec_name) catch ""
-  if existing_sec.len == 0 && !dry_run {
+  ok_rd_sec := false
+  existing_sec := guarded_get_stored_secret(store, guard, res.namespace, sec_name, &ok_rd_sec)
+  if (!ok_rd_sec || existing_sec.len == 0) && !dry_run {
     raw_k := generate_key() catch {
       return .{ ok: false, error: "failed to generate redis password" }
     }
     pw := hex_encode(raw_k[..16])
-    put_secret(store, res.namespace, sec_name, pw) catch {}
+    operator_put_secret(store, guard, cs, res.namespace, sec_name, pw, false)
   }
 
   child_name := strings.format("redis-{}", res.name)
@@ -494,6 +579,8 @@ fn reconcile_builtin_redis(store: *const StateStore, res: *const ResourceSpec, o
 
 fn reconcile_http_operator(
   store: *const StateStore,
+  guard: *sq.Gate,
+  cs: *ChangeSecrets,
   op: *const OperatorRecord,
   res: *const ResourceSpec,
 ) OperatorReconcileResult in region {
@@ -547,15 +634,7 @@ fn reconcile_http_operator(
         sname := json.get<str>(s_item, "name") catch ""
         sval := json.get<str>(s_item, "value") catch ""
         if sname.len > 0 {
-          region scratch {
-            put_secret(store, res.namespace, sname, sval) catch {}
-          }
-          // The operator may already use it (a database user it created): kept whatever becomes
-          // of the change.
-          if store.operator_secrets != nil {
-            cipher := get_secret_ciphertext(store, res.namespace, sname) catch ""
-            if cipher.len > 0 { #push(store.operator_secrets, .{ namespace: res.namespace, name: sname, ciphertext: cipher }) }
-          }
+          operator_put_secret(store, guard, cs, res.namespace, sname, sval, true)
         }
       }
       s_item = s_item.next
