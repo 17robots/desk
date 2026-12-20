@@ -18,6 +18,9 @@ pub fn ha_force_resync(ha: *HaPostgres) {
   ha.revoked_next_seq = 0
   ha.secrets_next_seq = 0
   ha.operators_next_seq = 0
+  ha.nodes_digest_valid = false
+  ha.nodes_digest_len = 0
+  ha.nodes_sync_gen += 1
   sync.unlock(&ha.lock)
 }
 
@@ -137,7 +140,10 @@ struct HaSyncBatch {
   p_ares: HaQueryResult,
   p_dres: HaQueryResult,
   p_cres: HaQueryResult,
-  // Nodes
+  // Nodes (digest-gated so unchanged ticks skip fetching/rewriting `desk_nodes`)
+  has_nodes_digest: bool,
+  nodes_digest: str,
+  nodes_sync_gen: u64,
   has_nodes: bool,
   nres: HaQueryResult,
   // Incremental seq pulls
@@ -185,7 +191,14 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
   rv_from := ha.revoked_next_seq
   sc_from := ha.secrets_next_seq
   op_from := ha.operators_next_seq
+  cur_nodes_digest_buf: [64]u8
+  cur_nodes_digest_len := ha.nodes_digest_len
+  if cur_nodes_digest_len > cur_nodes_digest_buf.len { cur_nodes_digest_len = cur_nodes_digest_buf.len }
+  for k in 0..cur_nodes_digest_len { cur_nodes_digest_buf[k] = ha.nodes_digest[k] }
+  cur_nodes_digest_valid := ha.nodes_digest_valid
+  cur_nodes_gen := ha.nodes_sync_gen
   sync.unlock(&ha.lock)
+  cur_nodes_digest := #cast(str, cur_nodes_digest_buf[..cur_nodes_digest_len])
 
   idx := ha_pool_acquire(ha)
   if idx >= PgPoolSize { return batch }
@@ -272,17 +285,33 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
         batch.p_cres = p_cres
       }
 
-      // Sync all nodes from `desk_nodes` (small fleet table) so clock skew and non-heartbeat
-      // status changes (cordon, uncordon, not_ready) are never dropped.
-      nres := ha_query_on_conn(
+      // Gate full `desk_nodes` fetch on a deterministic table digest computed inside the same
+      // REPEATABLE READ snapshot so unchanged ticks transfer 32 bytes instead of the whole fleet.
+      ndres := ha_query_on_conn(
         cli,
-        "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes",
+        "SELECT COALESCE(md5(string_agg(md5(t::text), ',' ORDER BY t.name)), '') FROM desk_nodes t",
         none[..],
         &healthy,
       )
-      if !nres.ok { break }
-      batch.has_nodes = true
-      batch.nres = nres
+      if !ndres.ok { break }
+      nodes_digest: str = ""
+      if ndres.rows.len > 0 && ndres.rows[0].fields.len > 0 {
+        nodes_digest = ndres.rows[0].fields[0].value
+      }
+      batch.has_nodes_digest = true
+      batch.nodes_digest = nodes_digest
+      batch.nodes_sync_gen = cur_nodes_gen
+      if !cur_nodes_digest_valid || nodes_digest != cur_nodes_digest {
+        nres := ha_query_on_conn(
+          cli,
+          "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes",
+          none[..],
+          &healthy,
+        )
+        if !nres.ok { break }
+        batch.has_nodes = true
+        batch.nres = nres
+      }
 
       if !batch.has_placements {
         ares := ha_query_on_conn(
@@ -353,174 +382,186 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
   return batch
 }
 
+fn ha_record_nodes_digest_locked(ha: *HaPostgres, batch: *const HaSyncBatch) {
+  if !batch.has_nodes_digest { return }
+  if ha.nodes_sync_gen != batch.nodes_sync_gen { return }
+  n := copy_str_to_buf(ha.nodes_digest[..], batch.nodes_digest)
+  ha.nodes_digest_len = n
+  ha.nodes_digest_valid = true
+}
+
 // Applies a fetched `HaSyncBatch` into the local SQLite mirror inside a SINGLE `BEGIN IMMEDIATE ...
 // COMMIT` transaction. Caller holds `cp.lock` (or exclusive access to `store`). Checks cursor
 // freshness so a batch fetched outside `cp.lock` never overwrites a newer local change or pull.
 fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: *const HaSyncBatch) bool {
   if !batch.ok { return false }
 
-  sync.lock(&ha.lock)
-  cur_rev_ver := ha.last_synced_ver
-  cur_rev_id := ha.revisions_next_id
-  cur_vol_seq := ha.volumes_next_seq
-  cur_pl_ver := ha.placements_ver
-  cur_as_seq := ha.assignments_next_seq
-  cur_rv_seq := ha.revoked_next_seq
-  cur_sc_seq := ha.secrets_next_seq
-  cur_op_seq := ha.operators_next_seq
-  sync.unlock(&ha.lock)
+  region scratch {
+    sync.lock(&ha.lock)
+    cur_rev_ver := ha.last_synced_ver
+    cur_rev_id := ha.revisions_next_id
+    cur_vol_seq := ha.volumes_next_seq
+    cur_pl_ver := ha.placements_ver
+    cur_as_seq := ha.assignments_next_seq
+    cur_rv_seq := ha.revoked_next_seq
+    cur_sc_seq := ha.secrets_next_seq
+    cur_op_seq := ha.operators_next_seq
+    sync.unlock(&ha.lock)
 
-  do_rev := batch.has_rev && batch.rev_ver > cur_rev_ver
-  do_revs := batch.has_revs && cur_rev_id == batch.rev_from && batch.revs_res.rows.len > 0
-  do_vols := batch.has_vols && cur_vol_seq == batch.vol_from && batch.vres.rows.len > 0
-  do_placements := batch.has_placements && batch.placements_ver > cur_pl_ver
-  do_nodes := batch.has_nodes && batch.nres.rows.len > 0
-  do_assigns := batch.has_assigns && cur_as_seq == batch.as_from && batch.ares.rows.len > 0
-  do_revoked := batch.has_revoked && cur_rv_seq == batch.rv_from && batch.rres.rows.len > 0
-  do_secrets := batch.has_secrets && cur_sc_seq == batch.sc_from && batch.sres.rows.len > 0
-  do_ops := batch.has_ops && cur_op_seq == batch.op_from && batch.ores.rows.len > 0
+    do_rev := batch.has_rev && batch.rev_ver > cur_rev_ver
+    do_revs := batch.has_revs && cur_rev_id == batch.rev_from && batch.revs_res.rows.len > 0
+    do_vols := batch.has_vols && cur_vol_seq == batch.vol_from && batch.vres.rows.len > 0
+    do_placements := batch.has_placements && batch.placements_ver > cur_pl_ver
+    do_assigns := batch.has_assigns && cur_as_seq == batch.as_from && batch.ares.rows.len > 0
+    do_revoked := batch.has_revoked && cur_rv_seq == batch.rv_from && batch.rres.rows.len > 0
+    do_secrets := batch.has_secrets && cur_sc_seq == batch.sc_from && batch.sres.rows.len > 0
+    do_ops := batch.has_ops && cur_op_seq == batch.op_from && batch.ores.rows.len > 0
 
-  has_writes := do_rev || do_revs || do_vols || do_placements || do_nodes || do_assigns || do_revoked || do_secrets || do_ops
-  if !has_writes {
-    if batch.completed {
+    // Diff fetched `desk_nodes` rows against local SQLite BEFORE opening a write transaction
+    // so rows unchanged (or already mirrored by local heartbeats) incur zero SQLite writes.
+    dirty_nodes: [..]NodeRecord
+    nodes_topo_changed := false
+    if batch.has_nodes && batch.nres.rows.len > 0 {
+      for row in batch.nres.rows {
+        if row.fields.len < 15 { continue }
+        f := row.fields
+        nr := NodeRecord{
+          name: f[0].value,
+          address: f[1].value,
+          labels_dcf: f[2].value,
+          cpu_total: pg_i64(f[3].value),
+          mem_total: pg_i64(f[4].value),
+          cpu_used: pg_i64(f[5].value),
+          mem_used: pg_i64(f[6].value),
+          status: f[7].value,
+          last_heartbeat: pg_i64(f[8].value),
+          joined_at: pg_i64(f[9].value),
+          wg_pubkey: f[10].value,
+          overlay_ip: f[11].value,
+          gpu_total: pg_i64(f[12].value),
+          gpu_used: pg_i64(f[13].value),
+          gpu_model: f[14].value,
+        }
+        topo := false
+        eff_hb: i64 = nr.last_heartbeat
+        if node_sync_diff(store, &nr, &topo, &eff_hb) {
+          nr.last_heartbeat = eff_hb
+          if topo { nodes_topo_changed = true }
+          #push(&dirty_nodes, nr)
+        }
+      }
+    }
+    do_nodes := dirty_nodes.len > 0
+
+    has_writes := do_rev || do_revs || do_vols || do_placements || do_nodes || do_assigns || do_revoked || do_secrets || do_ops
+    if !has_writes {
       sync.lock(&ha.lock)
-      if batch.next_ts > ha.last_synced_ts { ha.last_synced_ts = batch.next_ts }
+      ha_record_nodes_digest_locked(ha, batch)
+      if batch.completed && batch.next_ts > ha.last_synced_ts { ha.last_synced_ts = batch.next_ts }
       sync.unlock(&ha.lock)
+      return false
     }
-    return false
-  }
 
-  if !store_begin(store) { return false }
+    if !store_begin(store) { return false }
 
-  changed := false
-  next_ver := cur_rev_ver
-  revs_next := batch.rev_from
-  if do_revs {
-    for row in batch.revs_res.rows {
-      if row.fields.len < 6 { continue }
-      f := row.fields
-      rid := pg_i64(f[0].value)
-      if rid > 0 {
-        upsert_revision_with_id(store, rid, f[1].value, f[2].value, f[3].value, pg_i64(f[4].value), f[5].value) catch {}
-        if rid + 1 > revs_next { revs_next = rid + 1 }
-        changed = true
-      }
-    }
-  }
-  if do_rev {
-    if !do_revs {
-      _ = save_revision(store, batch.rev_cname, batch.rev_hash, batch.rev_dcf, "ha-postgres-sync") catch 0
-    }
-    next_ver = batch.rev_ver
-    changed = true
-  }
-
-  vol_next := batch.vol_from
-  if do_vols {
-    for row in batch.vres.rows {
-      if row.fields.len < 16 { continue }
-      region scratch {
-        sv := pg_volume(row.fields)
-        if apply_shared_volume(store, &sv) { changed = true }
-      }
-      seq := pg_i64(row.fields[15].value)
-      if seq + 1 > vol_next { vol_next = seq + 1 }
-    }
-  }
-
-  if do_placements {
-    delete_all_assignments(store) catch {}
-    for row in batch.p_ares.rows {
-      if row.fields.len < 12 { continue }
-      ar := pg_assignment(row.fields)
-      upsert_assignment(store, &ar) catch {}
-    }
-    clear_dns_records(store) catch {}
-    for row in batch.p_dres.rows {
-      if row.fields.len < 6 { continue }
-      f := row.fields
-      d := DnsRecord{ fqdn: f[0].value, address: f[1].value, port: pg_i64(f[2].value), namespace: f[3].value, workload: f[4].value, updated_at: pg_i64(f[5].value) }
-      upsert_dns_record(store, &d) catch {}
-    }
-    clear_custom_resources(store) catch {}
-    for row in batch.p_cres.rows {
-      if row.fields.len < 8 { continue }
-      f := row.fields
-      c := CustomResourceRecord{ namespace: f[0].value, kind: f[1].value, name: f[2].value, spec_dcf: f[3].value, phase: f[4].value, message: f[5].value, children_dcf: f[6].value, updated_at: pg_i64(f[7].value) }
-      upsert_custom_resource(store, &c) catch {}
-    }
-    changed = true
-  }
-
-  if do_nodes {
-    for row in batch.nres.rows {
-      if row.fields.len < 15 { continue }
-      f := row.fields
-      nr := NodeRecord{
-        name: f[0].value,
-        address: f[1].value,
-        labels_dcf: f[2].value,
-        cpu_total: pg_i64(f[3].value),
-        mem_total: pg_i64(f[4].value),
-        cpu_used: pg_i64(f[5].value),
-        mem_used: pg_i64(f[6].value),
-        status: f[7].value,
-        last_heartbeat: pg_i64(f[8].value),
-        joined_at: pg_i64(f[9].value),
-        wg_pubkey: f[10].value,
-        overlay_ip: f[11].value,
-        gpu_total: pg_i64(f[12].value),
-        gpu_used: pg_i64(f[13].value),
-        gpu_model: f[14].value,
-      }
-      ln := get_node_sync_info(store, nr.name)
-      if ln.found {
-        // A heartbeat this replica received itself may be newer than the shared one.
-        if ln.last_heartbeat > nr.last_heartbeat { nr.last_heartbeat = ln.last_heartbeat }
-        l_addr := #cast(str, ln.address[..ln.address_len])
-        l_wg := #cast(str, ln.wg_pubkey[..ln.wg_pubkey_len])
-        l_ov := #cast(str, ln.overlay_ip[..ln.overlay_ip_len])
-        l_st := #cast(str, ln.status[..ln.status_len])
-        if l_addr != nr.address || l_st != nr.status || (nr.wg_pubkey.len > 0 && l_wg != nr.wg_pubkey) || (nr.overlay_ip.len > 0 && l_ov != nr.overlay_ip) {
+    changed := nodes_topo_changed
+    next_ver := cur_rev_ver
+    revs_next := batch.rev_from
+    if do_revs {
+      for row in batch.revs_res.rows {
+        if row.fields.len < 6 { continue }
+        f := row.fields
+        rid := pg_i64(f[0].value)
+        if rid > 0 {
+          upsert_revision_with_id(store, rid, f[1].value, f[2].value, f[3].value, pg_i64(f[4].value), f[5].value) catch {}
+          if rid + 1 > revs_next { revs_next = rid + 1 }
           changed = true
         }
-      } else {
-        changed = true
       }
-      upsert_node(store, &nr) catch {}
     }
+    if do_rev {
+      if !do_revs {
+        _ = save_revision(store, batch.rev_cname, batch.rev_hash, batch.rev_dcf, "ha-postgres-sync") catch 0
+      }
+      next_ver = batch.rev_ver
+      changed = true
+    }
+
+    vol_next := batch.vol_from
+    if do_vols {
+      for row in batch.vres.rows {
+        if row.fields.len < 16 { continue }
+        region vol_scratch {
+          sv := pg_volume(row.fields)
+          if apply_shared_volume(store, &sv) { changed = true }
+        }
+        seq := pg_i64(row.fields[15].value)
+        if seq + 1 > vol_next { vol_next = seq + 1 }
+      }
+    }
+
+    if do_placements {
+      delete_all_assignments(store) catch {}
+      for row in batch.p_ares.rows {
+        if row.fields.len < 12 { continue }
+        ar := pg_assignment(row.fields)
+        upsert_assignment(store, &ar) catch {}
+      }
+      clear_dns_records(store) catch {}
+      for row in batch.p_dres.rows {
+        if row.fields.len < 6 { continue }
+        f := row.fields
+        d := DnsRecord{ fqdn: f[0].value, address: f[1].value, port: pg_i64(f[2].value), namespace: f[3].value, workload: f[4].value, updated_at: pg_i64(f[5].value) }
+        upsert_dns_record(store, &d) catch {}
+      }
+      clear_custom_resources(store) catch {}
+      for row in batch.p_cres.rows {
+        if row.fields.len < 8 { continue }
+        f := row.fields
+        c := CustomResourceRecord{ namespace: f[0].value, kind: f[1].value, name: f[2].value, spec_dcf: f[3].value, phase: f[4].value, message: f[5].value, children_dcf: f[6].value, updated_at: pg_i64(f[7].value) }
+        upsert_custom_resource(store, &c) catch {}
+      }
+      changed = true
+    }
+
+    if do_nodes {
+      for i in 0..dirty_nodes.len {
+        upsert_node(store, &dirty_nodes[i]) catch {}
+      }
+    }
+
+    as_next := batch.as_from
+    if do_assigns {
+      as_pull := apply_assignment_rows(store, batch.ares.rows, batch.as_from)
+      if as_pull.changed { changed = true }
+      as_next = as_pull.next
+    }
+
+    rv_next := if do_revoked { apply_revoked_rows(store, batch.rres.rows, batch.rv_from) } else { batch.rv_from }
+
+    sc_next := if do_secrets { apply_secret_rows(store, batch.sres.rows, batch.sc_from) } else { batch.sc_from }
+
+    op_next := if do_ops { apply_operator_rows(store, batch.ores.rows, batch.op_from) } else { batch.op_from }
+
+    if !store_commit(store) { return false }
+
+    sync.lock(&ha.lock)
+    if do_revs && ha.revisions_next_id == batch.rev_from { ha.revisions_next_id = revs_next }
+    if do_vols && ha.volumes_next_seq == batch.vol_from { ha.volumes_next_seq = vol_next }
+    if do_placements {
+      if batch.placements_ver > ha.placements_ver { ha.placements_ver = batch.placements_ver }
+      if batch.p_as_max_seq + 1 > ha.assignments_next_seq { ha.assignments_next_seq = batch.p_as_max_seq + 1 }
+    }
+    if do_assigns && ha.assignments_next_seq == batch.as_from { ha.assignments_next_seq = as_next }
+    if do_revoked && ha.revoked_next_seq == batch.rv_from { ha.revoked_next_seq = rv_next }
+    if do_secrets && ha.secrets_next_seq == batch.sc_from { ha.secrets_next_seq = sc_next }
+    if do_ops && ha.operators_next_seq == batch.op_from { ha.operators_next_seq = op_next }
+    if next_ver > ha.last_synced_ver { ha.last_synced_ver = next_ver }
+    ha_record_nodes_digest_locked(ha, batch)
+    if batch.completed && batch.next_ts > ha.last_synced_ts { ha.last_synced_ts = batch.next_ts }
+    sync.unlock(&ha.lock)
+    return changed
   }
-
-  as_next := batch.as_from
-  if do_assigns {
-    as_pull := apply_assignment_rows(store, batch.ares.rows, batch.as_from)
-    if as_pull.changed { changed = true }
-    as_next = as_pull.next
-  }
-
-  rv_next := if do_revoked { apply_revoked_rows(store, batch.rres.rows, batch.rv_from) } else { batch.rv_from }
-
-  sc_next := if do_secrets { apply_secret_rows(store, batch.sres.rows, batch.sc_from) } else { batch.sc_from }
-
-  op_next := if do_ops { apply_operator_rows(store, batch.ores.rows, batch.op_from) } else { batch.op_from }
-
-  if !store_commit(store) { return false }
-
-  sync.lock(&ha.lock)
-  if do_revs && ha.revisions_next_id == batch.rev_from { ha.revisions_next_id = revs_next }
-  if do_vols && ha.volumes_next_seq == batch.vol_from { ha.volumes_next_seq = vol_next }
-  if do_placements {
-    if batch.placements_ver > ha.placements_ver { ha.placements_ver = batch.placements_ver }
-    if batch.p_as_max_seq + 1 > ha.assignments_next_seq { ha.assignments_next_seq = batch.p_as_max_seq + 1 }
-  }
-  if do_assigns && ha.assignments_next_seq == batch.as_from { ha.assignments_next_seq = as_next }
-  if do_revoked && ha.revoked_next_seq == batch.rv_from { ha.revoked_next_seq = rv_next }
-  if do_secrets && ha.secrets_next_seq == batch.sc_from { ha.secrets_next_seq = sc_next }
-  if do_ops && ha.operators_next_seq == batch.op_from { ha.operators_next_seq = op_next }
-  if next_ver > ha.last_synced_ver { ha.last_synced_ver = next_ver }
-  if batch.completed && batch.next_ts > ha.last_synced_ts { ha.last_synced_ts = batch.next_ts }
-  sync.unlock(&ha.lock)
-  return changed
 }
 
 // Pulls incremental row-level updates (revisions, nodes, assignments, secrets, revoked tokens)

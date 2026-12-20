@@ -269,19 +269,20 @@ fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.
   }
 }
 
-// Refreshes the cached parsed `ClusterSpec` keyed by `(rev.id, assignments_version)` outside
-// both `cp.lock` and `cp.spec_lock` so `/api/v1/routes` and `/api/v1/netpol` avoid re-parsing DCF
+// Refreshes the cached parsed `ClusterSpec` keyed by `(rev.id, rev.cluster_hash, assignments_version)` outside
+// both `cp.lock` and `cp.spec_lock` so `/api/v1/routes`, `/api/v1/netpol`, and autoscaling avoid re-parsing DCF
 // on every poll.
 fn cp_ensure_spec_cache(cp: *ControlPlane, rev: *const RevisionRecord) {
   cur_ver := cp_auth_version(cp)
   sync.lock(&cp.spec_lock)
-  hit := cp.spec_cache.initialized && cp.spec_cache.rev_id == rev.id && cp.spec_cache.ver == cur_ver
+  hit := cp.spec_cache.initialized && cp.spec_cache.rev_id == rev.id && cp.spec_cache.cluster_hash == rev.cluster_hash && cp.spec_cache.ver == cur_ver
   sync.unlock(&cp.spec_lock)
   if hit { return }
 
   next := CpSpecCache{ rev_id: rev.id, ver: cur_ver, initialized: true }
-  if rev.id > 0 && rev.canonical_dcf.len > 0 {
-    in next.mem {
+  in next.mem {
+    next.cluster_hash = #clone(rev.cluster_hash)
+    if rev.id > 0 && rev.canonical_dcf.len > 0 {
       loaded := parse_stored_cluster_source(rev.canonical_dcf, "cached_spec.dcf")
       if loaded.ok {
         next.cluster = loaded.cluster
@@ -291,12 +292,96 @@ fn cp_ensure_spec_cache(cp: *ControlPlane, rev: *const RevisionRecord) {
   }
   old := CpSpecCache{}
   sync.lock(&cp.spec_lock)
-  if !cp.spec_cache.initialized || cp.spec_cache.rev_id != rev.id || cp.spec_cache.ver < cur_ver {
+  if !cp.spec_cache.initialized || cp.spec_cache.rev_id != rev.id || cp.spec_cache.cluster_hash != rev.cluster_hash || cp.spec_cache.ver < cur_ver {
     old = #take(&cp.spec_cache)
     cp.spec_cache = #take(&next)
   }
   sync.unlock(&cp.spec_lock)
   _ = &old
+}
+
+fn cp_spec_cache_is_warm(cp: *ControlPlane, rev_id: i64, cluster_hash: str, cur_ver: u64) bool {
+  sync.lock(&cp.spec_lock)
+  hit := cp.spec_cache.initialized && cp.spec_cache.rev_id == rev_id && cp.spec_cache.cluster_hash == cluster_hash && cp.spec_cache.ver == cur_ver
+  sync.unlock(&cp.spec_lock)
+  return hit
+}
+
+struct CpAutoscaleWorkloadSnap {
+  namespace: str,
+  name: str,
+  mode: str,
+  replicas: u32,
+  scale: ScaleSpec,
+}
+
+struct CpAutoscaleSpecSnap {
+  has_cluster: bool,
+  max_replicas_per_workload: u32,
+  workloads: []CpAutoscaleWorkloadSnap,
+}
+
+// Snapshots autoscale-relevant fields from `cp.spec_cache` without allocating while holding
+// `cp.spec_lock`. Fast-returns empty when no workload has autoscaling enabled.
+fn cp_snapshot_autoscale_spec(cp: *ControlPlane) CpAutoscaleSpecSnap in region {
+  margin_cnt: usize = 4
+  margin_b: usize = 256
+  for _attempt in 0..8 {
+    has_c := false
+    any_scale := false
+    w_cnt: usize = 0
+    byte_need: usize = 0
+    sync.lock(&cp.spec_lock)
+    if cp.spec_cache.has_cluster {
+      has_c = true
+      w_cnt = cp.spec_cache.cluster.workloads.len
+      for w in cp.spec_cache.cluster.workloads {
+        if w.scale.enabled && w.mode != "daemon" && w.mode != "job" { any_scale = true }
+        byte_need += w.namespace.len + w.name.len + w.mode.len
+      }
+    }
+    sync.unlock(&cp.spec_lock)
+    if !has_c || !any_scale || w_cnt == 0 { return .{} }
+    wls := #alloc([]CpAutoscaleWorkloadSnap, w_cnt + margin_cnt)
+    buf := #alloc([]u8, byte_need + margin_b)
+    margin_cnt *= 2
+    margin_b *= 2
+    n: usize = 0
+    pos: usize = 0
+    fit := true
+    has2 := false
+    max_rep: u32 = 0
+    sync.lock(&cp.spec_lock)
+    if cp.spec_cache.has_cluster {
+      has2 = true
+      max_rep = cp.spec_cache.cluster.policies.max_replicas_per_workload
+      for w in cp.spec_cache.cluster.workloads {
+        need := w.namespace.len + w.name.len + w.mode.len
+        if n >= wls.len || pos + need > buf.len {
+          fit = false
+          break
+        }
+        wls[n] = .{
+          namespace: copy_str_append(buf, &pos, w.namespace),
+          name: copy_str_append(buf, &pos, w.name),
+          mode: copy_str_append(buf, &pos, w.mode),
+          replicas: w.replicas,
+          scale: w.scale,
+        }
+        n += 1
+      }
+    }
+    sync.unlock(&cp.spec_lock)
+    if !has2 { return .{} }
+    if fit {
+      return .{
+        has_cluster: true,
+        max_replicas_per_workload: max_rep,
+        workloads: wls[..n],
+      }
+    }
+  }
+  return .{}
 }
 
 struct CpRouteSnap {
@@ -654,6 +739,35 @@ fn cp_snapshot_netpol_cluster(cp: *ControlPlane, out_has: *bool) ClusterSpec in 
   return ClusterSpec{}
 }
 
+fn cp_try_snapshot_netpol_cache(cp: *ControlPlane, rev_id: i64, cluster_hash: str, cur_ver: u64, out_hit: *bool) str in region {
+  out_hit.* = false
+  for _attempt in 0..4 {
+    need: usize = 0
+    matched := false
+    sync.lock(&cp.spec_lock)
+    if cp.netpol_cache.initialized && cp.netpol_cache.rev_id == rev_id && cp.netpol_cache.cluster_hash == cluster_hash && cp.netpol_cache.ver == cur_ver {
+      matched = true
+      need = cp.netpol_cache.response_json.len
+    }
+    sync.unlock(&cp.spec_lock)
+    if !matched { return "" }
+    buf := #alloc([]u8, need)
+    copied := false
+    sync.lock(&cp.spec_lock)
+    if cp.netpol_cache.initialized && cp.netpol_cache.rev_id == rev_id && cp.netpol_cache.cluster_hash == cluster_hash && cp.netpol_cache.ver == cur_ver && cp.netpol_cache.response_json.len == need {
+      pos: usize = 0
+      _ = copy_str_append(buf, &pos, cp.netpol_cache.response_json)
+      copied = true
+    }
+    sync.unlock(&cp.spec_lock)
+    if copied {
+      out_hit.* = true
+      return #cast(str, buf)
+    }
+  }
+  return ""
+}
+
 fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
     auth := auth_subject(req, cp)
@@ -665,6 +779,47 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
       try send_json(res, 403, json_err("RBAC denied: read permission required"))
       return
     }
+
+    // Fast path: serve cached rendered netpol JSON keyed by (rev_id, cluster_hash, assignments_version)
+    // without touching DNS records or recomputing nftables rules.
+    cur_ver := cp_auth_version(cp)
+    rev_sum := locked_latest_revision_summary(cp)
+    hit := false
+    cached := cp_try_snapshot_netpol_cache(cp, rev_sum.id, rev_sum.cluster_hash, cur_ver, &hit)
+    if hit {
+      try send_json(res, 200, cached)
+      return
+    }
+
+    // Single-flight cache fill without holding any mutex across SQLite reads or nftables rendering.
+    for {
+      sync.lock(&cp.spec_lock)
+      for cp.netpol_building {
+        sync.condition_wait(&cp.netpol_cond, &cp.spec_lock)
+      }
+      if cp.netpol_cache.initialized && cp.netpol_cache.rev_id == rev_sum.id && cp.netpol_cache.cluster_hash == rev_sum.cluster_hash && cp.netpol_cache.ver == cur_ver {
+        sync.unlock(&cp.spec_lock)
+        cached = cp_try_snapshot_netpol_cache(cp, rev_sum.id, rev_sum.cluster_hash, cur_ver, &hit)
+        if hit {
+          try send_json(res, 200, cached)
+          return
+        }
+        cur_ver = cp_auth_version(cp)
+        rev_sum = locked_latest_revision_summary(cp)
+        continue
+      }
+      cp.netpol_building = true
+      sync.unlock(&cp.spec_lock)
+      break
+    }
+    defer {
+      sync.lock(&cp.spec_lock)
+      cp.netpol_building = false
+      sync.condition_broadcast(&cp.netpol_cond)
+      sync.unlock(&cp.spec_lock)
+    }
+
+    cur_ver = cp_auth_version(cp)
     rev := locked_latest_revision(cp)
     dns_recs := locked_list_dns_records(cp)
 
@@ -697,10 +852,26 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
       }
     }
     strings.push(&pol_json, "]")
-    try send_json(
-      res,
-      200,
-      strings.format("{{\"policies\":{},\"nftables\":{}}}", strings.text(&pol_json), json.write_string(nft_text)),
-    )
+    body := strings.format("{{\"policies\":{},\"nftables\":{}}}", strings.text(&pol_json), json.write_string(nft_text))
+
+    // Store into cache only if assignments_version did not advance while we built the snapshot.
+    end_ver := cp_auth_version(cp)
+    if end_ver == cur_ver {
+      next := CpNetpolCache{ rev_id: rev.id, ver: cur_ver, initialized: true }
+      in next.mem {
+        next.cluster_hash = #clone(rev.cluster_hash)
+        next.response_json = #clone(body)
+      }
+      old := CpNetpolCache{}
+      sync.lock(&cp.spec_lock)
+      if !cp.netpol_cache.initialized || cp.netpol_cache.rev_id != rev.id || cp.netpol_cache.cluster_hash != rev.cluster_hash || cp.netpol_cache.ver < cur_ver {
+        old = #take(&cp.netpol_cache)
+        cp.netpol_cache = #take(&next)
+      }
+      sync.unlock(&cp.spec_lock)
+      _ = &old
+    }
+
+    try send_json(res, 200, body)
   }
 }

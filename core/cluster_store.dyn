@@ -233,6 +233,72 @@ pub fn get_node_sync_info(store: *const StateStore, name: str) NodeSyncInfo {
   return info
 }
 
+// Allocation-free full-row comparison for HA `desk_nodes` sync inside `cp.lock`.
+// Returns true if upserting `nr` would actually change the local SQLite `nodes` row.
+// Sets `out_changed_topology.*` if a node joined or its address/status/wg_pubkey/overlay_ip changed,
+// and `out_effective_hb.*` to `max(local.last_heartbeat, nr.last_heartbeat)`.
+pub fn node_sync_diff(
+  store: *const StateStore,
+  nr: *const NodeRecord,
+  out_changed_topology: *bool,
+  out_effective_hb: *i64,
+) bool {
+  out_changed_topology.* = false
+  out_effective_hb.* = nr.last_heartbeat
+  stmt := sq.cached_str(
+    store.stmts,
+    "SELECT address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM nodes WHERE name = ?",
+  ) catch {
+    out_changed_topology.* = true
+    return true
+  }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  sq.bind_str(stmt, 1, nr.name) catch {
+    out_changed_topology.* = true
+    return true
+  }
+  if !(sq.next(stmt) catch false) {
+    out_changed_topology.* = true
+    return true
+  }
+  l_addr := sq.borrowed_str(stmt, 0)
+  l_labels := sq.borrowed_str(stmt, 1)
+  l_cpu_tot := sq.integer(stmt, 2)
+  l_mem_tot := sq.integer(stmt, 3)
+  l_cpu_used := sq.integer(stmt, 4)
+  l_mem_used := sq.integer(stmt, 5)
+  l_st := sq.borrowed_str(stmt, 6)
+  l_hb := sq.integer(stmt, 7)
+  l_wg := sq.borrowed_str(stmt, 8)
+  l_ov := sq.borrowed_str(stmt, 9)
+  l_gpu_tot := sq.integer(stmt, 10)
+  l_gpu_used := sq.integer(stmt, 11)
+  l_gpu_model := sq.borrowed_str(stmt, 12)
+
+  eff_hb := if l_hb > nr.last_heartbeat { l_hb } else { nr.last_heartbeat }
+  out_effective_hb.* = eff_hb
+
+  if l_addr != nr.address || l_st != nr.status || (nr.wg_pubkey.len > 0 && l_wg != nr.wg_pubkey) || (nr.overlay_ip.len > 0 && l_ov != nr.overlay_ip) {
+    out_changed_topology.* = true
+    return true
+  }
+  eff_wg := if nr.wg_pubkey.len > 0 { nr.wg_pubkey } else { l_wg }
+  eff_ov := if nr.overlay_ip.len > 0 { nr.overlay_ip } else { l_ov }
+  eff_gm := if nr.gpu_model.len > 0 { nr.gpu_model } else { l_gpu_model }
+  return l_labels != nr.labels_dcf ||
+    l_cpu_tot != nr.cpu_total ||
+    l_mem_tot != nr.mem_total ||
+    l_cpu_used != nr.cpu_used ||
+    l_mem_used != nr.mem_used ||
+    l_hb != eff_hb ||
+    l_wg != eff_wg ||
+    l_ov != eff_ov ||
+    l_gpu_tot != nr.gpu_total ||
+    l_gpu_used != nr.gpu_used ||
+    l_gpu_model != eff_gm
+}
+
 pub fn delete_all_assignments(store: *const StateStore) !io.IoErr {
   prep := try sq.prepare_str(store.db, "DELETE FROM assignments")
   defer sq.finalize(&prep.statement)
@@ -324,6 +390,49 @@ pub fn list_node_assignments(store: *const StateStore, node_name: str) []Assignm
     #push(&rows, scan_assignment(stmt))
   }
   return rows[..]
+}
+
+// Lightweight variant of `list_node_assignments` that skips reading `workload_dcf` blobs.
+// Used on the unchanged heartbeat fast path.
+pub fn list_node_assignments_light(store: *const StateStore, node_name: str) []AssignmentRecord!io.IoErr in region {
+  stmt := try sq.cached_str(
+    store.stmts,
+    "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, status, healthy, port, updated_at, gpu_indices FROM assignments WHERE node_name = ? ORDER BY namespace, workload, replica_index",
+  )
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, node_name)
+  rows: [..]AssignmentRecord
+  #reserve(&rows, 16)
+  for try sq.next(stmt) {
+    #push(&rows, .{
+      instance_id: sq.text_str(stmt, 0),
+      node_name: sq.text_str(stmt, 1),
+      namespace: sq.text_str(stmt, 2),
+      workload: sq.text_str(stmt, 3),
+      replica_index: sq.integer(stmt, 4),
+      spec_hash: sq.text_str(stmt, 5),
+      workload_dcf: "",
+      status: sq.text_str(stmt, 6),
+      healthy: sq.integer(stmt, 7) != 0,
+      port: sq.integer(stmt, 8),
+      updated_at: sq.integer(stmt, 9),
+      gpu_indices: sq.text_str(stmt, 10),
+    })
+  }
+  return rows[..]
+}
+
+pub fn get_assignment_workload_dcf(store: *const StateStore, instance_id: str) str!io.IoErr in region {
+  stmt := try sq.cached_str(
+    store.stmts,
+    "SELECT workload_dcf FROM assignments WHERE instance_id = ?",
+  )
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_str(stmt, 1, instance_id)
+  if !(try sq.next(stmt)) { return "" }
+  return sq.text_str(stmt, 0)
 }
 
 fn scan_assignment(stmt: *const sq.Statement) AssignmentRecord in region {

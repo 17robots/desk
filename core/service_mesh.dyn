@@ -508,6 +508,96 @@ fn policy_port_matches(ports: []const u16, port: u16) bool {
   return false
 }
 
+struct NftDnsEntry {
+  namespace: str,
+  workload: str,
+  ip: str,
+  port: i64,
+}
+
+struct NftPolEntry {
+  namespace: str,
+  safe_nft: bool,
+}
+
+fn nft_collect_target_pols(
+  pol_exact_head: *const map[str]usize,
+  pol_exact_next: []const usize,
+  pol_star_head: *const map[str]usize,
+  pol_star_next: []const usize,
+  pol_entries: []const NftPolEntry,
+  ns: str,
+  wl: str,
+  require_safe: bool,
+  out_idxs: *[..]usize,
+) in region {
+  #clear(out_idxs)
+  kbuf: [260]u8
+  ekey_ok := ns.len + 1 + wl.len <= kbuf.len
+  ex_cur: usize = 0
+  if ekey_ok {
+    ekey := ns_name_key_buf(kbuf[..ns.len + 1 + wl.len], ns, wl)
+    ex_cur = pol_exact_head.*[ekey] catch 0
+  } else {
+    region scratch {
+      ekey := strings.format("{}/{}", ns, wl)
+      ex_cur = pol_exact_head.*[ekey] catch 0
+    }
+  }
+  st_cur := pol_star_head.*[ns] catch 0
+  // Both chains are stored in strictly ascending policy index order; merge in order.
+  for ex_cur > 0 || st_cur > 0 {
+    pick_ex := false
+    if ex_cur > 0 && st_cur > 0 {
+      pick_ex = ex_cur < st_cur
+    } else if ex_cur > 0 {
+      pick_ex = true
+    }
+    pidx: usize = 0
+    if pick_ex {
+      pidx = ex_cur - 1
+      ex_cur = pol_exact_next[pidx]
+    } else {
+      pidx = st_cur - 1
+      st_cur = pol_star_next[pidx]
+    }
+    if require_safe && !pol_entries[pidx].safe_nft { continue }
+    #push(out_idxs, pidx)
+  }
+}
+
+fn nft_mark_chain_sources(
+  head_idx: usize,
+  next_arr: []const usize,
+  src_stamp: []u32,
+  stamp: u32,
+  matched_srcs: *[..]usize,
+) in region {
+  cur := head_idx
+  for cur > 0 {
+    idx := cur - 1
+    cur = next_arr[idx]
+    if src_stamp[idx] != stamp {
+      src_stamp[idx] = stamp
+      #push(matched_srcs, idx)
+    }
+  }
+}
+
+fn nft_sort_usize_slice(vals: []usize) {
+  // Insertion sort (typically 1..16 elements; O(n) when already mostly sorted).
+  if vals.len < 2 { return }
+  for i in 1..vals.len {
+    v := vals[i]
+    j := i
+    for j > 0 && vals[j - 1] > v {
+      vals[j] = vals[j - 1]
+      j -= 1
+    }
+    vals[j] = v
+  }
+}
+
 // Renders declarative Linux nftables rules for `desk netpol` inspection & optional node enforcement.
 pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const DnsRecord) str in region out {
   pols := collect_cluster_netpols(cluster)
@@ -517,44 +607,146 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
   strings.push(&b, "  chain forward {\n")
   strings.push(&b, "    type filter hook forward priority 0; policy accept;\n")
   strings.push(&b, "    ct state established,related accept\n")
+
+  // Pre-filter and normalize DNS records once (O(D)) and build O(1) lookup chains in ascending order.
+  valid_dns: [..]NftDnsEntry
+  #reserve(&valid_dns, dns_recs.len)
+  for r in dns_recs {
+    if !is_safe_nft_ident(r.namespace, false) || !is_safe_nft_ident(r.workload, false) { continue }
+    ip := normalize_nft_ipv4(r.address)
+    if ip.len == 0 { continue }
+    #push(&valid_dns, .{
+      namespace: r.namespace,
+      workload: r.workload,
+      ip: ip,
+      port: r.port,
+    })
+  }
+
+  dns_ns_wl_head: map[str]usize
+  dns_ns_wl_next := #alloc([]usize, valid_dns.len)
+  dns_ns_head: map[str]usize
+  dns_ns_next := #alloc([]usize, valid_dns.len)
+  dns_wl_head: map[str]usize
+  dns_wl_next := #alloc([]usize, valid_dns.len)
+  #reserve(&dns_ns_wl_head, valid_dns.len)
+  #reserve(&dns_ns_head, valid_dns.len)
+  #reserve(&dns_wl_head, valid_dns.len)
+  // Insert in reverse order so forward chain traversal visits indices in ascending original order.
+  dns_kcap: usize = 0
+  for i in 0..valid_dns.len {
+    dns_kcap += valid_dns[i].namespace.len + 1 + valid_dns[i].workload.len
+  }
+  dns_kbuf := #alloc([]u8, dns_kcap)
+  dns_kpos: usize = 0
+  rev_d := valid_dns.len
+  for rev_d > 0 {
+    rev_d -= 1
+    e := &valid_dns[rev_d]
+    need := e.namespace.len + 1 + e.workload.len
+    ns_wl_k := ns_name_key_buf(dns_kbuf[dns_kpos..dns_kpos + need], e.namespace, e.workload)
+    dns_kpos += need
+    dns_ns_wl_next[rev_d] = dns_ns_wl_head[ns_wl_k] catch 0
+    dns_ns_wl_head[ns_wl_k] = rev_d + 1
+
+    dns_ns_next[rev_d] = dns_ns_head[e.namespace] catch 0
+    dns_ns_head[e.namespace] = rev_d + 1
+
+    dns_wl_next[rev_d] = dns_wl_head[e.workload] catch 0
+    dns_wl_head[e.workload] = rev_d + 1
+  }
+
+  // Pre-index policies by exact (namespace/target) and wildcard (namespace/*) in ascending order (O(P)).
+  pol_entries := #alloc([]NftPolEntry, pols.len)
+  pol_exact_head: map[str]usize
+  pol_exact_next := #alloc([]usize, pols.len)
+  pol_star_head: map[str]usize
+  pol_star_next := #alloc([]usize, pols.len)
+  #reserve(&pol_exact_head, pols.len)
+  #reserve(&pol_star_head, pols.len)
+  pol_kcap: usize = 0
+  for i in 0..pols.len {
+    p := &pols[i]
+    pns := if p.namespace.len == 0 { "default" } else { p.namespace }
+    safe := is_safe_nft_ident(p.name, false) && is_safe_nft_ident(pns, false) && is_safe_nft_ident(p.target, true)
+    pol_entries[i] = .{ namespace: pns, safe_nft: safe }
+    if p.target != "*" { pol_kcap += pns.len + 1 + p.target.len }
+  }
+  pol_kbuf := #alloc([]u8, pol_kcap)
+  pol_kpos: usize = 0
+  rev_p := pols.len
+  for rev_p > 0 {
+    rev_p -= 1
+    p := &pols[rev_p]
+    pns := pol_entries[rev_p].namespace
+    if p.target == "*" {
+      pol_star_next[rev_p] = pol_star_head[pns] catch 0
+      pol_star_head[pns] = rev_p + 1
+    } else {
+      need := pns.len + 1 + p.target.len
+      ek := ns_name_key_buf(pol_kbuf[pol_kpos..pol_kpos + need], pns, p.target)
+      pol_kpos += need
+      pol_exact_next[rev_p] = pol_exact_head[ek] catch 0
+      pol_exact_head[ek] = rev_p + 1
+    }
+  }
+
+  dst_pol_idxs: [..]usize
+  #reserve(&dst_pol_idxs, 16)
+
   if cluster.multi_tenant {
     strings.push(&b, "\n    # Multi-tenant cloud metadata isolation (AWS/GCP/Azure IMDS IPv4 + IPv6 blocked)\n")
     strings.push(&b, "    ip daddr 169.254.169.254 counter drop\n")
     strings.push(&b, "    ip daddr 169.254.170.2 counter drop\n")
     strings.push(&b, "    ip6 daddr fd00:ec2::254 counter drop\n")
     strings.push(&b, "\n    # Multi-tenant default-deny cross-namespace workload isolation\n")
+
+    // Precompute matching allow_from rules per destination DNS entry (O(D * K_dst)) instead of O(D^2 * P).
+    c_rules_start := #alloc([]usize, valid_dns.len)
+    c_rules_len := #alloc([]usize, valid_dns.len)
+    c_allow_all := #alloc([]bool, valid_dns.len)
+    c_all_rules: [..]str
+    for ci in 0..valid_dns.len {
+      c := &valid_dns[ci]
+      nft_collect_target_pols(&pol_exact_head, pol_exact_next, &pol_star_head, pol_star_next, pol_entries, c.namespace, c.workload, false, &dst_pol_idxs)
+      r_start := c_all_rules.len
+      for pi in dst_pol_idxs[..] {
+        p := &pols[pi]
+        if !policy_port_matches(p.ports, #cast(u16, c.port)) { continue }
+        for src in p.allow_from {
+          if src == "*" || src == "*/*" {
+            c_allow_all[ci] = true
+          }
+          #push(&c_all_rules, src)
+        }
+      }
+      c_rules_start[ci] = r_start
+      c_rules_len[ci] = c_all_rules.len - r_start
+    }
+
     mt_pair_drops: [..]str
     mt_pair_seen: map[str]bool
     mt_seen_rules: map[str]bool
-    for a in dns_recs {
-      if !is_safe_nft_ident(a.namespace, false) || !is_safe_nft_ident(a.workload, false) { continue }
-      a_ip := normalize_nft_ipv4(a.address)
-      if a_ip.len == 0 { continue }
-      for c in dns_recs {
-        if !is_safe_nft_ident(c.namespace, false) || !is_safe_nft_ident(c.workload, false) { continue }
-        if a.namespace == c.namespace { continue }
-        c_ip := normalize_nft_ipv4(c.address)
-        if c_ip.len == 0 || a_ip == c_ip { continue }
-        allowed := false
-        for p in pols {
-          pns := p.namespace
-          if pns.len == 0 { pns = "default" }
-          if pns != c.namespace { continue }
-          if p.target != "*" && p.target != c.workload { continue }
-          if !policy_port_matches(p.ports, #cast(u16, c.port)) { continue }
-          for src in p.allow_from {
-            if peer_matches_rule(src, a.namespace, a.workload, c.namespace) {
+    for ai in 0..valid_dns.len {
+      a := &valid_dns[ai]
+      for ci in 0..valid_dns.len {
+        c := &valid_dns[ci]
+        if a.namespace == c.namespace || a.ip == c.ip { continue }
+        allowed := c_allow_all[ci]
+        if !allowed && c_rules_len[ci] > 0 {
+          r_end := c_rules_start[ci] + c_rules_len[ci]
+          for ri in c_rules_start[ci]..r_end {
+            if peer_matches_rule(c_all_rules[ri], a.namespace, a.workload, c.namespace) {
               allowed = true
               break
             }
           }
-          if allowed { break }
         }
         if allowed {
           rule := if c.port > 0 {
-            strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", a_ip, c_ip, c.port)
+            strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", a.ip, c.ip, c.port)
           } else {
-            strings.format("    ip saddr {} ip daddr {} accept\n", a_ip, c_ip)
+            strings.format("    ip saddr {} ip daddr {} accept\n", a.ip, c.ip)
           }
           if !(mt_seen_rules[rule] catch false) {
             mt_seen_rules[rule] = true
@@ -562,13 +754,13 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
           }
         } else {
           if c.port > 0 {
-            rule := strings.format("    ip saddr {} ip daddr {} tcp dport {} counter drop\n", a_ip, c_ip, c.port)
+            rule := strings.format("    ip saddr {} ip daddr {} tcp dport {} counter drop\n", a.ip, c.ip, c.port)
             if !(mt_seen_rules[rule] catch false) {
               mt_seen_rules[rule] = true
               strings.push(&b, rule)
             }
           }
-          pair_drop := strings.format("    ip saddr {} ip daddr {} counter drop\n", a_ip, c_ip)
+          pair_drop := strings.format("    ip saddr {} ip daddr {} counter drop\n", a.ip, c.ip)
           if !(mt_pair_seen[pair_drop] catch false) {
             mt_pair_seen[pair_drop] = true
             #push(&mt_pair_drops, pair_drop)
@@ -581,67 +773,151 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
       strings.push(&b, pd)
     }
   }
+
   // Group by destination: every destination targeted by one or more policies gets the accepts of ALL
   // of them first and then a single terminal drop, so two policies on the same target never block
-  // each other. Each accept is decided by `netpol_allows`, keeping the rendering and the evaluator
-  // in agreement (including per-policy port restrictions).
-  for p in pols {
-    pns := p.namespace
-    if pns.len == 0 { pns = "default" }
-    if !is_safe_nft_ident(p.name, false) || !is_safe_nft_ident(pns, false) || !is_safe_nft_ident(p.target, true) { continue }
-    strings.push_format(&b, "\n    # Policy '{}' -> target {}/{}", p.name, pns, p.target)
+  // each other. Each accept matches `netpol_allows` semantics (including per-policy port restrictions)
+  // via indexed lookups instead of O(D^2 * P) nested scans.
+  for i in 0..pols.len {
+    if !pol_entries[i].safe_nft { continue }
+    p := &pols[i]
+    strings.push_format(&b, "\n    # Policy '{}' -> target {}/{}", p.name, pol_entries[i].namespace, p.target)
   }
   if pols.len > 0 { strings.push(&b, "\n") }
   seen_dst: map[str]bool
-  #reserve(&seen_dst, dns_recs.len)
+  #reserve(&seen_dst, valid_dns.len)
   targeted_ips: [..]str
   targeted_seen: map[str]bool
   full_dropped_seen: map[str]bool
   seen_rule: map[str]bool
-  #reserve(&seen_rule, dns_recs.len)
-  for dst in dns_recs {
-    if !is_safe_nft_ident(dst.namespace, false) || !is_safe_nft_ident(dst.workload, false) { continue }
-    dst_ip := normalize_nft_ipv4(dst.address)
-    if dst_ip.len == 0 { continue }
+  #reserve(&seen_rule, valid_dns.len)
+
+  src_stamp := #alloc([]u32, valid_dns.len)
+  cur_stamp: u32 = 0
+  matched_srcs: [..]usize
+  #reserve(&matched_srcs, 32)
+  kbuf: [260]u8
+
+  for di in 0..valid_dns.len {
+    dst := &valid_dns[di]
     dst_key_buf: [64]u8
-    dst_key := fmt.format_to(dst_key_buf[..], "{}|{}", dst_ip, dst.port) catch ""
+    dst_key := fmt.format_to(dst_key_buf[..], "{}|{}", dst.ip, dst.port) catch ""
     if dst_key.len == 0 { continue }
     if seen_dst[dst_key] catch false { continue }
     seen_dst[#clone(dst_key)] = true
+
+    nft_collect_target_pols(&pol_exact_head, pol_exact_next, &pol_star_head, pol_star_next, pol_entries, dst.namespace, dst.workload, true, &dst_pol_idxs)
+    if dst_pol_idxs.len == 0 { continue }
+
     names := strings.Builder{}
-    n_pol: usize = 0
-    for p in pols {
-      pns := p.namespace
-      if pns.len == 0 { pns = "default" }
-      if !is_safe_nft_ident(p.name, false) || !is_safe_nft_ident(pns, false) || !is_safe_nft_ident(p.target, true) { continue }
-      if pns != dst.namespace { continue }
-      if p.target != "*" && p.target != dst.workload { continue }
-      if n_pol > 0 { strings.push(&names, ", ") }
-      strings.push(&names, p.name)
-      n_pol += 1
+    for k in 0..dst_pol_idxs.len {
+      if k > 0 { strings.push(&names, ", ") }
+      strings.push(&names, pols[dst_pol_idxs[k]].name)
     }
-    if n_pol == 0 { continue }
-    if !(targeted_seen[dst_ip] catch false) {
-      targeted_seen[dst_ip] = true
-      #push(&targeted_ips, dst_ip)
+    if !(targeted_seen[dst.ip] catch false) {
+      targeted_seen[dst.ip] = true
+      #push(&targeted_ips, dst.ip)
     }
     strings.push_format(&b, "\n    # Policies [{}] -> target {}/{}\n", strings.text(&names), dst.namespace, dst.workload)
     #clear(&seen_rule)
-    for src in dns_recs {
-      if !is_safe_nft_ident(src.namespace, false) || !is_safe_nft_ident(src.workload, false) { continue }
-      src_ip := normalize_nft_ipv4(src.address)
-      if src_ip.len == 0 { continue }
-      if !netpol_allows(pols, src.namespace, src.workload, dst.namespace, dst.workload, #cast(u16, dst.port)) { continue }
-      rule: str = if dst.port > 0 { strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", src_ip, dst_ip, dst.port) } else { strings.format("    ip saddr {} ip daddr {} accept\n", src_ip, dst_ip) }
-      if seen_rule[rule] catch false { continue }
-      seen_rule[rule] = true
-      strings.push(&b, rule)
+
+    // Evaluate all policies targeting this destination (note: `netpol_allows` checks all `pols`
+    // matching `(dst.namespace, dst.workload)` regardless of `safe_nft`, so include any matching
+    // policy for accept evaluation while the header/targeting used `safe_nft` policies).
+    nft_collect_target_pols(&pol_exact_head, pol_exact_next, &pol_star_head, pol_star_next, pol_entries, dst.namespace, dst.workload, false, &dst_pol_idxs)
+    allow_all := false
+    cur_stamp += 1
+    if cur_stamp == 0 {
+      for si in 0..src_stamp.len { src_stamp[si] = 0 }
+      cur_stamp = 1
     }
-    if dst.port > 0 {
-      strings.push_format(&b, "    ip daddr {} tcp dport {} counter drop\n", dst_ip, dst.port)
+    #clear(&matched_srcs)
+
+    for pi in dst_pol_idxs[..] {
+      p := &pols[pi]
+      if !policy_port_matches(p.ports, #cast(u16, dst.port)) { continue }
+      for rule_ref in p.allow_from {
+        if rule_ref == "*" {
+          allow_all = true
+          break
+        }
+        slash := rule_ref.len
+        for ri in 0..rule_ref.len {
+          if rule_ref[ri] == '/' {
+            slash = ri
+            break
+          }
+        }
+        if slash < rule_ref.len {
+          rns := rule_ref[..slash]
+          rwl := rule_ref[slash + 1..]
+          if rns == "*" && rwl == "*" {
+            allow_all = true
+            break
+          } else if rns == "*" {
+            nft_mark_chain_sources(dns_wl_head[rwl] catch 0, dns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+          } else if rwl == "*" {
+            nft_mark_chain_sources(dns_ns_head[rns] catch 0, dns_ns_next, src_stamp, cur_stamp, &matched_srcs)
+          } else {
+            nft_mark_chain_sources(dns_ns_wl_head[rule_ref] catch 0, dns_ns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+          }
+        } else if rule_ref == "ingress" {
+          // Matches same namespace or reserved system namespaces ("desk-system", "system", "").
+          h_same: usize = 0
+          if dst.namespace.len + 1 + 7 <= kbuf.len {
+            ek := ns_name_key_buf(kbuf[..dst.namespace.len + 8], dst.namespace, "ingress")
+            h_same = dns_ns_wl_head[ek] catch 0
+          } else {
+            region scratch {
+              ek := strings.format("{}/ingress", dst.namespace)
+              h_same = dns_ns_wl_head[ek] catch 0
+            }
+          }
+          nft_mark_chain_sources(h_same, dns_ns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+          nft_mark_chain_sources(dns_ns_wl_head["desk-system/ingress"] catch 0, dns_ns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+          nft_mark_chain_sources(dns_ns_wl_head["system/ingress"] catch 0, dns_ns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+          nft_mark_chain_sources(dns_ns_wl_head["/ingress"] catch 0, dns_ns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+        } else {
+          h_unqual: usize = 0
+          if dst.namespace.len + 1 + rule_ref.len <= kbuf.len {
+            ek := ns_name_key_buf(kbuf[..dst.namespace.len + 1 + rule_ref.len], dst.namespace, rule_ref)
+            h_unqual = dns_ns_wl_head[ek] catch 0
+          } else {
+            region scratch {
+              ek := strings.format("{}/{}", dst.namespace, rule_ref)
+              h_unqual = dns_ns_wl_head[ek] catch 0
+            }
+          }
+          nft_mark_chain_sources(h_unqual, dns_ns_wl_next, src_stamp, cur_stamp, &matched_srcs)
+        }
+      }
+      if allow_all { break }
+    }
+
+    if allow_all {
+      for si in 0..valid_dns.len {
+        src := &valid_dns[si]
+        rule: str = if dst.port > 0 { strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", src.ip, dst.ip, dst.port) } else { strings.format("    ip saddr {} ip daddr {} accept\n", src.ip, dst.ip) }
+        if seen_rule[rule] catch false { continue }
+        seen_rule[rule] = true
+        strings.push(&b, rule)
+      }
     } else {
-      strings.push_format(&b, "    ip daddr {} counter drop\n", dst_ip)
-      full_dropped_seen[dst_ip] = true
+      nft_sort_usize_slice(matched_srcs[..])
+      for si in matched_srcs[..] {
+        src := &valid_dns[si]
+        rule: str = if dst.port > 0 { strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", src.ip, dst.ip, dst.port) } else { strings.format("    ip saddr {} ip daddr {} accept\n", src.ip, dst.ip) }
+        if seen_rule[rule] catch false { continue }
+        seen_rule[rule] = true
+        strings.push(&b, rule)
+      }
+    }
+
+    if dst.port > 0 {
+      strings.push_format(&b, "    ip daddr {} tcp dport {} counter drop\n", dst.ip, dst.port)
+    } else {
+      strings.push_format(&b, "    ip daddr {} counter drop\n", dst.ip)
+      full_dropped_seen[dst.ip] = true
     }
   }
   // Drop all remaining L4 protocols (UDP, ICMP, SCTP, other TCP ports) to targeted IPs

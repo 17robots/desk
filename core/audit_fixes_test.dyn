@@ -939,3 +939,133 @@ fn test_v02815_server_concurrency_and_node_rereg() {
     testing.expect(fresh_rc == ChangeKept && out_rev > rev2, "cp_commit_change accepts matching expected_rev_id")
   }
 }
+
+fn test_perf_optimizations_invariants() {
+  region {
+    dir := new_test_dir("perf-opt-inv")
+    defer remove_test_dir(dir)
+    store := open_sqlite_store(strings.format("{}/state.db", dir)) catch {
+      testing.expect(false, "open sqlite store")
+      return
+    }
+    defer close_store(&store)
+
+    // 1. list_node_assignments_light omits workload_dcf blob while preserving metadata;
+    //    get_assignment_workload_dcf loads the full blob on demand.
+    now := now_unix_secs()
+    upsert_assignment(&store, &.{
+      instance_id: "api-0",
+      node_name: "w1",
+      namespace: "prod",
+      workload: "api",
+      replica_index: 0,
+      spec_hash: "sh1",
+      workload_dcf: "name = api\nimage = nginx:latest\n",
+      status: "running",
+      healthy: true,
+      port: 8080,
+      gpu_indices: "0",
+      updated_at: now,
+    }) catch {}
+    light := list_node_assignments_light(&store, "w1") catch []
+    testing.expect(light.len == 1, "light query returns 1 assignment")
+    testing.expect(light[0].instance_id == "api-0" && light[0].status == "running" && light[0].healthy, "light query preserves status/healthy")
+    testing.expect(light[0].workload_dcf.len == 0, "light query skips workload_dcf blob")
+    fetched_dcf := get_assignment_workload_dcf(&store, "api-0") catch ""
+    testing.expect(strings.contains(fetched_dcf, "nginx:latest"), "on-demand workload_dcf lookup returns full blob")
+
+    // 2. node_sync_diff skips identical or stale-heartbeat rows and detects real changes.
+    nr := NodeRecord{
+      name: "w1",
+      address: "10.0.0.10",
+      labels_dcf: "zone = \"a\"\n",
+      cpu_total: 4000,
+      mem_total: 8192,
+      cpu_used: 500,
+      mem_used: 1024,
+      status: "ready",
+      last_heartbeat: 1000,
+      joined_at: 900,
+      wg_pubkey: "",
+      overlay_ip: "10.200.0.10",
+      gpu_total: 1,
+      gpu_used: 0,
+      gpu_model: "L4",
+    }
+    topo := false
+    eff_hb: i64 = 0
+    testing.expect(node_sync_diff(&store, &nr, &topo, &eff_hb) && topo, "new node triggers write + topology change")
+    upsert_node(&store, &nr) catch {}
+    testing.expect(!node_sync_diff(&store, &nr, &topo, &eff_hb) && !topo && eff_hb == 1000, "identical node row skips write")
+    older := nr
+    older.last_heartbeat = 950
+    testing.expect(!node_sync_diff(&store, &older, &topo, &eff_hb) && eff_hb == 1000, "older remote heartbeat keeps fresher local hb and skips write")
+    cordoned := nr
+    cordoned.status = "cordoned"
+    testing.expect(node_sync_diff(&store, &cordoned, &topo, &eff_hb) && topo, "cordon status change triggers write + topology change")
+
+    // 3. CpMetricsCache maintains accurate node_head/node_next and wl_head/wl_next secondary indexes.
+    cp := ControlPlane{
+      store: &store,
+      metrics_lock: sync.mutex(),
+      spec_lock: sync.mutex(),
+      netpol_cond: sync.condition(),
+      auth_lock: sync.mutex(),
+      lock: sq.gate(),
+    }
+    upsert_live_metric(&cp, "api-0", "w1", "prod", "api", 40, 128, "ok\n", now)
+    upsert_live_metric(&cp, "api-1", "w2", "prod", "api", 60, 256, "ok\n", now)
+    upsert_live_metric(&cp, "db-0", "w1", "prod", "db", 20, 512, "ok\n", now)
+
+    w1_cnt: usize = 0
+    cur_n := cp.metrics_cache.node_head["w1"] catch 0
+    for cur_n > 0 {
+      idx := cur_n - 1
+      cur_n = cp.metrics_cache.node_next[idx]
+      testing.expect(cp.metrics_cache.items[idx].node_name == "w1", "node chain only contains w1 items")
+      w1_cnt += 1
+    }
+    testing.expect(w1_cnt == 2, "w1 node index has 2 pods")
+
+    api_cpu: u64 = 0
+    api_cnt: usize = 0
+    cur_w := cp.metrics_cache.wl_head["prod/api"] catch 0
+    for cur_w > 0 {
+      idx := cur_w - 1
+      cur_w = cp.metrics_cache.wl_next[idx]
+      api_cpu += cp.metrics_cache.items[idx].cpu_pct
+      api_cnt += 1
+    }
+    testing.expect(api_cnt == 2 && api_cpu == 100, "prod/api workload index sums both replicas")
+
+    // 4. Indexed render_netpol_nftables preserves multi-tenant + wildcard + port + inline rules.
+    af1: [2]str = ["web", "edge/gw"]
+    p1: [1]u16 = [8080]
+    af2: [1]str = ["ops/*"]
+    af3: [1]str = ["api"]
+    nps: [2]NetworkPolicySpec = [
+      .{ name: "allow-web-to-api", namespace: "app", target: "api", allow_from: af1[..], ports: p1[..] },
+      .{ name: "allow-ops-all", namespace: "app", target: "*", allow_from: af2[..], ports: [] },
+    ]
+    wls: [1]WorkloadSpec = [
+      .{ name: "db", namespace: "app", allow_from: af3[..] },
+    ]
+    cluster := ClusterSpec{
+      multi_tenant: true,
+      network_policies: nps[..],
+      workloads: wls[..],
+    }
+    dns: [4]DnsRecord = [
+      .{ fqdn: "web.app.desk", address: "10.0.0.1", port: 80, namespace: "app", workload: "web" },
+      .{ fqdn: "api.app.desk", address: "10.0.0.2", port: 8080, namespace: "app", workload: "api" },
+      .{ fqdn: "db.app.desk", address: "10.0.0.3", port: 5432, namespace: "app", workload: "db" },
+      .{ fqdn: "gw.edge.desk", address: "10.0.0.4", port: 443, namespace: "edge", workload: "gw" },
+    ]
+    nft := render_netpol_nftables(&cluster, dns[..])
+    testing.expect(strings.contains(nft, "ip saddr 10.0.0.1 ip daddr 10.0.0.2 tcp dport 8080 accept"), "indexed netpol allows web -> api:8080")
+    testing.expect(strings.contains(nft, "ip saddr 10.0.0.4 ip daddr 10.0.0.2 tcp dport 8080 accept"), "indexed netpol allows cross-ns edge/gw -> api:8080")
+    testing.expect(strings.contains(nft, "ip saddr 10.0.0.2 ip daddr 10.0.0.3 tcp dport 5432 accept"), "indexed netpol allows inline api -> db:5432")
+    testing.expect(strings.contains(nft, "ip daddr 10.0.0.3 tcp dport 5432 counter drop"), "indexed netpol drops other traffic to db:5432")
+    testing.expect(strings.contains(nft, "ip saddr 10.0.0.4 ip daddr 10.0.0.3 tcp dport 5432 counter drop"), "indexed multi-tenant drops unauthorized cross-ns gw -> db")
+  }
+}

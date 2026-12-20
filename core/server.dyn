@@ -48,6 +48,12 @@ nocopy struct CpMetricsCache {
   gen: u64,
   items: [..]LiveMetric,
   index: map[str]usize,
+  // 1-based intrusive index chains per node and per "namespace/workload" so
+  // `ha_share_heartbeat` and `cp_autoscale_once` avoid scanning all cluster pods.
+  node_head: map[str]usize,
+  node_next: [..]usize,
+  wl_head: map[str]usize,
+  wl_next: [..]usize,
 }
 
 nocopy struct CpVolReqsCache {
@@ -78,10 +84,20 @@ nocopy struct CpCronCache {
 nocopy struct CpSpecCache {
   mem: region,
   rev_id: i64,
+  cluster_hash: str,
   ver: u64,
   initialized: bool,
   has_cluster: bool,
   cluster: ClusterSpec,
+}
+
+nocopy struct CpNetpolCache {
+  mem: region,
+  rev_id: i64,
+  cluster_hash: str,
+  ver: u64,
+  initialized: bool,
+  response_json: str,
 }
 
 struct AutoscaleCooldown {
@@ -150,8 +166,12 @@ nocopy struct ControlPlane {
   vol_reqs_cache: CpVolReqsCache,
   // Cached parsed + expanded ClusterSpec for cron ticks (under cp.lock, invalidated on rev_id or assignments_version change).
   cron_cache: CpCronCache,
-  // Cached parsed ClusterSpec for `/api/v1/routes` and `/api/v1/netpol` (under cp.spec_lock, keyed by rev_id + assignments_version).
+  // Cached parsed ClusterSpec for `/api/v1/routes`, `/api/v1/netpol`, and autoscaling (under cp.spec_lock, keyed by rev_id + cluster_hash + assignments_version).
   spec_cache: CpSpecCache,
+  // Cached serialized `/api/v1/netpol` JSON + nftables response (under cp.spec_lock, single-flight built via netpol_building/netpol_cond).
+  netpol_cache: CpNetpolCache,
+  netpol_building: bool,
+  netpol_cond: sync.Condition,
   spec_lock: sync.Mutex,
   rbac_cache: CpRbacCache,
   rbac_lock: sync.Mutex,
@@ -506,6 +526,43 @@ fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in regi
   return snapshot_metrics_cache_checked(cp, out_gen, &ok)
 }
 
+fn metrics_cache_index_entry(cache: *CpMetricsCache, idx: usize) in region {
+  cache.index[cache.items[idx].instance_id] = idx
+  prev_n := cache.node_head[cache.items[idx].node_name] catch 0
+  #push(&cache.node_next, prev_n)
+  cache.node_head[cache.items[idx].node_name] = idx + 1
+  wl_key := strings.format("{}/{}", cache.items[idx].namespace, cache.items[idx].workload)
+  prev_w := cache.wl_head[wl_key] catch 0
+  #push(&cache.wl_next, prev_w)
+  cache.wl_head[wl_key] = idx + 1
+}
+
+fn metrics_cache_rebuild_secondary_indexes(cache: *CpMetricsCache) in region {
+  #clear(&cache.node_head)
+  #clear(&cache.node_next)
+  #clear(&cache.wl_head)
+  #clear(&cache.wl_next)
+  #reserve(&cache.node_next, cache.items.len)
+  #reserve(&cache.wl_next, cache.items.len)
+  kcap: usize = 0
+  for i in 0..cache.items.len {
+    kcap += cache.items[i].namespace.len + 1 + cache.items[i].workload.len
+  }
+  kbuf := #alloc([]u8, kcap)
+  kpos: usize = 0
+  for i in 0..cache.items.len {
+    prev_n := cache.node_head[cache.items[i].node_name] catch 0
+    #push(&cache.node_next, prev_n)
+    cache.node_head[cache.items[i].node_name] = i + 1
+    need := cache.items[i].namespace.len + 1 + cache.items[i].workload.len
+    wl_key := ns_name_key_buf(kbuf[kpos..kpos + need], cache.items[i].namespace, cache.items[i].workload)
+    kpos += need
+    prev_w := cache.wl_head[wl_key] catch 0
+    #push(&cache.wl_next, prev_w)
+    cache.wl_head[wl_key] = i + 1
+  }
+}
+
 fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in region {
   lm := LiveMetric{
     instance_id: #clone(m.instance_id),
@@ -521,7 +578,7 @@ fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in re
   live_metric_set_log(&lm, m.log_tail)
   new_i := cache.items.len
   #push(&cache.items, lm)
-  cache.index[cache.items[new_i].instance_id] = new_i
+  metrics_cache_index_entry(cache, new_i)
 }
 
 fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
@@ -845,6 +902,7 @@ pub fn serve_control_plane_opts(
       federation_file: fed_path,
       fed_lock: sync.mutex(),
       metrics_lock: sync.mutex(),
+      netpol_cond: sync.condition(),
       spec_lock: sync.mutex(),
       rbac_lock: sync.mutex(),
       outbox_lock: sync.mutex(),

@@ -114,3 +114,104 @@ fn send_h2_handler(rig: *CanaryRig) u16 in region {
 fn test_canary_rollback_over_http2_handler() {
   expect_canary_rollback("HTTP/2 handler", send_h2_handler, "", "")
 }
+
+// Reads one complete Content-Length HTTP/1.1 response from an open TLS connection.
+fn read_tls_http1_response(tconn: *kittls.Connection, buf: []u8) usize {
+  total: usize = 0
+  hdr_end: usize = 0
+  for total < buf.len {
+    n := io.read(kittls.reader(tconn), buf[total..]) catch 0
+    if n == 0 { break }
+    total += n
+    if hdr_end == 0 {
+      hdr_end = find_header_end(buf[..total])
+    }
+    if hdr_end > 0 {
+      meta := parse_upstream_resp_meta(buf[..hdr_end], "GET")
+      if meta.ok && meta.has_content_length {
+        need := hdr_end + meta.content_length
+        if total >= need { return need }
+      }
+    }
+  }
+  return total
+}
+
+fn test_tls_http1_keepalive_multiple_requests_single_handshake() {
+  region {
+    dir := new_test_dir("tls-ka")
+    defer remove_test_dir(dir)
+    crt := strings.format("{}/tls.crt", dir)
+    key := strings.format("{}/tls.key", dir)
+    fs.write_text(crt, CanaryTestCert) catch {}
+    fs.write_text(key, CanaryTestKey) catch {}
+
+    holder := #alloc(TlsContextHolder)
+    srv_ctx := kittls.server_config_alloc(crt, key) catch {
+      testing.expect(false, "tls server config alloc")
+      return
+    }
+    holder.ctx = srv_ctx
+    holder.lock = sync.mutex()
+    defer kittls.config_release(&holder.ctx)
+
+    proxy := #alloc(RemoteIngressProxy)
+    proxy.lock = sync.mutex()
+    proxy.routes_cache.cluster_name = "ka-test"
+    edge_rate_limiter_init(&proxy.rate_limiter, 0)
+    upstream_pool_init(&proxy.upstream_pool)
+    defer upstream_pool_close_all(&proxy.upstream_pool)
+
+    addr := socket.ipv4(127, 0, 0, 1, 0)
+    ln := net.listen_tcp_ipv4(&addr, 1) catch {
+      testing.expect(false, "tls ka listen")
+      return
+    }
+    port := bound_port_of(ln.descriptor)
+    once := TlsIngressOnce{ ln: ln, proxy: proxy, holder: holder }
+    no_t: *posix.Thread = nil
+    th := posix.spawn<TlsIngressOnce>(tls_ingress_once_entry, &once, .{ stack_size: 512 * 1024 }) catch no_t
+    testing.expect(th != nil, "tls ka server thread spawned")
+    if th == nil {
+      net.listener_close(&once.ln)
+      return
+    }
+
+    caddr := socket.ipv4(127, 0, 0, 1, port)
+    c := net.connect_tcp_ipv4(&caddr) catch .{}
+    testing.expect(c.descriptor > 0, "client connected")
+    ok_reqs: usize = 0
+    if c.descriptor > 0 {
+      no_ctx: kittls.Context = nil
+      cli_ctx := kittls.client_config_alloc() catch no_ctx
+      if cli_ctx != nil {
+        kittls.ssl_ctx_set_verify(cli_ctx, 0, nil)
+        no_conn: kittls.Connection = nil
+        tconn := kittls.client_connection_alloc(cli_ctx, c.descriptor, "localhost") catch no_conn
+        if tconn != nil {
+          if kittls.ssl_connect(tconn) == 1 {
+            rbuf := #alloc([]u8, 4096)
+            // Request 1: keep-alive /_desk/health
+            io.write_str(kittls.writer(&tconn), "GET /_desk/health HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {}
+            n1 := read_tls_http1_response(&tconn, rbuf)
+            if http_status_of(#cast(str, rbuf[..n1])) == 200 { ok_reqs += 1 }
+            // Request 2: keep-alive 404 on SAME TLS connection
+            io.write_str(kittls.writer(&tconn), "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {}
+            n2 := read_tls_http1_response(&tconn, rbuf)
+            if http_status_of(#cast(str, rbuf[..n2])) == 404 { ok_reqs += 1 }
+            // Request 3: final /_desk/health with Connection: close on SAME TLS connection
+            io.write_str(kittls.writer(&tconn), "GET /_desk/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {}
+            n3 := read_tls_http1_response(&tconn, rbuf)
+            if http_status_of(#cast(str, rbuf[..n3])) == 200 { ok_reqs += 1 }
+          }
+          kittls.connection_release(&tconn)
+        }
+        kittls.config_release(&cli_ctx)
+      }
+      net.connection_close(&c)
+    }
+    posix.join(th) catch {}
+    net.listener_close(&once.ln)
+    testing.expect(ok_reqs == 3, strings.format("all 3 HTTP/1.1 keep-alive requests succeed over a single TLS handshake (got {})", ok_reqs))
+  }
+}

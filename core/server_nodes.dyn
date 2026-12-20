@@ -47,7 +47,6 @@ fn clamp_log_tail(s: str) str {
 fn collect_node_statuses(
   statuses: *const json.Value,
   own_assigned: []const AssignmentRecord,
-  all_updates: *[..]StatusChange,
   changes: *[..]StatusChange,
   metric_updates: *[..]LiveMetricUpdate,
 ) usize in region {
@@ -70,7 +69,6 @@ fn collect_node_statuses(
       idx := own_map[iid] catch own_assigned.len
       if iid.len > 0 && idx < own_assigned.len {
         owner := &own_assigned[idx]
-        #push(all_updates, .{ instance_id: iid, status: st, healthy: hl })
         if owner.status != st || owner.healthy != hl {
           #push(changes, .{ instance_id: iid, status: st, healthy: hl })
         }
@@ -99,9 +97,9 @@ fn ingest_node_statuses_collect(
   changes: *[..]StatusChange,
   metric_updates: *[..]LiveMetricUpdate,
 ) usize in region {
-  all_updates: [..]StatusChange
-  ignored_n := collect_node_statuses(statuses, own_assigned, &all_updates, changes, metric_updates)
-  for u in all_updates[..] {
+  prev_len := changes.len
+  ignored_n := collect_node_statuses(statuses, own_assigned, changes, metric_updates)
+  for u in changes[prev_len..] {
     update_node_assignment_status(cp.store, node_name, u.instance_id, u.status, u.healthy) catch {}
   }
   return ignored_n
@@ -276,7 +274,17 @@ fn plan_waiting_placements_cached(
   if any_miss {
     for i in 0..own.len {
       if cache_hit[i] { continue }
-      cached_vols[i] = extract_persistent_vol_names(own[i].workload_dcf)
+      wl_dcf := own[i].workload_dcf
+      if wl_dcf.len == 0 && cp != nil {
+        region dcf_mem {
+          fetched := locked_get_assignment_workload_dcf(cp, own[i].instance_id)
+          in out {
+            cached_vols[i] = extract_persistent_vol_names(fetched)
+          }
+        }
+      } else {
+        cached_vols[i] = extract_persistent_vol_names(wl_dcf)
+      }
     }
     if cp != nil {
       old_cache := CpVolReqsCache{}
@@ -353,7 +361,7 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
   idx := cp.metrics_cache.index[iid] catch cp.metrics_cache.items.len
   if idx < cp.metrics_cache.items.len {
     m := &cp.metrics_cache.items[idx]
-    if log_tail.len == 0 || m.log_tail == log_tail || log_tail.len <= m.log_buf.len {
+    if m.node_name == node && m.namespace == ns && m.workload == wl && (log_tail.len == 0 || m.log_tail == log_tail || log_tail.len <= m.log_buf.len) {
       m.cpu_pct = cpu
       m.mem_mib = mem_m
       if log_tail.len > 0 && m.log_tail != log_tail {
@@ -398,9 +406,9 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
               found = true
               lm := LiveMetric{
                 instance_id: #clone(m.instance_id),
-                node_name: #clone(m.node_name),
-                namespace: #clone(m.namespace),
-                workload: #clone(m.workload),
+                node_name: #clone(node),
+                namespace: #clone(ns),
+                workload: #clone(wl),
                 cpu_pct: cpu,
                 mem_mib: mem_m,
                 log_offset: m.log_offset,
@@ -422,7 +430,7 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
               }
               new_i := next.items.len
               #push(&next.items, lm)
-              next.index[next.items[new_i].instance_id] = new_i
+              metrics_cache_index_entry(&next, new_i)
             } else {
               metrics_cache_push_cloned(&next, m)
             }
@@ -718,7 +726,10 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
     rep_n: usize = 0
     rep_bytes: usize = 0
     sync.lock(&cp.metrics_lock)
-    for i in 0..cp.metrics_cache.items.len {
+    cur_idx := cp.metrics_cache.node_head[node_name] catch 0
+    for cur_idx > 0 {
+      i := cur_idx - 1
+      cur_idx = cp.metrics_cache.node_next[i]
       m := &cp.metrics_cache.items[i]
       if m.updated_at == now && m.node_name == node_name {
         rep_n += 1
@@ -738,7 +749,10 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
     if attempt < 3 {
       need_n: usize = 0
       need_b: usize = 0
-      for i in 0..cp.metrics_cache.items.len {
+      check_idx := cp.metrics_cache.node_head[node_name] catch 0
+      for check_idx > 0 {
+        i := check_idx - 1
+        check_idx = cp.metrics_cache.node_next[i]
         m := &cp.metrics_cache.items[i]
         if m.updated_at != now || m.node_name != node_name { continue }
         need_n += 1
@@ -750,7 +764,10 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
       }
     }
     if fit {
-      for i in 0..cp.metrics_cache.items.len {
+      copy_idx := cp.metrics_cache.node_head[node_name] catch 0
+      for copy_idx > 0 {
+        i := copy_idx - 1
+        copy_idx = cp.metrics_cache.node_next[i]
         m := &cp.metrics_cache.items[i]
         if m.updated_at != now || m.node_name != node_name { continue }
         if w_cnt >= cand.len { break }
@@ -836,12 +853,18 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     }
 
     // Fetch this node's assignments and parse reported statuses OUTSIDE cp.lock.
+    // Skip loading full `workload_dcf` blobs when the agent already holds the current version.
     now_hb := now_unix_secs()
-    own_assigned := locked_list_node_assignments(cp, node_name)
-    all_status_updates: [..]StatusChange
+    init_ver := cp_auth_version(cp)
+    has_full_dcf := client_ver == 0 || client_ver != init_ver
+    own_assigned := if has_full_dcf {
+      locked_list_node_assignments(cp, node_name)
+    } else {
+      locked_list_node_assignments_light(cp, node_name)
+    }
     status_changes: [..]StatusChange
     metric_updates: [..]LiveMetricUpdate
-    ignored_n := collect_node_statuses(json.object_get(parsed, "statuses"), own_assigned, &all_status_updates, &status_changes, &metric_updates)
+    ignored_n := collect_node_statuses(json.object_get(parsed, "statuses"), own_assigned, &status_changes, &metric_updates)
 
     sq.checkout(&cp.lock)
     wg_changed := false
@@ -857,7 +880,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       return
     }
     touch_node_heartbeat_full(cp.store, node_name, cpu_used, mem_used, gpu_used, wg_pubkey) catch {}
-    for u in all_status_updates[..] {
+    for u in status_changes[..] {
       update_node_assignment_status(cp.store, node_name, u.instance_id, u.status, u.healthy) catch {}
     }
     if !store_commit(cp.store) {
@@ -885,6 +908,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     if pending_execs_json.len > 2 {
       if cp_pull_shared(cp) {
         own_assigned = locked_list_node_assignments(cp, node_name)
+        has_full_dcf = true
       }
     }
 
@@ -895,6 +919,11 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     protected_file := cp.store.protected_file
     tls_client_ca := cp.cloud_cfg.tls_client_ca
     sq.checkin(&cp.lock)
+
+    if !has_full_dcf && (client_ver == 0 || client_ver != base_ver) {
+      own_assigned = locked_list_node_assignments(cp, node_name)
+      has_full_dcf = true
+    }
 
     // Placements whose persistent volume is not ready on this node yet (being attached or moved,
     // say right after a failover) are held back from it. While one is, the node is told version 0,
@@ -920,6 +949,20 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 
     // Return all desired assignments currently scheduled to this node + least-privilege resolved secrets + DNS + WireGuard mesh peers.
     assigned := ready
+    if !has_full_dcf && ready.len > 0 {
+      full_own := locked_list_node_assignments(cp, node_name)
+      ready_ids: map[str]bool
+      #reserve(&ready_ids, ready.len)
+      for r in ready { ready_ids[r.instance_id] = true }
+      hydrated: [..]AssignmentRecord
+      #reserve(&hydrated, ready.len)
+      for fa in full_own {
+        if ready_ids[fa.instance_id] catch false {
+          #push(&hydrated, fa)
+        }
+      }
+      assigned = hydrated[..]
+    }
     dns_recs := locked_list_dns_records(cp)
     all_nodes := locked_list_nodes(cp)
     flush_live_metric_updates(cp, node_name, metric_updates[..], now_hb)

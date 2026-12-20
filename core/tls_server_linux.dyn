@@ -15,6 +15,7 @@ use "std/os/linux/sys"
 use "std/process/signal"
 use "std/sync"
 use "core/sync/atomic"
+use tpool "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
 use kittls "../deps/kit/tls"
@@ -562,17 +563,32 @@ fn tls_read_some(tconn: kittls.Connection, dst: []u8) usize {
   return att.count
 }
 
-fn tls_write_http_response(tconn: kittls.Connection, status: u16, reason: str, ctype: str, body: str) in region {
+fn tls_write_http_response_ka_method(
+  tconn: kittls.Connection,
+  method: str,
+  status: u16,
+  reason: str,
+  ctype: str,
+  body: str,
+  keep_alive: bool,
+) in region {
+  conn_hdr := if keep_alive { "keep-alive" } else { "close" }
+  out_body := if method == "HEAD" { "" } else { body }
   resp := strings.format(
-    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
     status,
     reason,
     ctype,
     body.len,
-    body,
+    conn_hdr,
+    out_body,
   )
   tc := tconn
   io.write_str(kittls.writer(&tc), resp) catch {}
+}
+
+fn tls_write_http_response(tconn: kittls.Connection, status: u16, reason: str, ctype: str, body: str) in region {
+  tls_write_http_response_ka_method(tconn, "", status, reason, ctype, body, false)
 }
 
 // Single-threaded non-blocking bidirectional TLS <-> TCP tunnel using socket.poll.
@@ -766,9 +782,10 @@ fn tls_tunnel_bidirectional(
   }
 }
 
-// Proxies one HTTP/1.1 request and returns the status the client got: the upstream's, 502 or 503
-// from desk when no upstream answered, or 101 for a confirmed WebSocket upgrade.
-fn tls_proxy_stream_to_endpoints(
+// Keep-alive-aware HTTPS HTTP/1.1 streaming proxy. Tracks the exact byte boundary consumed
+// from `raw_req` (preserving pipelined bytes for the next request) and reports whether the client
+// TLS session remains cleanly aligned for HTTP/1.1 keep-alive reuse.
+fn tls_proxy_stream_to_endpoints_ka(
   client_fd: isize,
   tconn: kittls.Connection,
   raw_req: []const u8,
@@ -777,41 +794,58 @@ fn tls_proxy_stream_to_endpoints(
   wl_ns: str,
   wl_name: str,
   pool: *UpstreamConnPool,
-) u16 in region {
+  client_wants_ka: bool,
+  trust_proxy: bool,
+) ProxyStreamResult in region {
+  if !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length > MaxIngressBodyBytes {
+    tls_write_http_response_ka_method(tconn, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+    return .{ status: 413, req_consumed: raw_req.len, client_keep_alive: false }
+  }
+
   extra := raw_req[parsed.hdr_end..]
   body_already := extra
+  req_consumed := raw_req.len
   req_chunk_matcher := ChunkTailMatcher{}
   req_chunk_done := false
   if parsed.is_upgrade {
     body_already = []
+    req_consumed = raw_req.len
   } else if parsed.is_chunked {
     chunk_in_buf: usize = 0
     req_chunk_done = chunk_tail_feed_at(&req_chunk_matcher, extra, &chunk_in_buf)
     if req_chunk_matcher.failed {
-      tls_write_http_response(tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n")
-      return 400
+      tls_write_http_response_ka_method(tconn, parsed.method, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n", false)
+      return .{ status: 400, req_consumed: raw_req.len, client_keep_alive: false }
     }
     body_already = extra[..chunk_in_buf]
+    req_consumed = parsed.hdr_end + chunk_in_buf
   } else {
     in_buf := parsed.content_length
     if in_buf > extra.len { in_buf = extra.len }
     body_already = extra[..in_buf]
+    req_consumed = parsed.hdr_end + in_buf
   }
+  body_complete_in_buf := !parsed.is_upgrade && ((!parsed.is_chunked && parsed.content_length == body_already.len) || (parsed.is_chunked && req_chunk_done))
 
   if endpoints.len == 0 {
-    tls_write_http_response(
+    ka_err := client_wants_ka && body_complete_in_buf
+    tls_write_http_response_ka_method(
       tconn,
+      parsed.method,
       503,
       "Service Unavailable",
       "text/plain",
       strings.format("desk ingress: no healthy endpoints for {}/{}\n", wl_ns, wl_name),
+      ka_err,
     )
-    return 503
+    return .{ status: 503, req_consumed: req_consumed, client_keep_alive: ka_err }
   }
 
   use_pool := pool != nil && !parsed.is_upgrade
-  can_retry := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
-  fwd_hdrs := build_forwarded_headers_proto_ka(raw_req, parsed, "https", use_pool)
+  is_idempotent := parsed.method == "GET" || parsed.method == "HEAD" || parsed.method == "OPTIONS"
+  can_retry := is_idempotent && !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
+  peer_ip := peer_ip_text(client_fd)
+  fwd_hdrs := build_forwarded_headers_full(raw_req, parsed, "https", use_pool, peer_ip, trust_proxy)
 
   chosen_host: str = ""
   chosen_port: u16 = 0
@@ -820,6 +854,7 @@ fn tls_proxy_stream_to_endpoints(
   resp_buf: [16384]u8
   resp_total: usize = 0
   resp_hdr_end: usize = 0
+  pipelined_after_stream := false
 
   for attempt in 0..2 {
     connected := false
@@ -842,16 +877,19 @@ fn tls_proxy_stream_to_endpoints(
       }
     }
     if !connected {
+      ka_err := client_wants_ka && body_complete_in_buf
       region scratch {
-        tls_write_http_response(
+        tls_write_http_response_ka_method(
           tconn,
+          parsed.method,
           502,
           "Bad Gateway",
           "text/plain",
           strings.format("desk ingress: all {} upstream endpoint(s) for {}/{} unreachable\n", endpoints.len, wl_ns, wl_name),
+          ka_err,
         )
       }
-      return 502
+      return .{ status: 502, req_consumed: req_consumed, client_keep_alive: ka_err }
     }
 
     write_ok := true
@@ -862,10 +900,11 @@ fn tls_proxy_stream_to_endpoints(
     if !write_ok {
       net.connection_close(&upstream)
       if from_pool && can_retry && attempt == 0 { continue }
+      ka_err := client_wants_ka && body_complete_in_buf
       region scratch {
-        tls_write_http_response(tconn, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n")
+        tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", ka_err)
       }
-      return 502
+      return .{ status: 502, req_consumed: req_consumed, client_keep_alive: ka_err }
     }
 
     if parsed.is_upgrade {
@@ -874,57 +913,94 @@ fn tls_proxy_stream_to_endpoints(
       up_total: usize = 0
       up_hdr_end: usize = 0
       for up_total < resp_buf.len {
+        prev_up := up_total
         n := net.connection_read(&upstream, resp_buf[up_total..]) catch 0
         if n == 0 { break }
         up_total += n
-        up_hdr_end = find_header_end(resp_buf[..up_total])
+        scan_from: usize = if prev_up >= 3 { prev_up - 3 } else { 0 }
+        up_hdr_end = find_header_end_from(resp_buf[..up_total], scan_from)
         if up_hdr_end > 0 { break }
       }
       if up_total == 0 {
         region scratch {
-          tls_write_http_response(tconn, 502, "Bad Gateway", "text/plain", "desk ingress: upstream closed during upgrade\n")
+          tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream closed during upgrade\n", false)
         }
-        return 502
+        return .{ status: 502, req_consumed: raw_req.len, client_keep_alive: false }
       }
       up_meta := if up_hdr_end > 0 { parse_upstream_resp_meta(resp_buf[..up_hdr_end], parsed.method) } else { UpstreamRespMeta{ ok: false } }
       up_status: u16 = if up_meta.ok { up_meta.status } else { 0 }
-      tls_write_all(tconn, resp_buf[..up_total]) catch {
-        return up_status
-      }
       if !up_meta.ok || up_meta.status != 101 {
+        w_ok := true
+        if up_hdr_end > 0 {
+          region scratch {
+            close_hdrs := rewrite_resp_headers_close(resp_buf[..up_hdr_end])
+            tls_write_all(tconn, close_hdrs) catch { w_ok = false }
+          }
+          if w_ok && up_total > up_hdr_end {
+            tls_write_all(tconn, resp_buf[up_hdr_end..up_total]) catch { w_ok = false }
+          }
+        } else {
+          tls_write_all(tconn, resp_buf[..up_total]) catch { w_ok = false }
+        }
+        if !w_ok { return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false } }
         tbuf: [16384]u8
         for {
           n := net.connection_read(&upstream, tbuf[..]) catch 0
           if n == 0 { break }
           tls_write_all(tconn, tbuf[..n]) catch { break }
         }
-        return up_status
+        return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+      }
+      tls_write_all(tconn, resp_buf[..up_total]) catch {
+        return .{ status: 101, req_consumed: raw_req.len, client_keep_alive: false }
       }
       tls_tunnel_bidirectional(client_fd, tconn, &upstream, extra)
-      return 101
+      return .{ status: 101, req_consumed: raw_req.len, client_keep_alive: false }
     }
 
     if parsed.is_chunked {
+      streamed_body := body_already.len
+      if streamed_body > MaxIngressBodyBytes {
+        net.connection_close(&upstream)
+        region scratch {
+          tls_write_http_response_ka_method(tconn, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+        }
+        return .{ status: 413, req_consumed: req_consumed, client_keep_alive: false }
+      }
       done := req_chunk_done
       tmp: [16384]u8
       for !done {
         n := tls_read_some(tconn, tmp[..])
         if n == 0 {
           net.connection_close(&upstream)
-          return 502
+          return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
         }
         used: usize = 0
         done = chunk_tail_feed_at(&req_chunk_matcher, tmp[..n], &used)
         if req_chunk_matcher.failed {
           net.connection_close(&upstream)
           region scratch {
-            tls_write_http_response(tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n")
+            tls_write_http_response_ka_method(tconn, parsed.method, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n", false)
           }
-          return 400
+          return .{ status: 400, req_consumed: req_consumed, client_keep_alive: false }
         }
+        if streamed_body + used > MaxIngressBodyBytes {
+          net.connection_close(&upstream)
+          region scratch {
+            tls_write_http_response_ka_method(tconn, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+          }
+          return .{ status: 413, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        streamed_body += used
         write_all_conn(&upstream, tmp[..used]) catch {
           net.connection_close(&upstream)
-          return 502
+          region scratch {
+            tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", false)
+          }
+          return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        if done && used < n {
+          pipelined_after_stream = true
         }
       }
     } else if parsed.content_length > body_already.len {
@@ -936,11 +1012,14 @@ fn tls_proxy_stream_to_endpoints(
         n := tls_read_some(tconn, tmp[..want])
         if n == 0 {
           net.connection_close(&upstream)
-          return 502
+          return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
         }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
-          return 502
+          region scratch {
+            tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", false)
+          }
+          return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
         }
         rem -= n
       }
@@ -949,10 +1028,12 @@ fn tls_proxy_stream_to_endpoints(
     resp_total = 0
     resp_hdr_end = 0
     for resp_total < resp_buf.len {
+      prev_r := resp_total
       n := net.connection_read(&upstream, resp_buf[resp_total..]) catch 0
       if n == 0 { break }
       resp_total += n
-      resp_hdr_end = find_header_end(resp_buf[..resp_total])
+      scan_from: usize = if prev_r >= 3 { prev_r - 3 } else { 0 }
+      resp_hdr_end = find_header_end_from(resp_buf[..resp_total], scan_from)
       if resp_hdr_end > 0 { break }
     }
     if resp_total == 0 && from_pool && can_retry && attempt == 0 {
@@ -962,131 +1043,384 @@ fn tls_proxy_stream_to_endpoints(
     break
   }
 
-  if resp_total == 0 {
+  if resp_total == 0 || resp_hdr_end == 0 {
     net.connection_close(&upstream)
-    return 502
+    tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: empty or incomplete upstream response\n", false)
+    return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
   }
 
-  meta := UpstreamRespMeta{ ok: false }
-  status: u16 = 0
-  if resp_hdr_end > 0 {
+  // Forward any 1xx interim responses (100 Continue, 103 Early Hints, etc.) and read final response.
+  saw_1xx := false
+  meta := parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+  interim_count: usize = 0
+  for meta.ok && meta.status >= 100 && meta.status < 200 && meta.status != 101 && interim_count < 8 {
+    saw_1xx = true
+    interim_count += 1
+    tls_write_all(tconn, resp_buf[..resp_hdr_end]) catch {
+      net.connection_close(&upstream)
+      return .{ status: meta.status, req_consumed: req_consumed, client_keep_alive: false }
+    }
+    rem_len := resp_total - resp_hdr_end
+    for k in 0..rem_len { resp_buf[k] = resp_buf[resp_hdr_end + k] }
+    resp_total = rem_len
+    resp_hdr_end = find_header_end_from(resp_buf[..resp_total], 0)
+    for resp_hdr_end == 0 && resp_total < resp_buf.len {
+      prev_r := resp_total
+      n := net.connection_read(&upstream, resp_buf[resp_total..]) catch 0
+      if n == 0 { break }
+      resp_total += n
+      scan_from: usize = if prev_r >= 3 { prev_r - 3 } else { 0 }
+      resp_hdr_end = find_header_end_from(resp_buf[..resp_total], scan_from)
+    }
+    if resp_hdr_end == 0 {
+      net.connection_close(&upstream)
+      return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
+    }
     meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
-    if meta.ok { status = meta.status }
   }
 
-  tls_write_all(tconn, resp_buf[..resp_total]) catch {
+  if !meta.ok || (meta.status >= 100 && meta.status < 200) {
     net.connection_close(&upstream)
-    return status
+    if !saw_1xx {
+      tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: malformed upstream response\n", false)
+    }
+    return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
   }
+  status := meta.status
 
-  if use_pool && meta.ok && meta.keep_alive {
+  if meta.keep_alive {
     body_sent := resp_total - resp_hdr_end
-    pool_ok := true
+    pool_ok := !saw_1xx
+    init_body_len := body_sent
+    cm := ChunkTailMatcher{}
+    chunk_done := false
     if meta.is_chunked {
-      cm := ChunkTailMatcher{}
       init_used: usize = 0
-      done := chunk_tail_feed_at(&cm, resp_buf[resp_hdr_end..resp_total], &init_used)
-      if cm.failed || (done && init_used < body_sent) {
-        pool_ok = false
-        done = true
+      chunk_done = chunk_tail_feed_at(&cm, resp_buf[resp_hdr_end..resp_total], &init_used)
+      if cm.failed {
+        net.connection_close(&upstream)
+        if !saw_1xx {
+          tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: malformed upstream chunked response\n", false)
+        }
+        return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
       }
-      buf: [16384]u8
-      for !done {
-        n := net.connection_read(&upstream, buf[..]) catch 0
-        if n == 0 {
-          net.connection_close(&upstream)
-          return status
-        }
-        used: usize = 0
-        done = chunk_tail_feed_at(&cm, buf[..n], &used)
-        if cm.failed {
-          net.connection_close(&upstream)
-          return status
-        }
-        tls_write_all(tconn, buf[..used]) catch {
-          net.connection_close(&upstream)
-          return status
-        }
-        if done && used < n {
-          pool_ok = false
-        }
+      init_body_len = init_used
+      if chunk_done && init_used < body_sent {
+        pool_ok = false
       }
     } else if meta.has_content_length {
       if body_sent > meta.content_length {
         pool_ok = false
-      } else if meta.content_length > body_sent {
-        rem := meta.content_length - body_sent
-        buf: [16384]u8
-        for rem > 0 {
-          want := rem
-          if want > buf.len { want = buf.len }
-          n := net.connection_read(&upstream, buf[..want]) catch 0
-          if n == 0 {
-            net.connection_close(&upstream)
-            return status
-          }
-          tls_write_all(tconn, buf[..n]) catch {
-            net.connection_close(&upstream)
-            return status
-          }
-          rem -= n
-        }
+        init_body_len = meta.content_length
+      }
+    } else {
+      if body_sent > 0 {
+        pool_ok = false
+      }
+      init_body_len = 0
+    }
+
+    want_client_ka := client_wants_ka && pool_ok && !pipelined_after_stream
+    hdr_to_send := if want_client_ka { resp_buf[..resp_hdr_end] } else { rewrite_resp_headers_close(resp_buf[..resp_hdr_end]) }
+    tls_write_all(tconn, hdr_to_send) catch {
+      net.connection_close(&upstream)
+      return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+    }
+    if init_body_len > 0 {
+      tls_write_all(tconn, resp_buf[resp_hdr_end..resp_hdr_end + init_body_len]) catch {
+        net.connection_close(&upstream)
+        return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
       }
     }
-    if pool_ok {
+
+    if meta.is_chunked {
+      buf: [16384]u8
+      for !chunk_done {
+        n := net.connection_read(&upstream, buf[..]) catch 0
+        if n == 0 {
+          net.connection_close(&upstream)
+          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        used: usize = 0
+        chunk_done = chunk_tail_feed_at(&cm, buf[..n], &used)
+        if cm.failed {
+          net.connection_close(&upstream)
+          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        if used > 0 {
+          tls_write_all(tconn, buf[..used]) catch {
+            net.connection_close(&upstream)
+            return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+          }
+        }
+        if chunk_done && used < n {
+          pool_ok = false
+        }
+      }
+    } else if meta.has_content_length && meta.content_length > init_body_len {
+      rem := meta.content_length - init_body_len
+      buf: [16384]u8
+      for rem > 0 {
+        want := rem
+        if want > buf.len { want = buf.len }
+        n := net.connection_read(&upstream, buf[..want]) catch 0
+        if n == 0 {
+          net.connection_close(&upstream)
+          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        tls_write_all(tconn, buf[..n]) catch {
+          net.connection_close(&upstream)
+          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        rem -= n
+      }
+    }
+    if use_pool && pool_ok && !saw_1xx {
       upstream_pool_release(pool, chosen_host, chosen_port, upstream)
     } else {
       net.connection_close(&upstream)
     }
-    return status
+    return .{
+      status: status,
+      req_consumed: req_consumed,
+      client_keep_alive: want_client_ka && pool_ok,
+    }
   }
 
+  // Non-keep-alive or SSE: stream until upstream EOF and close.
   defer net.connection_close(&upstream)
+  if meta.is_sse {
+    socket.receive_timeout(upstream.descriptor, PfIdleTimeoutNs) catch {}
+  }
+  close_hdrs := rewrite_resp_headers_close(resp_buf[..resp_hdr_end])
+  tls_write_all(tconn, close_hdrs) catch {
+    return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+  }
+  if resp_total > resp_hdr_end {
+    tls_write_all(tconn, resp_buf[resp_hdr_end..resp_total]) catch {
+      return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+    }
+  }
   buf: [16384]u8
   for {
     n := net.connection_read(&upstream, buf[..]) catch 0
     if n == 0 { break }
     tls_write_all(tconn, buf[..n]) catch { break }
   }
-  return status
+  return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
 }
-
-const MaxTlsStreamSlots: usize = 256
 
 nocopy struct RemoteTlsStreamConnCtx {
   mem: region,
   client: net.Connection,
   proxy: *RemoteIngressProxy,
   holder: *TlsContextHolder,
-  from_pool: bool,
-  in_use: bool,
-  thread: *posix.Thread,
   ready: sync.Semaphore,
 }
 
-g_tls_stream_lock: sync.Mutex
-g_tls_stream_slots: [MaxTlsStreamSlots]RemoteTlsStreamConnCtx
+// Serves one client TLS connection with HTTP/1.1 keep-alive (single TLS handshake for up to
+// `IngressMaxKeepAliveReqs` requests), reusing `buf` across all requests on the connection.
+fn remote_tls_stream_serve_conn(
+  buf: []u8,
+  client: *net.Connection,
+  proxy: *RemoteIngressProxy,
+  holder: *TlsContextHolder,
+  active_workers: *atomic.AtomicU32,
+  max_workers: u32,
+) {
+  socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
+  socket.send_timeout(client.descriptor, 30 * time.Second) catch {}
+  pp_ip: u32 = 0
+  if proxy.proxy_protocol {
+    if !consume_proxy_protocol_on_socket(client, &pp_ip) { return }
+  }
 
-fn acquire_tls_stream_slot() *RemoteTlsStreamConnCtx {
-  sync.lock(&g_tls_stream_lock)
-  defer sync.unlock(&g_tls_stream_lock)
-  for i in 0..MaxTlsStreamSlots {
-    if !g_tls_stream_slots[i].in_use {
-      g_tls_stream_slots[i].in_use = true
-      g_tls_stream_slots[i].from_pool = true
-      return &g_tls_stream_slots[i]
+  // Allocate TLS connection under the current live TLS context (OpenSSL refcounts SSL_CTX safely).
+  sync.lock(&holder.lock)
+  tconn_res := kittls.server_connection_alloc(holder.ctx, client.descriptor) catch {
+    sync.unlock(&holder.lock)
+    return
+  }
+  sync.unlock(&holder.lock)
+  tconn := tconn_res
+  defer {
+    _ = kittls.shutdown(tconn) catch .Nothing
+    kittls.connection_release(&tconn)
+  }
+
+  _ = kittls.server_handshake(tconn) catch { return }
+
+  buffered: usize = 0
+  req_count: usize = 0
+  for {
+    region req_mem {
+      if req_count == 0 {
+        socket.receive_timeout(client.descriptor, MaxIngressHeaderDurationNs) catch {}
+      } else {
+        socket.receive_timeout(client.descriptor, 10 * time.Second) catch {}
+      }
+      total := buffered
+      hdr_end := find_header_end_from(buf[..total], 0)
+      hdr_started_ns: i64 = if req_count == 0 || total > 0 { time.monotonic_ns() } else { 0 }
+      hdr_timed_out := false
+      for hdr_end == 0 && total < buf.len {
+        if hdr_started_ns > 0 {
+          elapsed := time.monotonic_ns() - hdr_started_ns
+          if elapsed >= MaxIngressHeaderDurationNs {
+            hdr_timed_out = true
+            break
+          }
+          rem_ns := MaxIngressHeaderDurationNs - elapsed
+          if rem_ns < 100 * time.Millisecond { rem_ns = 100 * time.Millisecond }
+          socket.receive_timeout(client.descriptor, rem_ns) catch {}
+        }
+        prev_total := total
+        n := tls_read_some(tconn, buf[total..])
+        if n == 0 {
+          if hdr_started_ns > 0 && (time.monotonic_ns() - hdr_started_ns) >= MaxIngressHeaderDurationNs {
+            hdr_timed_out = true
+          }
+          break
+        }
+        if hdr_started_ns == 0 { hdr_started_ns = time.monotonic_ns() }
+        total += n
+        scan_from: usize = if prev_total >= 3 { prev_total - 3 } else { 0 }
+        hdr_end = find_header_end_from(buf[..total], scan_from)
+        if hdr_end == 0 && (time.monotonic_ns() - hdr_started_ns) >= MaxIngressHeaderDurationNs {
+          hdr_timed_out = true
+          break
+        }
+      }
+      if hdr_end == 0 {
+        if hdr_timed_out {
+          tls_write_http_response(tconn, 408, "Request Timeout", "text/plain", "desk ingress: request header timeout\n")
+        } else if total >= buf.len {
+          tls_write_http_response(tconn, 431, "Request Header Fields Too Large", "text/plain", "desk ingress: request headers too large\n")
+        }
+        break
+      }
+      socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
+      req_count += 1
+
+      parsed := parse_raw_http_headers(buf[..total], hdr_end)
+      if !parsed.ok {
+        tls_write_http_response(tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
+        break
+      }
+      if !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length > MaxIngressBodyBytes {
+        tls_write_http_response_ka_method(tconn, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+        break
+      }
+
+      if proxy.rate_limiter.rps > 0 {
+        ip_k := resolve_rate_limit_client_ip(client.descriptor, pp_ip, buf[..hdr_end], proxy.trust_proxy)
+        if !edge_rate_limit_allow(&proxy.rate_limiter, ip_k, now_unix_ms()) {
+          resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
+          tc := tconn
+          io.write_str(kittls.writer(&tc), resp) catch {}
+          break
+        }
+      }
+
+      allow_ka := parsed.keep_alive && req_count < IngressMaxKeepAliveReqs
+      if allow_ka && active_workers != nil && max_workers > 1 {
+        cur_w := atomic.load_u32(active_workers, atomic.Acquire)
+        if cur_w * 4 >= max_workers * 3 { allow_ka = false }
+      }
+
+      norm_path := normalize_http_path(parsed.path)
+
+      if norm_path == "/_desk/health" {
+        extra_len := total - hdr_end
+        body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
+        keep_conn := allow_ka && body_complete
+        cn_buf: [128]u8
+        sync.lock(&proxy.lock)
+        rc := proxy.routes_cache.routes.len
+        cn_len := copy_str_to_buf(cn_buf[..], proxy.routes_cache.cluster_name)
+        sync.unlock(&proxy.lock)
+        cn := #cast(str, cn_buf[..cn_len])
+        sync.lock(&proxy.upstream_pool.lock)
+        ph := proxy.upstream_pool.hits
+        pm := proxy.upstream_pool.misses
+        sync.unlock(&proxy.upstream_pool.lock)
+        tls_write_http_response_ka_method(
+          tconn,
+          parsed.method,
+          200,
+          "OK",
+          "application/json",
+          strings.format("{{\"status\":\"ok\",\"mode\":\"multi-node-tls\",\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n", json.write_string(cn), rc, ph, pm),
+          keep_conn,
+        )
+        if !keep_conn { break }
+        req_consumed := hdr_end + parsed.content_length
+        if req_consumed < total {
+          rem_len := total - req_consumed
+          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          buffered = rem_len
+        } else {
+          buffered = 0
+        }
+        continue
+      }
+
+      wl_ns: str = ""
+      wl_name: str = ""
+      matched := false
+      pick := CanaryPick{}
+      eps := select_remote_endpoints(proxy, parsed.host, norm_path, &wl_ns, &wl_name, &matched, &pick)
+      if !matched {
+        extra_len := total - hdr_end
+        body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
+        keep_conn := allow_ka && body_complete
+        tls_write_http_response_ka_method(
+          tconn,
+          parsed.method,
+          404,
+          "Not Found",
+          "text/plain",
+          strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, norm_path),
+          keep_conn,
+        )
+        if !keep_conn { break }
+        req_consumed := hdr_end + parsed.content_length
+        if req_consumed < total {
+          rem_len := total - req_consumed
+          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          buffered = rem_len
+        } else {
+          buffered = 0
+        }
+        continue
+      }
+      if parsed.is_upgrade {
+        socket.receive_timeout(client.descriptor, 0) catch {}
+        socket.send_timeout(client.descriptor, 0) catch {}
+      }
+      res := tls_proxy_stream_to_endpoints_ka(
+        client.descriptor,
+        tconn,
+        buf[..total],
+        &parsed,
+        eps,
+        wl_ns,
+        wl_name,
+        &proxy.upstream_pool,
+        allow_ka,
+        proxy.trust_proxy,
+      )
+      _ = record_canary_response(proxy, &pick, res.status)
+      if !res.client_keep_alive { break }
+      if res.req_consumed < total {
+        rem_len := total - res.req_consumed
+        for k in 0..rem_len { buf[k] = buf[res.req_consumed + k] }
+        buffered = rem_len
+      } else {
+        buffered = 0
+      }
     }
   }
-  return nil
-}
-
-fn release_tls_stream_slot(ctx: *RemoteTlsStreamConnCtx) {
-  if !ctx.from_pool { return }
-  sync.lock(&g_tls_stream_lock)
-  ctx.thread = nil
-  #clear(&ctx.mem)
-  ctx.in_use = false
-  sync.unlock(&g_tls_stream_lock)
 }
 
 fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
@@ -1094,97 +1428,91 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
   defer {
     net.connection_close(&ctx.client)
     _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
-    release_tls_stream_slot(ctx)
   }
   region conn_mem {
-    socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
-    socket.send_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
-    pp_ip: u32 = 0
-    if ctx.proxy.proxy_protocol {
-      if !consume_proxy_protocol_on_socket(&ctx.client, &pp_ip) { return }
-    }
+    buf := #alloc([]u8, IngressRecvBufSize)
+    remote_tls_stream_serve_conn(buf, &ctx.client, ctx.proxy, ctx.holder, nil, 0)
+  }
+}
 
-    // Allocate TLS connection under the current live TLS context (OpenSSL refcounts SSL_CTX safely).
-    sync.lock(&ctx.holder.lock)
-    tconn_res := kittls.server_connection_alloc(ctx.holder.ctx, ctx.client.descriptor) catch {
-      sync.unlock(&ctx.holder.lock)
-      return
-    }
-    sync.unlock(&ctx.holder.lock)
-    tconn := tconn_res
+struct RemoteTlsConnSlot {
+  client: net.Connection,
+  proxy: *RemoteIngressProxy,
+  holder: *TlsContextHolder,
+  dispatch: *RemoteTlsIngressDispatch,
+  slot_idx: usize,
+}
+
+struct RemoteTlsIngressDispatch {
+  slots: []RemoteTlsConnSlot,
+  free_stack: []usize,
+  free_top: usize,
+  slot_lock: sync.Mutex,
+  buf_pool: *IngressWorkerBufPool,
+  active_workers: atomic.AtomicU32,
+  max_workers: u32,
+}
+
+fn remote_tls_dispatch_init(workers: usize, queue_cap: usize) *RemoteTlsIngressDispatch in region {
+  slot_cap := workers + queue_cap
+  d := #alloc(RemoteTlsIngressDispatch)
+  d.* = .{
+    slots: #alloc([]RemoteTlsConnSlot, slot_cap),
+    free_stack: #alloc([]usize, slot_cap),
+    free_top: slot_cap,
+    slot_lock: sync.mutex(),
+    buf_pool: ingress_buf_pool_init(workers),
+    max_workers: #cast(u32, workers),
+  }
+  for i in 0..slot_cap {
+    d.slots[i].dispatch = d
+    d.slots[i].slot_idx = i
+    d.free_stack[i] = i
+  }
+  return d
+}
+
+fn remote_tls_dispatch_destroy(d: *RemoteTlsIngressDispatch) {
+  if d == nil { return }
+  ingress_buf_pool_destroy(d.buf_pool)
+}
+
+fn remote_tls_dispatch_acquire_slot(d: *RemoteTlsIngressDispatch) *RemoteTlsConnSlot {
+  sync.lock(&d.slot_lock)
+  if d.free_top == 0 {
+    sync.unlock(&d.slot_lock)
+    return nil
+  }
+  d.free_top -= 1
+  idx := d.free_stack[d.free_top]
+  sync.unlock(&d.slot_lock)
+  return &d.slots[idx]
+}
+
+fn remote_tls_dispatch_release_slot(d: *RemoteTlsIngressDispatch, idx: usize) {
+  sync.lock(&d.slot_lock)
+  if d.free_top < d.free_stack.len {
+    d.free_stack[d.free_top] = idx
+    d.free_top += 1
+  }
+  sync.unlock(&d.slot_lock)
+}
+
+fn remote_tls_dispatch_worker(slot: *RemoteTlsConnSlot) {
+  dispatch := slot.dispatch
+  _ = atomic.fetch_add_u32(&dispatch.active_workers, 1, atomic.SeqCst)
+  region worker_mem {
+    wb := ingress_buf_pool_try_acquire(dispatch.buf_pool)
+    from_pool := wb.recv_buf.len > 0
+    recv_buf := if from_pool { wb.recv_buf } else { #alloc([]u8, IngressRecvBufSize) }
     defer {
-      _ = kittls.shutdown(tconn) catch .Nothing
-      kittls.connection_release(&tconn)
+      net.connection_close(&slot.client)
+      if from_pool { ingress_buf_pool_release(dispatch.buf_pool, wb) }
+      _ = atomic.fetch_sub_u32(&dispatch.active_workers, 1, atomic.SeqCst)
+      _ = atomic.fetch_sub_u32(&slot.proxy.active_conns, 1, atomic.SeqCst)
+      remote_tls_dispatch_release_slot(dispatch, slot.slot_idx)
     }
-
-    _ = kittls.server_handshake(tconn) catch { return }
-
-    buf := #alloc([]u8, 65536)
-    total: usize = 0
-    hdr_end: usize = 0
-    for total < buf.len {
-      n := tls_read_some(tconn, buf[total..])
-      if n == 0 { break }
-      total += n
-      hdr_end = find_header_end(buf[..total])
-      if hdr_end > 0 { break }
-    }
-    if hdr_end == 0 { return }
-    if ctx.proxy.rate_limiter.rps > 0 {
-      ip_k := resolve_rate_limit_client_ip(ctx.client.descriptor, pp_ip, buf[..hdr_end], ctx.proxy.trust_proxy)
-      if !edge_rate_limit_allow(&ctx.proxy.rate_limiter, ip_k, now_unix_ms()) {
-        resp := "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 1\r\nContent-Length: 34\r\nConnection: close\r\n\r\ndesk ingress: rate limit exceeded\n"
-        io.write_str(kittls.writer(&tconn), resp) catch {}
-        return
-      }
-    }
-    parsed := parse_raw_http_headers(buf[..total], hdr_end)
-    if !parsed.ok {
-      tls_write_http_response(tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
-      return
-    }
-    if parsed.path == "/_desk/health" {
-      cn_buf: [128]u8
-      sync.lock(&ctx.proxy.lock)
-      rc := ctx.proxy.routes_cache.routes.len
-      cn_len := copy_str_to_buf(cn_buf[..], ctx.proxy.routes_cache.cluster_name)
-      sync.unlock(&ctx.proxy.lock)
-      cn := #cast(str, cn_buf[..cn_len])
-      sync.lock(&ctx.proxy.upstream_pool.lock)
-      ph := ctx.proxy.upstream_pool.hits
-      pm := ctx.proxy.upstream_pool.misses
-      sync.unlock(&ctx.proxy.upstream_pool.lock)
-      tls_write_http_response(
-        tconn,
-        200,
-        "OK",
-        "application/json",
-        strings.format("{{\"status\":\"ok\",\"mode\":\"multi-node-tls\",\"cluster\":{},\"routes\":{},\"pool_hits\":{},\"pool_misses\":{}}}\n", json.write_string(cn), rc, ph, pm),
-      )
-      return
-    }
-
-    wl_ns: str = ""
-    wl_name: str = ""
-    matched := false
-    pick := CanaryPick{}
-    eps := select_remote_endpoints(ctx.proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched, &pick)
-    if !matched {
-      tls_write_http_response(
-        tconn,
-        404,
-        "Not Found",
-        "text/plain",
-        strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
-      )
-      return
-    }
-    if parsed.is_upgrade {
-      socket.receive_timeout(ctx.client.descriptor, 0) catch {}
-      socket.send_timeout(ctx.client.descriptor, 0) catch {}
-    }
-    status := tls_proxy_stream_to_endpoints(ctx.client.descriptor, tconn, buf[..total], &parsed, eps, wl_ns, wl_name, &ctx.proxy.upstream_pool)
-    _ = record_canary_response(ctx.proxy, &pick, status)
+    remote_tls_stream_serve_conn(recv_buf, &slot.client, slot.proxy, slot.holder, &dispatch.active_workers, dispatch.max_workers)
   }
 }
 
@@ -1424,7 +1752,33 @@ fn serve_remote_ingress_tls_loop(
     holder.sni_cache = SniEntriesCache{}
   }
   reload_th = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, holder, .{ stack_size: 512 * 1024 }) catch no_t
-  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS + WSS + SSE, sni_certs={}, max_conns={}, rate_limit={}/s, hot-reload=on)", listen_port, server_url, proxy.routes_cache.routes.len, holder.sni_cache.entries.len, proxy.max_conns, proxy.rate_limiter.rps)
+
+  workers: usize = RemoteIngressMaxWorkers
+  if proxy.max_conns > 0 && proxy.max_conns < workers {
+    workers = proxy.max_conns
+  }
+  if workers == 0 { workers = 1 }
+  queue_cap: usize = RemoteIngressQueueCap
+  if proxy.max_conns > 0 && proxy.max_conns > workers {
+    want_q := proxy.max_conns - workers
+    if want_q < queue_cap { queue_cap = want_q }
+  } else if proxy.max_conns > 0 && proxy.max_conns <= workers {
+    queue_cap = 1
+  }
+  if queue_cap == 0 { queue_cap = 1 }
+  eff_max_conns: u32 = #cast(u32, workers + queue_cap)
+  if proxy.max_conns > 0 && proxy.max_conns < eff_max_conns {
+    eff_max_conns = proxy.max_conns
+  }
+  proxy.max_conns = eff_max_conns
+  spawner := posix.spawner()
+  dispatch := remote_tls_dispatch_init(workers, queue_cap)
+  pool := try tpool.start_spawned(workers, queue_cap, 256 * 1024, &spawner)
+  defer {
+    tpool.stop(pool) catch {}
+    remote_tls_dispatch_destroy(dispatch)
+  }
+  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS keep-alive + WSS + SSE, workers={}, sni_certs={}, max_conns={}, rate_limit={}/s, hot-reload=on)", listen_port, server_url, proxy.routes_cache.routes.len, workers, holder.sni_cache.entries.len, eff_max_conns, proxy.rate_limiter.rps)
 
   for {
     client := net.listener_accept(ln) catch {
@@ -1437,27 +1791,19 @@ fn serve_remote_ingress_tls_loop(
       net.connection_close(&client)
       continue
     }
-    ctx := acquire_tls_stream_slot()
-    if ctx == nil {
+    slot := remote_tls_dispatch_acquire_slot(dispatch)
+    if slot == nil {
       _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
       net.connection_close(&client)
       continue
     }
-    ctx.client = client
-    ctx.proxy = proxy
-    ctx.holder = holder
-    ctx.ready = sync.semaphore(0)
-    ctx.thread = nil
-    in ctx.mem {
-      ctx.thread = posix.spawn<RemoteTlsStreamConnCtx>(remote_tls_stream_handle_conn, ctx, .{ stack_size: 256 * 1024 }) catch no_t
-    }
-    if ctx.thread != nil {
-      detach_posix_thread(ctx.thread)
-      sync.semaphore_post(&ctx.ready)
-    } else {
-      net.connection_close(&ctx.client)
+    slot.client = client
+    slot.proxy = proxy
+    slot.holder = holder
+    if !tpool.submit(pool, remote_tls_dispatch_worker, slot) {
+      remote_tls_dispatch_release_slot(dispatch, slot.slot_idx)
       _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
-      release_tls_stream_slot(ctx)
+      net.connection_close(&client)
     }
   }
 }

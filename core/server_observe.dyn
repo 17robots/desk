@@ -234,18 +234,13 @@ fn cp_test_alert(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
 }
 
-struct LiveMetricSnapBuf {
-  instance_id: [256]u8,
-  instance_id_len: usize,
-  node_name: [256]u8,
-  node_name_len: usize,
-  namespace: [128]u8,
-  namespace_len: usize,
-  workload: [128]u8,
-  workload_len: usize,
+struct LiveMetricPromSnap {
+  instance_id: str,
+  node_name: str,
+  namespace: str,
+  workload: str,
   cpu_pct: u32,
   mem_mib: u64,
-  updated_at: i64,
 }
 
 fn prom_escape_label(s: str) str in region {
@@ -298,42 +293,79 @@ fn cp_metrics(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
     ignored_cnt := cp.ignored_status_count
     sq.checkin(&cp.lock)
 
-    metrics_snap: []LiveMetricSnapBuf
+    metrics_snap: []LiveMetricPromSnap
     snap_n: usize = 0
     margin_m: usize = 8
-    for attempt in 0..4 {
-      sync.lock(&cp.metrics_lock)
-      m_cnt := cp.metrics_cache.items.len
-      sync.unlock(&cp.metrics_lock)
-      if m_cnt == 0 {
-        snap_n = 0
-        break
+    margin_b: usize = 512
+    m_cnt: usize = 0
+    byte_need: usize = 0
+    for attempt in 0..8 {
+      if attempt == 0 {
+        sync.lock(&cp.metrics_lock)
+        m_cnt = cp.metrics_cache.items.len
+        byte_need = 0
+        for i in 0..m_cnt {
+          m := &cp.metrics_cache.items[i]
+          byte_need += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+        }
+        sync.unlock(&cp.metrics_lock)
+        if m_cnt == 0 {
+          snap_n = 0
+          break
+        }
+      } else {
+        margin_m *= 2
+        margin_b *= 2
       }
-      cap_n := m_cnt + margin_m
-      margin_m *= 2
-      cand := #alloc([]LiveMetricSnapBuf, cap_n)
+      cand := #alloc([]LiveMetricPromSnap, m_cnt + margin_m)
+      str_buf := #alloc([]u8, byte_need + margin_b)
+      pos: usize = 0
       fit := true
+      copied_n: usize = 0
+      next_cnt: usize = 0
+      next_bytes: usize = 0
       sync.lock(&cp.metrics_lock)
       cur_n := cp.metrics_cache.items.len
-      if cur_n > cand.len && attempt < 3 {
+      if cur_n > cand.len && attempt < 7 {
         fit = false
       } else {
         take_n := if cur_n < cand.len { cur_n } else { cand.len }
         for i in 0..take_n {
           m := &cp.metrics_cache.items[i]
-          cand[i].instance_id_len = copy_str_to_buf(cand[i].instance_id[..], m.instance_id)
-          cand[i].node_name_len = copy_str_to_buf(cand[i].node_name[..], m.node_name)
-          cand[i].namespace_len = copy_str_to_buf(cand[i].namespace[..], m.namespace)
-          cand[i].workload_len = copy_str_to_buf(cand[i].workload[..], m.workload)
-          cand[i].cpu_pct = m.cpu_pct
-          cand[i].mem_mib = m.mem_mib
-          cand[i].updated_at = m.updated_at
+          need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+          if pos + need > str_buf.len {
+            if attempt < 7 { fit = false }
+            break
+          }
+          cand[copied_n] = .{
+            instance_id: copy_str_append(str_buf, &pos, m.instance_id),
+            node_name: copy_str_append(str_buf, &pos, m.node_name),
+            namespace: copy_str_append(str_buf, &pos, m.namespace),
+            workload: copy_str_append(str_buf, &pos, m.workload),
+            cpu_pct: m.cpu_pct,
+            mem_mib: m.mem_mib,
+          }
+          copied_n += 1
         }
-        snap_n = take_n
+      }
+      if !fit {
+        next_cnt = cur_n
+        next_bytes = 0
+        for i in 0..cur_n {
+          m := &cp.metrics_cache.items[i]
+          next_bytes += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+        }
       }
       sync.unlock(&cp.metrics_lock)
       if fit {
         metrics_snap = cand
+        snap_n = copied_n
+        break
+      }
+      m_cnt = next_cnt
+      byte_need = next_bytes
+      if m_cnt == 0 {
+        snap_n = 0
         break
       }
     }
@@ -373,19 +405,19 @@ fn cp_metrics(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
       strings.push(&b, "# HELP desk_instance_cpu_percent Live container/process CPU percent\n# TYPE desk_instance_cpu_percent gauge\n")
       for i in 0..snap_n {
         m := &metrics_snap[i]
-        ns_s := prom_escape_label(#cast(str, m.namespace[..m.namespace_len]))
-        wl_s := prom_escape_label(#cast(str, m.workload[..m.workload_len]))
-        iid_s := prom_escape_label(#cast(str, m.instance_id[..m.instance_id_len]))
-        node_s := prom_escape_label(#cast(str, m.node_name[..m.node_name_len]))
+        ns_s := prom_escape_label(m.namespace)
+        wl_s := prom_escape_label(m.workload)
+        iid_s := prom_escape_label(m.instance_id)
+        node_s := prom_escape_label(m.node_name)
         strings.push_format(&b, "desk_instance_cpu_percent{{namespace=\"{}\",workload=\"{}\",instance=\"{}\",node=\"{}\"}} {}\n", ns_s, wl_s, iid_s, node_s, m.cpu_pct)
       }
       strings.push(&b, "# HELP desk_instance_memory_mib Live container/process resident memory MiB\n# TYPE desk_instance_memory_mib gauge\n")
       for i in 0..snap_n {
         m := &metrics_snap[i]
-        ns_s := prom_escape_label(#cast(str, m.namespace[..m.namespace_len]))
-        wl_s := prom_escape_label(#cast(str, m.workload[..m.workload_len]))
-        iid_s := prom_escape_label(#cast(str, m.instance_id[..m.instance_id_len]))
-        node_s := prom_escape_label(#cast(str, m.node_name[..m.node_name_len]))
+        ns_s := prom_escape_label(m.namespace)
+        wl_s := prom_escape_label(m.workload)
+        iid_s := prom_escape_label(m.instance_id)
+        node_s := prom_escape_label(m.node_name)
         strings.push_format(&b, "desk_instance_memory_mib{{namespace=\"{}\",workload=\"{}\",instance=\"{}\",node=\"{}\"}} {}\n", ns_s, wl_s, iid_s, node_s, m.mem_mib)
       }
     }
@@ -437,15 +469,24 @@ fn autoscale_set_last_at_locked(cp: *ControlPlane, wl_key: str, now: i64) {
 }
 
 // Autoscaler pass running OUTSIDE `cp.lock` (planning & scheduling unlocked, committing via
-// `cp_commit_change`). Tracks cooldown per workload, rotates start index so later workloads are
-// never starved, and enforces merged `max_replicas_per_workload` policy limits.
+// `cp_commit_change`). Reuses cached parsed cluster spec (invalidated on rev_id/cluster_hash/ver)
+// and indexed per-workload live metrics instead of re-parsing DCF and scanning all metrics every 5s.
 fn cp_autoscale_once(cp: *ControlPlane) usize in region {
   plan_ver := ha_current_placements_ver(&cp.ha)
-  rev := locked_latest_revision(cp)
-  if rev.id == 0 || rev.canonical_dcf.len == 0 { return 0 }
-  plan_rev_id := rev.id
-  loaded := parse_stored_cluster_source(rev.canonical_dcf, "cp_autoscale.dcf")
-  if !loaded.ok || loaded.cluster.workloads.len == 0 { return 0 }
+  rev_sum := locked_latest_revision_summary(cp)
+  if rev_sum.id == 0 { return 0 }
+  plan_rev_id := rev_sum.id
+  cur_ver := cp_auth_version(cp)
+  rev_dcf: str = ""
+  if !cp_spec_cache_is_warm(cp, rev_sum.id, rev_sum.cluster_hash, cur_ver) {
+    rev := locked_latest_revision(cp)
+    if rev.id == 0 || rev.canonical_dcf.len == 0 { return 0 }
+    plan_rev_id = rev.id
+    rev_dcf = rev.canonical_dcf
+    cp_ensure_spec_cache(cp, &rev)
+  }
+  snap := cp_snapshot_autoscale_spec(cp)
+  if !snap.has_cluster || snap.workloads.len == 0 { return 0 }
   now := now_unix_secs()
   sq.checkout(&cp.lock)
   ttl := cp.cloud_cfg.node_ttl_secs
@@ -454,8 +495,11 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
   sq.checkin(&cp.lock)
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
 
-  base_eff_pol := merge_policies(&loaded.cluster.policies, &srv_pol)
-  w_cnt := loaded.cluster.workloads.len
+  eff_max_rep := snap.max_replicas_per_workload
+  if srv_pol.max_replicas_per_workload > 0 && (eff_max_rep == 0 || srv_pol.max_replicas_per_workload < eff_max_rep) {
+    eff_max_rep = srv_pol.max_replicas_per_workload
+  }
+  w_cnt := snap.workloads.len
   changed: usize = 0
   chosen_idx: usize = 0
   next_loaded := LoadResult{ ok: false }
@@ -468,7 +512,7 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
   au_detail := ""
   for step in 0..w_cnt {
     wi := (start_cursor + step) % w_cnt
-    w := &loaded.cluster.workloads[wi]
+    w := &snap.workloads[wi]
     if !w.scale.enabled || w.mode == "daemon" || w.mode == "job" { continue }
     cd := w.scale.cooldown_secs
     if cd <= 0 { cd = 30 }
@@ -481,7 +525,11 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     total_mem: u64 = 0
     cnt: u64 = 0
     sync.lock(&cp.metrics_lock)
-    for m in cp.metrics_cache.items[..] {
+    cur_idx := cp.metrics_cache.wl_head[wl_key] catch 0
+    for cur_idx > 0 {
+      mi := cur_idx - 1
+      cur_idx = cp.metrics_cache.wl_next[mi]
+      m := &cp.metrics_cache.items[mi]
       if (now - m.updated_at) > 15 { continue }
       if m.namespace == w.namespace && m.workload == w.name {
         total_cpu += m.cpu_pct
@@ -497,8 +545,8 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     if target == 0 { target = 70 }
     mem_t: u64 = w.scale.target_memory_mib
     max_cap := w.scale.max
-    if base_eff_pol.max_replicas_per_workload > 0 && (max_cap == 0 || base_eff_pol.max_replicas_per_workload < max_cap) {
-      max_cap = base_eff_pol.max_replicas_per_workload
+    if eff_max_rep > 0 && (max_cap == 0 || eff_max_rep < max_cap) {
+      max_cap = eff_max_rep
     }
     min_cap := w.scale.min
     if max_cap > 0 && min_cap > max_cap { min_cap = max_cap }
@@ -513,8 +561,13 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     if desired < min_cap { desired = min_cap }
     if max_cap > 0 && desired > max_cap { desired = max_cap }
     if desired == w.replicas { continue }
-    if base_eff_pol.max_replicas_per_workload > 0 && desired > base_eff_pol.max_replicas_per_workload { continue }
-    cand_dcf := set_workload_replicas_dcf(rev.canonical_dcf, w.namespace, w.name, desired)
+    if eff_max_rep > 0 && desired > eff_max_rep { continue }
+    if rev_dcf.len == 0 {
+      rev := locked_latest_revision(cp)
+      if rev.id != plan_rev_id || rev.canonical_dcf.len == 0 { return 0 }
+      rev_dcf = rev.canonical_dcf
+    }
+    cand_dcf := set_workload_replicas_dcf(rev_dcf, w.namespace, w.name, desired)
     if cand_dcf.len == 0 { continue }
     cand := parse_stored_cluster_source(cand_dcf, "cp_autoscale_next.dcf")
     if !cand.ok { continue }

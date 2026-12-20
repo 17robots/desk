@@ -382,107 +382,200 @@ fn read_cgroup_mem_mib(cg_dir: str) u64 in region {
   return mib
 }
 
-// Samples live instantaneous CPU% (250ms cgroup v2 delta) & memory for all OCI containers in one batch,
-// avoiding `podman stats --no-stream`'s lifetime-average CPU distortion on long-running containers.
+const OciCgroupCacheCap: usize = 512
+
+struct OciCgroupSample {
+  cid: [128]u8,
+  cid_len: usize,
+  cg_dir: [256]u8,
+  cg_dir_len: usize,
+  usage_usec: u64,
+  mono_us: i64,
+  used: bool,
+  have_sample: bool,
+}
+
+g_oci_cg_lock: sync.Mutex
+g_oci_cg_cache: [OciCgroupCacheCap]OciCgroupSample
+g_oci_cg_next_evict: usize = 0
+
+fn oci_cg_cache_lookup_dir(cid: str, out_dir: []u8) usize {
+  if cid.len == 0 || cid.len > 128 { return 0 }
+  sync.lock(&g_oci_cg_lock)
+  defer sync.unlock(&g_oci_cg_lock)
+  for i in 0..OciCgroupCacheCap {
+    s := &g_oci_cg_cache[i]
+    if s.used && s.cid_len == cid.len && #cast(str, s.cid[..s.cid_len]) == cid {
+      if s.cg_dir_len > 0 && s.cg_dir_len <= out_dir.len {
+        for k in 0..s.cg_dir_len { out_dir[k] = s.cg_dir[k] }
+        return s.cg_dir_len
+      }
+      return 0
+    }
+  }
+  return 0
+}
+
+fn oci_cg_cache_update_sample(cid: str, cg_dir: str, usage_usec: u64, now_us: i64) u32 {
+  if cid.len == 0 || cid.len > 128 { return 0 }
+  have_prev := false
+  prev_usage: u64 = 0
+  prev_us: i64 = 0
+
+  sync.lock(&g_oci_cg_lock)
+  found_idx: usize = OciCgroupCacheCap
+  free_idx: usize = OciCgroupCacheCap
+  for i in 0..OciCgroupCacheCap {
+    s := &g_oci_cg_cache[i]
+    if s.used && s.cid_len == cid.len && #cast(str, s.cid[..s.cid_len]) == cid {
+      found_idx = i
+      if s.have_sample && s.cg_dir_len == cg_dir.len && #cast(str, s.cg_dir[..s.cg_dir_len]) == cg_dir && now_us > s.mono_us && (now_us - s.mono_us) <= 60000000 {
+        have_prev = true
+        prev_usage = s.usage_usec
+        prev_us = s.mono_us
+      }
+      break
+    }
+    if !s.used && free_idx == OciCgroupCacheCap {
+      free_idx = i
+    }
+  }
+  slot_idx := found_idx
+  if slot_idx == OciCgroupCacheCap {
+    if free_idx < OciCgroupCacheCap {
+      slot_idx = free_idx
+    } else {
+      slot_idx = g_oci_cg_next_evict
+      g_oci_cg_next_evict = (g_oci_cg_next_evict + 1) % OciCgroupCacheCap
+    }
+  }
+  slot := &g_oci_cg_cache[slot_idx]
+  slot.cid_len = copy_str_to_buf(slot.cid[..], cid)
+  slot.cg_dir_len = if cg_dir.len <= slot.cg_dir.len { copy_str_to_buf(slot.cg_dir[..], cg_dir) } else { 0 }
+  slot.usage_usec = usage_usec
+  slot.mono_us = now_us
+  slot.used = true
+  slot.have_sample = true
+  sync.unlock(&g_oci_cg_lock)
+
+  if !have_prev || usage_usec <= prev_usage { return 0 }
+  dt_us := #cast(u64, now_us - prev_us)
+  if dt_us == 0 { return 0 }
+  delta := usage_usec - prev_usage
+  pct64 := (delta * 100) / dt_us
+  if pct64 > 10000 { pct64 = 10000 }
+  return #cast(u32, pct64)
+}
+
+// Samples live instantaneous CPU% (stateful cgroup v2 delta across ticks, zero synchronous sleep)
+// & memory for all OCI containers in one batch. Caches cgroup v2 paths per container ID so
+// `<cli> inspect` is only spawned for newly observed or restarted containers.
 fn collect_oci_cgroup_batch(cli: str, cids: []const str, out: []InstanceMetrics) usize in region {
-  args: [..]str
-  #push(&args, cli)
-  #push(&args, "inspect")
-  #push(&args, "--format")
-  #push(&args, "{{.Id}}|{{.Name}}|{{.State.Pid}}")
-  for cid in cids {
-    if cid.len > 0 { #push(&args, cid) }
-  }
-  if args.len <= 4 { return 0 }
-
-  cap := process.capture_text(
-    cli,
-    args[..],
-    .{ environment: inherit_base_env(), group: true },
-    .{ timeout: 3 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
-  ) catch {
-    return 0
-  }
-  if !cap.exit.finished || cap.exit.code != 0 { return 0 }
-
   cg_dirs := #alloc([]str, cids.len)
-  u0 := #alloc([]u64, cids.len)
-  have_u0 := #alloc([]bool, cids.len)
-  have_any := false
+  u_now := #alloc([]u64, cids.len)
+  have_u := #alloc([]bool, cids.len)
+  need_inspect: [..]usize
+  #reserve(&need_inspect, cids.len)
 
-  pos: usize = 0
-  text := cap.output
-  for pos < text.len {
-    nl := pos
-    for nl < text.len && text[nl] != '\n' { nl += 1 }
-    line := strings.trim(text[pos..nl])
-    pos = nl + 1
-    if line.len == 0 { continue }
-
-    b1: usize = line.len
-    for i in 0..line.len {
-      if line[i] == '|' {
-        b1 = i
-        break
-      }
-    }
-    if b1 >= line.len { continue }
-    b2: usize = line.len
-    for i in b1 + 1..line.len {
-      if line[i] == '|' {
-        b2 = i
-        break
-      }
-    }
-    if b2 >= line.len { continue }
-
-    full_id := strings.trim(line[..b1])
-    cname := strings.trim(line[b1 + 1..b2])
-    if cname.len > 0 && cname[0] == '/' { cname = cname[1..] }
-    pid := parse.value<i64>(strings.trim(line[b2 + 1..])) catch 0
-    if pid <= 0 { continue }
-
-    cg := read_cgroup_v2_path(pid)
-    if cg.len == 0 { continue }
-
-    for i in 0..cids.len {
-      c := cids[i]
-      if c.len > 0 && (c == full_id || strings.starts_with(full_id, c) || c == cname) {
-        cg_dirs[i] = cg
-        have_any = true
-      }
-    }
-  }
-  if !have_any { return 0 }
-
-  t0 := time.monotonic_now()
+  // Fast path: reuse cached cgroup v2 paths without spawning `<cli> inspect`.
   for i in 0..cids.len {
-    if cg_dirs[i].len > 0 {
-      have_u0[i] = read_cgroup_cpu_usec_checked(cg_dirs[i], &u0[i])
+    cid := cids[i]
+    if cid.len == 0 { continue }
+    dir_buf: [256]u8
+    dlen := oci_cg_cache_lookup_dir(cid, dir_buf[..])
+    if dlen > 0 {
+      cdir := #cast(str, dir_buf[..dlen])
+      val: u64 = 0
+      if read_cgroup_cpu_usec_checked(cdir, &val) {
+        cg_dirs[i] = #clone(cdir)
+        u_now[i] = val
+        have_u[i] = true
+        continue
+      }
+    }
+    #push(&need_inspect, i)
+  }
+
+  // Resolve cgroup v2 paths via `<cli> inspect` ONLY for cache misses (new/restarted containers).
+  if need_inspect.len > 0 {
+    args: [..]str
+    #reserve(&args, 4 + need_inspect.len)
+    #push(&args, cli)
+    #push(&args, "inspect")
+    #push(&args, "--format")
+    #push(&args, "{{.Id}}|{{.Name}}|{{.State.Pid}}")
+    for idx in need_inspect[..] {
+      #push(&args, cids[idx])
+    }
+    cap_ok := true
+    cap := process.capture_text(
+      cli,
+      args[..],
+      .{ environment: inherit_base_env(), group: true },
+      .{ timeout: 3 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      cap_ok = false
+      break .{}
+    }
+    if cap_ok && cap.exit.finished && cap.exit.code == 0 {
+      pos: usize = 0
+      text := cap.output
+      for pos < text.len {
+        nl := pos
+        for nl < text.len && text[nl] != '\n' { nl += 1 }
+        line := strings.trim(text[pos..nl])
+        pos = nl + 1
+        if line.len == 0 { continue }
+
+        b1: usize = line.len
+        for i in 0..line.len {
+          if line[i] == '|' {
+            b1 = i
+            break
+          }
+        }
+        if b1 >= line.len { continue }
+        b2: usize = line.len
+        for i in b1 + 1..line.len {
+          if line[i] == '|' {
+            b2 = i
+            break
+          }
+        }
+        if b2 >= line.len { continue }
+
+        full_id := strings.trim(line[..b1])
+        cname := strings.trim(line[b1 + 1..b2])
+        if cname.len > 0 && cname[0] == '/' { cname = cname[1..] }
+        pid := parse.value<i64>(strings.trim(line[b2 + 1..])) catch 0
+        if pid <= 0 { continue }
+
+        cg := read_cgroup_v2_path(pid)
+        if cg.len == 0 { continue }
+
+        for idx in need_inspect[..] {
+          c := cids[idx]
+          if c.len > 0 && (c == full_id || strings.starts_with(full_id, c) || c == cname) {
+            cg_dirs[idx] = cg
+            val: u64 = 0
+            if read_cgroup_cpu_usec_checked(cg, &val) {
+              u_now[idx] = val
+              have_u[idx] = true
+            }
+          }
+        }
+      }
     }
   }
-  time.sleep(250 * time.Millisecond)
-  t1 := time.monotonic_now()
-  dt_us: u64 = 250000
-  elapsed_us := (t1.seconds - t0.seconds) * 1000000 + (t1.nanoseconds - t0.nanoseconds) / 1000
-  if elapsed_us > 0 {
-    dt_us = #cast(u64, elapsed_us)
-  }
+
+  now_t := time.monotonic_now()
+  now_us := now_t.seconds * 1000000 + now_t.nanoseconds / 1000
 
   filled: usize = 0
   for i in 0..cids.len {
-    if cg_dirs[i].len == 0 { continue }
+    if !have_u[i] || cg_dirs[i].len == 0 { continue }
     region scratch {
-      u1: u64 = 0
-      have_u1 := read_cgroup_cpu_usec_checked(cg_dirs[i], &u1)
-      if !have_u0[i] || !have_u1 { continue }
-      cpu_pct: u32 = 0
-      if u1 > u0[i] {
-        delta := u1 - u0[i]
-        pct64 := (delta * 100) / dt_us
-        if pct64 > 10000 { pct64 = 10000 }
-        cpu_pct = #cast(u32, pct64)
-      }
+      cpu_pct := oci_cg_cache_update_sample(cids[i], cg_dirs[i], u_now[i], now_us)
       mem_m := read_cgroup_mem_mib(cg_dirs[i])
       out[i] = .{ cpu_pct: cpu_pct, mem_mib: mem_m, ok: true }
       filled += 1
