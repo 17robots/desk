@@ -105,7 +105,6 @@ desk drain worker-1
 - **Tamper-Evident SHA-256 Audit Chain + SIEM & OTLP**: `desk audit --verify`, `--audit-webhook`, and `--otlp-endpoint`.
 - **Multi-Region Federation, IPv6 Dual-Stack & Rolling Upgrades**: `desk federation rollout`, `desk server --federation federation.dcf --ui` (live Federation Fleet tab in Full mode), `desk ingress --bind ::`, and PDB-safe `desk upgrade`.
 - **Embedded Enterprise Web Console**: `desk server --ui` (or `desk server --dev`) serves a zero-dependency management console at `/ui` with `Simple | Full` progressive mode, real-time SSE streaming logs, Federation cell topology, and shared 17robots Suite Switcher (`DIAL_UI_URL`, `DOOR_UI_URL`, `DECK_UI_URL`).
-- **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/desk/main/scripts/install.sh | bash`
 
 ## Upgrading
 
@@ -154,8 +153,8 @@ signature check; the archive is still checked against `SHA256SUMS.txt`.
 ## Development
 
 ```bash
-just check    # Typecheck all Dyn packages
-just test     # Validate DCF schemas + run all unit tests
-just verify   # Full build + single-node & multi-node smoke suites (scripts/smoke*.sh)
-just install  # Build optimized release binary and install to ~/.local/bin
+deck run check    # Typecheck all Dyn packages
+deck run test     # Validate DCF schemas + run all unit tests
+deck run verify   # Full build + single-node & multi-node smoke suites (scripts/smoke*.sh)
+deck run install  # Build optimized release binary and install to ~/.local/bin
 ```

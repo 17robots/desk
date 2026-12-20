@@ -191,15 +191,25 @@ fn ha_volume_claim_readback(ha: *HaPostgres, next: *const PersistentVolumeRecord
 }
 
 fn ha_queue_volume_release(ha: *HaPostgres, claim: *const PersistentVolumeRecord, nonce: str) {
+  slot := VolumeReleaseSlot{ generation: claim.generation }
+  slot.namespace_len = copy_str_to_buf(slot.namespace[..], claim.namespace)
+  slot.name_len = copy_str_to_buf(slot.name[..], claim.name)
+  slot.nonce_len = copy_str_to_buf(slot.nonce[..], nonce)
+  dropped := false
   sync.lock(&ha.lock)
-  defer sync.unlock(&ha.lock)
-  if ha.releases_state.len < MaxPendingVolumeReleases {
-    idx := ha.releases_state.len
-    ha.releases_state.items[idx].namespace_len = copy_str_to_buf(ha.releases_state.items[idx].namespace[..], claim.namespace)
-    ha.releases_state.items[idx].name_len = copy_str_to_buf(ha.releases_state.items[idx].name[..], claim.name)
-    ha.releases_state.items[idx].generation = claim.generation
-    ha.releases_state.items[idx].nonce_len = copy_str_to_buf(ha.releases_state.items[idx].nonce[..], nonce)
-    ha.releases_state.len += 1
+  if ha.releases_state.count < MaxPendingVolumeReleases {
+    idx := (ha.releases_state.head + ha.releases_state.count) % MaxPendingVolumeReleases
+    ha.releases_state.items[idx] = slot
+    ha.releases_state.count += 1
+  } else {
+    dropped = true
+  }
+  pending := ha.releases_state.count
+  sync.unlock(&ha.lock)
+  if dropped {
+    console.eprintln("desk ha: warning: volume claim release queue full ({}); stale-claim recovery will reconcile", MaxPendingVolumeReleases)
+  } else if pending >= WarnPendingVolumeReleases {
+    console.eprintln("desk ha: warning: {} pending volume claim release(s) queued (retrying while PostgreSQL is unreachable)", pending)
   }
 }
 
@@ -212,15 +222,16 @@ pub fn ha_release_volume_claims(ha: *HaPostgres) usize in region {
   if !ha.enabled { return 0 }
   // Copied out into fixed pre-allocated slice so lock is allocation-free and not held during Postgres calls.
   sync.lock(&ha.lock)
-  cnt := ha.releases_state.len
+  cnt := ha.releases_state.count
   sync.unlock(&ha.lock)
   if cnt == 0 { return 0 }
   todo := #alloc([]VolumeReleaseSlot, cnt)
   actual: usize = 0
   sync.lock(&ha.lock)
-  actual = if ha.releases_state.len < todo.len { ha.releases_state.len } else { todo.len }
+  avail := ha.releases_state.count
+  actual = if avail < todo.len { avail } else { todo.len }
   for i in 0..actual {
-    todo[i] = ha.releases_state.items[i]
+    todo[i] = ha.releases_state.items[(ha.releases_state.head + i) % MaxPendingVolumeReleases]
   }
   sync.unlock(&ha.lock)
   if actual == 0 { return 0 }
@@ -241,16 +252,14 @@ pub fn ha_release_volume_claims(ha: *HaPostgres) usize in region {
   }
   sync.lock(&ha.lock)
   defer sync.unlock(&ha.lock)
-  if done >= ha.releases_state.len {
-    ha.releases_state.len = 0
+  if done >= ha.releases_state.count {
+    ha.releases_state.head = 0
+    ha.releases_state.count = 0
     return 0
   }
-  rem := ha.releases_state.len - done
-  for k in 0..rem {
-    ha.releases_state.items[k] = ha.releases_state.items[done + k]
-  }
-  ha.releases_state.len = rem
-  return rem
+  ha.releases_state.head = (ha.releases_state.head + done) % MaxPendingVolumeReleases
+  ha.releases_state.count -= done
+  return ha.releases_state.count
 }
 
 const PgBatchVolumesRows: usize = 250

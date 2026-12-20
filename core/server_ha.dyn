@@ -12,9 +12,27 @@ use "std/sync"
 use kit "../deps/kit"
 use sq "vendor/sqlite"
 
-fn cp_publish_locked(cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 in region {
+fn cp_publish_checked(
+  cp: *ControlPlane,
+  assigns: []const AssignmentRecord,
+  dns: []const DnsRecord,
+  crs: []const CustomResourceRecord,
+  rev: HaRevision,
+  secrets: []const SecretCipher,
+  seqs: []i64,
+  has_expected: bool,
+  expected_ver: i64,
+  published_ver_out: *i64,
+  pg_rev_id_out: *i64,
+) i32 in region {
+  if published_ver_out != nil { published_ver_out.* = 0 }
+  if pg_rev_id_out != nil { pg_rev_id_out.* = 0 }
   if cp.publish_ctx != nil { return cp.publish(cp.publish_ctx, secrets) }
-  return ha_publish_placements(&cp.ha, assigns, dns, crs, rev, secrets, seqs)
+  return ha_publish_placements_checked(&cp.ha, assigns, dns, crs, rev, secrets, seqs, has_expected, expected_ver, published_ver_out, pg_rev_id_out)
+}
+
+fn cp_publish_locked(cp: *ControlPlane, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 in region {
+  return cp_publish_checked(cp, assigns, dns, crs, rev, secrets, seqs, false, 0, nil, nil)
 }
 
 // Sends the shared writes queued in the HA outbox to Postgres, in order (see `outbox_flush_watch`);
@@ -44,6 +62,38 @@ fn cp_share_queued(cp: *ControlPlane, id: i64) i32 {
   pending := outbox_pending(cp.store, id)
   sq.checkin(&cp.lock)
   if pending { return ShareQueued }
+  return ShareDone
+}
+
+// Like `cp_share_queued`, for a secret put or delete: if a concurrent background outbox flush
+// settled entry `id` before we inspected it, verifies the local store still matches our write
+// (otherwise another replica's newer write superseded it and replaced/deleted our local copy).
+fn cp_share_queued_secret(cp: *ControlPlane, id: i64, ns: str, name: str, expected_cipher: str, expect_deleted: bool) i32 {
+  if !cp.ha.enabled || id <= 0 { return ShareDone }
+  superseded := false
+  _ = cp_flush_outbox_watch(cp, id, &superseded)
+  if superseded { return ShareSuperseded }
+  sq.checkout(&cp.lock)
+  pending := outbox_pending(cp.store, id)
+  if pending {
+    sq.checkin(&cp.lock)
+    return ShareQueued
+  }
+  matches := false
+  region scratch {
+    found := true
+    cur := get_secret_ciphertext(cp.store, ns, name) catch {
+      found = false
+      break ""
+    }
+    if expect_deleted {
+      matches = !found
+    } else {
+      matches = found && cur == expected_cipher
+    }
+  }
+  sq.checkin(&cp.lock)
+  if !matches { return ShareSuperseded }
   return ShareDone
 }
 
@@ -96,6 +146,17 @@ fn change_error(outcome: i32) str {
 // revision in the history, no event), and the shared state is reloaded. When the connection broke
 // at COMMIT, whether it landed is read back; if that cannot be learned it is rolled back here
 // and the shared state reloaded, which holds it if it landed. Returns a Change* outcome.
+// Reloads shared state while caller already holds `cp.lock` (never re-acquires `cp.lock`).
+fn cp_reload_shared_locked(cp: *ControlPlane) in region {
+  if !cp.ha.enabled { return }
+  ha_force_resync(&cp.ha)
+  batch := ha_fetch_sync_batch(&cp.ha)
+  _ = ha_apply_sync_batch_locked(&cp.ha, cp.store, &batch)
+  if batch.ok && batch.has_revoked { cp_note_revoked_sync(cp, now_unix_secs()) }
+  cp_refresh_revoked_locked(cp, false)
+  cp_bump_version_locked(cp)
+}
+
 fn cp_finish_change_locked(cp: *ControlPlane, rev: HaRevision, secrets: []const SecretCipher) i32 in region {
   if !cp.ha.enabled {
     if !store_commit(cp.store) { return ChangeNotStored }
@@ -118,11 +179,11 @@ fn cp_finish_change_locked(cp: *ControlPlane, rev: HaRevision, secrets: []const 
       return ChangeKept
     }
     console.eprintln("desk server: a change shared through PostgreSQL could not be committed to the local state store; reloading the shared state")
-    cp_reload_shared(cp)
+    cp_reload_shared_locked(cp)
     return ChangeNotStored
   }
   store_rollback(cp.store)
-  cp_reload_shared(cp)
+  cp_reload_shared_locked(cp)
   if published == PublishConflict { return ChangeRefused }
   if published == PublishUnknown { return ChangeUnknown }
   return ChangeUnshared
@@ -369,7 +430,9 @@ fn cp_pull_live_metrics(cp: *ControlPlane) in region {
       cand_n := push_n
       region scratch {
         snap_gen: u64 = 0
-        snap := snapshot_metrics_cache(cp, &snap_gen)
+        snap_ok := false
+        snap := snapshot_metrics_cache_checked(cp, &snap_gen, &snap_ok)
+        if !snap_ok { continue }
         next := CpMetricsCache{ gen: snap_gen + 1 }
         in next.mem {
           #reserve(&next.items, snap.len + pulled.rows.len)

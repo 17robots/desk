@@ -363,7 +363,12 @@ PY
 
 echo "==> secret rotation reloads the workload without a re-apply"
 "$DESK" secret set api_greeting hello-v2 --server "$URL" --token "$TOKEN" >/dev/null
-wait_for 10 out_has "greeting=hello-v2" curl -fsS "http://127.0.0.1:${ING_PORT}/hello" || fail "workload did not reload after the secret rotation"
+both_reloaded() {
+  [[ "$(grep -c 'started desk-default-app-' "$TMP_DIR/w1b.log" 2>/dev/null || echo 0)" -ge 2 ]] &&
+    [[ "$(grep -c 'started desk-default-app-' "$TMP_DIR/w2.log" 2>/dev/null || echo 0)" -ge 2 ]] &&
+    out_has "greeting=hello-v2" curl -fsS "http://127.0.0.1:${ING_PORT}/hello"
+}
+wait_for 10 both_reloaded || fail "workload did not reload after the secret rotation"
 
 echo "==> a dead node is detected and its replicas rescheduled onto the survivor"
 kill -9 "$W2_PID" 2>/dev/null || true

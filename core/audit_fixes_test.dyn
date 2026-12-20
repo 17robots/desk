@@ -1,14 +1,18 @@
 // Regression unit tests for verified security, bug, and performance audit fixes across `desk/core`.
 
 use "core/crypto/ed25519"
+use "core/fmt"
 use "core/io"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/crypto/random"
 use pgdb "std/db/postgres"
 use "std/fs"
+use "std/net/http"
 use "std/testing"
 use "std/time"
+use sq "vendor/sqlite"
 
 // C-1: Untrusted/stored manifest parsers disable DCF `use`/`extend` file loading.
 fn test_audit_spec_use_extend_confinement() {
@@ -479,5 +483,459 @@ fn test_audit_postgres_scram_and_frame_cap() {
       frame_capped = err == .Capacity
     }
     testing.expect(frame_capped, "oversized >64 MiB Postgres wire frame must fail with Capacity")
+  }
+}
+
+// v0.28.15: Ingress Connection-header smuggling, HTTP/1.1 Host, HTTP/1.0 close+keep-alive,
+// path normalization, 1xx upstream framing, and exact-host vs wildcard precedence.
+fn test_v02815_ingress_connection_smuggling_and_framing() {
+  region {
+    // Connection: Content-Length and Connection: Transfer-Encoding must NOT strip framing headers.
+    req_cl := "POST /api HTTP/1.1\r\nHost: app.example.com\r\nConnection: keep-alive, Content-Length, X-Custom-Hop\r\nContent-Length: 5\r\nX-Custom-Hop: dropme\r\n\r\n"
+    p_cl := parse_raw_http_headers(req_cl, req_cl.len)
+    testing.expect(p_cl.ok && p_cl.content_length == 5, "POST with Connection: Content-Length parses")
+    fwd_cl := #cast(str, build_forwarded_headers_proto_ka(req_cl, &p_cl, "http", true))
+    testing.expect(strings.contains(fwd_cl, "Content-Length: 5\r\n"), "Connection: Content-Length must not strip Content-Length")
+    testing.expect(!strings.contains(fwd_cl, "X-Custom-Hop"), "ordinary Connection hop-by-hop header is still stripped")
+
+    req_te := "POST /api HTTP/1.1\r\nHost: app.example.com\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\n\r\n"
+    p_te := parse_raw_http_headers(req_te, req_te.len)
+    testing.expect(p_te.ok && p_te.is_chunked, "POST with Connection: Transfer-Encoding parses")
+    fwd_te := #cast(str, build_forwarded_headers_proto_ka(req_te, &p_te, "http", true))
+    testing.expect(strings.contains(fwd_te, "Transfer-Encoding: chunked\r\n"), "Connection: Transfer-Encoding must not strip Transfer-Encoding")
+
+    // HTTP/1.1 requires non-empty Host header (RFC 9112 §3.2).
+    req_no_host := "GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"
+    testing.expect(!parse_raw_http_headers(req_no_host, req_no_host.len).ok, "HTTP/1.1 without Host rejected")
+    req_empty_host := "GET / HTTP/1.1\r\nHost:   \r\n\r\n"
+    testing.expect(!parse_raw_http_headers(req_empty_host, req_empty_host.len).ok, "HTTP/1.1 with empty Host rejected")
+
+    // HTTP/1.0 Connection: close, keep-alive must resolve to close (not keep-alive).
+    req_10_both := "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close, keep-alive\r\n\r\n"
+    p_10_both := parse_raw_http_headers(req_10_both, req_10_both.len)
+    testing.expect(p_10_both.ok && !p_10_both.keep_alive, "HTTP/1.0 Connection: close, keep-alive resolves to close")
+    req_10_ka := "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"
+    p_10_ka := parse_raw_http_headers(req_10_ka, req_10_ka.len)
+    testing.expect(p_10_ka.ok && p_10_ka.keep_alive, "HTTP/1.0 Connection: keep-alive enables keep-alive")
+
+    // Path normalization collapses dot-segments and duplicate slashes.
+    testing.expect(normalize_http_path("/public/../admin") == "/admin", "normalize_http_path collapses /public/../admin")
+    testing.expect(normalize_http_path("//admin") == "/admin", "normalize_http_path collapses //admin")
+    testing.expect(normalize_http_path("/a/b/../../admin//panel/") == "/admin/panel/", "normalize_http_path collapses nested traversal and slashes")
+
+    // 1xx upstream informational responses must not keep the upstream connection pooled.
+    resp_100 := "HTTP/1.1 100 Continue\r\n\r\n"
+    m_100 := parse_upstream_resp_meta(resp_100, "POST")
+    testing.expect(m_100.ok && m_100.status == 100 && !m_100.keep_alive, "100 Continue disables keep_alive")
+    resp_103 := "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+    m_103 := parse_upstream_resp_meta(resp_103, "GET")
+    testing.expect(m_103.ok && m_103.status == 103 && !m_103.keep_alive, "103 Early Hints disables keep_alive")
+
+    // Exact host route overrides wildcard `*` even when `*` has a longer path prefix.
+    routes: [2]IngressRoute = [
+      .{ host: "*", path: "/api/v1", namespace: "default", workload: "wildcard-wl", port: 8080 },
+      .{ host: "exact.example.com", path: "/", namespace: "default", workload: "exact-wl", port: 9090 },
+    ]
+    matched := match_ingress_route(routes[..], "exact.example.com", "/api/v1/items")
+    testing.expect(matched != nil && matched.workload == "exact-wl", "exact host overrides wildcard '*'")
+    matched_wc := match_ingress_route(routes[..], "other.example.com", "/api/v1/items")
+    testing.expect(matched_wc != nil && matched_wc.workload == "wildcard-wl", "wildcard '*' still matches other hosts")
+  }
+}
+
+// v0.28.15: OCI device/volume/rootfs/env hardening and Firecracker exec probe refusal.
+fn test_v02815_runtime_and_firecracker_hardening() {
+  region {
+    testing.expect(!oci_is_safe_device("/dev/sda"), "oci_is_safe_device rejects /dev/sda")
+    testing.expect(!oci_is_safe_device("/dev/mem"), "oci_is_safe_device rejects /dev/mem")
+    testing.expect(oci_is_safe_device("/dev/null"), "oci_is_safe_device allows /dev/null")
+
+    testing.expect(!oci_is_safe_host_volume("/"), "oci_is_safe_host_volume rejects /")
+    testing.expect(!oci_is_safe_host_volume("/var/run/docker.sock"), "oci_is_safe_host_volume rejects /var/run/docker.sock")
+    testing.expect(oci_is_safe_host_volume("/tmp/app"), "oci_is_safe_host_volume allows /tmp/app")
+
+    testing.expect(!crun_is_safe_rootfs("/"), "crun_is_safe_rootfs rejects /")
+    testing.expect(crun_is_safe_rootfs("/tmp/app-rootfs"), "crun_is_safe_rootfs allows /tmp/app-rootfs")
+
+    // Firecracker exec probe MUST fail closed and NEVER execute on the host.
+    dir := new_test_dir("fc-probe")
+    defer remove_test_dir(dir)
+    marker := strings.format("{}/host-ran", dir)
+    exec_cmd: [3]str = ["/bin/sh", "-c", strings.format("echo pwned > {}", marker)]
+    fc_inst := InstanceRecord{
+      id: "fc-inst-1",
+      namespace: "default",
+      workload: "vm",
+      runtime: "firecracker",
+      status: "running",
+    }
+    fc_wl := WorkloadSpec{
+      name: "vm",
+      namespace: "default",
+      runtime: .Oci,
+      security: .{ sandbox: "firecracker" },
+      health: .{ kind: .Exec, cmd: exec_cmd[..] },
+    }
+    pr := run_instance_probe(&fc_inst, &fc_wl)
+    testing.expect(!pr.ok && strings.contains(pr.detail, "firecracker"), "run_instance_probe refuses .Exec on firecracker")
+    testing.expect(!fs.exists(marker), "firecracker .Exec probe must never run command on host")
+
+    // Dangerous host env keys are blocked.
+    testing.expect(oci_is_dangerous_host_env_key("LD_PRELOAD"), "LD_PRELOAD blocked")
+    testing.expect(oci_is_dangerous_host_env_key("DOCKER_HOST"), "DOCKER_HOST blocked")
+    testing.expect(oci_is_dangerous_host_env_key("PATH"), "PATH blocked")
+    testing.expect(!oci_is_dangerous_host_env_key("APP_LOG_LEVEL"), "normal app env key allowed")
+  }
+}
+
+// v0.28.15: Length-prefixed v2 audit hash prevents `|` field-shift forgery, and
+// locked_verify_audit_chain_incremental always verifies from genesis even after checkpointing.
+fn test_v02815_audit_chain_v2_and_full_verify() {
+  region {
+    h1 := compute_audit_hash("genesis", "a|b", "c", "t", "ok", "d", 1700000000)
+    h2 := compute_audit_hash("genesis", "a", "b|c", "t", "ok", "d", 1700000000)
+    testing.expect(h1.len == 64 && h2.len == 64 && h1 != h2, "v2 audit hash prevents '|' field-shift forgery")
+
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open_sqlite_store failed")
+      return
+    }
+    defer close_store(&store)
+    record_audit(&store, "alice", "apply", "prod/web", "ok", "rev=1") catch {
+      testing.expect(false, "record_audit 1 failed")
+      return
+    }
+    record_audit(&store, "bob", "scale", "prod/web", "ok", "1->2") catch {
+      testing.expect(false, "record_audit 2 failed")
+      return
+    }
+    record_audit(&store, "carol", "restart", "prod/web", "ok", "rolling") catch {
+      testing.expect(false, "record_audit 3 failed")
+      return
+    }
+
+    cp := make_control_plane(&store)
+    v_init := locked_verify_audit_chain_incremental(&cp, false)
+    testing.expect(v_init.ok && v_init.checked == 3 && cp.audit_ckpt_valid, "initial audit verify succeeds and populates checkpoint")
+
+    // Tamper historical row 1 after the checkpoint was populated.
+    sq.execute(store.db, "UPDATE audit_log SET detail = 'rev=999' WHERE id = 1;") catch {
+      testing.expect(false, "tamper SQL failed")
+      return
+    }
+    v_after := locked_verify_audit_chain_incremental(&cp, false)
+    testing.expect(!v_after.ok && v_after.broken_id == 1, "incremental verify catches tampering of historical row 1 after checkpoint")
+  }
+}
+
+// v0.28.15: spec_hash coverage, cluster verify_key/quotas.max_pids in canonical_dcf,
+// volume shorthand ro, dotted CRD map keys, ConfinedFsLoader confinement, compose & k8s importers.
+fn test_v02815_spec_hash_canonical_dcf_and_importers() {
+  region {
+    // 1. labels, verify_key, and health.timeout_ns must all affect spec_hash.
+    base_src := "name = h\nworkloads = [{ name = api, runtime = oci, image = \"alpine:3.20\", port = 8080, health { kind = http, path = \"/healthz\", timeout = 2s } }]\n"
+    lbl_src := "name = h\nworkloads = [{ name = api, runtime = oci, image = \"alpine:3.20\", port = 8080, labels { tier = web }, health { kind = http, path = \"/healthz\", timeout = 2s } }]\n"
+    vk_src := "name = h\nworkloads = [{ name = api, runtime = oci, image = \"alpine:3.20\", port = 8080, verify_key = \"ed25519:abc\", health { kind = http, path = \"/healthz\", timeout = 2s } }]\n"
+    to_src := "name = h\nworkloads = [{ name = api, runtime = oci, image = \"alpine:3.20\", port = 8080, health { kind = http, path = \"/healthz\", timeout = 9s } }]\n"
+
+    l_base := parse_cluster_source(base_src, "h.dcf")
+    l_lbl := parse_cluster_source(lbl_src, "h.dcf")
+    l_vk := parse_cluster_source(vk_src, "h.dcf")
+    l_to := parse_cluster_source(to_src, "h.dcf")
+    testing.expect(l_base.ok && l_lbl.ok && l_vk.ok && l_to.ok, "spec_hash test manifests parse")
+    h_base := l_base.cluster.workloads[0].spec_hash
+    testing.expect(l_lbl.cluster.workloads[0].spec_hash != h_base, "w.labels changes spec_hash")
+    testing.expect(l_vk.cluster.workloads[0].spec_hash != h_base, "w.verify_key changes spec_hash")
+    testing.expect(l_to.cluster.workloads[0].spec_hash != h_base, "health.timeout_ns changes spec_hash")
+
+    // 2. Cluster-level verify_key and quotas.max_pids survive into w.canonical_dcf.
+    inh_src := "name = inh\nverify_key = \"cluster-pub-key-b64\"\nquotas {\n  prod { max_pids = 128 }\n}\nworkloads = [\n  { name = api, namespace = prod, runtime = oci, image = \"alpine:3.20\" }\n]\n"
+    l_inh := parse_cluster_source(inh_src, "inh.dcf")
+    testing.expect(l_inh.ok, l_inh.error)
+    w_inh := &l_inh.cluster.workloads[0]
+    testing.expect(strings.contains(w_inh.canonical_dcf, "verify_key"), "cluster verify_key survives into w.canonical_dcf")
+    testing.expect(strings.contains(w_inh.canonical_dcf, "pids_limit = 128"), "quotas.max_pids survives into w.canonical_dcf")
+    re_w := parse_workload_source(w_inh.canonical_dcf)
+    testing.expect(re_w.ok && re_w.workload.verify_key == "cluster-pub-key-b64" && re_w.workload.security.pids_limit == 128, "re-parsed w.canonical_dcf retains verify_key and pids_limit")
+
+    // 3. Volume shorthand "pgdata:/var/lib/pg:ro" decodes as persistent + readonly.
+    vol := parse_volume_shorthand("pgdata:/var/lib/pg:ro") catch .{ kind: "", mount: "", readonly: false }
+    testing.expect(vol.kind == "persistent" && vol.name == "pgdata" && vol.mount == "/var/lib/pg" && vol.readonly, "pgdata:/var/lib/pg:ro decodes as persistent + readonly")
+
+    // 4. Dotted CRD map key "s3.bucket.uploads" splits at the last dot.
+    crd_src := "name = crd\nworkloads = []\nresources {\n  \"s3.bucket.uploads\" {\n    namespace = data\n    spec { region = \"us-east-1\" }\n  }\n}\n"
+    l_crd := parse_cluster_source(crd_src, "crd.dcf")
+    testing.expect(l_crd.ok && l_crd.cluster.resources.len == 1, "dotted CRD manifest parses")
+    testing.expect(l_crd.cluster.resources[0].kind == "s3.bucket" && l_crd.cluster.resources[0].name == "uploads", "dotted CRD splits as kind='s3.bucket', name='uploads'")
+
+    // 5. ConfinedFsLoader rejects absolute /etc/... and /tmp/outside.dcf.
+    root_dir := new_test_dir("confined-root")
+    defer remove_test_dir(root_dir)
+    out_dir := new_test_dir("confined-out")
+    defer remove_test_dir(out_dir)
+    out_file := strings.format("{}/outside.dcf", out_dir)
+    fs.write_text(out_file, "name = outside\n") catch {}
+    loader := ConfinedFsLoader{ root_dir: spec_canonical_path(root_dir) }
+    base_path := strings.format("{}/cluster.dcf", root_dir)
+    r_etc := confined_fs_loader_fn(&loader, base_path, "/etc/passwd")
+    testing.expect(!r_etc.ok, "ConfinedFsLoader rejects /etc/passwd")
+    r_etc_dcf := confined_fs_loader_fn(&loader, base_path, "/etc/desk-nonexistent.dcf")
+    testing.expect(!r_etc_dcf.ok, "ConfinedFsLoader rejects /etc/*.dcf")
+    r_tmp := confined_fs_loader_fn(&loader, base_path, "/tmp/outside.dcf")
+    testing.expect(!r_tmp.ok, "ConfinedFsLoader rejects /tmp/outside.dcf")
+    r_sib := confined_fs_loader_fn(&loader, base_path, out_file)
+    testing.expect(!r_sib.ok, "ConfinedFsLoader rejects existing absolute .dcf outside root_dir")
+
+    // 6. compose_import must not leak `restart:` into `env`.
+    compose_yml := "services:\n  web:\n    image: nginx:1.27\n    environment:\n      APP_ENV: prod\n    restart: always\n"
+    comp_dcf := convert_compose_to_dcf(compose_yml, "demo")
+    comp_parsed := parse_cluster_source(comp_dcf, "compose.dcf")
+    testing.expect(comp_parsed.ok && comp_parsed.cluster.workloads.len == 1, "converted compose DCF parses")
+    leaked_restart := false
+    has_app_env := false
+    for kv in comp_parsed.cluster.workloads[0].env {
+      if kv.key == "restart" { leaked_restart = true }
+      if kv.key == "APP_ENV" && kv.value == "prod" { has_app_env = true }
+    }
+    testing.expect(has_app_env && !leaked_restart, "compose_import keeps APP_ENV and does not leak restart: into env")
+
+    // 7. k8s_import isolates initContainers and sets CronJob to mode = job.
+    k8s_yaml := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n  template:\n    spec:\n      initContainers:\n        - name: migrate\n          image: busybox:1.36\n          env:\n            - name: INIT_ONLY\n              value: \"1\"\n      containers:\n        - name: app\n          image: ghcr.io/acme/web:v1\n          ports:\n            - containerPort: 8080\n          env:\n            - name: MAIN_ENV\n              value: ok\n---\napiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: nightly\nspec:\n  schedule: \"0 2 * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n            - name: runner\n              image: alpine:3.20\n              command: [\"/bin/echo\", \"hi\"]\n"
+    k8s_res := import_k8s_yaml_source(k8s_yaml, "k8s-demo")
+    testing.expect(k8s_res.ok, k8s_res.error)
+    testing.expect(!strings.contains(k8s_res.dcf, "busybox:1.36") && !strings.contains(k8s_res.dcf, "INIT_ONLY"), "k8s_import isolates initContainers image and env")
+    testing.expect(strings.contains(k8s_res.dcf, "ghcr.io/acme/web:v1") && strings.contains(k8s_res.dcf, "MAIN_ENV"), "k8s_import preserves main container image and env")
+    k8s_parsed := parse_cluster_source(k8s_res.dcf, "k8s.dcf")
+    testing.expect(k8s_parsed.ok && k8s_parsed.cluster.workloads.len == 2, k8s_parsed.error)
+    found_cron_job := false
+    for w in k8s_parsed.cluster.workloads {
+      if w.name == "nightly" {
+        found_cron_job = w.mode == "job" && w.replicas == 0 && w.schedules.len == 1
+      }
+    }
+    testing.expect(found_cron_job, "k8s_import sets CronJob to mode = job with replicas = 0 and schedule")
+  }
+}
+
+// v0.28.15: TUI text sanitization preserves multi-byte UTF-8 while stripping ANSI/C1 escapes,
+// and ANSI frame rendering uses CRLF line endings for raw-mode terminals.
+fn test_v02815_tui_utf8_and_crlf() {
+  region {
+    raw := "\x1b[31mred\x1b[0m — arrow → 日本語 \x1b]0;evil-title\x07\xc2\x9b32mgreen"
+    clean := sanitize_tui_text(raw, false)
+    testing.expect(strings.contains(clean, "—"), "sanitize_tui_text preserves em-dash UTF-8")
+    testing.expect(strings.contains(clean, "→"), "sanitize_tui_text preserves arrow UTF-8")
+    testing.expect(strings.contains(clean, "日本語"), "sanitize_tui_text preserves Japanese UTF-8")
+    testing.expect(strings.contains(clean, "red") && strings.contains(clean, "green"), "sanitize_tui_text preserves visible text")
+    testing.expect(!strings.contains(clean, "\x1b") && !strings.contains(clean, "evil-title") && !strings.contains(clean, "\xc2\x9b"), "sanitize_tui_text strips CSI, OSC, and C1 sequences")
+
+    snap := ClusterSnapshot{
+      ok: true,
+      mode: "local",
+      cluster_name: "utf8-—-demo",
+      revision: 1,
+    }
+    ui := UiState{ tab: .Workloads }
+    frame := render_tui_frame(&snap, &ui, 80, 20, true)
+    testing.expect(strings.contains(frame, "\r\n"), "render_tui_frame emits CRLF in ANSI mode")
+    bare_lf := false
+    for i in 0..frame.len {
+      if frame[i] == '\n' && (i == 0 || frame[i - 1] != '\r') {
+        bare_lf = true
+        break
+      }
+    }
+    testing.expect(!bare_lf, "render_tui_frame must not emit bare LF in ANSI mode")
+  }
+}
+
+// v0.28.15: Policy traversal/sandbox/process-runtime guards, CSI unregistered /tmp rejection,
+// DNS QR=1 response drop, external_secrets /dev/zero & traversal blocks, and image lock pinning.
+fn test_v02815_policy_verify_csi_and_dns() {
+  region {
+    // 1. Policy: `..` traversal in allowed_registries, allowed_sandboxes vs "none", forbid_process_runtime.
+    allow_reg: [1]str = ["ghcr.io/org"]
+    testing.expect(!image_matches_allowed_registries("ghcr.io/org/../evil/app:1", allow_reg[..]), "policy rejects '..' traversal in image ref")
+    testing.expect(image_matches_allowed_registries("ghcr.io/org/app:1", allow_reg[..]), "policy accepts clean allowed_registries image")
+
+    allow_sb: [1]str = ["gvisor"]
+    pol := PolicySpec{
+      enabled: true,
+      allowed_registries: allow_reg[..],
+      allowed_sandboxes: allow_sb[..],
+      forbid_process_runtime: true,
+    }
+    pol_src := "name = pol28\nworkloads = [\n  { name = bad-reg, runtime = oci, image = \"ghcr.io/org/../evil/app:1\", security { sandbox = gvisor } }\n  { name = no-sb, runtime = oci, image = \"ghcr.io/org/app:1\", security { sandbox = none } }\n  { name = host-proc, runtime = process, cmd = [/bin/true] }\n]\n"
+    pol_cl := parse_cluster_source(pol_src, "pol28.dcf")
+    testing.expect(pol_cl.ok, pol_cl.error)
+    ev := evaluate_cluster_policy(&pol_cl.cluster, &pol)
+    testing.expect(!ev.ok, "policy denies violating cluster")
+    saw_reg := false
+    saw_sb := false
+    saw_proc := false
+    for v in ev.violations {
+      if v.workload == "bad-reg" && v.rule == "allowed_registries" { saw_reg = true }
+      if v.workload == "no-sb" && v.rule == "allowed_sandboxes" { saw_sb = true }
+      if v.workload == "host-proc" && v.rule == "forbid_process_runtime" { saw_proc = true }
+    }
+    testing.expect(saw_reg, "policy denies '..' traversal under allowed_registries")
+    testing.expect(saw_sb, "policy enforces allowed_sandboxes against sandbox = \"none\"")
+    testing.expect(saw_proc, "policy enforces forbid_process_runtime")
+
+    // 2. CSI: unregistered `/tmp/desk-test-...` path is rejected with PermissionDenied.
+    rnd: [8]u8
+    random.fill(rnd[..]) catch {}
+    unreg_dir := strings.format("/tmp/desk-test-unreg-{}", hex_encode(rnd[..]))
+    fs.make_directory_all(unreg_dir) catch {}
+    defer { fs.remove_tree_in(unreg_dir) catch {} }
+    unreg_plugin := strings.format("{}/evil-csi.sh", unreg_dir)
+    fs.write_text(unreg_plugin, "#!/bin/sh\nexit 0\n") catch {}
+    csi_denied := false
+    _ = csi_resolve_plugin_path(unreg_plugin) catch err {
+      csi_denied = err == .PermissionDenied
+      break ""
+    }
+    testing.expect(csi_denied, "csi_resolve_plugin_path rejects unregistered /tmp/desk-test-... path")
+
+    // 3. DNS: handle_dns_query_packet_into ignores DNS response packets (QR=1).
+    entry := LiveDnsEntry{
+      fqdn: "api.default.cluster.local",
+      short_ns: "api.default",
+      short_name: "api",
+      ip: [10, 200, 0, 10],
+      port: 8080,
+    }
+    entries: [1]LiveDnsEntry = [entry]
+    // Minimal RFC 1035 packet querying "api" (type A, class IN)
+    pkt: [21]u8 = [
+      0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      3, 'a', 'p', 'i', 0, 0x00, 0x01, 0x00, 0x01,
+    ]
+    out_buf: [512]u8
+    rr_tick: u64 = 0
+    n_query := handle_dns_query_packet_into(pkt[..], entries[..], &rr_tick, out_buf[..])
+    testing.expect(n_query > 12, "DNS query with QR=0 is answered")
+    pkt[2] = 0x81 // QR=1 (response packet)
+    n_resp := handle_dns_query_packet_into(pkt[..], entries[..], &rr_tick, out_buf[..])
+    testing.expect(n_resp == 0, "DNS response packet with QR=1 is ignored")
+
+    // 4. External secrets: /dev/zero blocked (non-regular file) and ../ rejected in dir fallback.
+    testing.expect(es_read_file("/dev/zero").len == 0, "es_read_file blocks /dev/zero")
+    dev_zero_ok := true
+    _ = resolve_explicit_external_secret("default", "file:///dev/zero") catch {
+      dev_zero_ok = false
+      break ""
+    }
+    testing.expect(!dev_zero_ok, "resolve_explicit_external_secret rejects file:///dev/zero")
+    testing.expect(server_secret_ref_denial("file:///dev/zero", "", "").len > 0, "server_secret_ref_denial blocks file:///dev/zero")
+
+    es_root := new_test_dir("es-confine")
+    defer remove_test_dir(es_root)
+    es_sub := strings.format("{}/secrets", es_root)
+    fs.make_directory_all(es_sub) catch {}
+    fs.write_text(strings.format("{}/outside", es_root), "top-secret") catch {}
+    fs.write_text(strings.format("{}/db_pass", es_sub), "inside-ok") catch {}
+    testing.expect(es_read_file_within_dir(es_sub, "db_pass") == "inside-ok", "valid secret inside DESK_SECRETS_DIR resolves")
+    testing.expect(es_read_file_within_dir(es_sub, "../outside").len == 0, "../ traversal in DESK_SECRETS_DIR fallback is rejected")
+
+    // 5. Image lock: apply_cluster_image_lock pins w.image to @sha256:...
+    lock_dir := new_test_dir("img-lock")
+    defer remove_test_dir(lock_dir)
+    lock_path := strings.format("{}/desk.images.lock", lock_dir)
+    dig := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    pinned_ref := strings.format("ghcr.io/acme/api@{}", dig)
+    lock_items: [1]LockedImage = [.{
+      image: "ghcr.io/acme/api:v1",
+      digest: dig,
+      pinned: pinned_ref,
+      workload: "default/api",
+    }]
+    save_image_lockfile(lock_path, lock_items[..]) catch {
+      testing.expect(false, "save_image_lockfile failed")
+      return
+    }
+    lc_loaded := parse_cluster_source("name = lk\nworkloads = [{ name = api, runtime = oci, image = \"ghcr.io/acme/api:v1\" }]\n", "lk.dcf")
+    testing.expect(lc_loaded.ok, lc_loaded.error)
+    lres := apply_cluster_image_lock(&lc_loaded.cluster, lock_path)
+    testing.expect(lres.ok, lres.error)
+    testing.expect(lc_loaded.cluster.workloads[0].image == pinned_ref, "apply_cluster_image_lock pins w.image to @sha256:...")
+  }
+}
+
+fn invoke_cp_register_node(cp: *ControlPlane, bearer: str, body: str) u16 in region {
+  raw := strings.format(
+    "POST /api/v1/nodes/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+    bearer,
+    body.len,
+    body,
+  )
+  cur := io.cursor(raw)
+  storage := #alloc([]u8, 8192)
+  out_storage := #alloc([]u8, 8192)
+  out := fmt.buffer(out_storage)
+  srv := http.server(io.cursor_reader(&cur), io.buffer_writer(&out), storage)
+  rcv := http.receive(&srv) catch { return 0 }
+  cp_register_node(&rcv.response, &rcv.request, cp) catch { return 0 }
+  return rcv.response.status
+}
+
+// v0.28.15: Worker self-reregistration preserves server-side address/capacity/GPU/labels,
+// and cp_commit_change rejects stale expected_rev_id with ChangeRefused.
+fn test_v02815_server_concurrency_and_node_rereg() {
+  region {
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open_sqlite_store failed")
+      return
+    }
+    defer close_store(&store)
+    cp := make_control_plane(&store)
+    cp.token = "master-secret-v02815"
+    cp.node_key = cp.token
+
+    // 1. Initial admin registration sets address, cpu_total, gpu_model, and labels_dcf.
+    init_body := "{\"name\":\"worker-1\",\"address\":\"10.0.0.10\",\"cpu_total\":8000,\"mem_total\":17179869184,\"gpu_total\":2,\"gpu_model\":\"H100\",\"labels_dcf\":\"zone = \\\"us-east-1a\\\"\\n\"}"
+    st_init := invoke_cp_register_node(&cp, cp.token, init_body)
+    testing.expect(st_init == 200, "initial admin node registration succeeds")
+
+    // Worker self-reregistration with its own node credential attempts to spoof address/CPU/GPU/labels.
+    node_cred := mint_node_credential(cp.node_key, "worker-1")
+    spoof_body := "{\"name\":\"worker-1\",\"address\":\"10.99.99.99\",\"cpu_total\":999000,\"mem_total\":999999999,\"gpu_total\":8,\"gpu_model\":\"FAKE-GPU\",\"labels_dcf\":\"role = \\\"privileged\\\"\\n\"}"
+    st_rereg := invoke_cp_register_node(&cp, node_cred, spoof_body)
+    testing.expect(st_rereg == 200, "worker self-reregistration succeeds")
+
+    nodes := list_nodes(&store) catch []
+    testing.expect(nodes.len == 1, "one node stored")
+    testing.expect(nodes[0].address == "10.0.0.10", "worker self-reregistration preserves address")
+    testing.expect(nodes[0].cpu_total == 8000, "worker self-reregistration preserves cpu_total")
+    testing.expect(nodes[0].gpu_model == "H100" && nodes[0].gpu_total == 2, "worker self-reregistration preserves gpu_model and gpu_total")
+    testing.expect(nodes[0].labels_dcf == "zone = \"us-east-1a\"\n", "worker self-reregistration preserves labels_dcf")
+
+    // 2. cp_commit_change rejects stale expected_rev_id with ChangeRefused.
+    rev1 := save_revision(&store, "c", "h1", "name = c\nworkloads = []\n", "rev1") catch 0
+    rev2 := save_revision(&store, "c", "h2", "name = c\nworkloads = []\n", "rev2") catch 0
+    testing.expect(rev1 > 0 && rev2 > rev1, "two revisions saved")
+
+    stale_plan := PlannedChange{
+      has_expected_rev_id: true,
+      expected_rev_id: rev1,
+      rev_name: "c",
+      rev_hash: "h3",
+      rev_dcf: "name = c\nworkloads = []\n",
+      rev_note: "stale-write",
+    }
+    out_rev: i64 = 0
+    stale_rc := cp_commit_change(&cp, &stale_plan, &out_rev)
+    testing.expect(stale_rc == ChangeRefused, "cp_commit_change rejects stale expected_rev_id with ChangeRefused")
+
+    fresh_plan := PlannedChange{
+      has_expected_rev_id: true,
+      expected_rev_id: rev2,
+      rev_name: "c",
+      rev_hash: "h3",
+      rev_dcf: "name = c\nworkloads = []\n",
+      rev_note: "fresh-write",
+    }
+    fresh_rc := cp_commit_change(&cp, &fresh_plan, &out_rev)
+    testing.expect(fresh_rc == ChangeKept && out_rev > rev2, "cp_commit_change accepts matching expected_rev_id")
   }
 }

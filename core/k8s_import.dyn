@@ -28,6 +28,7 @@ struct K8sEnvVar {
 }
 
 struct K8sIngressRoute {
+  namespace: str,
   target_service: str,
   host: str,
   path: str,
@@ -36,6 +37,7 @@ struct K8sIngressRoute {
 }
 
 struct K8sServicePort {
+  namespace: str,
   service_name: str,
   selector_app: str,
   port: u16,
@@ -43,6 +45,7 @@ struct K8sServicePort {
 }
 
 struct K8sConfigMap {
+  namespace: str,
   name: str,
   entries: [..]KvPair,
 }
@@ -83,13 +86,19 @@ fn k8s_strip_quotes(s: str) str {
 fn k8s_strip_comment(line: str) str {
   in_sq := false
   in_dq := false
-  for i in 0..line.len {
+  i: usize = 0
+  for i < line.len {
     c := line[i]
+    if in_dq && c == '\\' && i + 1 < line.len {
+      i += 2
+      continue
+    }
     if c == '\'' && !in_dq { in_sq = !in_sq }
     if c == '"' && !in_sq { in_dq = !in_dq }
     if c == '#' && !in_sq && !in_dq {
       if i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t' { return line[..i] }
     }
+    i += 1
   }
   return line
 }
@@ -195,6 +204,7 @@ fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
         _ => { return "" }
       }
     }
+    if n < 4 { n = 4 }
     return strings.format("{}MiB", n)
   }
   if strings.ends_with(s, "GiB") {
@@ -204,6 +214,7 @@ fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
         _ => { return "" }
       }
     }
+    if n == 0 { return "4MiB" }
     return strings.format("{}GiB", n)
   }
   if strings.ends_with(s, "Mi") {
@@ -213,6 +224,7 @@ fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
         _ => { return "" }
       }
     }
+    if n < 4 { n = 4 }
     return strings.format("{}MiB", n)
   }
   if strings.ends_with(s, "Gi") {
@@ -222,6 +234,7 @@ fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
         _ => { return "" }
       }
     }
+    if n == 0 { return "4MiB" }
     return strings.format("{}GiB", n)
   }
   if strings.ends_with(s, "Ki") {
@@ -242,6 +255,7 @@ fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
         _ => { return "" }
       }
     }
+    if n < 4 { n = 4 }
     return strings.format("{}MiB", n)
   }
   if strings.ends_with(s, "G") {
@@ -251,6 +265,7 @@ fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
         _ => { return "" }
       }
     }
+    if n == 0 { return "4MiB" }
     return strings.format("{}GiB", n)
   }
   return ""
@@ -281,12 +296,55 @@ fn k8s_safe_ident(raw: str) str in region {
 
 fn k8s_needs_quote(s: str) bool {
   if s.len == 0 { return true }
+  if s == "true" || s == "false" || s == "null" || s == "use" || s == "extend" { return true }
+  if s[0] == '-' || (s[0] >= '0' && s[0] <= '9') { return true }
   for i in 0..s.len {
     c := s[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
     if !ok { return true }
   }
-  return s[0] >= '0' && s[0] <= '9'
+  return false
+}
+
+fn k8s_upsert_label(labels: *[..]KvPair, key: str, value: str) in region {
+  for i in 0..labels.len {
+    if labels.*[i].key == key {
+      labels.*[i].value = value
+      return
+    }
+  }
+  #push(labels, .{ key: key, value: value })
+}
+
+fn k8s_upsert_env(env: *[..]K8sEnvVar, entry: K8sEnvVar) in region {
+  for i in 0..env.len {
+    if env.*[i].key == entry.key && env.*[i].is_secret == entry.is_secret {
+      env.*[i] = entry
+      return
+    }
+  }
+  #push(env, entry)
+}
+
+fn k8s_flush_env_ref(
+  env: *[..]K8sEnvVar,
+  cur_env_key: *str,
+  in_secret_ref: *bool,
+  in_cm_ref: *bool,
+  ref_name: *str,
+  ref_key: *str,
+) in region {
+  if cur_env_key.*.len > 0 && ref_name.*.len > 0 {
+    if in_secret_ref.* {
+      sname := if ref_key.*.len > 0 { strings.format("{}_{}", ref_name.*, ref_key.*) } else { ref_name.* }
+      k8s_upsert_env(env, .{ key: cur_env_key.*, is_secret: true, secret_name: sname })
+    } else if in_cm_ref.* {
+      cmv := if ref_key.*.len > 0 { strings.format("__CM__:{}:{}", ref_name.*, ref_key.*) } else { strings.format("__CM__:{}", ref_name.*) }
+      k8s_upsert_env(env, .{ key: cur_env_key.*, value: cmv })
+    }
+  }
+  ref_name.* = ""
+  ref_key.* = ""
 }
 
 pub fn is_k8s_yaml(src: str) bool {
@@ -362,7 +420,7 @@ fn parse_k8s_doc(
   }
 
   if kind == "ConfigMap" {
-    cm := K8sConfigMap{ name: name }
+    cm := K8sConfigMap{ namespace: namespace, name: name }
     in_data := false
     data_indent: usize = 0
     for ln in lines[..] {
@@ -393,7 +451,7 @@ fn parse_k8s_doc(
   }
 
   if kind == "Service" {
-    sp := K8sServicePort{ service_name: name }
+    sp := K8sServicePort{ namespace: namespace, service_name: name }
     in_sel := false
     sel_ind: usize = 0
     for ln in lines[..] {
@@ -445,7 +503,9 @@ fn parse_k8s_doc(
       if !ok { continue }
       if k == "tls" { has_tls = true }
       if k == "host" && v.len > 0 { cur_host = v }
-      if k == "path" && v.len > 0 { cur_path = v }
+      if k == "path" && v.len > 0 {
+        cur_path = if v[0] == '/' { v } else { strings.format("/{}", v) }
+      }
       if k == "service" {
         in_service = true
         svc_ind = ind
@@ -463,6 +523,7 @@ fn parse_k8s_doc(
         if ind <= svc_ind {
           if svc_name.len > 0 && cur_host.len > 0 {
             #push(ingresses, .{
+              namespace: namespace,
               target_service: svc_name,
               host: cur_host,
               path: cur_path,
@@ -479,6 +540,7 @@ fn parse_k8s_doc(
     }
     if svc_name.len > 0 && cur_host.len > 0 {
       #push(ingresses, .{
+        namespace: namespace,
         target_service: svc_name,
         host: cur_host,
         path: cur_path,
@@ -504,6 +566,8 @@ fn parse_k8s_doc(
   cur_env_key: str = ""
   in_secret_ref := false
   in_cm_ref := false
+  ref_name: str = ""
+  ref_key: str = ""
   in_cmd := false
   cmd_ind: usize = 0
   in_probe := false
@@ -511,6 +575,10 @@ fn parse_k8s_doc(
   in_labels := false
   labels_ind: usize = 0
   in_containers := false
+  containers_ind: usize = 0
+  container_item_ind: usize = 0
+  in_init_containers := false
+  init_containers_ind: usize = 0
 
   for ln in lines[..] {
     ind := k8s_indent_of(ln)
@@ -518,14 +586,23 @@ fn parse_k8s_doc(
     is_list_item := strings.starts_with(trimmed, "- ")
     body := if is_list_item { strings.trim(trimmed[2..]) } else { trimmed }
 
+    // Skip `initContainers:` blocks completely so they never overwrite main container image/CPU/memory.
+    if in_init_containers {
+      if ind < init_containers_ind || (ind == init_containers_ind && !is_list_item) {
+        in_init_containers = false
+      } else {
+        continue
+      }
+    }
+
     // Command/args list items
     if in_cmd {
-      if ind > cmd_ind && is_list_item {
+      if ind >= cmd_ind && is_list_item {
         val := k8s_strip_quotes(body)
         if val.len > 0 { #push(&wl.cmd, val) }
         continue
       }
-      if ind <= cmd_ind { in_cmd = false }
+      if ind < cmd_ind || (ind == cmd_ind && !is_list_item) { in_cmd = false }
     }
 
     kv := k8s_split_kv(body)
@@ -534,13 +611,53 @@ fn parse_k8s_doc(
     ok := kv.ok
     if !ok { continue }
 
-    if in_env && ind <= env_ind && !is_list_item {
+    if in_containers && (ind < containers_ind || (ind == containers_ind && !is_list_item)) {
+      k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
+      in_containers = false
       in_env = false
       in_secret_ref = false
       in_cm_ref = false
+      in_probe = false
+      cur_env_key = ""
+    }
+
+    if in_containers && is_list_item {
+      if container_item_ind == 0 {
+        container_item_ind = ind
+      } else if ind == container_item_ind {
+        // Starting a new container (e.g. sidecar): reset env/probe/cmd state cleanly.
+        k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
+        in_env = false
+        in_secret_ref = false
+        in_cm_ref = false
+        in_probe = false
+        in_cmd = false
+        cur_env_key = ""
+      }
+    }
+
+    if in_env && (ind < env_ind || (ind == env_ind && !is_list_item)) {
+      k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
+      in_env = false
+      in_secret_ref = false
+      in_cm_ref = false
+      cur_env_key = ""
     }
     if in_probe && ind <= probe_ind { in_probe = false }
     if in_labels && ind <= labels_ind { in_labels = false }
+
+    if k == "initContainers" {
+      k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
+      in_init_containers = true
+      init_containers_ind = ind
+      in_env = false
+      in_secret_ref = false
+      in_cm_ref = false
+      in_probe = false
+      in_cmd = false
+      cur_env_key = ""
+      continue
+    }
 
     if k == "labels" && !in_containers {
       in_labels = true
@@ -548,12 +665,14 @@ fn parse_k8s_doc(
       continue
     }
     if in_labels && ind > labels_ind && v.len > 0 {
-      #push(&wl.labels, .{ key: k, value: v })
+      k8s_upsert_label(&wl.labels, k, v)
       continue
     }
 
     if k == "containers" {
       in_containers = true
+      containers_ind = ind
+      container_item_ind = 0
       continue
     }
     if k == "replicas" && !in_containers {
@@ -592,55 +711,47 @@ fn parse_k8s_doc(
       continue
     }
     if k == "env" {
+      k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
       in_env = true
       env_ind = ind
       cur_env_key = ""
       in_secret_ref = false
       in_cm_ref = false
+      ref_name = ""
+      ref_key = ""
       continue
     }
     if in_env {
       if k == "name" && is_list_item {
+        k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
         cur_env_key = v
         in_secret_ref = false
         in_cm_ref = false
         continue
       }
-      if k == "value" && cur_env_key.len > 0 {
-        #push(&wl.env, .{ key: cur_env_key, value: v })
+      if k == "value" && cur_env_key.len > 0 && !in_secret_ref && !in_cm_ref {
+        k8s_upsert_env(&wl.env, .{ key: cur_env_key, value: v })
         cur_env_key = ""
         continue
       }
       if k == "secretKeyRef" {
+        k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
         in_secret_ref = true
         in_cm_ref = false
         continue
       }
       if k == "configMapKeyRef" {
+        k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
         in_cm_ref = true
         in_secret_ref = false
         continue
       }
-      if in_secret_ref && k == "name" && cur_env_key.len > 0 {
-        #push(&wl.env, .{ key: cur_env_key, is_secret: true, secret_name: v })
+      if (in_secret_ref || in_cm_ref) && k == "name" {
+        ref_name = v
         continue
       }
-      if in_secret_ref && k == "key" && wl.env.len > 0 {
-        last := &wl.env[wl.env.len - 1]
-        if last.is_secret {
-          last.secret_name = strings.format("{}_{}", last.secret_name, v)
-        }
-        continue
-      }
-      if in_cm_ref && k == "name" && cur_env_key.len > 0 {
-        #push(&wl.env, .{ key: cur_env_key, value: strings.format("__CM__:{}", v) })
-        continue
-      }
-      if in_cm_ref && k == "key" && wl.env.len > 0 {
-        last := &wl.env[wl.env.len - 1]
-        if strings.starts_with(last.value, "__CM__:") {
-          last.value = strings.format("{}:{}", last.value, v)
-        }
+      if (in_secret_ref || in_cm_ref) && k == "key" {
+        ref_key = v
         continue
       }
       continue
@@ -666,7 +777,9 @@ fn parse_k8s_doc(
       continue
     }
     if in_probe {
-      if k == "path" && wl.health_path.len == 0 { wl.health_path = v }
+      if k == "path" && wl.health_path.len == 0 && v.len > 0 {
+        wl.health_path = if v[0] == '/' { v } else { strings.format("/{}", v) }
+      }
       if k == "port" && wl.health_port == 0 { wl.health_port = parse.value<u16>(v) catch 0 }
       continue
     }
@@ -679,6 +792,7 @@ fn parse_k8s_doc(
       continue
     }
   }
+  k8s_flush_env_ref(&wl.env, &cur_env_key, &in_secret_ref, &in_cm_ref, &ref_name, &ref_key)
 
   if wl.image.len > 0 {
     wl_slot := #alloc(K8sWorkload)
@@ -724,6 +838,7 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
   }
 
   // Resolve ConfigMap env refs, Service ports, and Ingress routes onto target workloads
+  // with namespace scoping (preferring exact namespace match, falling back only when namespace is omitted).
   for wi in 0..workloads.len {
     w := workloads[wi]
     for ei in 0..w.env.len {
@@ -734,45 +849,63 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
         if col < rest.len {
           cm_name := rest[..col]
           cm_key := rest[col + 1..]
-          for cm in configmaps[..] {
-            if cm.name == cm_name {
+          resolved := false
+          for pass in 0..2 {
+            if resolved { break }
+            for cm in configmaps[..] {
+              if cm.name != cm_name { continue }
+              ns_ok := if pass == 0 { cm.namespace == w.namespace } else { cm.namespace.len == 0 || w.namespace.len == 0 }
+              if !ns_ok { continue }
               for pair in cm.entries[..] {
                 if pair.key == cm_key {
                   ev.value = pair.value
+                  resolved = true
                   break
                 }
               }
+              if resolved { break }
             }
           }
         }
       }
     }
 
-    // Match Services targeting this workload
-    for s in services[..] {
-      matches := s.service_name == w.name || s.selector_app == w.name
-      if matches && w.ports.len == 0 && s.target_port > 0 {
-        #push(&w.ports, s.target_port)
+    // Match Services targeting this workload (namespace-scoped).
+    for pass in 0..2 {
+      if w.ports.len > 0 { break }
+      for s in services[..] {
+        ns_ok := if pass == 0 { s.namespace == w.namespace } else { s.namespace.len == 0 || w.namespace.len == 0 }
+        if !ns_ok { continue }
+        matches := s.service_name == w.name || s.selector_app == w.name
+        if matches && w.ports.len == 0 && s.target_port > 0 {
+          #push(&w.ports, s.target_port)
+        }
       }
     }
 
-    // Match Ingresses targeting this workload (directly or via Service)
-    for ing in ingresses[..] {
-      matches := ing.target_service == w.name
-      if !matches {
-        for s in services[..] {
-          if s.service_name == ing.target_service && s.selector_app == w.name {
-            matches = true
-            break
+    // Match Ingresses targeting this workload (directly or via Service, namespace-scoped).
+    for pass in 0..2 {
+      if w.ingress_host.len > 0 { break }
+      for ing in ingresses[..] {
+        ns_ok := if pass == 0 { ing.namespace == w.namespace } else { ing.namespace.len == 0 || w.namespace.len == 0 }
+        if !ns_ok { continue }
+        matches := ing.target_service == w.name
+        if !matches {
+          for s in services[..] {
+            s_ns_ok := if pass == 0 { s.namespace == w.namespace && (s.namespace == ing.namespace || s.namespace.len == 0 || ing.namespace.len == 0) } else { (s.namespace == w.namespace || s.namespace.len == 0 || w.namespace.len == 0) && (s.namespace == ing.namespace || s.namespace.len == 0 || ing.namespace.len == 0) }
+            if s_ns_ok && s.service_name == ing.target_service && s.selector_app == w.name {
+              matches = true
+              break
+            }
           }
         }
-      }
-      if matches && w.ingress_host.len == 0 {
-        w.ingress_host = ing.host
-        w.ingress_path = ing.path
-        w.ingress_port = ing.port
-        if w.ingress_port == 0 && w.ports.len > 0 { w.ingress_port = w.ports[0] }
-        w.ingress_tls = ing.tls
+        if matches && w.ingress_host.len == 0 {
+          w.ingress_host = ing.host
+          w.ingress_path = ing.path
+          w.ingress_port = ing.port
+          if w.ingress_port == 0 && w.ports.len > 0 { w.ingress_port = w.ports[0] }
+          w.ingress_tls = ing.tls
+        }
       }
     }
   }
@@ -789,27 +922,44 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
     }
     strings.push(&b, "\n")
   }
-  strings.push_format(&b, "name = {}\n", cname)
+  strings.push_format(&b, "name = {}\n", dcf_quote_str(cname))
   strings.push(&b, "provider = local\n\nworkloads {\n")
 
   for wi in 0..workloads.len {
     w := workloads[wi]
     wkey := k8s_safe_ident(w.name)
-    if k8s_needs_quote(wkey) {
-      strings.push_format(&b, "  {} {{\n", dcf_quote_str(wkey))
+    has_dup_name := false
+    for wj in 0..workloads.len {
+      if wj != wi && k8s_safe_ident(workloads[wj].name) == wkey {
+        has_dup_name = true
+        break
+      }
+    }
+    map_key := wkey
+    if has_dup_name {
+      wns := if w.namespace.len > 0 { w.namespace } else { "default" }
+      map_key = strings.format("{}/{}", k8s_safe_ident(wns), wkey)
+    }
+    if k8s_needs_quote(map_key) {
+      strings.push_format(&b, "  {} {{\n", dcf_quote_str(map_key))
     } else {
-      strings.push_format(&b, "  {} {{\n", wkey)
+      strings.push_format(&b, "  {} {{\n", map_key)
+    }
+    if has_dup_name {
+      strings.push_format(&b, "    name = {}\n", dcf_quote_str(wkey))
     }
     if w.namespace.len > 0 && w.namespace != "default" {
       strings.push_format(&b, "    namespace = {}\n", dcf_quote_str(w.namespace))
     }
     if w.kind == "DaemonSet" {
       strings.push(&b, "    mode = daemon\n")
-    } else if w.kind == "Job" {
+    } else if w.kind == "Job" || w.kind == "CronJob" {
       strings.push(&b, "    mode = job\n")
     }
     strings.push_format(&b, "    image = {}\n", dcf_quote_str(w.image))
-    if w.replicas != 1 && w.kind != "DaemonSet" && w.kind != "Job" {
+    if w.kind == "CronJob" {
+      strings.push(&b, "    replicas = 0\n")
+    } else if w.replicas != 1 && w.kind != "DaemonSet" && w.kind != "Job" {
       strings.push_format(&b, "    replicas = {}\n", w.replicas)
     }
     if w.cmd.len > 0 {
@@ -991,7 +1141,10 @@ pub fn import_helm_chart(
   ) catch {
     return .{ ok: false, error: "failed to execute `helm template`" }
   }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+  if cap.timed_out {
+    return .{ ok: false, error: "helm template timed out after 60s" }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
     return .{ ok: false, error: strings.format("helm template failed: {}", strings.trim(cap.errors)) }
   }
   return import_k8s_yaml_source(cap.output, rel)

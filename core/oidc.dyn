@@ -8,6 +8,7 @@ use "core/crypto/p256"
 use "core/crypto/rsa"
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -43,6 +44,7 @@ pub nocopy struct OidcVerifier {
   keys_cache: OidcKeysCache,
   fetched_at: i64,
   last_attempt_at: i64,
+  last_kid_miss_at: i64,
   refresh_in_progress: bool,
   lock: sync.Mutex,
 }
@@ -128,8 +130,20 @@ fn oidc_discovered_jwks_url_allowed(issuer: str, jwks_url: str) bool {
     // Only permit http:// jwks_uri when the configured issuer is itself loopback http:// and origin matches.
     if iss_ep.tls || !oidc_is_loopback_host(iss_ep.host) || !oidc_is_loopback_host(jwks_ep.host) { return false }
   }
+  // Allow standard cross-host JWKS endpoints for Google and Microsoft Entra ID issuers.
+  if iss_ep.tls && jwks_ep.tls && jwks_ep.port == 443 {
+    if strings.equal_ascii_fold(iss_ep.host, "accounts.google.com") &&
+      strings.equal_ascii_fold(jwks_ep.host, "www.googleapis.com") {
+      return true
+    }
+    if (strings.equal_ascii_fold(iss_ep.host, "login.microsoftonline.com") ||
+      strings.equal_ascii_fold(iss_ep.host, "sts.windows.net")) &&
+      strings.equal_ascii_fold(jwks_ep.host, "login.microsoftonline.com") {
+      return true
+    }
+  }
   // Require origin match (scheme + host + port) on discovered jwks_uri.
-  return jwks_ep.tls == iss_ep.tls && jwks_ep.host == iss_ep.host && jwks_ep.port == iss_ep.port
+  return jwks_ep.tls == iss_ep.tls && strings.equal_ascii_fold(jwks_ep.host, iss_ep.host) && jwks_ep.port == iss_ep.port
 }
 
 fn oidc_http_get(url: str, allow_local_file: bool) str in region {
@@ -146,10 +160,10 @@ fn oidc_http_get(url: str, allow_local_file: bool) str in region {
       return ""
     }
   }
-  insec_env := process.environment("DESK_TLS_INSECURE") catch ""
+  insec_env := process.environment("DESK_OIDC_INSECURE_TLS") catch ""
   tls_verify := insec_env != "1"
   empty_hdrs: [0]http.Header
-  resp := native_http_do("GET", url, empty_hdrs[..], "", tls_verify, 10) catch { return "" }
+  resp := native_http_do_no_redirect("GET", url, empty_hdrs[..], "", tls_verify, 10) catch { return "" }
   if !resp.ok || resp.status < 200 || resp.status >= 300 { return "" }
   return #cast(str, resp.body)
 }
@@ -208,13 +222,23 @@ fn oidc_refresh_jwks(v: *OidcVerifier, force: bool) bool {
     sync.unlock(&v.lock)
     return has_keys
   }
-  if v.last_attempt_at > 0 && now - v.last_attempt_at < 5 {
-    has_keys := v.keys_cache.keys.len > 0
-    sync.unlock(&v.lock)
-    return has_keys
+  if force {
+    // Separate unknown-kid throttle so unauthenticated random-kid spam cannot starve scheduled TTL refreshes.
+    if v.last_kid_miss_at > 0 && now - v.last_kid_miss_at < 5 {
+      has_keys := v.keys_cache.keys.len > 0
+      sync.unlock(&v.lock)
+      return has_keys
+    }
+    v.last_kid_miss_at = now
+  } else {
+    if v.last_attempt_at > 0 && now - v.last_attempt_at < 5 {
+      has_keys := v.keys_cache.keys.len > 0
+      sync.unlock(&v.lock)
+      return has_keys
+    }
+    v.last_attempt_at = now
   }
   v.refresh_in_progress = true
-  v.last_attempt_at = now
   url_len = copy_str_to_buf(url_buf[..], v.keys_cache.resolved_jwks_url)
   sync.unlock(&v.lock)
 
@@ -234,6 +258,8 @@ fn oidc_refresh_jwks(v: *OidcVerifier, force: bool) bool {
           cand_uri := json.get<str>(droot, "jwks_uri") catch ""
           if oidc_discovered_jwks_url_allowed(v.cfg.issuer, cand_uri) {
             jwks_url = cand_uri
+          } else if cand_uri.len > 0 {
+            console.eprintln("desk oidc: rejected discovered jwks_uri '{}' (cross-origin with issuer '{}'; configure --oidc-jwks-url explicitly if intended)", cand_uri, v.cfg.issuer)
           }
         }
       }
@@ -472,7 +498,24 @@ fn verify_jwt_with_keys_impl(
   // Strictly require a positive `exp` claim (reject non-expiring JWTs).
   exp := json.get<i64>(pay, "exp") catch 0
   if exp <= 0 { return .{ ok: false } }
-  nbf := json.get<i64>(pay, "nbf") catch 0
+  // If `nbf` is present and non-null, it MUST parse as a valid NumericDate (fail closed on malformed nbf).
+  nbf: i64 = 0
+  nbf_node := json.object_get(pay, "nbf")
+  if !json.is_missing(nbf_node) && !json.is_null(nbf_node) {
+    nbf_ok := true
+    nbf = json.as<i64>(nbf_node) catch {
+      fval := json.as<f64>(nbf_node) catch {
+        nbf_ok = false
+        break 0.0
+      }
+      if !nbf_ok || fval < 0.0 || fval > 9007199254740991.0 || fval != fval {
+        nbf_ok = false
+        break 0
+      }
+      break #cast(i64, fval)
+    }
+    if !nbf_ok || nbf < 0 { return .{ ok: false } }
+  }
   jti := json.get<str>(pay, "jti") catch ""
   claim_name := cfg.subject_claim
   if claim_name.len == 0 { claim_name = "sub" }
@@ -484,10 +527,11 @@ fn verify_jwt_with_keys_impl(
   }
   if subj.len == 0 { return .{ ok: false } }
 
-  if now_secs > exp + 30 {
+  // Overflow-safe clock-skew checks (30s leeway).
+  if now_secs > exp && now_secs - exp > 30 {
     return .{ ok: false, subject: #clone(subj), jti: #clone(jti), expires_at: exp }
   }
-  if nbf > 0 && now_secs + 30 < nbf { return .{ ok: false } }
+  if nbf > 0 && nbf > now_secs && nbf - now_secs > 30 { return .{ ok: false } }
 
   return .{
     ok: true,

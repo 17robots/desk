@@ -35,6 +35,7 @@ fn claim_schedule_run_in_store(_ctx: rawptr, store: *const StateStore, ns: str, 
 
 // The start of the latest minute in [since_unix, now_unix] that `cron` matches (UTC), or -1.
 pub fn latest_cron_minute(cron: str, since_unix: i64, now_unix: i64) i64 {
+  if now_unix < since_unix { return -1 }
   lo := since_unix - (since_unix % 60)
   m := now_unix - (now_unix % 60)
   for m >= lo {
@@ -186,14 +187,99 @@ pub fn run_due_schedules(store: *const StateStore, cluster: *const ClusterSpec, 
   return due.len
 }
 
+const MaxDialRotBackoffs: usize = 64
+
+struct DialRotBackoffEntry {
+  key: [256]u8,
+  key_len: usize,
+  failures: u32,
+  next_retry_at: i64,
+}
+
+g_dial_rot_lock: sync.Mutex
+g_dial_rot_entries: [MaxDialRotBackoffs]DialRotBackoffEntry
+g_dial_rot_len: usize
+
+fn dial_rot_backoff_held(store: *const StateStore, ns: str, name: str, now: i64) bool {
+  region scratch {
+    k := autoscale_cd_key(store, ns, name)
+    if k.len > 256 { k = k[k.len - 256..] }
+    sync.lock(&g_dial_rot_lock)
+    defer sync.unlock(&g_dial_rot_lock)
+    for i in 0..g_dial_rot_len {
+      e := &g_dial_rot_entries[i]
+      if #cast(str, e.key[..e.key_len]) == k {
+        return e.next_retry_at > now
+      }
+    }
+    return false
+  }
+}
+
+fn dial_rot_backoff_record_failure(store: *const StateStore, ns: str, name: str, now: i64) {
+  region scratch {
+    k := autoscale_cd_key(store, ns, name)
+    if k.len > 256 { k = k[k.len - 256..] }
+    sync.lock(&g_dial_rot_lock)
+    defer sync.unlock(&g_dial_rot_lock)
+    slot := g_dial_rot_len
+    found := false
+    for i in 0..g_dial_rot_len {
+      if #cast(str, g_dial_rot_entries[i].key[..g_dial_rot_entries[i].key_len]) == k {
+        slot = i
+        found = true
+        break
+      }
+    }
+    if !found {
+      if slot >= MaxDialRotBackoffs {
+        slot = 0
+        for i in 1..MaxDialRotBackoffs {
+          if g_dial_rot_entries[i].next_retry_at < g_dial_rot_entries[slot].next_retry_at { slot = i }
+        }
+      } else {
+        g_dial_rot_len += 1
+      }
+      for j in 0..k.len { g_dial_rot_entries[slot].key[j] = k[j] }
+      g_dial_rot_entries[slot].key_len = k.len
+      g_dial_rot_entries[slot].failures = 0
+    }
+    fails := g_dial_rot_entries[slot].failures + 1
+    g_dial_rot_entries[slot].failures = fails
+    shift: u32 = if fails > 5 { 5 } else { fails - 1 }
+    delay: i64 = 10 << #cast(u64, shift)
+    if delay > 300 { delay = 300 }
+    g_dial_rot_entries[slot].next_retry_at = now + delay
+  }
+}
+
+fn dial_rot_backoff_clear(store: *const StateStore, ns: str, name: str) {
+  region scratch {
+    k := autoscale_cd_key(store, ns, name)
+    if k.len > 256 { k = k[k.len - 256..] }
+    sync.lock(&g_dial_rot_lock)
+    defer sync.unlock(&g_dial_rot_lock)
+    for i in 0..g_dial_rot_len {
+      if #cast(str, g_dial_rot_entries[i].key[..g_dial_rot_entries[i].key_len]) == k {
+        last := g_dial_rot_len - 1
+        if i != last { g_dial_rot_entries[i] = g_dial_rot_entries[last] }
+        g_dial_rot_len -= 1
+        return
+      }
+    }
+  }
+}
+
 // Watches `dial://` secret versions referenced by workloads and triggers an automatic rolling restart
 // whenever a secret rotates in `dial` (e.g. v1 -> v2) — preventing stale in-memory secrets!
 pub fn check_dial_secret_rotations_once(store: *const StateStore, cluster: *const ClusterSpec) usize in region {
   if !has_dial_configured() { return 0 }
+  now := now_unix_secs()
   restarted: usize = 0
   for i in 0..cluster.workloads.len {
     region scratch {
       w := &cluster.workloads[i]
+      if dial_rot_backoff_held(store, w.namespace, w.name, now) { continue }
       fp := compute_workload_dial_secret_fingerprint(w)
       if fp.len == 0 { continue }
       prev := get_secret_version_fp(store, w.namespace, w.name)
@@ -207,7 +293,10 @@ pub fn check_dial_secret_rotations_once(store: *const StateStore, cluster: *cons
       res := restart_workload(store, w.namespace, w.name)
       if res.ok {
         put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
+        dial_rot_backoff_clear(store, w.namespace, w.name)
         restarted += 1
+      } else {
+        dial_rot_backoff_record_failure(store, w.namespace, w.name, now)
       }
     }
   }
@@ -342,7 +431,8 @@ pub fn autoscale_cluster_once(store: *const StateStore, cluster: *const ClusterS
 
     for item in work[..] {
       w := &cluster.workloads[item.wl_idx]
-      running_n: u32 = 0
+      actual_running := #cast(u32, item.oci_len + item.proc_len)
+      sampled_n: u32 = 0
       total_cpu: u32 = 0
       total_mem: u64 = 0
       for j in 0..item.oci_len {
@@ -350,7 +440,7 @@ pub fn autoscale_cluster_once(store: *const StateStore, cluster: *const ClusterS
         if idx < all_oci_metrics.len && all_oci_metrics[idx].ok {
           total_cpu += all_oci_metrics[idx].cpu_pct
           total_mem += all_oci_metrics[idx].mem_mib
-          running_n += 1
+          sampled_n += 1
         }
       }
       for j in 0..item.proc_len {
@@ -360,13 +450,13 @@ pub fn autoscale_cluster_once(store: *const StateStore, cluster: *const ClusterS
           if m.ok {
             total_cpu += m.cpu_pct
             total_mem += m.mem_mib
-            running_n += 1
+            sampled_n += 1
           }
         }
       }
-      if running_n == 0 { continue }
-      avg_cpu := total_cpu / running_n
-      avg_mem := #cast(u32, total_mem / running_n)
+      if actual_running == 0 || sampled_n == 0 { continue }
+      avg_cpu := total_cpu / sampled_n
+      avg_mem := #cast(u32, total_mem / sampled_n)
       target := #cast(u32, w.scale.target_cpu)
       if target == 0 { target = 70 }
       mem_t := w.scale.target_memory_mib
@@ -375,27 +465,28 @@ pub fn autoscale_cluster_once(store: *const StateStore, cluster: *const ClusterS
       max_r := w.scale.max
       if max_r < min_r { max_r = min_r }
       scale_up := avg_cpu > target || (mem_t > 0 && avg_mem > mem_t)
-      scale_down := avg_cpu < target / 2 && (mem_t == 0 || avg_mem < mem_t / 2)
+      // Do not scale down on incomplete metric samples (partial metric failures).
+      scale_down := sampled_n == actual_running && avg_cpu < target / 2 && (mem_t == 0 || avg_mem < mem_t / 2)
 
-      desired := running_n
-      if running_n < min_r {
+      desired := actual_running
+      if actual_running < min_r {
         desired = min_r
-      } else if max_r > 0 && running_n > max_r {
+      } else if max_r > 0 && actual_running > max_r {
         desired = max_r
-      } else if scale_up && running_n < max_r {
-        desired = running_n + 1
-      } else if scale_down && running_n > min_r {
-        desired = running_n - 1
+      } else if scale_up && actual_running < max_r {
+        desired = actual_running + 1
+      } else if scale_down && actual_running > min_r {
+        desired = actual_running - 1
       }
       if desired < min_r { desired = min_r }
       if max_r > 0 && desired > max_r { desired = max_r }
 
-      if desired != running_n {
+      if desired != actual_running {
         region scale_mem {
           res := scale_workload(store, w.namespace, w.name, desired)
           if res.ok {
             autoscale_record_scaled(store, w.namespace, w.name, now)
-            record_event(store, w.namespace, w.name, "autoscale", strings.format("avg_cpu={}% avg_mem={}MiB target_cpu={}% scaled {} -> {}", avg_cpu, avg_mem, target, running_n, desired)) catch {}
+            record_event(store, w.namespace, w.name, "autoscale", strings.format("avg_cpu={}% avg_mem={}MiB target_cpu={}% scaled {} -> {}", avg_cpu, avg_mem, target, actual_running, desired)) catch {}
             changes += 1
           }
         }

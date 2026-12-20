@@ -9,7 +9,7 @@
 Install `desk`'s schemas once:
 ```bash
 desk schemas
-# -> writes ~/.desk/schemas/{cluster,workload,probe,rbac,resource}.schema.dcf
+# -> writes ~/.desk/schemas/{cluster,workload,probe,rbac,resource,federation}.schema.dcf
 # -> writes ~/.desk/schemas/operators/{postgres,redis}.schema.dcf
 ```
 

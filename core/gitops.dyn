@@ -19,15 +19,57 @@ pub struct GitOpsSyncResult {
 fn run_git(args: []const str) process.CapturedText!io.IoErr in region {
   git_exe := resolve_executable("git")
   if git_exe.len == 0 { fail .NotFound }
-  argv := #alloc([]str, args.len + 1)
+  // Harden every git subprocess against malicious repository hooks, fsmonitor, submodules, and ext:: transport.
+  argv := #alloc([]str, args.len + 9)
   argv[0] = git_exe
-  for i in 0..args.len { argv[i + 1] = args[i] }
+  argv[1] = "-c"
+  argv[2] = "core.hooksPath=/dev/null"
+  argv[3] = "-c"
+  argv[4] = "core.fsmonitor=false"
+  argv[5] = "-c"
+  argv[6] = "submodule.recurse=false"
+  argv[7] = "-c"
+  argv[8] = "protocol.ext.allow=never"
+  for i in 0..args.len { argv[i + 9] = args[i] }
   return try process.capture_text(
     git_exe,
     argv,
     .{ environment: inherit_base_env(), group: true },
     .{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
   )
+}
+
+// Redacts embedded `user:pass@` or `token@` credentials from URLs in git stderr/messages.
+fn git_redact_creds(s: str) str in region {
+  if !strings.contains(s, "://") || !strings.contains(s, "@") { return s }
+  b := strings.Builder{}
+  pos: usize = 0
+  for pos < s.len {
+    rel := strings.find(s[pos..], "://") catch s.len
+    if rel >= s.len {
+      strings.push(&b, s[pos..])
+      break
+    }
+    scheme_end := pos + rel + 3
+    strings.push(&b, s[pos..scheme_end])
+    // Scan authority until '/', whitespace, quote, or end.
+    auth_end := scheme_end
+    at_pos := s.len
+    for auth_end < s.len {
+      c := s[auth_end]
+      if c == '/' || c <= 0x20 || c == '\'' || c == '"' || c == '>' { break }
+      if c == '@' { at_pos = auth_end }
+      auth_end += 1
+    }
+    if at_pos < auth_end {
+      strings.push(&b, "***@")
+      strings.push(&b, s[at_pos + 1..auth_end])
+    } else {
+      strings.push(&b, s[scheme_end..auth_end])
+    }
+    pos = auth_end
+  }
+  return strings.text(&b)
 }
 
 fn git_has_control_or_ws(s: str) bool {
@@ -37,14 +79,45 @@ fn git_has_control_or_ws(s: str) bool {
   return false
 }
 
+fn git_valid_authority(rest: str) bool {
+  if rest.len == 0 || rest[0] == '-' { return false }
+  slash := strings.find_byte(rest, '/') catch rest.len
+  auth := rest[..slash]
+  if auth.len == 0 || auth[0] == '-' { return false }
+  at := auth.len
+  for i in 0..auth.len {
+    if auth[i] == '@' { at = i }
+  }
+  host := if at < auth.len { auth[at + 1..] } else { auth }
+  if host.len == 0 || host[0] == '-' { return false }
+  return true
+}
+
 fn git_valid_repo_url(url: str) bool {
   if url.len == 0 || url[0] == '-' || git_has_control_or_ws(url) { return false }
-  if strings.starts_with(url, "https://") { return url.len > 8 && url[8] != '-' }
-  if strings.starts_with(url, "http://") { return url.len > 7 && url[7] != '-' }
-  if strings.starts_with(url, "ssh://") { return url.len > 6 && url[6] != '-' }
-  if strings.starts_with(url, "git@") { return url.len > 4 && url[4] != '-' && strings.contains(url[4..], ":") }
-  if strings.starts_with(url, "file:///") { return url.len > 8 && !strings.contains(url, "::") }
-  // Reject any other scheme (e.g. ext::, fd::, git://)
+  if strings.starts_with(url, "https://") { return git_valid_authority(url[8..]) }
+  if strings.starts_with(url, "http://") { return git_valid_authority(url[7..]) }
+  if strings.starts_with(url, "ssh://") { return git_valid_authority(url[6..]) }
+  if strings.starts_with(url, "git@") {
+    rest := url[4..]
+    colon := strings.find_byte(rest, ':') catch rest.len
+    if colon == 0 || colon >= rest.len { return false }
+    host := rest[..colon]
+    path := rest[colon + 1..]
+    if host[0] == '-' || strings.contains(host, "@") || path.len == 0 || path[0] == '-' { return false }
+    return true
+  }
+  // Reject file:// (unless explicitly opted in via DESK_ALLOW_FILE_GITOPS=1) and any other scheme (ext::, fd::, git://).
+  if strings.starts_with(url, "file://") {
+    allow_file := false
+    region scratch {
+      allow_file = (process.environment("DESK_ALLOW_FILE_GITOPS") catch "") == "1"
+    }
+    if allow_file {
+      return strings.starts_with(url, "file:///") && url.len > 8 && !strings.contains(url, "::")
+    }
+    return false
+  }
   if strings.contains(url, "://") || strings.contains(url, "::") { return false }
   // Explicit local path without '-' prefix: disallow ':' before the first '/' (prevents host:path / ext::)
   for c in url {
@@ -77,8 +150,19 @@ pub fn gitops_sync_once(
   manifest_rel_path: str,
   checkout_dir: str,
 ) GitOpsSyncResult in region {
+  return gitops_sync_once_cached(store, repo_url, branch, manifest_rel_path, checkout_dir, "")
+}
+
+fn gitops_sync_once_cached(
+  store: *const StateStore,
+  repo_url: str,
+  branch: str,
+  manifest_rel_path: str,
+  checkout_dir: str,
+  last_commit: str,
+) GitOpsSyncResult in region {
   if !git_valid_repo_url(repo_url) {
-    return .{ ok: false, error: strings.format("invalid gitops repo URL '{}'", printable_name(repo_url)) }
+    return .{ ok: false, error: strings.format("invalid gitops repo URL '{}'", printable_name(git_redact_creds(repo_url))) }
   }
   if !git_valid_branch(branch) {
     return .{ ok: false, error: strings.format("invalid gitops branch '{}'", printable_name(branch)) }
@@ -96,11 +180,11 @@ pub fn gitops_sync_once(
     if parent.len > 0 && parent != "." {
       fs.make_directory_all(parent) catch {}
     }
-    cap := run_git(["-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--branch", branch, "--", repo_url, checkout_dir]) catch {
+    cap := run_git(["clone", "--depth", "1", "--branch", branch, "--", repo_url, checkout_dir]) catch {
       return .{ ok: false, error: "git clone failed to spawn" }
     }
     if !cap.exit.finished || cap.exit.code != 0 {
-      return .{ ok: false, error: strings.format("git clone failed: {}", strings.trim(cap.errors)) }
+      return .{ ok: false, error: strings.format("git clone failed: {}", git_redact_creds(strings.trim(cap.errors))) }
     }
   } else {
     // Keep remote origin aligned if repo_url changed.
@@ -111,20 +195,20 @@ pub fn gitops_sync_once(
         return .{ ok: false, error: "git remote set-url failed to spawn" }
       }
       if !set_cap.exit.finished || set_cap.exit.code != 0 {
-        return .{ ok: false, error: strings.format("git remote set-url failed: {}", strings.trim(set_cap.errors)) }
+        return .{ ok: false, error: strings.format("git remote set-url failed: {}", git_redact_creds(strings.trim(set_cap.errors))) }
       }
     }
-    fcap := run_git(["-C", checkout_dir, "-c", "protocol.ext.allow=never", "fetch", "--", "origin", branch]) catch {
+    fcap := run_git(["-C", checkout_dir, "fetch", "--", "origin", branch]) catch {
       return .{ ok: false, error: "git fetch failed to spawn" }
     }
     if !fcap.exit.finished || fcap.exit.code != 0 {
-      return .{ ok: false, error: strings.format("git fetch failed: {}", strings.trim(fcap.errors)) }
+      return .{ ok: false, error: strings.format("git fetch failed: {}", git_redact_creds(strings.trim(fcap.errors))) }
     }
     rcap := run_git(["-C", checkout_dir, "reset", "--hard", "FETCH_HEAD"]) catch {
       return .{ ok: false, error: "git reset failed to spawn" }
     }
     if !rcap.exit.finished || rcap.exit.code != 0 {
-      return .{ ok: false, error: strings.format("git reset failed: {}", strings.trim(rcap.errors)) }
+      return .{ ok: false, error: strings.format("git reset failed: {}", git_redact_creds(strings.trim(rcap.errors))) }
     }
   }
 
@@ -132,11 +216,21 @@ pub fn gitops_sync_once(
     return .{ ok: false, error: "git rev-parse failed to spawn" }
   }
   if !scap.exit.finished || scap.exit.code != 0 {
-    return .{ ok: false, error: strings.format("git rev-parse failed: {}", strings.trim(scap.errors)) }
+    return .{ ok: false, error: strings.format("git rev-parse failed: {}", git_redact_creds(strings.trim(scap.errors))) }
   }
   commit := strings.trim(scap.output)
   if commit.len == 0 {
     return .{ ok: false, error: "git rev-parse returned empty commit hash" }
+  }
+  if last_commit.len > 0 && commit == last_commit {
+    empty_rev := RevisionRecord{ id: 0 }
+    latest := latest_revision(store) catch empty_rev
+    return .{
+      commit: commit,
+      revision_id: latest.id,
+      changed: false,
+      ok: true,
+    }
   }
 
   canon_checkout := spec_canonical_path(checkout_dir)
@@ -174,13 +268,20 @@ pub fn run_gitops_loop(
   wait_ns := #cast(i64, interval_ns)
   if wait_ns < 1 * time.Second { wait_ns = 10 * time.Second }
 
+  last_commit_buf: [64]u8
+  last_commit_len: usize = 0
   for {
     region {
-      res := gitops_sync_once(store, repo_url, branch, manifest_rel_path, checkout_dir)
+      prev_c := #cast(str, last_commit_buf[..last_commit_len])
+      res := gitops_sync_once_cached(store, repo_url, branch, manifest_rel_path, checkout_dir, prev_c)
       if !res.ok {
         console.eprintln("desk gitops error: {}", res.error)
         if once { fail .InvalidInput }
       } else {
+        if res.commit.len > 0 && res.commit.len <= last_commit_buf.len {
+          for ci in 0..res.commit.len { last_commit_buf[ci] = res.commit[ci] }
+          last_commit_len = res.commit.len
+        }
         console.println(
           "desk gitops: synced {}@{} -> rev {} (changed={})",
           branch,

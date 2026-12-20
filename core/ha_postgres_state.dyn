@@ -12,15 +12,29 @@ use kit "../deps/kit"
 pub struct HaRevision {
   name: str,
   canonical_dcf: str,
+  note: str,
 }
 
 // Within a publish transaction: persists a cluster revision row into `desk_revisions` and points
 // the active revision at it. Its version is assigned by Postgres (one more than the last published
 // by any replica), so every replica, this one included, sees each publish exactly once in
 // `ha_sync_from_postgres`. Returns that version, 0 on failure.
-fn pg_publish_revision(cli: *pgdb.Client, rev: HaRevision, healthy: *bool) i64 in region {
+fn pg_publish_revision(cli: *pgdb.Client, rev: HaRevision, rev_id_out: *i64, healthy: *bool) i64 in region {
   now := strings.format("{}", now_unix_secs())
-  if !pg_tx_step(cli, "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5)", [rev.name, short_hash(rev.canonical_dcf), rev.canonical_dcf, now, "published"], healthy) { return 0 }
+  note := if rev.note.len > 0 { rev.note } else { "published" }
+  r_ins := pgdb.query_params(
+    cli,
+    "INSERT INTO desk_revisions (cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES ($1, $2, $3, $4::bigint, $5) RETURNING id",
+    [rev.name, short_hash(rev.canonical_dcf), rev.canonical_dcf, now, note],
+  ) catch {
+    healthy.* = false
+    return 0
+  }
+  if r_ins.has_error || r_ins.rows.len != 1 || r_ins.rows[0].fields.len == 0 {
+    if r_ins.has_error { console.eprintln("desk ha: PostgreSQL statement failed: {}", r_ins.error_message) }
+    return 0
+  }
+  if rev_id_out != nil { rev_id_out.* = pg_i64(r_ins.rows[0].fields[0].value) }
   params: [2]str = [strings.format("{}\n{}", rev.name, rev.canonical_dcf), now]
   res := pgdb.query_params(
     cli,
@@ -80,21 +94,21 @@ pub fn ha_touch_node(ha: *HaPostgres, name: str, cpu_used: i64, mem_used: i64, g
   )
 }
 
-// Sets a node's status (cordoned, ready) in `desk_nodes`, stamping it as fresh so the other
-// replicas pick it up.
+// Sets a node's status (cordoned, ready) in `desk_nodes` without altering `last_heartbeat`,
+// so uncordoning a dead node never revives its heartbeat timestamp.
 pub fn ha_set_node_status(ha: *HaPostgres, name: str, status: str) in region {
   if !ha.enabled { return }
-  _ = ha_query(ha, "UPDATE desk_nodes SET status = $2, last_heartbeat = GREATEST(last_heartbeat, $3::bigint) WHERE name = $1", [name, status, strings.format("{}", now_unix_secs())])
+  _ = ha_query(ha, "UPDATE desk_nodes SET status = $2 WHERE name = $1", [name, status])
 }
 
 // Marks a dead node `not_ready` in `desk_nodes` if no newer heartbeat arrived since `expected_hb`,
-// stamping `last_heartbeat` so other control-plane replicas pull the status change.
+// preserving its real `last_heartbeat` timestamp.
 pub fn ha_mark_node_not_ready(ha: *HaPostgres, name: str, expected_hb: i64) in region {
   if !ha.enabled { return }
   _ = ha_query(
     ha,
-    "UPDATE desk_nodes SET status = 'not_ready', last_heartbeat = GREATEST(last_heartbeat, $3::bigint) WHERE name = $1 AND status = 'ready' AND last_heartbeat <= $2::bigint",
-    [name, strings.format("{}", expected_hb), strings.format("{}", now_unix_secs())],
+    "UPDATE desk_nodes SET status = 'not_ready' WHERE name = $1 AND status = 'ready' AND last_heartbeat <= $2::bigint",
+    [name, strings.format("{}", expected_hb)],
   )
 }
 
@@ -113,7 +127,7 @@ const PgBatchCrsRows: usize = 500
 // `nonce` is kept with the new version, so a publish whose COMMIT got no answer can tell whether it
 // landed (see `ha_publish_outcome`). Inserts are batched into chunked multi-row statements to avoid
 // N+1 round trips and stay well under PostgreSQL's 65,535 parameter limit.
-fn pg_replace_placements(cli: *pgdb.Client, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, nonce: str, healthy: *bool) i64 in region {
+fn pg_replace_placements(cli: *pgdb.Client, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, nonce: str, max_seq_out: *i64, healthy: *bool) i64 in region {
   none: [0]str
   // Under the assignments lock the caller took, which orders these rows with the status updates
   // (see `pg_seq_write`).
@@ -212,12 +226,35 @@ fn pg_replace_placements(cli: *pgdb.Client, assigns: []const AssignmentRecord, d
     ci = end
   }
 
+  if max_seq_out != nil {
+    max_seq_out.* = 0
+    if assigns.len > 0 {
+      sres := pgdb.query_params(cli, "SELECT COALESCE(MAX(seq), 0) FROM desk_assignments", none[..]) catch {
+        healthy.* = false
+        return 0
+      }
+      if sres.has_error { return 0 }
+      if sres.rows.len > 0 && sres.rows[0].fields.len > 0 {
+        max_seq_out.* = pg_i64(sres.rows[0].fields[0].value)
+      }
+    }
+  }
+
   res := pgdb.query_params(cli, "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('placements', $2, 1, $1::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver", [strings.format("{}", now_unix_secs()), nonce]) catch {
     healthy.* = false
     return 0
   }
   if res.has_error || res.rows.len != 1 || res.rows[0].fields.len == 0 { return 0 }
   return pg_i64(res.rows[0].fields[0].value)
+}
+
+// Returns the current shared placement version known to this replica (0 when HA is disabled).
+pub fn ha_current_placements_ver(ha: *HaPostgres) i64 {
+  if !ha.enabled { return 0 }
+  sync.lock(&ha.lock)
+  v := ha.placements_ver
+  sync.unlock(&ha.lock)
+  return v
 }
 
 // What became of a publish (`ha_publish_placements`).
@@ -232,19 +269,33 @@ pub const PublishUnknown: i32 = 3
 // Replaces the shared placement set (every assignment, DNS record and custom resource) with this
 // replica's, after it changed them, in one transaction, and bumps its version so the other replicas reload the
 // whole set (see `ha_sync_from_postgres`): removals reach them too. Publishes are serialized by an
-// advisory lock and succeed only when the shared set is still the version this replica last
-// loaded or published, so a replica never overwrites a change it has not seen. `rev`, when named,
-// becomes the active revision in the same transaction: every revision change also replaces the
-// placements, so the version check covers a revision this replica has not seen too. So are
-// `secrets`, the ones the change wrote; the shared version each got is set in `seqs` (as long as
-// `secrets`). Returns PublishOk, or why nothing was shared
-// (PublishConflict, PublishFailed) or whether it was is not known (PublishUnknown); the caller
-// then reloads.
-pub fn ha_publish_placements(ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 in region {
+// advisory lock and succeed only when the shared set is still `expected_ver` (when `has_expected`
+// is true) or the version this replica last loaded or published, so a replica never overwrites a
+// change it has not seen. `rev`, when named, becomes the active revision in the same transaction.
+pub fn ha_publish_placements_checked(
+  ha: *HaPostgres,
+  assigns: []const AssignmentRecord,
+  dns: []const DnsRecord,
+  crs: []const CustomResourceRecord,
+  rev: HaRevision,
+  secrets: []const SecretCipher,
+  seqs: []i64,
+  has_expected: bool,
+  expected_ver: i64,
+  published_ver_out: *i64,
+  pg_rev_id_out: *i64,
+) i32 in region {
+  if published_ver_out != nil { published_ver_out.* = 0 }
+  if pg_rev_id_out != nil { pg_rev_id_out.* = 0 }
   if !ha.enabled { return PublishOk }
   sync.lock(&ha.lock)
-  have := ha.placements_ver
+  cur_local_ver := ha.placements_ver
   sync.unlock(&ha.lock)
+  if has_expected && cur_local_ver != expected_ver {
+    console.eprintln("desk ha: another replica changed the assignments while this change was being planned; this change is dropped and the shared ones reloaded")
+    return PublishConflict
+  }
+  have := if has_expected { expected_ver } else { cur_local_ver }
   nonce := kit.random_hex(12) catch "000000000000000000000000"
   idx := ha_pool_acquire(ha)
   if idx >= PgPoolSize {
@@ -256,6 +307,8 @@ pub fn ha_publish_placements(ha: *HaPostgres, assigns: []const AssignmentRecord,
   none: [0]str
   ver: i64 = 0
   rev_ver: i64 = 0
+  pg_rev_id: i64 = 0
+  max_asgn_seq: i64 = 0
   conflict := false
   commit_sent := false
   if pg_tx_step(cli, "BEGIN", none[..], &healthy) {
@@ -273,9 +326,9 @@ pub fn ha_publish_placements(ha: *HaPostgres, assigns: []const AssignmentRecord,
         if shared != have {
           conflict = true
         } else {
-          ver = pg_replace_placements(cli, assigns, dns, crs, nonce, &healthy)
+          ver = pg_replace_placements(cli, assigns, dns, crs, nonce, &max_asgn_seq, &healthy)
           if ver > 0 && rev.name.len > 0 {
-            rev_ver = pg_publish_revision(cli, rev, &healthy)
+            rev_ver = pg_publish_revision(cli, rev, &pg_rev_id, &healthy)
             if rev_ver == 0 { ver = 0 }
           }
           // Secrets the change wrote (an operator's generated passwords): shared with it or not at
@@ -329,11 +382,19 @@ pub fn ha_publish_placements(ha: *HaPostgres, assigns: []const AssignmentRecord,
     console.eprintln("desk ha: the connection to PostgreSQL broke while committing the assignments and whether they were applied could not be learned; the shared ones are reloaded")
     return outcome
   }
+  if published_ver_out != nil { published_ver_out.* = ver }
+  if pg_rev_id_out != nil { pg_rev_id_out.* = pg_rev_id }
   sync.lock(&ha.lock)
   if ver > ha.placements_ver { ha.placements_ver = ver }
   if rev_ver > ha.last_synced_ver { ha.last_synced_ver = rev_ver }
+  if max_asgn_seq > 0 && max_asgn_seq + 1 > ha.assignments_next_seq { ha.assignments_next_seq = max_asgn_seq + 1 }
+  if pg_rev_id > 0 && pg_rev_id + 1 > ha.revisions_next_id { ha.revisions_next_id = pg_rev_id + 1 }
   sync.unlock(&ha.lock)
   return PublishOk
+}
+
+pub fn ha_publish_placements(ha: *HaPostgres, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, rev: HaRevision, secrets: []const SecretCipher, seqs: []i64) i32 in region {
+  return ha_publish_placements_checked(ha, assigns, dns, crs, rev, secrets, seqs, false, 0, nil, nil)
 }
 
 // After the connection broke at COMMIT: whether that publish landed, read on another connection.
@@ -544,8 +605,7 @@ pub fn ha_list_open_schedule_runs(ha: *HaPostgres) []OpenScheduleRun in region {
 // Ends an open run in `desk_schedule_runs`, as `close_schedule_run` does in SQLite, in one
 // statement so that two replicas cannot both end it.
 pub fn ha_close_schedule_run(ha: *HaPostgres, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun in region {
-  out := output
-  if out.len > ScheduleRunOutputMax { out = out[..ScheduleRunOutputMax] }
+  out := truncate_utf8_bytes(output, ScheduleRunOutputMax)
   u_str := if undelivered_only { "true" } else { "false" }
   params: [6]str = [
     strings.format("{}", id),

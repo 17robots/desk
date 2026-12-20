@@ -7,6 +7,7 @@ use "core/io"
 use "core/parse"
 use "heap/strings"
 use "std/console"
+use "std/crypto/random"
 use "std/fs"
 use unix "std/os/unix"
 use "std/process"
@@ -115,9 +116,15 @@ pub fn oci_inspect_batch(cids: []const str) []bool in region {
     cli,
     args[..],
     .{ environment: inherit_base_env(), group: true },
-    .{ timeout: 10 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
+    .{ timeout: 10 * time.Second, output_limit: 4 * (1024 * 1024), error_limit: 64 * 1024 },
   ) catch {
     // Fallback to per-container inspect if one ID was already removed externally
+    for i in 0..cids.len {
+      out[i] = oci_inspect(cids[i]).running
+    }
+    return out
+  }
+  if cap.timed_out || cap.limit_reached {
     for i in 0..cids.len {
       out[i] = oci_inspect(cids[i]).running
     }
@@ -223,8 +230,11 @@ pub fn runtime_logs_follow(inst: *const InstanceRecord, tail_lines: usize) !io.I
     }
   }
   buf: [8192]u8
+  follow_ticks: usize = 0
+  in_container := instance_in_container(inst)
   for {
     time.sleep(100 * time.Millisecond)
+    follow_ticks += 1
     f := fs.open(inst.log_path) catch .{}
     if fs.is_open(&f) {
       size := fs.seek(&f, 0, fs.SeekEnd) catch 0
@@ -242,16 +252,26 @@ pub fn runtime_logs_follow(inst: *const InstanceRecord, tail_lines: usize) !io.I
       }
       fs.close(&f)
     }
-    if !pid_is_alive(inst.pid) || !pid_identity_matches(inst.pid, inst.pid_start, false) { break }
+    if in_container {
+      if follow_ticks % 10 == 0 {
+        still_up := false
+        region scratch {
+          still_up = runtime_inspect(inst).running
+        }
+        if !still_up { break }
+      }
+    } else if !pid_is_alive(inst.pid) || !pid_identity_matches(inst.pid, inst.pid_start, false) {
+      break
+    }
   }
 }
 
 // Runs a command (`desk exec`) inside a container instance through the CLI of the runtime that
 // started it (`podman exec`, `crun exec`, `ctr -n desk tasks exec`, ...), or on the host for a
-// process instance. A container instance never falls back to the host: without its runtime CLI the
-// exec fails.
+// process instance. A container or microVM instance never falls back to the host.
 pub fn runtime_exec(inst: *const InstanceRecord, cmd: []const str) process.Captured!io.IoErr in region {
   if cmd.len == 0 { fail .InvalidInput }
+  if inst.runtime == "firecracker" { fail .Unsupported }
   if instance_in_container(inst) {
     cli := instance_runtime_cli(inst.runtime)
     if cli.len == 0 { fail .NotFound }
@@ -275,7 +295,7 @@ const DeskExecTimeoutNs: i64 = 60 * time.Second
 fn runtime_exec_in_container(cli: str, inst: *const InstanceRecord, cmd: []const str) process.Captured!io.IoErr in region {
   if inst.container_id.len == 0 { fail .NotFound }
   if !oci_is_safe_arg(inst.container_id) { fail .InvalidInput }
-  exec_id := strings.format("desk-exec-{}", time.monotonic_ns())
+  exec_id := next_exec_id("desk-exec")
   args := container_exec_argv(cli, inst.runtime, inst.container_id, exec_id, cmd)
   return try process.capture(
     cli,
@@ -289,11 +309,12 @@ fn runtime_exec_in_container(cli: str, inst: *const InstanceRecord, cmd: []const
 // inside the container for container instances (never on the host), on the host for process ones.
 pub fn runtime_exec_interactive(inst: *const InstanceRecord, cmd: []const str, tty: bool) i32!io.IoErr in region {
   if cmd.len == 0 { fail .InvalidInput }
+  if inst.runtime == "firecracker" { fail .Unsupported }
   if instance_in_container(inst) {
     cli := instance_runtime_cli(inst.runtime)
     if cli.len == 0 || inst.container_id.len == 0 { fail .NotFound }
     if !oci_is_safe_arg(inst.container_id) { fail .InvalidInput }
-    exec_id := strings.format("desk-exec-{}", time.monotonic_ns())
+    exec_id := next_exec_id("desk-exec")
     args := container_exec_argv_opts(cli, inst.runtime, inst.container_id, exec_id, cmd, true, tty)
     child := try process.spawn(cli, args, .{
       environment: inherit_base_env(),
@@ -679,11 +700,28 @@ fn process_stop(pid: i64, pid_start: i64, drain_timeout_ns: u64) {
 
 fn process_logs(log_path: str, tail_lines: usize) str!io.IoErr in region {
   if log_path.len == 0 || !fs.exists(log_path) { return "" }
-  if tail_lines == 0 { return try fs.read_text(log_path) }
   f := try fs.open(log_path)
   defer fs.close(&f)
   size := try fs.seek(&f, 0, fs.SeekEnd)
   if size == 0 { return "" }
+  if tail_lines == 0 {
+    max_all: usize = 1024 * 1024
+    read_len := size
+    start: usize = 0
+    if read_len > max_all {
+      start = size - max_all
+      read_len = max_all
+    }
+    _ = try fs.seek(&f, #cast(isize, start), fs.SeekStart)
+    buf := #alloc([]u8, read_len)
+    total: usize = 0
+    for total < read_len {
+      n := try fs.read(&f, buf[total..])
+      if n == 0 { break }
+      total += n
+    }
+    return #cast(str, buf[..total])
+  }
   max_window: usize = 4 * (1024 * 1024)
   window: usize = 64 * 1024
   if window > size { window = size }
@@ -811,7 +849,77 @@ fn oci_is_safe_path(s: str) bool {
 
 fn oci_is_safe_device(s: str) bool {
   if !oci_is_safe_path(s) { return false }
-  return strings.starts_with(s, "/dev/")
+  if !strings.starts_with(s, "/dev/") { return false }
+  allow_unsafe := false
+  region scratch {
+    allow_unsafe = (process.environment("DESK_ALLOW_UNSAFE_DEVICES") catch "") == "1"
+  }
+  if allow_unsafe { return true }
+  // Block raw host block/memory/bus devices unless explicitly opted in.
+  if s == "/dev/mem" || s == "/dev/kmem" || s == "/dev/port" || s == "/dev/kmsg" { return false }
+  if strings.starts_with(s, "/dev/sd") || strings.starts_with(s, "/dev/nvme") || strings.starts_with(s, "/dev/vd") || strings.starts_with(s, "/dev/hd") || strings.starts_with(s, "/dev/xvd") || strings.starts_with(s, "/dev/mmcblk") || strings.starts_with(s, "/dev/dm-") || strings.starts_with(s, "/dev/loop") || strings.starts_with(s, "/dev/disk/") {
+    return false
+  }
+  return true
+}
+
+fn oci_path_is_or_under(path: str, prefix: str) bool {
+  if path == prefix { return true }
+  if path.len > prefix.len && strings.starts_with(path, prefix) && path[prefix.len] == '/' { return true }
+  return false
+}
+
+fn oci_is_safe_host_volume(src: str) bool {
+  if !oci_is_safe_path(src) { return false }
+  allow_unsafe := false
+  region scratch {
+    allow_unsafe = (process.environment("DESK_ALLOW_UNSAFE_HOST_VOLUMES") catch "") == "1"
+  }
+  if allow_unsafe { return true }
+  p := src
+  for p.len > 1 && p[p.len - 1] == '/' { p = p[..p.len - 1] }
+  if p == "/" { return false }
+  if oci_path_is_or_under(p, "/etc") || oci_path_is_or_under(p, "/proc") || oci_path_is_or_under(p, "/sys") || oci_path_is_or_under(p, "/dev") || oci_path_is_or_under(p, "/root") || oci_path_is_or_under(p, "/boot") {
+    return false
+  }
+  if oci_path_is_or_under(p, "/var/run/docker.sock") || oci_path_is_or_under(p, "/run/docker.sock") || oci_path_is_or_under(p, "/run/podman") || oci_path_is_or_under(p, "/var/run/podman") || oci_path_is_or_under(p, "/run/containerd") {
+    return false
+  }
+  return true
+}
+
+fn oci_str_has_nul(s: str) bool {
+  for c in s {
+    if c == 0 { return true }
+  }
+  return false
+}
+
+fn oci_str_has_newline(s: str) bool {
+  for c in s {
+    if c == '\n' || c == '\r' { return true }
+  }
+  return false
+}
+
+fn oci_is_dangerous_host_env_key(key: str) bool {
+  if strings.starts_with(key, "LD_") || strings.starts_with(key, "DOCKER_") || strings.starts_with(key, "CONTAINER_") || strings.starts_with(key, "PODMAN_") || strings.starts_with(key, "CONTAINERS_") || strings.starts_with(key, "XDG_") || strings.starts_with(key, "SSL_") || strings.starts_with(key, "PYTHON") || strings.starts_with(key, "NODE_") || strings.starts_with(key, "RUBY") || strings.starts_with(key, "PERL") || strings.starts_with(key, "DYLD_") || strings.starts_with(key, "Malloc") || strings.starts_with(key, "NERDCTL_") || strings.starts_with(key, "CONTAINERD_") {
+    return true
+  }
+  if key == "PATH" || key == "HOME" || key == "TMPDIR" || key == "GCONV_PATH" || key == "IFS" || key == "ENV" || key == "BASH_ENV" || key == "PROMPT_COMMAND" || key == "SHELLOPTS" || key == "PS4" || key == "CDPATH" || key == "ZDOTDIR" || key == "HOSTALIASES" || key == "LOCALDOMAIN" || key == "RES_OPTIONS" || key == "LOCPATH" || key == "NLSPATH" || key == "TZDIR" || key == "OPENSSL_CONF" || key == "OPENSSL_ENGINES" || key == "CURL_HOME" || key == "NETRC" {
+    return true
+  }
+  if strings.equal_ascii_fold(key, "HTTP_PROXY") || strings.equal_ascii_fold(key, "HTTPS_PROXY") || strings.equal_ascii_fold(key, "NO_PROXY") || strings.equal_ascii_fold(key, "ALL_PROXY") {
+    return true
+  }
+  return false
+}
+
+fn env_list_has_key(list: []const KvPair, key: str) bool {
+  for kv in list {
+    if kv.key == key { return true }
+  }
+  return false
 }
 
 fn oci_format_cpus(millicores: u32) str in region {
@@ -921,6 +1029,11 @@ pub fn oci_remove_managed_network(cli: str, name: str) bool in region {
 fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
   cli := detect_oci_cli()
   if cli.len == 0 { fail .NotFound }
+  return try oci_start_with(cli, req)
+}
+
+pub fn oci_start_with(cli: str, req: *const StartRequest) StartResult!io.IoErr in region {
+  if cli.len == 0 { fail .NotFound }
   if !oci_is_safe_image(req.image) { fail .InvalidInput }
   if !oci_is_safe_token(req.instance_id) { fail .InvalidInput }
   if req.oci_network.len > 0 && !oci_is_safe_token(req.oci_network) { fail .InvalidInput }
@@ -1015,28 +1128,69 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
       #push(&args, strings.format("{}:{}", kv.key, kv.value))
     }
   }
-  // Pass `-e KEY` without `=VALUE` and supply `KEY=VALUE` via child process environment
-  // so secret values never appear in `/proc/<pid>/cmdline`.
-  child_extra_env: [..]KvPair
-  #reserve(&child_extra_env, req.env.len + 3)
-  for kv in req.env {
-    if !oci_is_safe_arg(kv.key) || strings.contains(kv.key, "=") { fail .InvalidInput }
-    #push(&args, "-e")
-    #push(&args, kv.key)
-    #push(&child_extra_env, kv)
-  }
+  // Pass single-line workload env vars via a private 0600 `--env-file` (unlinked on exit) so
+  // workload env vars NEVER pollute the host `podman`/`docker`/`nerdctl` CLI process environment
+  // (blocking `LD_PRELOAD`, `DOCKER_HOST`, `CONTAINERS_CONF`, `PATH`, etc. injection) and secret
+  // values never appear in `/proc/<pid>/cmdline`. Rare multiline values fall back to `-e KEY`
+  // ONLY for non-dangerous keys.
+  all_env: [..]KvPair
+  #reserve(&all_env, req.env.len + 3)
+  for kv in req.env { #push(&all_env, kv) }
   if req.gpu_indices.len > 0 {
-    #push(&args, "-e")
-    #push(&args, "CUDA_VISIBLE_DEVICES")
-    #push(&child_extra_env, .{ key: "CUDA_VISIBLE_DEVICES", value: req.gpu_indices })
-    #push(&args, "-e")
-    #push(&args, "NVIDIA_VISIBLE_DEVICES")
-    #push(&child_extra_env, .{ key: "NVIDIA_VISIBLE_DEVICES", value: req.gpu_indices })
+    if !env_list_has_key(all_env[..], "CUDA_VISIBLE_DEVICES") {
+      #push(&all_env, .{ key: "CUDA_VISIBLE_DEVICES", value: req.gpu_indices })
+    }
+    if !env_list_has_key(all_env[..], "NVIDIA_VISIBLE_DEVICES") {
+      #push(&all_env, .{ key: "NVIDIA_VISIBLE_DEVICES", value: req.gpu_indices })
+    }
   }
-  if req.gpu_mig.len > 0 {
-    #push(&args, "-e")
-    #push(&args, "NVIDIA_MIG_CONFIG_DEVICES")
-    #push(&child_extra_env, .{ key: "NVIDIA_MIG_CONFIG_DEVICES", value: req.gpu_mig })
+  if req.gpu_mig.len > 0 && !env_list_has_key(all_env[..], "NVIDIA_MIG_CONFIG_DEVICES") {
+    #push(&all_env, .{ key: "NVIDIA_MIG_CONFIG_DEVICES", value: req.gpu_mig })
+  }
+
+  env_file_buf := strings.Builder{}
+  has_env_file := false
+  child_extra_env: [..]KvPair
+  for kv in all_env[..] {
+    if !oci_is_safe_arg(kv.key) || strings.contains(kv.key, "=") || oci_str_has_nul(kv.key) || oci_str_has_newline(kv.key) {
+      fail .InvalidInput
+    }
+    if oci_str_has_nul(kv.value) { fail .InvalidInput }
+    if oci_str_has_newline(kv.value) {
+      if oci_is_dangerous_host_env_key(kv.key) { fail .InvalidInput }
+      #push(&args, "-e")
+      #push(&args, kv.key)
+      #push(&child_extra_env, kv)
+    } else {
+      strings.push_format(&env_file_buf, "{}={}\n", kv.key, kv.value)
+      has_env_file = true
+    }
+  }
+  env_file_path := ""
+  if has_env_file {
+    try fs.make_directory_all(".desk")
+    if !fs.exists(".desk/env") {
+      try fs.make_directory_mode(".desk/env", 0o700)
+    }
+    rnd: [12]u8
+    random.fill(rnd[..]) catch { fail .InvalidInput }
+    env_file_path = strings.format(".desk/env/{}-{}.env", req.instance_id, hex_encode(rnd[..]))
+    ef := try fs.create_private(env_file_path)
+    ew_ok := true
+    fs.set_permissions(&ef, 0o600) catch { ew_ok = false }
+    if ew_ok {
+      io.write_str(fs.writer(&ef), strings.text(&env_file_buf)) catch { ew_ok = false }
+    }
+    fs.close(&ef)
+    if !ew_ok {
+      fs.remove(env_file_path) catch {}
+      fail .InvalidInput
+    }
+    #push(&args, "--env-file")
+    #push(&args, env_file_path)
+  }
+  defer {
+    if env_file_path.len > 0 { fs.remove(env_file_path) catch {} }
   }
   if req.gpus > 0 {
     if strings.ends_with(cli, "/podman") || cli == "podman" {
@@ -1066,7 +1220,7 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
     case vol.kind {
       "host" => {
         if vol.source.len > 0 && vol.mount.len > 0 {
-          if !oci_is_safe_path(vol.source) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
+          if !oci_is_safe_host_volume(vol.source) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           #push(&args, "-v")
           if vol.readonly {
             #push(&args, strings.format("{}:{}:ro", vol.source, vol.mount))
@@ -1079,7 +1233,11 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
         if vol.name.len > 0 && vol.mount.len > 0 {
           if !is_valid_object_name(vol.name) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           #push(&args, "-v")
-          #push(&args, strings.format("{}:{}", vol.name, vol.mount))
+          if vol.readonly {
+            #push(&args, strings.format("{}:{}:ro", vol.name, vol.mount))
+          } else {
+            #push(&args, strings.format("{}:{}", vol.name, vol.mount))
+          }
         }
       }
       "ephemeral" => {
@@ -1107,7 +1265,7 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
     #push(&args, c)
   }
 
-  child_env := build_child_env(child_extra_env[..])
+  child_env := if child_extra_env.len > 0 { build_child_env(child_extra_env[..]) } else { inherit_base_env() }
   cap := try process.capture_text(
     cli,
     args[..],
@@ -1213,18 +1371,23 @@ fn oci_inspect_with(cli: str, container_id: str) InspectResult in region {
 }
 
 fn oci_stop(container_id: str, drain_timeout_ns: u64) !io.IoErr in region {
-  cli := detect_oci_cli()
+  try oci_stop_with(detect_oci_cli(), container_id, drain_timeout_ns)
+}
+
+pub fn oci_stop_with(cli: str, container_id: str, drain_timeout_ns: u64) !io.IoErr in region {
   if cli.len == 0 || container_id.len == 0 { return }
   secs := drain_timeout_ns / 1000000000
   if secs == 0 { secs = 2 }
   secs_str := strings.format("{}", secs)
   stop_args: [5]str = [cli, "stop", "-t", secs_str, container_id]
+  cap_timeout_ns := #cast(i64, secs) * time.Second + 15 * time.Second
+  if cap_timeout_ns < 30 * time.Second { cap_timeout_ns = 30 * time.Second }
   no_cap := process.Captured{}
   _ = process.capture(
     cli,
     stop_args[..],
     .{ environment: inherit_base_env(), group: true },
-    .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+    .{ timeout: cap_timeout_ns, output_limit: 4096, error_limit: 4096 },
   ) catch no_cap
 
   rm_args: [4]str = [cli, "rm", "-f", container_id]

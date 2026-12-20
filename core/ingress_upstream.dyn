@@ -55,12 +55,11 @@ pub fn upstream_pool_acquire(
         s.occupied = false
         continue
       }
-      if s.port == port && s.host_len == host.len && #cast(str, s.host_buf[..s.host_len]) == host {
+      if !found && s.port == port && s.host_len == host.len && #cast(str, s.host_buf[..s.host_len]) == host {
         found_conn = s.conn
         s.occupied = false
         pool.hits += 1
         found = true
-        break
       }
     }
     if !found { pool.misses += 1 }
@@ -84,13 +83,18 @@ pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn
     return
   }
   now := now_unix_ms()
-  expired_conn := net.Connection{}
-  has_expired := false
+  expired: [UpstreamPoolCap]net.Connection
+  expired_n: usize = 0
   placed := false
   sync.lock(&pool.lock)
   for i in 0..UpstreamPoolCap {
     s := &pool.slots[i]
-    if !s.occupied {
+    if s.occupied && now - s.idle_since_ms > UpstreamIdleTtlMs {
+      expired[expired_n] = s.conn
+      expired_n += 1
+      s.occupied = false
+    }
+    if !placed && !s.occupied {
       s.occupied = true
       for k in 0..host.len { s.host_buf[k] = host[k] }
       s.host_len = host.len
@@ -98,22 +102,11 @@ pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn
       s.conn = conn
       s.idle_since_ms = now
       placed = true
-      break
-    } else if now - s.idle_since_ms > UpstreamIdleTtlMs {
-      expired_conn = s.conn
-      has_expired = true
-      for k in 0..host.len { s.host_buf[k] = host[k] }
-      s.host_len = host.len
-      s.port = port
-      s.conn = conn
-      s.idle_since_ms = now
-      placed = true
-      break
     }
   }
   sync.unlock(&pool.lock)
-  if has_expired {
-    net.connection_close(&expired_conn)
+  for k in 0..expired_n {
+    net.connection_close(&expired[k])
   }
   if !placed {
     net.connection_close(&conn)
@@ -156,22 +149,24 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
     line_end += 1
   }
   status_line := #cast(str, hdr_bytes[..line_end])
-  is_http10 := strings.starts_with(status_line, "HTTP/1.0")
-  sp1: usize = status_line.len
-  for i in 0..status_line.len {
-    if status_line[i] == ' ' {
-      sp1 = i
-      break
-    }
+  is_http11 := strings.starts_with(status_line, "HTTP/1.1 ")
+  is_http10 := strings.starts_with(status_line, "HTTP/1.0 ")
+  if !is_http11 && !is_http10 { return .{ ok: false } }
+  if status_line.len < 12 { return .{ ok: false } }
+  if status_line.len > 12 && status_line[12] != ' ' { return .{ ok: false } }
+  for k in 9..12 {
+    if status_line[k] < '0' || status_line[k] > '9' { return .{ ok: false } }
   }
-  status: u16 = if sp1 + 4 <= status_line.len { parse.value<u16>(status_line[sp1 + 1..sp1 + 4]) catch 200 } else { 200 }
+  status := parse.value<u16>(status_line[9..12]) catch { return .{ ok: false } }
+  if status < 100 || status > 599 { return .{ ok: false } }
 
   has_cl := false
   cl: usize = 0
+  has_te := false
   chunked := false
   framing_bad := false
   sse := false
-  conn_close := is_http10
+  conn_close := false
   conn_ka := false
 
   pos := line_end + 2
@@ -205,11 +200,12 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
           has_cl = true
         }
       } else if strings.equal_ascii_fold(name, "Transfer-Encoding") {
-        if is_valid_single_chunked_te(val) {
-          chunked = true
-        } else {
+        if has_te || !is_valid_single_chunked_te(val) {
           framing_bad = true
+        } else {
+          chunked = true
         }
+        has_te = true
       } else if strings.equal_ascii_fold(name, "Content-Type") && ascii_contains_icase(val, "text/event-stream") {
         sse = true
       } else if strings.equal_ascii_fold(name, "Connection") {
@@ -219,13 +215,14 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
     }
   }
   if has_cl && chunked { framing_bad = true }
-  no_body := status == 204 || status == 304 || (status >= 100 && status < 200) || req_method == "HEAD"
+  is_1xx := status >= 100 && status < 200
+  no_body := status == 204 || status == 304 || is_1xx || req_method == "HEAD"
   if no_body {
     has_cl = false
     cl = 0
     chunked = false
   }
-  can_ka := !sse && !framing_bad && (!conn_close || (is_http10 && conn_ka)) && (has_cl || chunked || no_body)
+  can_ka := !is_1xx && !sse && !framing_bad && !conn_close && (!is_http10 || conn_ka) && (has_cl || chunked || no_body)
   return .{
     ok: true,
     status: status,

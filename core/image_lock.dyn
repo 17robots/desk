@@ -181,6 +181,36 @@ fn is_private_or_metadata_ipv4(a: u8, b: u8) bool {
   return false
 }
 
+fn is_blocked_ipv6_bytes(v6: *const [16]u8, registry_is_loopback: bool) bool {
+  all_zero := true
+  for i in 0..16 {
+    if v6.*[i] != 0 {
+      all_zero = false
+      break
+    }
+  }
+  if all_zero { return true }
+  is_loop := v6.*[15] == 1
+  for i in 0..15 {
+    if v6.*[i] != 0 { is_loop = false }
+  }
+  if is_loop { return !registry_is_loopback }
+  // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+  if (v6.*[0] & 0xfe) == 0xfc { return true }
+  if v6.*[0] == 0xfe && (v6.*[1] & 0xc0) == 0x80 { return true }
+  if v6.*[0] == 0xff { return true }
+  // ::ffff:0:0/96 IPv4-mapped IPv6
+  mapped := v6.*[10] == 0xff && v6.*[11] == 0xff
+  for i in 0..10 {
+    if v6.*[i] != 0 { mapped = false }
+  }
+  if mapped {
+    if v6.*[12] == 127 && registry_is_loopback { return false }
+    return is_private_or_metadata_ipv4(v6.*[12], v6.*[13])
+  }
+  return false
+}
+
 fn is_blocked_realm_host(raw_host: str, registry_is_loopback: bool) bool in region {
   h := raw_host
   if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
@@ -194,38 +224,58 @@ fn is_blocked_realm_host(raw_host: str, registry_is_loopback: bool) bool in regi
   }
   if strings.equal_ascii_fold(h, "fd00:ec2::254") { return true }
   if kitpg.loopback_host(h) { return !registry_is_loopback }
-  // IPv6 literals: block link-local, ULA, and IPv4-mapped addresses.
-  if strings.contains(h, ":") {
-    if h.len >= 2 && (h[0] == 'f' || h[0] == 'F') && (h[1] == 'c' || h[1] == 'C' || h[1] == 'd' || h[1] == 'D' || h[1] == 'e' || h[1] == 'E') {
-      return true
-    }
-    if strings.starts_with(h, "::") { return true }
-    return false
+  // IPv6 literals: parse canonically with parse_ipv6_bytes so expanded forms (0:0:0:0:0:0:0:1,
+  // 0:0:0:0:0:ffff:169.254.169.254, 0:0:0:0:0:0:0:0) cannot bypass string prefix checks.
+  v6: [16]u8
+  if parse_ipv6_bytes(h, &v6) {
+    return is_blocked_ipv6_bytes(&v6, registry_is_loopback)
   }
+  if strings.contains(h, ":") { return true }
   oct: [4]u8
   if parse_ipv4_octets(h, &oct) {
     return is_private_or_metadata_ipv4(oct[0], oct[1])
   }
-  // Hostname: resolve and refuse if it points to any private/metadata/loopback IP.
+  // Hostname: resolve both A and AAAA records and refuse if any points to private/metadata/loopback.
   ips := netdns.lookup_ipv4(h, 3 * time.Second) catch []
   for ip in ips {
     if ip.a == 127 && registry_is_loopback { continue }
     if is_private_or_metadata_ipv4(ip.a, ip.b) { return true }
   }
+  ips6 := netdns.lookup_ipv6(h, 3 * time.Second) catch []
+  for ip6 in ips6 {
+    b := ip6.bytes
+    if is_blocked_ipv6_bytes(&b, registry_is_loopback) { return true }
+  }
   return false
 }
 
 fn extract_auth_param(hdr: str, key: str) str {
-  needle := key
-  pos := strings.find(hdr, needle) catch { return "" }
-  rest := hdr[pos + needle.len..]
-  if rest.len == 0 || rest[0] != '"' { return "" }
-  rest = rest[1..]
-  end := strings.find(rest, "\"") catch { return "" }
-  return rest[..end]
+  if key.len == 0 || hdr.len < key.len + 2 { return "" }
+  pos: usize = 0
+  in_quotes := false
+  for pos + key.len + 2 <= hdr.len {
+    c := hdr[pos]
+    if c == '"' {
+      in_quotes = !in_quotes
+      pos += 1
+      continue
+    }
+    if in_quotes {
+      pos += 1
+      continue
+    }
+    boundary_ok := pos == 0 || hdr[pos - 1] == ' ' || hdr[pos - 1] == '\t' || hdr[pos - 1] == ','
+    if boundary_ok && strings.equal_ascii_fold(hdr[pos..pos + key.len], key) && hdr[pos + key.len] == '"' {
+      rest := hdr[pos + key.len + 1..]
+      end := strings.find(rest, "\"") catch { return "" }
+      return rest[..end]
+    }
+    pos += 1
+  }
+  return ""
 }
 
-fn fetch_oci_bearer_token(www_auth: str, registry_host: str) str in region {
+fn fetch_oci_bearer_token(www_auth: str, registry_host: str, basic_b64: str) str in region {
   realm := extract_auth_param(www_auth, "realm=")
   if realm.len == 0 { return "" }
   for c in realm {
@@ -257,9 +307,12 @@ fn fetch_oci_bearer_token(www_auth: str, registry_host: str) str in region {
     strings.push(&b, "scope=")
     strings.push(&b, oci_url_encode(scope))
   }
-  empty_h: [0]http.Header
+  thdrs: [..]http.Header
+  if basic_b64.len > 0 && oci_realm_allows_basic_auth(registry_host, u.host, u.secure, reg_loopback) {
+    #push(&thdrs, .{ name: "Authorization", value: strings.format("Basic {}", basic_b64) })
+  }
   empty_r := NativeHttpResp{}
-  resp := native_http_do("GET", strings.text(&b), empty_h[..], "", true, 15) catch empty_r
+  resp := native_http_do_no_redirect("GET", strings.text(&b), thdrs[..], "", true, 15) catch empty_r
   if !resp.ok { return "" }
   parsed := json.parse_borrowed_bytes(resp.body) catch nil
   if parsed == nil { return "" }
@@ -274,6 +327,7 @@ fn resolve_oci_digest_via_registry(parsed: *const ParsedOciRef) str!io.IoErr in 
   }
   accept := "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
   url := strings.format("https://{}/v2/{}/manifests/{}", parsed.registry, parsed.repo, parsed.tag)
+  basic_b64 := load_docker_basic_auth("https", parsed.registry)
 
   r1 := try native_http_do("HEAD", url, [.{ name: "Accept", value: accept }], "", true, 15)
   if r1.ok {
@@ -282,11 +336,18 @@ fn resolve_oci_digest_via_registry(parsed: *const ParsedOciRef) str!io.IoErr in 
   }
   if r1.status == 401 {
     www := http.header(r1.raw, "WWW-Authenticate") catch ""
-    tok := fetch_oci_bearer_token(www, oci_registry_host(parsed.registry))
-    if tok.len == 0 { fail .PermissionDenied }
+    tok := fetch_oci_bearer_token(www, oci_registry_host(parsed.registry), basic_b64)
+    auth_val: str = ""
+    if tok.len > 0 {
+      auth_val = strings.format("Bearer {}", tok)
+    } else if basic_b64.len > 0 {
+      auth_val = strings.format("Basic {}", basic_b64)
+    } else {
+      fail .PermissionDenied
+    }
     h2: [2]http.Header = [
       .{ name: "Accept", value: accept },
-      .{ name: "Authorization", value: strings.format("Bearer {}", tok) },
+      .{ name: "Authorization", value: auth_val },
     ]
     r2 := try native_http_do("HEAD", url, h2[..], "", true, 15)
     if r2.ok {
@@ -379,7 +440,20 @@ pub fn save_image_lockfile(lock_path: str, items: []const LockedImage) !io.IoErr
     strings.push(&b, "  }\n")
   }
   strings.push(&b, "}\n")
-  try fs.write_text(lock_path, strings.text(&b))
+  tmp_path := strings.format("{}.tmp.{}", lock_path, random_hex_suffix())
+  f := try fs.create_exclusive(tmp_path)
+  w_ok := true
+  io.write_str(fs.writer(&f), strings.text(&b)) catch { w_ok = false }
+  if w_ok { fs.sync(&f) catch { w_ok = false } }
+  fs.close(&f)
+  if !w_ok {
+    fs.remove(tmp_path) catch {}
+    fail .InvalidInput
+  }
+  fs.rename(tmp_path, lock_path) catch err {
+    fs.remove(tmp_path) catch {}
+    fail err
+  }
 }
 
 pub fn lock_cluster_images(cluster: *const ClusterSpec, lock_path: str) ImageLockResult in region {
@@ -449,4 +523,29 @@ pub fn check_cluster_image_lock(cluster: *const ClusterSpec, lock_path: str) Ima
     }
   }
   return .{ ok: true, locked: locked }
+}
+
+// Rewrites each workload's `image` to its digest-pinned reference from `locked`.
+pub fn pin_cluster_images_from_lock(cluster: *ClusterSpec, locked: []const LockedImage) usize in region {
+  pinned_n: usize = 0
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    if w.image.len == 0 { continue }
+    for it in locked {
+      if it.image == w.image && is_valid_sha256_digest(it.digest) && it.pinned.len > 0 && strings.ends_with(it.pinned, it.digest) {
+        w.image = #clone(it.pinned)
+        pinned_n += 1
+        break
+      }
+    }
+  }
+  return pinned_n
+}
+
+// Validates all cluster OCI images against `lock_path` and pins each workload's `image` to its locked `@sha256:...` digest.
+pub fn apply_cluster_image_lock(cluster: *ClusterSpec, lock_path: str) ImageLockResult in region {
+  res := check_cluster_image_lock(cluster, lock_path)
+  if !res.ok { return res }
+  _ = pin_cluster_images_from_lock(cluster, res.locked)
+  return res
 }

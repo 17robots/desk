@@ -39,15 +39,96 @@ fn strip_quotes(s: str) str {
 fn strip_inline_comment(line: str) str {
   in_sq := false
   in_dq := false
-  for i in 0..line.len {
+  i: usize = 0
+  for i < line.len {
     c := line[i]
+    if in_dq && c == '\\' && i + 1 < line.len {
+      i += 2
+      continue
+    }
     if c == '\'' && !in_dq { in_sq = !in_sq }
     if c == '"' && !in_sq { in_dq = !in_dq }
     if c == '#' && !in_sq && !in_dq && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t') {
       return line[..i]
     }
+    i += 1
   }
   return line
+}
+
+fn compose_normalize_name(raw: str) str in region {
+  s := strip_quotes(raw)
+  b := strings.Builder{}
+  for c in s {
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+      strings.push_byte(&b, c)
+    } else if c >= 'A' && c <= 'Z' {
+      strings.push_byte(&b, c + 32)
+    } else {
+      strings.push_byte(&b, '-')
+    }
+  }
+  t := strings.text(&b)
+  start: usize = 0
+  for start < t.len && (t[start] == '-' || t[start] == '_') { start += 1 }
+  end := t.len
+  if end - start > 63 { end = start + 63 }
+  for end > start && (t[end - 1] == '-' || t[end - 1] == '_') { end -= 1 }
+  if end <= start { return "service" }
+  return t[start..end]
+}
+
+fn compose_parse_flow_list(raw: str, out: *[..]str) in region {
+  inner := strings.trim(raw[1..raw.len - 1])
+  i: usize = 0
+  for i < inner.len {
+    for i < inner.len && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == ',') { i += 1 }
+    if i >= inner.len { break }
+    if inner[i] == '"' || inner[i] == '\'' {
+      q := inner[i]
+      i += 1
+      tb := strings.Builder{}
+      for i < inner.len && inner[i] != q {
+        if q == '"' && inner[i] == '\\' && i + 1 < inner.len {
+          i += 1
+          ec := inner[i]
+          if ec == 'n' {
+            strings.push_byte(&tb, '\n')
+          } else if ec == 'r' {
+            strings.push_byte(&tb, '\r')
+          } else if ec == 't' {
+            strings.push_byte(&tb, '\t')
+          } else {
+            strings.push_byte(&tb, ec)
+          }
+          i += 1
+        } else {
+          strings.push_byte(&tb, inner[i])
+          i += 1
+        }
+      }
+      if i < inner.len && inner[i] == q { i += 1 }
+      #push(out, strings.text(&tb))
+      for i < inner.len && inner[i] != ',' { i += 1 }
+    } else {
+      start := i
+      for i < inner.len && inner[i] != ',' { i += 1 }
+      tok := strings.trim(inner[start..i])
+      if tok.len > 0 { #push(out, tok) }
+    }
+  }
+}
+
+fn compose_mount_opts_has_ro(opts: str) bool {
+  pos: usize = 0
+  for pos < opts.len {
+    end := pos
+    for end < opts.len && opts[end] != ',' { end += 1 }
+    tok := strings.trim(opts[pos..end])
+    if tok == "ro" { return true }
+    pos = if end < opts.len { end + 1 } else { opts.len }
+  }
+  return false
 }
 
 fn parse_port_number(spec: str) u16 {
@@ -76,6 +157,7 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
   }
   in_services := false
   svc_indent: usize = 0
+  prop_indent: usize = 0
   cur_idx: isize = -1
   section: str = ""
 
@@ -94,6 +176,7 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
       if trimmed == "services:" {
         in_services = true
         svc_indent = 0
+        prop_indent = 0
         cur_idx = -1
         section = ""
       } else {
@@ -105,7 +188,7 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
 
     if svc_indent == 0 { svc_indent = ind }
     if ind == svc_indent && trimmed[trimmed.len - 1] == ':' {
-      sname := trimmed[..trimmed.len - 1]
+      sname := compose_normalize_name(trimmed[..trimmed.len - 1])
       svc_slot := #alloc(ComposeService)
       svc_slot.* = .{
         name: sname,
@@ -113,13 +196,15 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
       }
       #push(&svcs, svc_slot)
       cur_idx = #cast(isize, svcs.len - 1)
+      prop_indent = 0
       section = ""
       continue
     }
     if cur_idx < 0 { continue }
     svc := svcs[#cast(usize, cur_idx)]
+    if prop_indent == 0 && ind > svc_indent { prop_indent = ind }
 
-    // List item under ports / environment / volumes
+    // List item under ports / environment / volumes / command
     if strings.starts_with(trimmed, "- ") {
       item := strip_quotes(trimmed[2..])
       case section {
@@ -127,7 +212,8 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
           p := parse_port_number(item)
           if p > 0 {
             #push(&svc.ports, p)
-            #push(&svc.ports_udp, strings.ends_with(item, "/udp"))
+            is_udp := item.len >= 4 && strings.equal_ascii_fold(item[item.len - 4..], "/udp")
+            #push(&svc.ports_udp, is_udp)
           }
         }
         "environment" => {
@@ -144,11 +230,14 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
             rest := item[c1 + 1..]
             c2 := strings.find(rest, ":") catch rest.len
             mnt := rest[..c2]
-            ro := c2 < rest.len && rest[c2 + 1..] == "ro"
+            ro := c2 < rest.len && compose_mount_opts_has_ro(rest[c2 + 1..])
             #push(&svc.vol_src, src)
             #push(&svc.vol_mnt, mnt)
             #push(&svc.vol_ro, ro)
           }
+        }
+        "command" => {
+          #push(&svc.cmd, item)
         }
         _ => {}
       }
@@ -158,42 +247,49 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
     colon := strings.find(trimmed, ":") catch trimmed.len
     if colon >= trimmed.len { continue }
     k := strings.trim(trimmed[..colon])
-    v := strip_quotes(trimmed[colon + 1..])
+    raw_val := strings.trim(trimmed[colon + 1..])
+    v := strip_quotes(raw_val)
 
-    if k == "ports" || k == "environment" || k == "volumes" || k == "deploy" {
-      section = k
-      continue
-    }
-    if v.len > 0 {
-      case k {
-        "image" => {
-          svc.image = v
+    // Service-level keys at `ind <= prop_indent` always select or reset `section`.
+    if ind <= prop_indent {
+      if k == "ports" || k == "environment" || k == "volumes" || k == "deploy" {
+        section = k
+        continue
+      }
+      if k == "command" {
+        if raw_val.len == 0 {
+          section = "command"
+        } else if strings.starts_with(raw_val, "[") && strings.ends_with(raw_val, "]") {
+          compose_parse_flow_list(raw_val, &svc.cmd)
           section = ""
-        }
-        "working_dir" => {
-          svc.workdir = v
-          section = ""
-        }
-        "replicas" => {
-          svc.replicas = parse.value<u32>(v) catch 1
-        }
-        "command" => {
+        } else {
           #push(&svc.cmd, "/bin/sh")
           #push(&svc.cmd, "-c")
           #push(&svc.cmd, v)
           section = ""
         }
-        _ => {
-          if section == "environment" {
-            #push(&svc.env_keys, k)
-            #push(&svc.env_vals, v)
-          }
-        }
+        continue
       }
+      if k == "image" && v.len > 0 {
+        svc.image = v
+      } else if k == "working_dir" && v.len > 0 {
+        svc.workdir = v
+      }
+      section = ""
+      continue
+    }
+
+    // Nested mapping key inside a section (`ind > prop_indent`).
+    if section == "deploy" && k == "replicas" && v.len > 0 {
+      svc.replicas = parse.value<u32>(v) catch 1
+    } else if section == "environment" {
+      #push(&svc.env_keys, strip_quotes(k))
+      #push(&svc.env_vals, v)
     }
   }
 
   b := strings.Builder{}
+  strings.push(&b, "//@schema $desk/cluster\n")
   strings.push(&b, "// Generated by `desk import` from Docker Compose\n")
   strings.push_format(&b, "name = {}\nprovider = local\n\nnetwork {{\n  ingress_port = 8080\n}}\n\nworkloads = [\n", dcf_quote_str(cluster_name))
   for i in 0..svcs.len {
@@ -249,7 +345,11 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
           ro_s := if s.vol_ro[vi] { "true" } else { "false" }
           strings.push_format(&b, "      {{ kind = host, source = {}, mount = {}, readonly = {} }}\n", dcf_quote_str(src), dcf_quote_str(mnt), ro_s)
         } else {
-          strings.push_format(&b, "      {{ kind = persistent, name = {}, mount = {}, size = 1GiB }}\n", dcf_quote_str(src), dcf_quote_str(mnt))
+          if s.vol_ro[vi] {
+            strings.push_format(&b, "      {{ kind = persistent, name = {}, mount = {}, size = 1GiB, readonly = true }}\n", dcf_quote_str(src), dcf_quote_str(mnt))
+          } else {
+            strings.push_format(&b, "      {{ kind = persistent, name = {}, mount = {}, size = 1GiB }}\n", dcf_quote_str(src), dcf_quote_str(mnt))
+          }
         }
       }
       strings.push(&b, "    ]\n")
@@ -262,6 +362,7 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
 
 fn compose_key_needs_quote(k: str) bool {
   if k.len == 0 { return true }
+  if k == "true" || k == "false" || k == "null" || k == "use" || k == "extend" { return true }
   c0 := k[0]
   if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return true }
   for i in 1..k.len {

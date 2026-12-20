@@ -42,12 +42,13 @@ pub fn run(args: []str) i32 in region {
   }
   if cmd == "completions" { return cmd_completions(rest) }
   // `desk CMD --help` must not start a server, open a state store or install schemas.
-  if wants_help(rest) {
+  if wants_help_for_cmd(cmd, rest) {
     if print_command_usage(cmd) { return 0 }
     console.eprintln("error: unknown command '{}'", cmd)
     print_usage()
     return 2
   }
+  if !validate_value_flags(cmd, rest) { return 2 }
   ensure_desk_schemas()
   if cmd == "validate" { return cmd_validate(rest) }
   if cmd == "policy" { return cmd_policy(rest) }
@@ -107,7 +108,7 @@ usage_lines: [59]str = [
   "  desk dev      <cluster.dcf> [--port PORT] [--interval MS]   Hot-reload, supervise, cron & local ingress",
   "  desk validate <cluster.dcf>                                 Validate manifest against DCF schemas",
   "  desk resolve  <cluster.dcf>                                 Print canonical resolved DCF",
-  "  desk diff     <cluster.dcf> [--exit-code] [--state PATH]    Show desired-vs-actual plan",
+  "  desk diff     <cluster.dcf> [--exit-code] [--server URL] [--state PATH]  Show desired-vs-actual plan",
   "  desk apply    <cluster.dcf> [--server URL --token TOK]      Reconcile locally or push to server",
   "",
   "Workloads:",
@@ -274,14 +275,242 @@ fn cmd_completions(args: []str) i32 {
   return kit.run_completions_cmd(&spec, args)
 }
 
-// True when the arguments ask for help (`--help` or `-h` before any `--`), so a subcommand prints
-// its usage and exits 0 without opening state, writing files or listening on a port.
-fn wants_help(args: []str) bool {
-  for a in args {
-    if a == "--" { return false }
-    if a == "--help" || a == "-h" { return true }
+// Strips ANSI CSI/OSC/DCS/2-byte escape sequences, C1 UTF-8 control sequences, and ASCII
+// control characters from untrusted server/cluster text while preserving valid UTF-8.
+fn sanitize_cli_str_opts(s: str, keep_newlines: bool) str in region {
+  needs := false
+  for i in 0..s.len {
+    b := s[i]
+    if keep_newlines && (b == '\n' || b == '\t') { continue }
+    if b < 0x20 || b == 0x7f || b == 0xc2 {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
+  b := strings.make_builder(s.len)
+  i: usize = 0
+  for i < s.len {
+    c := s[i]
+    if c == 0x1b {
+      i += 1
+      if i >= s.len { break }
+      nxt := s[i]
+      if nxt == '[' {
+        i += 1
+        for i < s.len && !(s[i] >= 0x40 && s[i] <= 0x7e) { i += 1 }
+        if i < s.len { i += 1 }
+      } else if nxt == ']' || nxt == 'P' || nxt == 'X' || nxt == '^' || nxt == '_' {
+        i += 1
+        for i < s.len {
+          if s[i] == 0x07 {
+            i += 1
+            break
+          }
+          if s[i] == 0x1b && i + 1 < s.len && s[i + 1] == '\\' {
+            i += 2
+            break
+          }
+          i += 1
+        }
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if c == 0xc2 && i + 1 < s.len && s[i + 1] >= 0x80 && s[i + 1] <= 0x9f {
+      c1 := s[i + 1]
+      i += 2
+      if c1 == 0x9b {
+        for i < s.len && !(s[i] >= 0x40 && s[i] <= 0x7e) { i += 1 }
+        if i < s.len { i += 1 }
+      } else if c1 == 0x9d {
+        for i < s.len {
+          if s[i] == 0x07 {
+            i += 1
+            break
+          }
+          if s[i] == 0x1b && i + 1 < s.len && s[i + 1] == '\\' {
+            i += 2
+            break
+          }
+          if s[i] == 0xc2 && i + 1 < s.len && s[i + 1] == 0x9c {
+            i += 2
+            break
+          }
+          i += 1
+        }
+      }
+      continue
+    }
+    if keep_newlines && (c == '\n' || c == '\t') {
+      strings.push_byte(&b, c)
+      i += 1
+      continue
+    }
+    if !keep_newlines && (c == '\n' || c == '\r' || c == '\t') {
+      strings.push_byte(&b, ' ')
+      i += 1
+      continue
+    }
+    if c < 0x20 || c == 0x7f {
+      i += 1
+      continue
+    }
+    strings.push_byte(&b, c)
+    i += 1
+  }
+  return strings.text(&b)
+}
+
+fn sanitize_cli_str(s: str) str in region {
+  return sanitize_cli_str_opts(s, true)
+}
+
+fn sanitize_cli_line(s: str) str in region {
+  return sanitize_cli_str_opts(s, false)
+}
+
+fn is_bool_flag(arg: str) bool {
+  return arg == "--once" || arg == "-f" || arg == "--follow" || arg == "--json" ||
+    arg == "--with-infra" || arg == "--build" || arg == "--exit-code" || arg == "--volumes" ||
+    arg == "-v" || arg == "-i" || arg == "-t" || arg == "-it" || arg == "-ti" ||
+    arg == "--interactive" || arg == "--tty" || arg == "--acme-staging" || arg == "--acme-renew" ||
+    arg == "--acme-auto" || arg == "--http2" || arg == "--http3" || arg == "--trust-proxy" ||
+    arg == "--proxy-protocol" || arg == "--nft" || arg == "--apply" || arg == "--check" ||
+    arg == "--locked" || arg == "--enforce-netpol" || arg == "--force" || arg == "--verify" ||
+    arg == "--ui" || arg == "--dev" || arg == "--dry-run" || arg == "--help" || arg == "-h" ||
+    arg == "--version" || arg == "-V"
+}
+
+fn is_known_value_flag(arg: str) bool {
+  return arg == "--server" || arg == "--token" || arg == "--token-env" || arg == "--ns" ||
+    arg == "--state" || arg == "--state-dir" || arg == "--config" || arg == "--port" ||
+    arg == "--bind" || arg == "--interval" || arg == "--policy" || arg == "--federation" ||
+    arg == "--audit-webhook" || arg == "--alert-webhook" || arg == "--otlp-endpoint" ||
+    arg == "--pg-url" || arg == "--tls-cert" || arg == "--tls-key" || arg == "--tls-dir" ||
+    arg == "--tls-client-ca" || arg == "--oidc-issuer" || arg == "--oidc-jwks-url" ||
+    arg == "--oidc-audience" || arg == "--oidc-claim" || arg == "--bootstrap-subject" ||
+    arg == "--public-url" || arg == "--node-ttl" || arg == "--node-provider" ||
+    arg == "--node-kind" || arg == "--ami" || arg == "--instance-type" || arg == "--project" ||
+    arg == "--zone" || arg == "--cloud-endpoint" || arg == "--name" || arg == "--address" ||
+    arg == "--labels" || arg == "--cpu" || arg == "--memory" || arg == "--gpus" ||
+    arg == "--gpu-model" || arg == "--dns-port" || arg == "--wg-key" || arg == "--mesh-conf" ||
+    arg == "--acme-domain" || arg == "--acme-email" || arg == "--acme-directory" ||
+    arg == "--acme-dir" || arg == "--acme-http-port" || arg == "--max-conns" ||
+    arg == "--rate-limit" || arg == "--tail" || arg == "--limit" || arg == "--ttl" ||
+    arg == "--reason" || arg == "--as" || arg == "--instance" || arg == "--set-image" ||
+    arg == "--lock-file" || arg == "--lock" || arg == "--dir" || arg == "--rev" ||
+    arg == "--out" || arg == "-o" || arg == "--helm" || arg == "--release" ||
+    arg == "--values" || arg == "--set" || arg == "--repo" || arg == "--branch" ||
+    arg == "--path" || arg == "--region" || arg == "--endpoint" || arg == "--node" ||
+    arg == "--settle" || arg == "--kms-key" || arg == "--old-kms-key" || arg == "--value-env"
+}
+
+fn takes_freeform_value(arg: str) bool {
+  return arg == "--reason" || arg == "--labels" || arg == "--set"
+}
+
+fn flag_consumes_next(arg: str) bool {
+  if arg == "-o" { return true }
+  if is_known_value_flag(arg) { return true }
+  if strings.starts_with(arg, "--") && !is_bool_flag(arg) {
+    return (strings.find_byte(arg, '=') catch arg.len) == arg.len
   }
   return false
+}
+
+// True when the arguments ask for help (`--help` or `-h` before any `--`), skipping values
+// that belong to known value-taking flags and positional secret values in `desk secret set`.
+fn wants_help(args: []str) bool {
+  return wants_help_for_cmd("", args)
+}
+
+fn wants_help_for_cmd(cmd: str, args: []str) bool {
+  pos_seen: usize = 0
+  secret_is_set := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { return false }
+    if a == "--help" { return true }
+    if a == "-h" {
+      // Allow `desk secret set <name> -h` where `-h` is the secret value positional arg.
+      if cmd == "secret" && secret_is_set && pos_seen >= 2 {
+        pos_seen += 1
+        i += 1
+        continue
+      }
+      return true
+    }
+    if cmd == "import" && a == "-f" {
+      i += 2
+      continue
+    }
+    if is_bool_flag(a) {
+      i += 1
+      continue
+    }
+    if flag_consumes_next(a) {
+      i += 2
+      continue
+    }
+    if strings.starts_with(a, "--") || strings.starts_with(a, "-o=") {
+      i += 1
+      continue
+    }
+    if cmd == "secret" && pos_seen == 0 && a == "set" {
+      secret_is_set = true
+    }
+    pos_seen += 1
+    i += 1
+  }
+  return false
+}
+
+// Validates that every value-taking flag has a following value (and for strict flags, that the
+// next argv element is not another `--flag`). Prevents silent wrong-cluster targets or using
+// a subsequent flag like `--ui` as a `--token`.
+fn validate_value_flags(cmd: str, args: []str) bool {
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if cmd == "import" && a == "-f" {
+      if i + 1 >= args.len || strings.starts_with(args[i + 1], "--") {
+        console.eprintln("error: flag '-f' requires a values file path")
+        return false
+      }
+      i += 2
+      continue
+    }
+    if is_bool_flag(a) {
+      i += 1
+      continue
+    }
+    if is_known_value_flag(a) {
+      if i + 1 >= args.len {
+        console.eprintln("error: flag '{}' requires a value", a)
+        return false
+      }
+      if !takes_freeform_value(a) && strings.starts_with(args[i + 1], "--") {
+        console.eprintln("error: flag '{}' requires a value (got '{}')", a, args[i + 1])
+        return false
+      }
+      i += 2
+      continue
+    }
+    if strings.starts_with(a, "--") && (strings.find_byte(a, '=') catch a.len) == a.len {
+      if i + 1 < args.len {
+        i += 2
+      } else {
+        i += 1
+      }
+      continue
+    }
+    i += 1
+  }
+  return true
 }
 
 // Prints the usage line(s) of one command; returns false when the command is unknown.
@@ -303,7 +532,18 @@ fn print_command_usage(cmd: str) bool {
 }
 
 fn has_flag(args: []str, name: str) bool {
-  return kit.has_flag(args, name)
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if a == name { return true }
+    if !is_bool_flag(a) && flag_consumes_next(a) {
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return false
 }
 
 // Reads flag `name` as a whole number that desk later multiplies by `unit` (ms or s to ns).
@@ -326,9 +566,57 @@ fn scaled_flag(args: []str, name: str, unit: i64, fallback: i64, out: *i64) bool
   return true
 }
 
+fn find_flag_checked(args: []str, name: str, ok_out: *bool) str {
+  ok_out.* = true
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if a == name {
+      if i + 1 >= args.len {
+        console.eprintln("error: flag '{}' requires a value", name)
+        ok_out.* = false
+        return ""
+      }
+      if !takes_freeform_value(name) && strings.starts_with(args[i + 1], "--") {
+        console.eprintln("error: flag '{}' requires a value (got '{}')", name, args[i + 1])
+        ok_out.* = false
+        return ""
+      }
+      return args[i + 1]
+    }
+    if a.len > name.len + 1 && strings.starts_with(a, name) && a[name.len] == '=' {
+      return a[name.len + 1..]
+    }
+    if !is_bool_flag(a) && flag_consumes_next(a) {
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return ""
+}
+
 fn find_flag(args: []str, name: str, fallback: str) str {
-  v := kit.find_flag(args, name)
-  if v.len > 0 { return v }
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if a == name {
+      if i + 1 < args.len { return args[i + 1] }
+      return fallback
+    }
+    if a.len > name.len + 1 && strings.starts_with(a, name) && a[name.len] == '=' {
+      v := a[name.len + 1..]
+      if v.len > 0 { return v }
+      return fallback
+    }
+    if !is_bool_flag(a) && flag_consumes_next(a) {
+      i += 2
+      continue
+    }
+    i += 1
+  }
   return fallback
 }
 
@@ -368,10 +656,6 @@ fn collect_image_overrides(args: []str, ok: *bool) []core.ImageOverride in regio
   return out[..]
 }
 
-fn is_bool_flag(arg: str) bool {
-  return arg == "--once" || arg == "-f" || arg == "--follow" || arg == "--json" || arg == "--with-infra" || arg == "--build" || arg == "--exit-code" || arg == "--volumes" || arg == "-v" || arg == "-i" || arg == "-t" || arg == "-it" || arg == "-ti" || arg == "--interactive" || arg == "--tty" || arg == "--acme-staging" || arg == "--acme-renew" || arg == "--acme-auto" || arg == "--http2" || arg == "--http3" || arg == "--trust-proxy" || arg == "--proxy-protocol" || arg == "--nft" || arg == "--apply" || arg == "--check" || arg == "--locked" || arg == "--enforce-netpol" || arg == "--force" || arg == "--verify" || arg == "--ui" || arg == "--dev" || arg == "--dry-run"
-}
-
 fn nth_positional(args: []str, idx: usize) str {
   seen: usize = 0
   i: usize = 0
@@ -383,19 +667,11 @@ fn nth_positional(args: []str, idx: usize) str {
       continue
     }
     // Flags with a value: `--flag=value` consumes 1 arg; `--flag value` and `-o FILE` consume 2.
-    if strings.starts_with(a, "--") {
-      if (strings.find_byte(a, '=') catch a.len) < a.len {
-        i += 1
-      } else {
-        i += 2
-      }
-      continue
-    }
-    if a == "-o" {
+    if flag_consumes_next(a) {
       i += 2
       continue
     }
-    if strings.starts_with(a, "-o=") {
+    if strings.starts_with(a, "--") || strings.starts_with(a, "-o=") {
       i += 1
       continue
     }
@@ -422,47 +698,123 @@ fn discover_local_state_path(fallback: str) str in region {
   return DefaultStatePath
 }
 
+fn extract_kv_value_on_line(line: str, key: str) str {
+  a: usize = 0
+  for a < line.len && (line[a] == ' ' || line[a] == '\t' || line[a] == '\r') { a += 1 }
+  s := line[a..]
+  if !strings.starts_with(s, key) || s.len <= key.len { return "" }
+  nxt := s[key.len]
+  if nxt != ' ' && nxt != '\t' && nxt != '=' { return "" }
+  eq := key.len
+  for eq < s.len && (s[eq] == ' ' || s[eq] == '\t') { eq += 1 }
+  if eq >= s.len || s[eq] != '=' { return "" }
+  v := s[eq + 1..]
+  va: usize = 0
+  for va < v.len && (v[va] == ' ' || v[va] == '\t') { va += 1 }
+  v = v[va..]
+  if v.len >= 2 && v[0] == '"' {
+    ve: usize = 1
+    for ve < v.len && v[ve] != '"' {
+      if v[ve] == '\\' && ve + 1 < v.len {
+        ve += 2
+        continue
+      }
+      ve += 1
+    }
+    if ve > 1 && ve < v.len { return v[1..ve] }
+    return ""
+  }
+  ve: usize = 0
+  for ve < v.len && v[ve] != ' ' && v[ve] != '\t' && v[ve] != '\r' && v[ve] != '#' && v[ve] != ',' && v[ve] != '}' {
+    if ve + 1 < v.len && v[ve] == '/' && v[ve + 1] == '/' { break }
+    ve += 1
+  }
+  if ve > 0 { return v[..ve] }
+  return ""
+}
+
+fn extract_inline_state_path(block: str) str {
+  // Scan comma/semicolon/space-separated segments inside `state { ... }` for `path = ...`.
+  i: usize = 0
+  for i < block.len {
+    if block[i] == '"' {
+      i += 1
+      for i < block.len && block[i] != '"' {
+        if block[i] == '\\' && i + 1 < block.len {
+          i += 2
+          continue
+        }
+        i += 1
+      }
+      if i < block.len { i += 1 }
+      continue
+    }
+    if block[i] == '#' || (block[i] == '/' && i + 1 < block.len && block[i + 1] == '/') {
+      break
+    }
+    if block[i] == '}' { break }
+    if i == 0 || block[i - 1] == ' ' || block[i - 1] == '\t' || block[i - 1] == ',' || block[i - 1] == ';' || block[i - 1] == '{' {
+      cand := extract_kv_value_on_line(block[i..], "path")
+      if cand.len > 0 { return cand }
+    }
+    i += 1
+  }
+  return ""
+}
+
 fn extract_top_level_state_key(src: str) str {
   depth: i32 = 0
   in_str := false
+  in_triple := false
   esc := false
+  in_state_block := false
   line_start: usize = 0
+  line_depth: i32 = 0
+  line_in_triple := false
+  line_in_state := false
   i: usize = 0
   for i <= src.len {
     at_end := i == src.len
     ch: u8 = '\n'
     if !at_end { ch = src[i] }
     if ch == '\n' {
-      if depth == 0 && !in_str {
+      if !line_in_triple && !in_str {
         line := src[line_start..i]
-        // Trim leading whitespace
         a: usize = 0
         for a < line.len && (line[a] == ' ' || line[a] == '\t' || line[a] == '\r') { a += 1 }
-        line = line[a..]
-        if strings.starts_with(line, "state") && line.len > 5 && (line[5] == ' ' || line[5] == '\t' || line[5] == '=') {
-          eq: usize = 5
-          for eq < line.len && (line[eq] == ' ' || line[eq] == '\t') { eq += 1 }
-          if eq < line.len && line[eq] == '=' {
-            v := line[eq + 1..]
-            va: usize = 0
-            for va < v.len && (v[va] == ' ' || v[va] == '\t') { va += 1 }
-            v = v[va..]
-            if v.len >= 2 && v[0] == '"' {
-              ve: usize = 1
-              for ve < v.len && v[ve] != '"' { ve += 1 }
-              if ve > 1 && ve < v.len { return v[1..ve] }
-            } else {
-              ve: usize = 0
-              for ve < v.len && v[ve] != ' ' && v[ve] != '\t' && v[ve] != '\r' && v[ve] != '#' {
-                if ve + 1 < v.len && v[ve] == '/' && v[ve + 1] == '/' { break }
-                ve += 1
-              }
-              if ve > 0 { return v[..ve] }
+        trimmed := line[a..]
+        if line_depth == 0 {
+          direct := extract_kv_value_on_line(trimmed, "state")
+          if direct.len > 0 { return direct }
+          if strings.starts_with(trimmed, "state") && trimmed.len > 5 && (trimmed[5] == ' ' || trimmed[5] == '\t' || trimmed[5] == '{') {
+            brace := strings.find_byte(trimmed, '{') catch trimmed.len
+            if brace < trimmed.len {
+              inline_p := extract_inline_state_path(trimmed[brace + 1..])
+              if inline_p.len > 0 { return inline_p }
             }
           }
+        } else if line_depth == 1 && line_in_state {
+          p := extract_kv_value_on_line(trimmed, "path")
+          if p.len > 0 { return p }
         }
       }
+      if in_str {
+        in_str = false
+        esc = false
+      }
       line_start = i + 1
+      line_depth = depth
+      line_in_triple = in_triple
+      line_in_state = in_state_block
+      i += 1
+      continue
+    }
+    if in_triple {
+      if ch == '"' && i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {
+        in_triple = false
+        i += 3
+        continue
+      }
       i += 1
       continue
     }
@@ -477,15 +829,32 @@ fn extract_top_level_state_key(src: str) str {
       i += 1
       continue
     }
-    if ch == '/' && i + 1 < src.len && src[i + 1] == '/' {
+    if ch == '#' || (ch == '/' && i + 1 < src.len && src[i + 1] == '/') {
       for i < src.len && src[i] != '\n' { i += 1 }
       continue
     }
     if ch == '"' {
+      if i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {
+        in_triple = true
+        i += 3
+        continue
+      }
       in_str = true
-    } else if ch == '{' {
+      i += 1
+      continue
+    }
+    if ch == '{' {
+      if depth == 0 {
+        prefix := strings.trim(src[line_start..i])
+        if prefix == "state" {
+          in_state_block = true
+        }
+      }
       depth += 1
     } else if ch == '}' && depth > 0 {
+      if depth == 1 && in_state_block {
+        in_state_block = false
+      }
       depth -= 1
     }
     i += 1

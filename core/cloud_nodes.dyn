@@ -10,6 +10,7 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
 use "std/net/http"
+use "std/process"
 use kitpg "../deps/kit/pg"
 use sq "vendor/sqlite"
 
@@ -63,8 +64,13 @@ fn call_node_provider(url: str, verb: str, body: str) str!io.IoErr in region {
     base = base[..base.len - 1]
   }
   full_url := strings.format("{}{}", base, verb)
-  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
-  resp := try native_http_do("POST", full_url, hdrs[..], body, true, 30)
+  hdrs: [..]http.Header
+  #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
+  prov_tok := strings.trim(process.environment("DESK_NODE_PROVIDER_TOKEN") catch "")
+  if prov_tok.len > 0 {
+    #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", prov_tok) })
+  }
+  resp := try native_http_do_no_redirect("POST", full_url, hdrs[..], body, true, 30)
   if !resp.ok { fail .InvalidInput }
   return #cast(str, resp.body)
 }
@@ -170,7 +176,11 @@ pub fn heal_failed_nodes_once_ha(store: *const StateStore, ha: *HaPostgres, l: *
 
   // Fence/detach any CSI persistent volumes previously attached to dead nodes BEFORE re-attaching elsewhere!
   for dn in dead_nodes[..] {
-    _ = csi_detach_node_volumes(store, l, dn.name)
+    failed_detaches: usize = 0
+    _ = csi_detach_node_volumes_checked(store, l, dn.name, &failed_detaches)
+    if failed_detaches > 0 {
+      console.eprintln("desk server: warning: {} volume(s) failed to detach from lost node '{}'; failover will not move un-fenced RWO volumes", failed_detaches, dn.name)
+    }
   }
 
   _ = reschedule_active_revision(store, l, ttl)
@@ -214,6 +224,7 @@ pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, tt
           return false
         }
 
+        vol_failed := false
         if expanded.cluster.volumes.len > 0 {
           vol_err := reconcile_cluster_volumes(store, l, &expanded.cluster, sched.placements)
           if attempt == 0 && guard != nil {
@@ -222,10 +233,11 @@ pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, tt
             continue
           }
           if vol_err.len > 0 {
+            vol_failed = true
             if guard != nil { sq.checkout(guard) }
             record_event(store, "system", "scheduler", "reschedule_volume_failed", vol_err) catch {}
             if guard != nil { sq.checkin(guard) }
-            console.eprintln("desk server: failover volume re-attach warning: {}", vol_err)
+            console.eprintln("desk server: failover volume re-attach failed (blocking un-fenced failover placements): {}", vol_err)
           }
         }
 
@@ -235,6 +247,7 @@ pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, tt
         // instance_id), avoiding unnecessary restarts and traffic drops during failover.
         if guard != nil { sq.checkout(guard) }
         prev_assigns := list_assignments(store) catch []
+        cur_pvs := if vol_failed { list_persistent_volumes(store) catch [] } else { [] }
         if guard != nil { sq.checkin(guard) }
         for i in 0..assigns.len {
           for pa in prev_assigns {
@@ -246,8 +259,25 @@ pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, tt
             }
           }
         }
-        dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
-        ev_msg := strings.format("rescued {} placement(s) onto surviving nodes", sched.placements.len)
+        // Never commit failover assignments onto a new node for volumes whose RWO detach/attach failed.
+        eff_assigns: [..]AssignmentRecord
+        eff_placements: [..]Placement
+        #reserve(&eff_assigns, assigns.len)
+        #reserve(&eff_placements, sched.placements.len)
+        blocked_vol_assigns: usize = 0
+        for i in 0..assigns.len {
+          if vol_failed && placement_volume_wait(cur_pvs, &assigns[i], assigns[i].node_name).len > 0 {
+            blocked_vol_assigns += 1
+            continue
+          }
+          #push(&eff_assigns, assigns[i])
+          #push(&eff_placements, sched.placements[i])
+        }
+        if vol_failed && blocked_vol_assigns > 0 && eff_assigns.len == 0 {
+          return false
+        }
+        dns_recs := build_dns_records(loaded.cluster.dns_domain, eff_placements[..], now)
+        ev_msg := strings.format("rescued {} placement(s) onto surviving nodes", eff_placements.len)
 
         began := false
         committed := false
@@ -259,7 +289,7 @@ pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, tt
             upsert_custom_resource(store, &cr) catch {}
           }
           delete_all_assignments(store) catch {}
-          for a in assigns {
+          for a in eff_assigns[..] {
             upsert_assignment(store, &a) catch {}
           }
           clear_dns_records(store) catch {}
@@ -278,7 +308,11 @@ pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, tt
           console.eprintln("desk server: auto-reschedule failed: could not commit the new placements")
           return false
         }
-        console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", sched.placements.len)
+        if blocked_vol_assigns > 0 {
+          console.eprintln("desk server: auto-rescheduled {} placement(s) ({} held back due to failed RWO volume fence/attach)", eff_placements.len, blocked_vol_assigns)
+          return false
+        }
+        console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", eff_placements.len)
         return true
       }
     }

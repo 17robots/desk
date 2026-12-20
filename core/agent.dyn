@@ -11,6 +11,7 @@ use "std/console"
 use "std/crypto/random"
 use "std/fs"
 use "std/net"
+use netdns "std/net/dns"
 use "std/net/http"
 use "std/net/socket"
 use "std/net/tls13"
@@ -218,6 +219,25 @@ pub fn cp_request_as(
   return cp_request_pooled(nil, server_url, token, subject, method, path, body)
 }
 
+fn connect_tcp_dual_stack(host: str, port: u16) net.Connection!io.IoErr {
+  c4 := connect_tcp_host_ipv4(host, port) catch {
+    // Dual-stack fallback: resolve AAAA records for hostnames when IPv4 resolution/connect fails.
+    found6 := false
+    v6_addr: [16]u8
+    region scratch {
+      a6 := netdns.lookup_ipv6(host, 5 * time.Second) catch []
+      if a6.len > 0 {
+        for i in 0..16 { v6_addr[i] = a6[0].bytes[i] }
+        found6 = true
+      }
+    }
+    if !found6 { fail .NotFound }
+    sa6 := socket.ipv6(v6_addr, port, 0)
+    return try connect_tcp_with_timeout(socket.AddressFamilyIpv6, sa6.bytes[..], 10 * time.Second, 30 * time.Second)
+  }
+  return c4
+}
+
 // Performs an authenticated HTTP or HTTPS JSON request, reusing a keep-alive connection from `pool` when non-nil.
 fn cp_request_pooled(
   pool: *http.ClientPool,
@@ -288,8 +308,9 @@ fn cp_request_pooled(
     }
     if clear_anchors { pool.tls_anchors = [] }
   } else {
-    addr_str := strings.format("{}:{}", ep.host, ep.port)
-    conn := connect_tcp_host_ipv4(ep.host, ep.port) catch {
+    host_part := if strings.contains(ep.host, ":") { strings.format("[{}]", ep.host) } else { ep.host }
+    addr_str := strings.format("{}:{}", host_part, ep.port)
+    conn := connect_tcp_dual_stack(ep.host, ep.port) catch {
       return .{ ok: false, error: strings.format("failed to connect to desk server at {}", server_url) }
     }
     defer net.connection_close(&conn)
@@ -408,6 +429,7 @@ nocopy struct AgentDesiredCache {
 nocopy struct AgentLogCache {
   mem: region,
   states: map[str]AgentLogState,
+  keys: map[str]str,
 }
 
 struct AgentProbeState {
@@ -418,12 +440,15 @@ struct AgentProbeState {
 nocopy struct AgentProbeCache {
   mem: region,
   states: map[str]AgentProbeState,
+  keys: map[str]str,
 }
 
 nocopy struct AgentCache {
   version: u64,
   desired_cache: AgentDesiredCache,
   tick_count: u64,
+  last_cpu_used: i64,
+  last_mem_used: i64,
   wg_privkey: str,
   wg_pubkey: str,
   dns_srv: *DnsServer,
@@ -499,10 +524,27 @@ fn agent_poll_instance_log_tail(cache: *AgentCache, inst: *const InstanceRecord)
   next_st.hash_len = hn
 
   in cache.log_cache.mem {
-    cache.log_cache.states[inst.id] = next_st
+    existing_k := cache.log_cache.keys[inst.id] catch ""
+    if existing_k.len > 0 {
+      cache.log_cache.states[existing_k] = next_st
+    } else {
+      new_k := #clone(inst.id)
+      cache.log_cache.keys[new_k] = new_k
+      cache.log_cache.states[new_k] = next_st
+    }
   }
   if !changed { return "" }
   return lt
+}
+
+fn upsert_env_pair(list: *[..]KvPair, key: str, value: str) in region {
+  for i in 0..list.len {
+    if list.*[i].key == key {
+      list.*[i].value = value
+      return
+    }
+  }
+  #push(list, .{ key: key, value: value })
 }
 
 // The environment a replica of `w` runs with on this node: the workload's env, its resolved
@@ -513,22 +555,14 @@ fn assignment_env(store: *const StateStore, w: *const WorkloadSpec, d: *const De
   #reserve(&merged_env, base_env.len + d.resolved_secrets.len + 3)
   for kv in base_env { #push(&merged_env, kv) }
   for skv in d.resolved_secrets {
-    replaced_s := false
-    for mi in 0..merged_env.len {
-      if merged_env[mi].key == skv.key {
-        merged_env[mi].value = skv.value
-        replaced_s = true
-        break
-      }
-    }
-    if !replaced_s { #push(&merged_env, skv) }
+    upsert_env_pair(&merged_env, skv.key, skv.value)
   }
   if d.gpu_indices.len > 0 {
-    #push(&merged_env, .{ key: "CUDA_VISIBLE_DEVICES", value: d.gpu_indices })
-    #push(&merged_env, .{ key: "NVIDIA_VISIBLE_DEVICES", value: d.gpu_indices })
+    upsert_env_pair(&merged_env, "CUDA_VISIBLE_DEVICES", d.gpu_indices)
+    upsert_env_pair(&merged_env, "NVIDIA_VISIBLE_DEVICES", d.gpu_indices)
   }
   if w.gpu_mig.len > 0 {
-    #push(&merged_env, .{ key: "NVIDIA_MIG_CONFIG_DEVICES", value: w.gpu_mig })
+    upsert_env_pair(&merged_env, "NVIDIA_MIG_CONFIG_DEVICES", w.gpu_mig)
   }
   return merged_env[..]
 }
@@ -895,23 +929,19 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
   oci_metrics := collect_oci_metrics_batch(oci_cids[..])
 
   // Periodically prune accumulated log and probe state entries for removed instances.
-  if cache.log_cache.states.len > local_insts.len * 2 + 16 {
+  if cache.log_cache.states.len > local_insts.len * 2 + 16 || (cache.tick_count % 500 == 0 && cache.log_cache.states.len > local_insts.len) {
     agent_reset_log_states(cache)
   }
-  if cache.probe_cache.states.len > local_insts.len * 2 + 16 {
+  if cache.probe_cache.states.len > local_insts.len * 2 + 16 || (cache.tick_count % 500 == 0 && cache.probe_cache.states.len > local_insts.len) {
     agent_reset_probe_states(cache)
   }
 
-  hb := strings.Builder{}
-  strings.push_format(
-    &hb,
-    "{{\"version\":{},\"wg_pubkey\":{},\"cpu_used\":0,\"mem_used\":0,\"statuses\":[",
-    cache.version,
-    json.write_string(cache.wg_pubkey),
-  )
+  statuses_b := strings.Builder{}
+  agg_cpu_m: i64 = 0
+  agg_mem_b: i64 = 0
   oci_idx: usize = 0
   for i in 0..local_insts.len {
-    if i > 0 { strings.push(&hb, ",") }
+    if i > 0 { strings.push(&statuses_b, ",") }
     inst := &local_insts[i]
     hl_s := if inst.healthy { "true" } else { "false" }
     cpu_pct: u32 = 0
@@ -932,10 +962,12 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
           }
         }
       }
+      agg_cpu_m += #cast(i64, cpu_pct) * 10
+      agg_mem_b += #cast(i64, mem_mib) * (1024 * 1024)
     }
     log_tail := agent_poll_instance_log_tail(cache, inst)
     strings.push_format(
-      &hb,
+      &statuses_b,
       "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"status\":{},\"healthy\":{},\"port\":{},\"cpu_pct\":{},\"mem_mib\":{},\"log_tail\":{}}}",
       json.write_string(inst.id),
       json.write_string(inst.namespace),
@@ -948,7 +980,20 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
       json.write_string(log_tail),
     )
   }
-  strings.push(&hb, "]}")
+  if sample_metrics {
+    cache.last_cpu_used = agg_cpu_m
+    cache.last_mem_used = agg_mem_b
+  }
+  hb := strings.Builder{}
+  strings.push_format(
+    &hb,
+    "{{\"version\":{},\"wg_pubkey\":{},\"cpu_used\":{},\"mem_used\":{},\"statuses\":[{}]}}",
+    cache.version,
+    json.write_string(cache.wg_pubkey),
+    cache.last_cpu_used,
+    cache.last_mem_used,
+    strings.text(&statuses_b),
+  )
 
   hb_path := strings.format("/api/v1/nodes/{}/heartbeat", cfg.node_name)
   resp := cp_request_pooled(&cache.http_pool, cfg.server_url, cfg.node_token, "", "POST", hb_path, strings.text(&hb))
@@ -1054,10 +1099,8 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
           }
           pi = pi.next
         }
-        if peers.len > 0 {
-          wg_conf := format_wireguard_config_with_key(cfg.node_name, cache.wg_privkey, peers[..])
-          _ = apply_wireguard_mesh(cfg.mesh_conf_path, wg_conf)
-        }
+        wg_conf := format_wireguard_config_with_key(cfg.node_name, cache.wg_privkey, peers[..])
+        _ = apply_wireguard_mesh(cfg.mesh_conf_path, wg_conf)
       }
     }
 
@@ -1097,6 +1140,36 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
   }
 
   agent_reconcile_desired(store, cfg, cache, local_insts, cache.desired_cache.desired, cache.desired_cache.dns_hosts)
+}
+
+g_agent_logs_lock: sync.Mutex
+g_agent_logs_buf: [128]u8
+g_agent_logs_len: usize
+
+fn agent_private_log_dir() str in region {
+  sync.lock(&g_agent_logs_lock)
+  if g_agent_logs_len == 0 {
+    sync.unlock(&g_agent_logs_lock)
+    rnd: [12]u8
+    rnd_ok := true
+    random.fill(rnd[..]) catch { rnd_ok = false }
+    if !rnd_ok { return "" }
+    cand := strings.format("/tmp/desk-agent-logs-{}", hex_encode(rnd[..]))
+    dir_ok := true
+    fs.make_directory_exclusive(cand, 0o700) catch { dir_ok = false }
+    if !dir_ok { return "" }
+    sync.lock(&g_agent_logs_lock)
+    if g_agent_logs_len == 0 && cand.len <= g_agent_logs_buf.len {
+      for i in 0..cand.len { g_agent_logs_buf[i] = cand[i] }
+      g_agent_logs_len = cand.len
+    }
+  }
+  n := g_agent_logs_len
+  tmp: [128]u8
+  for i in 0..n { tmp[i] = g_agent_logs_buf[i] }
+  sync.unlock(&g_agent_logs_lock)
+  if n == 0 { return "" }
+  return #clone(#cast(str, tmp[..n]))
 }
 
 fn effective_runtime_name(w: *const WorkloadSpec) str {
@@ -1160,7 +1233,15 @@ fn agent_reconcile_desired(
           ec := existing.exit_code
           if existing.runtime != "process" {
             insp := runtime_inspect(existing)
-            if !insp.running && insp.exit_code >= 0 { ec = insp.exit_code }
+            if insp.running {
+              update_instance_health(store, existing.id, "running", existing.healthy) catch {}
+              continue
+            }
+            if insp.exit_code >= 0 {
+              ec = insp.exit_code
+            } else if ec == 0 {
+              ec = -1
+            }
           }
           if ec == 0 {
             update_instance_exit(store, existing.id, "completed", true, 0) catch {}
@@ -1199,7 +1280,14 @@ fn agent_reconcile_desired(
               }
             }
             in cache.probe_cache.mem {
-              cache.probe_cache.states[#clone(existing.id)] = next_ps
+              existing_pk := cache.probe_cache.keys[existing.id] catch ""
+              if existing_pk.len > 0 {
+                cache.probe_cache.states[existing_pk] = next_ps
+              } else {
+                new_pk := #clone(existing.id)
+                cache.probe_cache.keys[new_pk] = new_pk
+                cache.probe_cache.states[new_pk] = next_ps
+              }
             }
           }
         }
@@ -1224,9 +1312,11 @@ fn agent_reconcile_desired(
         if held { continue }
       }
       crashed := existing != nil && existing.spec_hash == d.spec_hash
+      backoff_recorded := false
       if crashed || d.secret_error.len > 0 {
         reason := if d.secret_error.len > 0 { "secret" } else { "crashed" }
         nb := record_crash_failure(store, d.instance_id, d.namespace, d.workload, reason, now_s)
+        backoff_recorded = true
         if d.secret_error.len > 0 {
           console.eprintln("desk agent [{}]: not starting {}: {} (retry in {}s)", cfg.node_name, d.instance_id, d.secret_error, nb.next_restart_at - now_s)
           continue
@@ -1236,17 +1326,12 @@ fn agent_reconcile_desired(
         }
       }
 
-      if existing != nil {
-        runtime_stop(existing, 3000000000) catch {}
-        delete_instance(store, existing.id) catch {}
-      }
-
-      // Enforce Ed25519 image signature verification before starting a workload.
+      // Enforce Ed25519 image signature verification before stopping existing or starting a workload.
       if w.verify_key.len > 0 && w.image.len > 0 {
         vr := verify_image_signature(w.name, w.image, w.verify_key)
         if !vr.ok {
           console.eprintln("desk agent [{}]: image signature verification failed for {}: {}", cfg.node_name, d.instance_id, vr.error)
-          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "signature", now_s)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "signature", now_s) }
           continue
         }
       }
@@ -1258,13 +1343,13 @@ fn agent_reconcile_desired(
       if w.init_cmd.len > 0 {
         if !allow_host_hooks_for_workload(w) {
           console.eprintln("desk agent [{}]: refusing host init_cmd for sandboxed workload {} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", cfg.node_name, d.instance_id)
-          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "init_hook_refused", now_s)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "init_hook_refused", now_s) }
           continue
         }
         ir := run_rollout_hook(w.init_cmd, env, w.workdir)
         if !ir.ok {
           console.eprintln("desk agent [{}]: init_cmd failed for {}: {}", cfg.node_name, d.instance_id, ir.output)
-          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "init_cmd", now_s)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "init_cmd", now_s) }
           continue
         }
       }
@@ -1273,19 +1358,26 @@ fn agent_reconcile_desired(
       if w.rollout.before_switch.len > 0 {
         if !allow_host_hooks_for_workload(w) {
           console.eprintln("desk agent [{}]: refusing host before_switch hook for sandboxed workload {} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", cfg.node_name, d.instance_id)
-          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "hook_refused", now_s)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "hook_refused", now_s) }
           continue
         }
         hr := run_rollout_hook(w.rollout.before_switch, env, w.workdir)
         if !hr.ok {
           console.eprintln("desk agent [{}]: before_switch hook failed for {}: {}", cfg.node_name, d.instance_id, hr.output)
-          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "before_switch", now_s)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "before_switch", now_s) }
           continue
         }
       }
 
       log_dir := store.state_dir
-      if log_dir == ":memory:" || log_dir.len == 0 { log_dir = "/tmp/desk-agent-logs" }
+      if log_dir == ":memory:" || log_dir.len == 0 {
+        log_dir = agent_private_log_dir()
+        if log_dir.len == 0 {
+          console.eprintln("desk agent [{}]: failed to create private log directory for {}", cfg.node_name, d.instance_id)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "log_dir", now_s) }
+          continue
+        }
+      }
       log_path := strings.format("{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, d.instance_id)
 
       // Config files, per assignment revision (the server's spec hash, which folds in secret values,
@@ -1309,8 +1401,15 @@ fn agent_reconcile_desired(
         }
         if files_failed {
           console.eprintln("desk agent [{}]: not starting {}: could not write its config files", cfg.node_name, d.instance_id)
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "config_files", now_s) }
           continue
         }
+      }
+
+      // Stop old runtime process/container right before launching its replacement (never delete
+      // the store record prematurely before replacement start succeeds).
+      if existing != nil {
+        runtime_stop(existing, 3000000000) catch {}
       }
 
       req := StartRequest{
@@ -1341,7 +1440,10 @@ fn agent_reconcile_desired(
       }
       started := runtime_start(&req) catch {
         console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
-        _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "start_failed", now_s)
+        if existing != nil {
+          update_instance_health(store, existing.id, "stopped", false) catch {}
+        }
+        if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "start_failed", now_s) }
         continue
       }
       ts := now_unix_secs()
@@ -1364,8 +1466,14 @@ fn agent_reconcile_desired(
         updated_at: ts,
       }
       upsert_instance(store, &rec) catch {}
+      // Bound synchronous readiness wait per tick so heartbeats are never starved past node TTL.
+      w_wait := w.*
+      max_tick_wait_ns: u64 = 10 * 1000000000
+      if w_wait.rollout.ready_timeout_ns == 0 || w_wait.rollout.ready_timeout_ns > max_tick_wait_ns {
+        w_wait.rollout.ready_timeout_ns = max_tick_wait_ns
+      }
       job_exit: i64 = 0
-      probe := wait_instance_ready_ex(&rec, w, &job_exit)
+      probe := wait_instance_ready_ex(&rec, &w_wait, &job_exit)
       final_st := "running"
       if w.mode == "job" {
         if probe.detail == "completed" {
@@ -1386,7 +1494,7 @@ fn agent_reconcile_desired(
         if !insp.running {
           final_st = "stopped"
           update_instance_exit(store, rec.id, final_st, false, insp.exit_code) catch {}
-          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "startup_crash", now_unix_secs())
+          if !backoff_recorded { _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "startup_crash", now_unix_secs()) }
         } else {
           update_instance_health(store, rec.id, final_st, false) catch {}
         }
@@ -1407,9 +1515,9 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
       base := store.state_dir
       if base == ":memory:" || base.len == 0 {
         rnd: [12]u8
-        random.fill(rnd[..]) catch {}
+        random.fill(rnd[..]) catch { fail .InvalidInput }
         wg_tmp_dir = strings.format("/tmp/desk-wg-{}", hex_encode(rnd[..]))
-        fs.make_directory_mode(wg_tmp_dir, 0o700) catch {}
+        try fs.make_directory_exclusive(wg_tmp_dir, 0o700)
         key_path = strings.format("{}/wg.key", wg_tmp_dir)
       } else {
         key_path = strings.format("{}/wg-{}.key", base, cfg.node_name)

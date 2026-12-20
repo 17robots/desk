@@ -1,8 +1,16 @@
 // Pure-Dyn native HTTP/HTTPS client for `desk` (zero `curl` subprocess dependency).
-// Delegates to `kit.http_do` (redirect-safe: drops Authorization cross-origin,
-// refuses https->http downgrades).
+// Provides both a strict no-redirect helper (`native_http_do_no_redirect`, used for
+// KMS, Dial, OIDC, CSI, operators, cloud providers, and S3) and a hardened redirect-aware
+// helper (`native_http_do`, used for OCI registry blob downloads) that:
+//   - never replays non-GET/HEAD request bodies across redirects (blocks 307/308 POST exfil),
+//   - strips sensitive auth headers (`Authorization`, `Cookie`, `Proxy-Authorization`,
+//     `X-Vault-Token`, `X-Vault-Namespace`, `X-Amz-Security-Token`) on cross-origin hops,
+//   - refuses `https://` -> `http://` TLS downgrades,
+//   - refuses redirects to cloud metadata, private, or loopback hosts (unless the initial
+//     request already targeted loopback).
 
 use "core/io"
+use "heap/strings"
 use "std/net/http"
 use kit "../deps/kit"
 
@@ -13,7 +21,124 @@ pub struct NativeHttpResp {
   ok: bool,
 }
 
-pub fn native_http_do(
+fn native_is_redirect(status: u16) bool {
+  return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn native_strip_sensitive_headers(headers: []const http.Header) []const http.Header in region {
+  keep: usize = 0
+  for h in headers {
+    if !native_is_sensitive_header(h.name) { keep += 1 }
+  }
+  if keep == headers.len { return headers }
+  if keep == 0 { return [] }
+  out := #alloc([]http.Header, keep)
+  idx: usize = 0
+  for h in headers {
+    if !native_is_sensitive_header(h.name) {
+      out[idx] = h
+      idx += 1
+    }
+  }
+  return out
+}
+
+fn native_is_sensitive_header(name: str) bool {
+  return strings.equal_ascii_fold(name, "Authorization") ||
+    strings.equal_ascii_fold(name, "Cookie") ||
+    strings.equal_ascii_fold(name, "Proxy-Authorization") ||
+    strings.equal_ascii_fold(name, "X-Vault-Token") ||
+    strings.equal_ascii_fold(name, "X-Vault-Namespace") ||
+    strings.equal_ascii_fold(name, "X-Amz-Security-Token")
+}
+
+fn native_resolve_location(base: str, loc: str) str in region {
+  if strings.starts_with(loc, "http://") || strings.starts_with(loc, "https://") {
+    return #clone(loc)
+  }
+  if strings.starts_with(loc, "//") {
+    scheme := if strings.starts_with(base, "https://") { "https:" } else { "http:" }
+    return strings.format("{}{}", scheme, loc)
+  }
+  // Extract origin (`scheme://authority`) and base path without query/fragment.
+  scheme_end: usize = 0
+  if strings.starts_with(base, "https://") {
+    scheme_end = 8
+  } else if strings.starts_with(base, "http://") {
+    scheme_end = 7
+  } else {
+    return #clone(loc)
+  }
+  rest := base[scheme_end..]
+  slash := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' {
+      slash = i
+      break
+    }
+  }
+  origin := base[..scheme_end + slash]
+  if strings.starts_with(loc, "/") {
+    return strings.format("{}{}", origin, loc)
+  }
+  path_part := if slash < rest.len && rest[slash] == '/' { rest[slash..] } else { "/" }
+  // Strip existing query/fragment from base path.
+  qpos := path_part.len
+  for i in 0..path_part.len {
+    if path_part[i] == '?' || path_part[i] == '#' {
+      qpos = i
+      break
+    }
+  }
+  clean_path := path_part[..qpos]
+  if strings.starts_with(loc, "?") {
+    return strings.format("{}{}{}", origin, clean_path, loc)
+  }
+  last_slash: usize = 0
+  for i in 0..clean_path.len {
+    if clean_path[i] == '/' { last_slash = i }
+  }
+  dir_path := clean_path[..last_slash + 1]
+  return strings.format("{}{}{}", origin, dir_path, loc)
+}
+
+fn native_redirect_target_allowed(from_url: str, to_url: str, initial_loopback: bool, same_origin_out: *bool) bool {
+  same_origin_out.* = false
+  uf := http.parse_url(from_url) catch { return false }
+  ut := http.parse_url(to_url) catch { return false }
+  // Refuse https -> http TLS downgrade.
+  if uf.secure && !ut.secure { return false }
+  same_origin_out.* = uf.secure == ut.secure && uf.port == ut.port && strings.equal_ascii_fold(uf.host, ut.host)
+  if same_origin_out.* { return true }
+  // Reject redirects to metadata/private/loopback hosts unless the initial target was loopback.
+  if initial_loopback && oci_is_exact_loopback_host(ut.host) { return true }
+  if oci_is_private_or_metadata_host(ut.host) { return false }
+  if is_blocked_metadata_host(ut.host) { return false }
+  return true
+}
+
+fn native_wrap_resp(r: kit.HttpResp) NativeHttpResp {
+  return .{
+    status: r.status,
+    raw: r.raw,
+    body: r.body,
+    ok: r.ok,
+  }
+}
+
+fn native_copy_resp(r: *const kit.HttpResp) NativeHttpResp in region {
+  raw := #clone(r.raw)
+  head_len := if r.raw.len >= r.body.len { r.raw.len - r.body.len } else { r.raw.len }
+  return .{
+    status: r.status,
+    raw: raw,
+    body: raw[head_len..],
+    ok: r.ok,
+  }
+}
+
+/// Performs a single-hop HTTP/HTTPS request without following any 3xx redirects.
+pub fn native_http_do_no_redirect(
   method: str,
   url: str,
   headers: []const http.Header,
@@ -21,11 +146,83 @@ pub fn native_http_do(
   tls_verify: bool,
   timeout_secs: i64,
 ) NativeHttpResp!io.IoErr in region {
-  r := try kit.http_do(method, url, headers, body, tls_verify, timeout_secs)
-  return .{
-    status: r.status,
-    raw: r.raw,
-    body: r.body,
-    ok: r.ok,
+  client := kit.http_client_make(tls_verify, timeout_secs)
+  defer kit.http_client_release(&client)
+  r := try kit.http_client_do_no_redirect(&client, method, url, headers, body)
+  return native_wrap_resp(r)
+}
+
+/// Performs an HTTP/HTTPS request with hardened redirect handling:
+/// - Only follows redirects for `GET` and `HEAD` (never replays POST/PUT/DELETE bodies).
+/// - Strips sensitive credentials cross-origin and blocks SSRF/metadata/TLS-downgrade hops.
+pub fn native_http_do(
+  method: str,
+  url: str,
+  headers: []const http.Header,
+  body: []const u8,
+  tls_verify: bool,
+  timeout_secs: i64,
+) NativeHttpResp!io.IoErr in region out {
+  client := kit.http_client_make(tls_verify, timeout_secs)
+  defer kit.http_client_release(&client)
+
+  first := try kit.http_client_do_no_redirect(&client, method, url, headers, body)
+  if !native_is_redirect(first.status) {
+    return native_wrap_resp(first)
+  }
+  // Never replay mutating requests or bodies across redirects.
+  if method != "GET" && method != "HEAD" {
+    return native_wrap_resp(first)
+  }
+  first_loc := http.header(first.raw, "Location") catch ""
+  if first_loc.len == 0 {
+    return native_wrap_resp(first)
+  }
+
+  init_u := http.parse_url(url) catch { return native_wrap_resp(first) }
+  init_loopback := oci_is_exact_loopback_host(init_u.host)
+
+  region req_mem {
+    cur_url: str = url
+    cur_hdrs: []const http.Header = headers
+
+    same_origin := false
+    next := native_resolve_location(cur_url, first_loc)
+    if !native_redirect_target_allowed(cur_url, next, init_loopback, &same_origin) {
+      in out { return native_copy_resp(&first) }
+    }
+    if !same_origin {
+      cur_hdrs = native_strip_sensitive_headers(cur_hdrs)
+    }
+    cur_url = next
+
+    hop: u32 = 1
+    for {
+      region hop_mem {
+        resp := try kit.http_client_do_no_redirect(&client, method, cur_url, cur_hdrs, "")
+        if !native_is_redirect(resp.status) || hop >= 5 {
+          in out { return native_copy_resp(&resp) }
+        }
+        loc := http.header(resp.raw, "Location") catch ""
+        if loc.len == 0 {
+          in out { return native_copy_resp(&resp) }
+        }
+        next_url: str = ""
+        in req_mem {
+          next_url = native_resolve_location(cur_url, loc)
+        }
+        hop_same := false
+        if !native_redirect_target_allowed(cur_url, next_url, init_loopback, &hop_same) {
+          in out { return native_copy_resp(&resp) }
+        }
+        if !hop_same {
+          in req_mem {
+            cur_hdrs = native_strip_sensitive_headers(cur_hdrs)
+          }
+        }
+        cur_url = next_url
+        hop += 1
+      }
+    }
   }
 }

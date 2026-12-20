@@ -160,14 +160,6 @@ fn reconcile_cluster_ex(
   if !expanded.ok { return .{ ok: false, error: expanded.error } }
   cluster := &expanded.cluster
 
-  clear_custom_resources(store) catch {}
-  for cr in expanded.resources {
-    region scratch {
-      upsert_custom_resource(store, &cr) catch {}
-      record_event(store, cr.namespace, cr.name, "resource", strings.format("{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
-    }
-  }
-
   current := refresh_instances(store) catch {
     return .{ ok: false, error: "failed to inspect existing cluster state" }
   }
@@ -210,9 +202,31 @@ fn reconcile_cluster_ex(
   }
   quota_err := check_namespace_quotas(cluster)
   if quota_err.len > 0 { return .{ ok: false, error: quota_err } }
+  plan := build_plan(cluster, current)
+  // Pre-flight image signature check for workloads about to launch before mutating cluster state.
+  for act in plan.actions {
+    if act.kind == .Create || act.kind == .Update || (act.kind == .Scale && act.desired_replicas > act.current_replicas) {
+      w := find_workload(cluster, act.namespace, act.name)
+      if w != nil && w.replicas > 0 {
+        sig_err := check_workload_image_signature(w)
+        if sig_err.len > 0 {
+          return .{ ok: false, plan: plan, error: sig_err }
+        }
+      }
+    }
+  }
   net_err := ensure_cluster_networks(cluster)
   if net_err.len > 0 { return .{ ok: false, error: net_err } }
-  plan := build_plan(cluster, current)
+
+  // Only update persisted custom resources after quota, signature, and network validation pass.
+  clear_custom_resources(store) catch {}
+  for cr in expanded.resources {
+    region scratch {
+      upsert_custom_resource(store, &cr) catch {}
+      record_event(store, cr.namespace, cr.name, "resource", strings.format("{}/{} -> {}", cr.kind, cr.name, cr.phase)) catch {}
+    }
+  }
+
   started: usize = 0
   stopped: usize = 0
 
@@ -275,7 +289,23 @@ fn reconcile_cluster_ex(
                 }
               }
             }
-            hook_env := resolve_workload_env(store, w) catch []
+            hook_env_err := false
+            no_env: []KvPair
+            hook_env := resolve_workload_env(store, w) catch {
+              hook_env_err = true
+              break no_env
+            }
+            if hook_env_err {
+              in out {
+                return .{
+                  ok: false,
+                  plan: plan,
+                  started: started,
+                  stopped: stopped,
+                  error: strings.format("failed to resolve secrets/env for {}/{} before_switch hook", w.namespace, w.name),
+                }
+              }
+            }
             hr := run_rollout_hook(w.rollout.before_switch, hook_env, w.workdir)
             if !hr.ok {
               in out {
@@ -350,7 +380,7 @@ fn reconcile_cluster_ex(
               return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(sig_err) }
             }
           }
-          if w.rollout.before_switch.len > 0 {
+          if w.replicas > 0 && w.rollout.before_switch.len > 0 {
             if !allow_host_hooks_for_workload(w) {
               in out {
                 return .{
@@ -362,7 +392,23 @@ fn reconcile_cluster_ex(
                 }
               }
             }
-            hook_env := resolve_workload_env(store, w) catch []
+            hook_env_err := false
+            no_env: []KvPair
+            hook_env := resolve_workload_env(store, w) catch {
+              hook_env_err = true
+              break no_env
+            }
+            if hook_env_err {
+              in out {
+                return .{
+                  ok: false,
+                  plan: plan,
+                  started: started,
+                  stopped: stopped,
+                  error: strings.format("failed to resolve secrets/env for {}/{} before_switch hook", w.namespace, w.name),
+                }
+              }
+            }
             hr := run_rollout_hook(w.rollout.before_switch, hook_env, w.workdir)
             if !hr.ok {
               in out {
@@ -376,10 +422,12 @@ fn reconcile_cluster_ex(
               }
             }
           }
-          init_err := run_workload_init_once(store, w)
-          if init_err.len > 0 {
-            in out {
-              return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(init_err) }
+          if w.replicas > 0 {
+            init_err := run_workload_init_once(store, w)
+            if init_err.len > 0 {
+              in out {
+                return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(init_err) }
+              }
             }
           }
           old_instances := list_workload_instances(store, act.namespace, act.name) catch []
@@ -440,7 +488,10 @@ fn reconcile_cluster_ex(
             total_reps := #cast(usize, w.replicas)
             old_idx: usize = 0
             wave_start: usize = 0
+            wave_num: usize = 0
+            committed_new: usize = 0
             for wave_start < total_reps {
+              wave_num += 1
               wave_end := wave_start + surge
               if wave_end > total_reps { wave_end = total_reps }
               wave_new: [..]InstanceRecord
@@ -450,12 +501,17 @@ fn reconcile_cluster_ex(
                 inst := launch_replica_opts_ex(store, w, idx, oci_zero_dt, false) catch {
                   _ = parallel_stop_instances(store, wave_new[..], 2000000000)
                   in out {
+                    msg := if old_idx == 0 {
+                      strings.format("rolling update failed to start {}/{} (old replicas preserved)", w.namespace, w.name)
+                    } else {
+                      strings.format("rolling update failed to start {}/{} on wave {} (partial rollout: {} new replica(s) running, {} of {} old replica(s) already drained)", w.namespace, w.name, wave_num, committed_new, old_idx, old_instances.len)
+                    }
                     return .{
                       ok: false,
                       plan: plan,
                       started: started,
                       stopped: stopped,
-                      error: strings.format("rolling update failed to start {}/{}", w.namespace, w.name),
+                      error: msg,
                     }
                   }
                 }
@@ -467,12 +523,17 @@ fn reconcile_cluster_ex(
                     _ = parallel_stop_instances(store, wave_new[..], 2000000000)
                   }
                   in out {
+                    msg := if old_idx == 0 {
+                      strings.format("rolling update {}/{} failed health check: {} (old replicas preserved)", w.namespace, w.name, probe.detail)
+                    } else {
+                      strings.format("rolling update {}/{} failed health check on wave {} (partial rollout: {} new replica(s) running, {} of {} old replica(s) already drained): {}", w.namespace, w.name, wave_num, committed_new, old_idx, old_instances.len, probe.detail)
+                    }
                     return .{
                       ok: false,
                       plan: plan,
                       started: started,
                       stopped: stopped,
-                      error: strings.format("rolling update {}/{} failed health check: {} (old replicas preserved)", w.namespace, w.name, probe.detail),
+                      error: msg,
                     }
                   }
                 }
@@ -481,6 +542,7 @@ fn reconcile_cluster_ex(
                 #push(&wave_new, inst)
                 started += 1
               }
+              committed_new += wave_new.len
               drain_cnt := wave_new.len
               for _di in 0..drain_cnt {
                 if old_idx >= old_instances.len { break }
@@ -640,13 +702,16 @@ pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileR
     return .{ ok: false, error: init_err }
   }
   existing := list_workload_instances(store, ns, name) catch []
+  can_roll := w.rollout.strategy != .Recreate && w.ports.len == 0 && !w.ingress.enabled
   stopped: usize = 0
-  for inst in existing {
-    region scratch {
-      runtime_stop(&inst, w.rollout.drain_timeout_ns) catch {}
-      delete_instance(store, inst.id) catch {}
+  if !can_roll {
+    for inst in existing {
+      region scratch {
+        runtime_stop(&inst, w.rollout.drain_timeout_ns) catch {}
+        delete_instance(store, inst.id) catch {}
+      }
+      stopped += 1
     }
-    stopped += 1
   }
   started: usize = 0
   restarted_insts: [..]InstanceRecord
@@ -670,6 +735,16 @@ pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileR
     #push(&restarted_insts, inst)
     started += 1
   }
+  if can_roll {
+    for inst in existing {
+      region scratch {
+        runtime_stop(&inst, w.rollout.drain_timeout_ns) catch {}
+        delete_instance(store, inst.id) catch {}
+      }
+      stopped += 1
+    }
+  }
+  if w.files.len > 0 { prune_unused_config_files(store, w) }
   record_event(store, ns, name, "restart", strings.format("restarted {} instance(s)", started)) catch {}
   return .{ revision_id: latest.id, started: started, stopped: stopped, ok: true }
 }

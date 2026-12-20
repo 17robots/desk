@@ -166,6 +166,35 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
   views: [..]InstanceView
   wls: [..]WorkloadSummary
 
+  // Prefer explicit `status.workloads` when provided by the control plane so 0-replica
+  // workloads remain visible; fall back to grouping `assignments` for older servers.
+  wl_arr := json.object_get(st_json, "workloads")
+  has_wl_list := json.is_array(wl_arr)
+  if has_wl_list {
+    witem := wl_arr.first
+    for witem != nil {
+      if json.is_object(witem) {
+        wns := json.get<str>(witem, "namespace") catch "default"
+        wnm := json.get<str>(witem, "name") catch ""
+        wrt := json.get<str>(witem, "runtime") catch "scheduled"
+        wrep_i := json.get<i64>(witem, "replicas") catch 0
+        wrep: u32 = if wrep_i > 0 { #cast(u32, wrep_i) } else { 0 }
+        wport := json.get<i64>(witem, "port") catch 0
+        if wnm.len > 0 {
+          #push(&wls, .{
+            namespace: wns,
+            name: wnm,
+            runtime: if wrt.len > 0 { wrt } else { "scheduled" },
+            desired: wrep,
+            ready: 0,
+            port: wport,
+          })
+        }
+      }
+      witem = witem.next
+    }
+  }
+
   arr := json.object_get(st_json, "assignments")
   if json.is_array(arr) {
     item := arr.first
@@ -188,9 +217,14 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
         found := false
         for i in 0..wls.len {
           if wls[i].namespace == iv.namespace && wls[i].name == iv.workload {
-            wls[i].desired += 1
+            if !has_wl_list {
+              wls[i].desired += 1
+            }
             if iv.status == "running" && iv.healthy {
               wls[i].ready += 1
+            }
+            if wls[i].port == 0 && iv.port > 0 {
+              wls[i].port = iv.port
             }
             found = true
             break
@@ -212,10 +246,17 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
     }
   }
 
+  err_b := strings.Builder{}
+  err_cnt: usize = 0
+
   // Fetch nodes
   nodes: [..]NodeRecord
   n_resp := cp_request_pooled(&pool, server_url, token, "", "GET", "/api/v1/nodes", "")
-  if n_resp.ok {
+  if !n_resp.ok {
+    if err_cnt > 0 { strings.push(&err_b, "; ") }
+    strings.push_format(&err_b, "nodes: {}", n_resp.error)
+    err_cnt += 1
+  } else {
     n_json := json.parse_borrowed(n_resp.body) catch &json.Nil
     n_arr := json.object_get(n_json, "nodes")
     if json.is_array(n_arr) {
@@ -242,7 +283,11 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
   // Fetch custom resources
   crs: [..]CustomResourceRecord
   r_resp := cp_request_pooled(&pool, server_url, token, "", "GET", "/api/v1/resources", "")
-  if r_resp.ok {
+  if !r_resp.ok {
+    if err_cnt > 0 { strings.push(&err_b, "; ") }
+    strings.push_format(&err_b, "resources: {}", r_resp.error)
+    err_cnt += 1
+  } else {
     r_json := json.parse_borrowed(r_resp.body) catch &json.Nil
     r_arr := json.object_get(r_json, "resources")
     if json.is_array(r_arr) {
@@ -267,7 +312,11 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
   // Fetch DNS
   dns: [..]DnsRecord
   d_resp := cp_request_pooled(&pool, server_url, token, "", "GET", "/api/v1/dns", "")
-  if d_resp.ok {
+  if !d_resp.ok {
+    if err_cnt > 0 { strings.push(&err_b, "; ") }
+    strings.push_format(&err_b, "dns: {}", d_resp.error)
+    err_cnt += 1
+  } else {
     d_json := json.parse_borrowed(d_resp.body) catch &json.Nil
     d_arr := json.object_get(d_json, "records")
     if json.is_array(d_arr) {
@@ -290,7 +339,11 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
   // Fetch Events
   events: [..]EventRecord
   e_resp := cp_request_pooled(&pool, server_url, token, "", "GET", "/api/v1/events", "")
-  if e_resp.ok {
+  if !e_resp.ok {
+    if err_cnt > 0 { strings.push(&err_b, "; ") }
+    strings.push_format(&err_b, "events: {}", e_resp.error)
+    err_cnt += 1
+  } else {
     e_json := json.parse_borrowed(e_resp.body) catch &json.Nil
     e_arr := json.object_get(e_json, "events")
     if json.is_array(e_arr) {
@@ -314,7 +367,11 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
   // Fetch Secrets metadata
   secrets: [..]SecretMeta
   sec_resp := cp_request_pooled(&pool, server_url, token, "", "GET", "/api/v1/secrets", "")
-  if sec_resp.ok {
+  if !sec_resp.ok {
+    if err_cnt > 0 { strings.push(&err_b, "; ") }
+    strings.push_format(&err_b, "secrets: {}", sec_resp.error)
+    err_cnt += 1
+  } else {
     sec_json := json.parse_borrowed(sec_resp.body) catch &json.Nil
     sec_arr := json.object_get(sec_json, "secrets")
     if json.is_array(sec_arr) {
@@ -345,6 +402,7 @@ pub fn collect_remote_snapshot(server_url: str, token: str) ClusterSnapshot in r
     events: events[..],
     secrets: secrets[..],
     ok: true,
+    error: strings.text(&err_b),
   }
 }
 
@@ -352,68 +410,105 @@ fn matches_slash_pair(target: str, a: str, b: str) bool {
   return target.len == a.len + 1 + b.len && target[a.len] == '/' && strings.starts_with(target, a) && strings.ends_with(target, b)
 }
 
+fn format_describe_resource(b: *strings.Builder, cr: *const CustomResourceRecord) in region {
+  strings.push_format(b, "Resource:  {}/{}\n", cr.kind, cr.name)
+  strings.push_format(b, "Namespace: {}\n", cr.namespace)
+  strings.push_format(b, "Phase:     {}\n", cr.phase)
+  strings.push_format(b, "Message:   {}\n", cr.message)
+  strings.push_format(b, "Children:  {}\n", cr.children_dcf)
+  if cr.spec_dcf.len > 0 {
+    strings.push(b, "\nSpec (DCF):\n")
+    strings.push(b, cr.spec_dcf)
+  }
+}
+
+fn format_describe_node(b: *strings.Builder, snap: *const ClusterSnapshot, n: *const NodeRecord) in region {
+  strings.push_format(b, "Node:      {}\n", n.name)
+  strings.push_format(b, "Address:   {}\n", n.address)
+  strings.push_format(b, "Status:    {}\n", n.status)
+  strings.push_format(b, "Capacity:  {}m CPU, {} bytes RAM\n", n.cpu_total, n.mem_total)
+  if n.labels_dcf.len > 0 {
+    strings.push_format(b, "Labels:\n{}\n", n.labels_dcf)
+  }
+  strings.push(b, "\nScheduled Instances:\n")
+  for iv in snap.instances {
+    if iv.node == n.name {
+      strings.push_format(b, "  {}/{}  id={}  status={}  healthy={}\n", iv.namespace, iv.workload, iv.id, iv.status, iv.healthy)
+    }
+  }
+}
+
+fn format_describe_workload(b: *strings.Builder, snap: *const ClusterSnapshot, w: *const WorkloadSummary) in region {
+  strings.push_format(b, "Workload:  {}/{}\n", w.namespace, w.name)
+  strings.push_format(b, "Runtime:   {}\n", w.runtime)
+  strings.push_format(b, "Replicas:  {}/{} ready\n", w.ready, w.desired)
+  strings.push_format(b, "Port:      {}\n", w.port)
+  strings.push(b, "\nInstances:\n")
+  for iv in snap.instances {
+    if iv.namespace == w.namespace && iv.workload == w.name {
+      strings.push_format(b, "  {}  node={}  status={}  healthy={}  pid={}\n", iv.id, iv.node, iv.status, iv.healthy, iv.pid)
+    }
+  }
+  strings.push(b, "\nEvents:\n")
+  for ev in snap.events {
+    if ev.namespace == w.namespace && ev.workload == w.name {
+      strings.push_format(b, "  [{}] {} (at {})\n", ev.kind, ev.message, ev.created_at)
+    }
+  }
+  if w.spec_dcf.len > 0 {
+    strings.push(b, "\nSpec (DCF):\n")
+    strings.push(b, w.spec_dcf)
+  }
+}
+
 pub fn format_describe(snap: *const ClusterSnapshot, target: str) str in region {
   b := strings.Builder{}
-  // Check custom resource match first ("kind/name" or bare name)
+  // 1. Explicit type prefixes ("node/<name>", "workload/<ns>/<name>", "workload/<name>", "<kind>/<name>").
+  if strings.starts_with(target, "node/") {
+    node_q := target[5..]
+    for n in snap.nodes {
+      if n.name == node_q {
+        format_describe_node(&b, snap, &n)
+        return strings.text(&b)
+      }
+    }
+  }
+  if strings.starts_with(target, "workload/") {
+    wl_q := target[9..]
+    for w in snap.workloads {
+      if wl_q == w.name || matches_slash_pair(wl_q, w.namespace, w.name) {
+        format_describe_workload(&b, snap, &w)
+        return strings.text(&b)
+      }
+    }
+  }
   for cr in snap.resources {
-    if target == cr.name || matches_slash_pair(target, cr.kind, cr.name) || matches_slash_pair(target, cr.namespace, cr.name) {
-      strings.push_format(&b, "Resource:  {}/{}\n", cr.kind, cr.name)
-      strings.push_format(&b, "Namespace: {}\n", cr.namespace)
-      strings.push_format(&b, "Phase:     {}\n", cr.phase)
-      strings.push_format(&b, "Message:   {}\n", cr.message)
-      strings.push_format(&b, "Children:  {}\n", cr.children_dcf)
-      if cr.spec_dcf.len > 0 {
-        strings.push(&b, "\nSpec (DCF):\n")
-        strings.push(&b, cr.spec_dcf)
-      }
+    if matches_slash_pair(target, cr.kind, cr.name) {
+      format_describe_resource(&b, &cr)
       return strings.text(&b)
     }
   }
 
-  // Check node match ("node/<name>" or bare node name)
-  node_q := if strings.starts_with(target, "node/") { target[5..] } else { target }
-  for n in snap.nodes {
-    if n.name == node_q {
-      strings.push_format(&b, "Node:      {}\n", n.name)
-      strings.push_format(&b, "Address:   {}\n", n.address)
-      strings.push_format(&b, "Status:    {}\n", n.status)
-      strings.push_format(&b, "Capacity:  {}m CPU, {} bytes RAM\n", n.cpu_total, n.mem_total)
-      if n.labels_dcf.len > 0 {
-        strings.push_format(&b, "Labels:\n{}\n", n.labels_dcf)
-      }
-      strings.push(&b, "\nScheduled Instances:\n")
-      for iv in snap.instances {
-        if iv.node == n.name {
-          strings.push_format(&b, "  {}/{}  id={}  status={}  healthy={}\n", iv.namespace, iv.workload, iv.id, iv.status, iv.healthy)
-        }
-      }
-      return strings.text(&b)
-    }
-  }
-
-  // Check workload match ("ns/name" or bare name)
+  // 2. Workloads ("ns/name" or bare name) — matched before custom resources so CRDs never shadow workloads.
   for w in snap.workloads {
     if target == w.name || matches_slash_pair(target, w.namespace, w.name) {
-      strings.push_format(&b, "Workload:  {}/{}\n", w.namespace, w.name)
-      strings.push_format(&b, "Runtime:   {}\n", w.runtime)
-      strings.push_format(&b, "Replicas:  {}/{} ready\n", w.ready, w.desired)
-      strings.push_format(&b, "Port:      {}\n", w.port)
-      strings.push(&b, "\nInstances:\n")
-      for iv in snap.instances {
-        if iv.namespace == w.namespace && iv.workload == w.name {
-          strings.push_format(&b, "  {}  node={}  status={}  healthy={}  pid={}\n", iv.id, iv.node, iv.status, iv.healthy, iv.pid)
-        }
-      }
-      strings.push(&b, "\nEvents:\n")
-      for ev in snap.events {
-        if ev.namespace == w.namespace && ev.workload == w.name {
-          strings.push_format(&b, "  [{}] {} (at {})\n", ev.kind, ev.message, ev.created_at)
-        }
-      }
-      if w.spec_dcf.len > 0 {
-        strings.push(&b, "\nSpec (DCF):\n")
-        strings.push(&b, w.spec_dcf)
-      }
+      format_describe_workload(&b, snap, &w)
+      return strings.text(&b)
+    }
+  }
+
+  // 3. Bare node name.
+  for n in snap.nodes {
+    if n.name == target {
+      format_describe_node(&b, snap, &n)
+      return strings.text(&b)
+    }
+  }
+
+  // 4. Custom resources by bare name or "ns/name".
+  for cr in snap.resources {
+    if target == cr.name || matches_slash_pair(target, cr.namespace, cr.name) {
+      format_describe_resource(&b, &cr)
       return strings.text(&b)
     }
   }

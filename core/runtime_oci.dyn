@@ -31,14 +31,14 @@ pub fn detect_host_gpus() GpuInventory in region {
     return .{ count: c, model: mod }
   }
 
-  // Scan /dev/nvidia[0..63]
+  // Scan /dev/nvidia[0..15] (do not stop on sparse gaps)
   nv_count: i64 = 0
-  for i in 0..64 {
+  for i in 0..16 {
     region scratch {
       p := strings.format("/dev/nvidia{}", i)
       if fs.exists(p) {
         nv_count += 1
-      } else if i > 0 { break }
+      }
     }
   }
   if nv_count > 0 {
@@ -185,12 +185,16 @@ pub fn build_oci_runtime_spec_json_exit(req: *const StartRequest, rootfs_path: s
     strings.push(&b, json.write_string(strings.format("{}={}", kv.key, kv.value)))
   }
   if req.gpu_indices.len > 0 {
-    strings.push(&b, ",")
-    strings.push(&b, json.write_string(strings.format("CUDA_VISIBLE_DEVICES={}", req.gpu_indices)))
-    strings.push(&b, ",")
-    strings.push(&b, json.write_string(strings.format("NVIDIA_VISIBLE_DEVICES={}", req.gpu_indices)))
+    if !env_list_has_key(req.env, "CUDA_VISIBLE_DEVICES") {
+      strings.push(&b, ",")
+      strings.push(&b, json.write_string(strings.format("CUDA_VISIBLE_DEVICES={}", req.gpu_indices)))
+    }
+    if !env_list_has_key(req.env, "NVIDIA_VISIBLE_DEVICES") {
+      strings.push(&b, ",")
+      strings.push(&b, json.write_string(strings.format("NVIDIA_VISIBLE_DEVICES={}", req.gpu_indices)))
+    }
   }
-  if req.gpu_mig.len > 0 {
+  if req.gpu_mig.len > 0 && !env_list_has_key(req.env, "NVIDIA_MIG_CONFIG_DEVICES") {
     strings.push(&b, ",")
     strings.push(&b, json.write_string(strings.format("NVIDIA_MIG_CONFIG_DEVICES={}", req.gpu_mig)))
   }
@@ -277,7 +281,7 @@ pub fn build_oci_runtime_spec_json_exit(req: *const StartRequest, rootfs_path: s
     src := v.source
     if src.len == 0 {
       if !is_valid_object_name(v.name) { continue }
-      src = strings.format(".desk/volumes/{}/{}", req.namespace, v.name)
+      src = absolute_path(strings.format(".desk/volumes/{}/{}", req.namespace, v.name))
     } else if !oci_is_safe_path(src) {
       continue
     }
@@ -307,19 +311,15 @@ pub fn build_oci_runtime_spec_json_exit(req: *const StartRequest, rootfs_path: s
   }
   strings.push(&b, "\"maskedPaths\":[\"/proc/acpi\",\"/proc/asound\",\"/proc/kcore\",\"/proc/keys\",\"/proc/latency_stats\",\"/proc/timer_list\",\"/proc/timer_stats\",\"/proc/sched_debug\",\"/proc/scsi\",\"/sys/firmware\"],\"readonlyPaths\":[\"/proc/bus\",\"/proc/fs\",\"/proc/irq\",\"/proc/sys\",\"/proc/sysrq-trigger\"],")
 
-  // Cgroups v2 resource limits (CPU quota/period, memory limit, optional PIDs ceiling)
+  // Cgroups v2 resource limits (CPU quota/period, optional memory limit, optional PIDs ceiling)
   cpu_period: u64 = 100000
   cpu_quota: u64 = #cast(u64, req.cpu_millicores) * 100
   if cpu_quota < 1000 { cpu_quota = 50000 }
-  strings.push(
-    &b,
-    strings.format(
-      "\"resources\":{{\"memory\":{{\"limit\":{}}},\"cpu\":{{\"quota\":{},\"period\":{}}}",
-      req.memory_bytes,
-      cpu_quota,
-      cpu_period,
-    ),
-  )
+  strings.push(&b, "\"resources\":{")
+  if req.memory_bytes > 0 {
+    strings.push_format(&b, "\"memory\":{{\"limit\":{}}},", req.memory_bytes)
+  }
+  strings.push_format(&b, "\"cpu\":{{\"quota\":{},\"period\":{}}}", cpu_quota, cpu_period)
   if req.security.pids_limit > 0 {
     strings.push_format(&b, ",\"pids\":{{\"limit\":{}}}", req.security.pids_limit)
   }
@@ -342,7 +342,8 @@ pub fn build_oci_runtime_spec_json_exit(req: *const StartRequest, rootfs_path: s
         idx_s := strings.trim(req.gpu_indices[pos..comma])
         pos = comma + 1
         if idx_s.len == 0 { continue }
-        idx_n := parse.value<i64>(idx_s) catch 0
+        idx_n := parse.value<i64>(idx_s) catch -1
+        if idx_n < 0 { continue }
         if !first_dev { strings.push(&b, ",") }
         first_dev = false
         strings.push_format(&b, "{{\"path\":\"/dev/nvidia{}\",\"type\":\"c\",\"major\":195,\"minor\":{}}}", idx_n, idx_n)
@@ -370,6 +371,39 @@ fn detect_containerd_cli() str in region {
   return ""
 }
 
+fn crun_is_safe_rootfs(rootfs_dir: str) bool {
+  if !oci_is_safe_path(rootfs_dir) { return false }
+  allow_unsafe := false
+  region scratch {
+    allow_unsafe = (process.environment("DESK_ALLOW_UNSAFE_ROOTFS") catch "") == "1"
+  }
+  if allow_unsafe { return true }
+  p := rootfs_dir
+  for p.len > 1 && p[p.len - 1] == '/' { p = p[..p.len - 1] }
+  if p == "/" || p == "/var" { return false }
+  if oci_path_is_or_under(p, "/etc") || oci_path_is_or_under(p, "/proc") || oci_path_is_or_under(p, "/sys") || oci_path_is_or_under(p, "/dev") || oci_path_is_or_under(p, "/usr") || oci_path_is_or_under(p, "/bin") || oci_path_is_or_under(p, "/sbin") || oci_path_is_or_under(p, "/lib") {
+    return false
+  }
+  return true
+}
+
+fn crun_validate_gpu_indices(s: str) bool {
+  if s.len == 0 { return true }
+  found_any := false
+  pos: usize = 0
+  for pos < s.len {
+    comma := pos
+    for comma < s.len && s[comma] != ',' { comma += 1 }
+    tok := strings.trim(s[pos..comma])
+    pos = comma + 1
+    if tok.len == 0 { return false }
+    v := parse.value<i64>(tok) catch -1
+    if v < 0 || v > 63 { return false }
+    found_any = true
+  }
+  return found_any
+}
+
 // Direct OCI runtime bundle execution via `crun` or `runc` (zero Podman/Docker daemon required).
 pub fn crun_start(req: *const StartRequest) StartResult!io.IoErr in region {
   cli := detect_crun_cli()
@@ -378,6 +412,7 @@ pub fn crun_start(req: *const StartRequest) StartResult!io.IoErr in region {
     fail .NotFound
   }
   if !oci_is_safe_token(req.instance_id) || strings.contains(req.instance_id, "/") || oci_has_dotdot(req.instance_id) { fail .InvalidInput }
+  if !crun_validate_gpu_indices(req.gpu_indices) { fail .InvalidInput }
   for cap_name in req.security.drop_caps {
     if cap_name.len > 0 && !oci_is_safe_token(cap_name) { fail .InvalidInput }
   }
@@ -386,7 +421,7 @@ pub fn crun_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   for v in req.volumes {
     if v.mount.len > 0 && !oci_is_safe_path(v.mount) { fail .InvalidInput }
-    if v.kind == "host" && v.source.len > 0 && !oci_is_safe_path(v.source) { fail .InvalidInput }
+    if v.kind == "host" && v.source.len > 0 && !oci_is_safe_host_volume(v.source) { fail .InvalidInput }
     if v.kind == "persistent" && v.name.len > 0 && !is_valid_object_name(v.name) { fail .InvalidInput }
   }
   for m in req.files {
@@ -394,13 +429,21 @@ pub fn crun_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   bundle_dir := strings.format(".desk/bundles/{}", req.instance_id)
   rootfs_dir := req.security.rootfs
-  if rootfs_dir.len > 0 && !oci_is_safe_path(rootfs_dir) { fail .InvalidInput }
+  if rootfs_dir.len > 0 && !crun_is_safe_rootfs(rootfs_dir) { fail .InvalidInput }
   if rootfs_dir.len == 0 { rootfs_dir = strings.format("{}/rootfs", bundle_dir) }
   try fs.make_directory_all(".desk/bundles")
   if !fs.exists(bundle_dir) {
     try fs.make_directory_mode(bundle_dir, 0o700)
   }
   if !fs.exists(rootfs_dir) { try fs.make_directory_all(rootfs_dir) }
+  for v in req.volumes {
+    if v.kind == "persistent" && v.source.len == 0 && v.name.len > 0 {
+      region scratch {
+        pdir := absolute_path(strings.format(".desk/volumes/{}/{}", req.namespace, v.name))
+        try fs.make_directory_all(pdir)
+      }
+    }
+  }
   exit_dir: str = ""
   exit_name: str = ""
   if req.exit_file.len > 0 {
@@ -422,7 +465,10 @@ pub fn crun_start(req: *const StartRequest) StartResult!io.IoErr in region {
   cfg_path := strings.format("{}/config.json", bundle_dir)
   cf := try fs.create_private(cfg_path)
   write_err := false
-  io.write_str(fs.writer(&cf), spec_json) catch { write_err = true }
+  fs.set_permissions(&cf, 0o600) catch { write_err = true }
+  if !write_err {
+    io.write_str(fs.writer(&cf), spec_json) catch { write_err = true }
+  }
   fs.close(&cf)
   if write_err {
     fs.remove_tree_in(bundle_dir) catch {}
@@ -526,10 +572,22 @@ pub fn containerd_start(req: *const StartRequest) StartResult!io.IoErr in region
     // "running" until `containerd_inspect` records the stopped task's exit status (unknown -> -1).
     fs.write_text(req.exit_file, "running\n") catch {}
   }
-  if strings.ends_with(cli, "/nerdctl") || cli == "nerdctl" { return try oci_start(req) }
+  if strings.ends_with(cli, "/nerdctl") || cli == "nerdctl" { return try oci_start_with(cli, req) }
   if !oci_is_safe_image(req.image) { fail .InvalidInput }
   if !oci_is_safe_token(req.instance_id) || strings.contains(req.instance_id, "/") || oci_has_dotdot(req.instance_id) { fail .InvalidInput }
   if req.workdir.len > 0 && !oci_is_safe_arg(req.workdir) { fail .InvalidInput }
+  if req.security.drop_caps.len > 0 {
+    console.eprintln("desk: warning: containerd ctr cannot enforce security.drop_caps for {}/{} (use nerdctl or oci runtime)", req.namespace, req.workload)
+  }
+  if req.security.pids_limit > 0 {
+    console.eprintln("desk: warning: containerd ctr cannot enforce security.pids_limit for {}/{} (use nerdctl or oci runtime)", req.namespace, req.workload)
+  }
+  if req.ports.len > 0 {
+    console.eprintln("desk: warning: containerd ctr does not publish host ports for {}/{} (use nerdctl or oci runtime)", req.namespace, req.workload)
+  }
+  if req.oci_network.len > 0 || req.oci_networks.len > 0 {
+    console.eprintln("desk: warning: containerd ctr does not attach oci_network/networks for {}/{} (use nerdctl or oci runtime)", req.namespace, req.workload)
+  }
 
   args: [..]str
   #reserve(&args, 24 + req.devices.len * 2 + req.volumes.len * 2 + req.files.len * 2 + req.cmd.len)
@@ -566,9 +624,19 @@ pub fn containerd_start(req: *const StartRequest) StartResult!io.IoErr in region
   if req.gpus > 0 {
     #push(&args, "--gpus")
     if req.gpu_indices.len > 0 {
+      if !crun_validate_gpu_indices(req.gpu_indices) { fail .InvalidInput }
       #push(&args, req.gpu_indices)
-    } else {
+    } else if req.gpus == 1 {
       #push(&args, "0")
+    } else {
+      gb := strings.Builder{}
+      limit := req.gpus
+      if limit > 64 { limit = 64 }
+      for gi in 0..limit {
+        if gi > 0 { strings.push_byte(&gb, ',') }
+        strings.push_format(&gb, "{}", gi)
+      }
+      #push(&args, strings.text(&gb))
     }
   }
   for d in req.devices {
@@ -586,23 +654,33 @@ pub fn containerd_start(req: *const StartRequest) StartResult!io.IoErr in region
       try fs.make_directory_mode(".desk/env", 0o700)
     }
     rnd: [8]u8
-    random.fill(rnd[..]) catch {}
+    random.fill(rnd[..]) catch { fail .InvalidInput }
     env_file_path = strings.format(".desk/env/{}-{}.env", req.instance_id, hex_encode(rnd[..]))
     eb := strings.Builder{}
     for kv in req.env {
-      if !oci_is_safe_arg(kv.key) || strings.contains(kv.key, "=") { fail .InvalidInput }
+      if !oci_is_safe_arg(kv.key) || strings.contains(kv.key, "=") || oci_str_has_nul(kv.key) || oci_str_has_newline(kv.key) { fail .InvalidInput }
+      if oci_str_has_nul(kv.value) || oci_str_has_newline(kv.value) { fail .InvalidInput }
       strings.push_format(&eb, "{}={}\n", kv.key, kv.value)
     }
     if req.gpu_indices.len > 0 {
-      strings.push_format(&eb, "CUDA_VISIBLE_DEVICES={}\n", req.gpu_indices)
-      strings.push_format(&eb, "NVIDIA_VISIBLE_DEVICES={}\n", req.gpu_indices)
+      if oci_str_has_nul(req.gpu_indices) || oci_str_has_newline(req.gpu_indices) { fail .InvalidInput }
+      if !env_list_has_key(req.env, "CUDA_VISIBLE_DEVICES") {
+        strings.push_format(&eb, "CUDA_VISIBLE_DEVICES={}\n", req.gpu_indices)
+      }
+      if !env_list_has_key(req.env, "NVIDIA_VISIBLE_DEVICES") {
+        strings.push_format(&eb, "NVIDIA_VISIBLE_DEVICES={}\n", req.gpu_indices)
+      }
     }
-    if req.gpu_mig.len > 0 {
+    if req.gpu_mig.len > 0 && !env_list_has_key(req.env, "NVIDIA_MIG_CONFIG_DEVICES") {
+      if oci_str_has_nul(req.gpu_mig) || oci_str_has_newline(req.gpu_mig) { fail .InvalidInput }
       strings.push_format(&eb, "NVIDIA_MIG_CONFIG_DEVICES={}\n", req.gpu_mig)
     }
     ef := try fs.create_private(env_file_path)
     ew_ok := true
-    io.write_str(fs.writer(&ef), strings.text(&eb)) catch { ew_ok = false }
+    fs.set_permissions(&ef, 0o600) catch { ew_ok = false }
+    if ew_ok {
+      io.write_str(fs.writer(&ef), strings.text(&eb)) catch { ew_ok = false }
+    }
     fs.close(&ef)
     if !ew_ok {
       fs.remove(env_file_path) catch {}
@@ -619,7 +697,7 @@ pub fn containerd_start(req: *const StartRequest) StartResult!io.IoErr in region
     case vol.kind {
       "host" => {
         if vol.source.len > 0 && vol.mount.len > 0 {
-          if !oci_is_safe_path(vol.source) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
+          if !oci_is_safe_host_volume(vol.source) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           opts := if vol.readonly { "rbind:ro" } else { "rbind:rw" }
           #push(&args, "--mount")
           #push(&args, strings.format("type=bind,src={},dst={},options={}", vol.source, vol.mount, opts))
@@ -629,7 +707,10 @@ pub fn containerd_start(req: *const StartRequest) StartResult!io.IoErr in region
         if vol.name.len > 0 && vol.mount.len > 0 {
           if !is_valid_object_name(vol.name) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           src := vol.source
-          if src.len == 0 { src = absolute_path(strings.format(".desk/volumes/{}/{}", req.namespace, vol.name)) }
+          if src.len == 0 {
+            src = absolute_path(strings.format(".desk/volumes/{}/{}", req.namespace, vol.name))
+            try fs.make_directory_all(src)
+          }
           if !oci_is_safe_path(src) { fail .InvalidInput }
           opts := if vol.readonly { "rbind:ro" } else { "rbind:rw" }
           #push(&args, "--mount")
@@ -681,7 +762,7 @@ fn containerd_stop_timeout(cid: str, drain_timeout_ns: u64) !io.IoErr in region 
   cli := detect_containerd_cli()
   if cli.len == 0 || cid.len == 0 { return }
   if strings.ends_with(cli, "/nerdctl") || cli == "nerdctl" {
-    try oci_stop(cid, drain_timeout_ns)
+    try oci_stop_with(cli, cid, drain_timeout_ns)
     return
   }
   if !oci_is_safe_token(cid) { return }

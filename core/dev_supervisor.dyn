@@ -127,6 +127,13 @@ fn extract_quoted_field_value(line: str, key: str) str {
   return ""
 }
 
+fn is_safe_bootstrap_path(p: str) bool {
+  if p.len == 0 || p[0] == '-' || path_has_control(p) || path_has_parent_traversal(p) {
+    return false
+  }
+  return true
+}
+
 // Pre-bootstraps `infra = "..."` (via `dam apply`) and `draw = "..."` (via `draw build`)
 // BEFORE parsing `cluster.dcf`, eliminating chicken-and-egg failures when `cluster.dcf`
 // imports `./generated/image.dcf` or `./generated/infra_env.dcf` via `use`.
@@ -145,10 +152,22 @@ pub fn pre_bootstrap_cluster_file(manifest_path: str, run_infra: bool, run_draw:
     pos = nl + 1
     iv := extract_quoted_field_value(line, "infra")
     if iv.len > 0 && infra_path.len == 0 {
+      if !is_safe_bootstrap_path(iv) {
+        region scratch {
+          console.eprintln("desk: unsafe infra path '{}' (leading '-' or '..' rejected)", printable_name(iv))
+        }
+        return false
+      }
       infra_path = join_path(base_dir, iv)
     }
     dv := extract_quoted_field_value(line, "draw")
     if dv.len > 0 {
+      if !is_safe_bootstrap_path(dv) {
+        region scratch {
+          console.eprintln("desk: unsafe draw path '{}' (leading '-' or '..' rejected)", printable_name(dv))
+        }
+        return false
+      }
       resolved := join_path(base_dir, dv)
       dup := false
       for ex in draw_paths[..] {
@@ -343,6 +362,9 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
     tick_count: u64 = 0
     last_cron_min: i64 = -1
     cron_since := now_unix_secs()
+    if cron_since % 60 != 0 {
+      cron_since = cron_since + (60 - (cron_since % 60))
+    }
 
     for {
       if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
@@ -355,13 +377,13 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
           cur_draw_fp := fingerprint_draw_recipes(&active.cluster, ctx.manifest_path)
           if cur_draw_fp != draw_state.fp {
             console.println("desk dev: image recipe/context changed — rebuilding via draw...")
-            if build_cluster_draw_recipes(&active.cluster, ctx.manifest_path) {
-              next_fp := DevDrawFpState{}
-              in next_fp.mem {
-                next_fp.fp = #clone(cur_draw_fp)
-              }
-              draw_state = #take(&next_fp)
+            _ = build_cluster_draw_recipes(&active.cluster, ctx.manifest_path)
+            // Always advance fingerprint so a broken recipe does not spin-loop rebuilds every tick.
+            next_fp := DevDrawFpState{}
+            in next_fp.mem {
+              next_fp.fp = #clone(cur_draw_fp)
             }
+            draw_state = #take(&next_fp)
           }
         }
 
@@ -370,6 +392,10 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
         if ctx.manifest_path.len > 0 {
           cur_mstat := fingerprint_manifest_stat(ctx.manifest_path)
           if cur_mstat != manifest_state.fp {
+            next_mstat := DevDrawFpState{}
+            in next_mstat.mem {
+              next_mstat.fp = #clone(cur_mstat)
+            }
             next_active := DevActiveState{}
             loaded_ok := false
             in next_active.mem {
@@ -378,13 +404,11 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
                 next_active.cluster = loaded.cluster
                 next_active.hash = loaded.cluster.cluster_hash
                 loaded_ok = true
+              } else {
+                console.eprintln("desk dev: failed to parse '{}': {}", ctx.manifest_path, loaded.error)
               }
             }
             if loaded_ok {
-              next_mstat := DevDrawFpState{}
-              in next_mstat.mem {
-                next_mstat.fp = #clone(cur_mstat)
-              }
               if next_active.hash != active.hash {
                 res := reconcile_cluster_opts(&store, &next_active.cluster, strings.format("dev hot-reload {}", ctx.manifest_path), true)
                 if res.ok {
@@ -410,10 +434,13 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
                   reloaded = true
                 } else {
                   console.eprintln("desk dev: hot-reload failed: {}", res.error)
+                  manifest_state = #take(&next_mstat)
                 }
               } else {
                 manifest_state = #take(&next_mstat)
               }
+            } else {
+              manifest_state = #take(&next_mstat)
             }
           }
         }
@@ -431,9 +458,12 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
         cur_min := now_s - (now_s % 60)
         if cur_min != last_cron_min {
           last_cron_min = cur_min
-          ran := run_due_schedules(&store, &active.cluster, now_s, cron_since)
-          if ran > 0 {
-            console.println("desk cron: executed {} scheduled job(s)", ran)
+          if now_s >= cron_since {
+            ran := run_due_schedules(&store, &active.cluster, now_s, cron_since)
+            if ran > 0 {
+              console.println("desk cron: executed {} scheduled job(s)", ran)
+            }
+            cron_since = cur_min + 60
           }
         }
 

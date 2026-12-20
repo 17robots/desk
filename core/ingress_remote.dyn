@@ -124,12 +124,12 @@ fn same_canary_pick(a: *const CanaryPick, b: *const CanaryPick) bool {
   return a.target == b.target && a.weight == b.weight
 }
 
-// Counts the response to a request sent to a canary (`status` 0: there was none to count, as
-// for a WebSocket upgrade) and rolls the route's canary back to 0% once its 5xx rate passes
-// `max_error_rate`. A 502 or 503 from desk itself (canary unreachable) counts as a 5xx.
-// Returns true when this response tripped the rollback.
+// Counts the response to a request sent to a canary and rolls the route's canary back to 0% once
+// its error rate passes `max_error_rate`. A 502/503 from desk itself or status == 0 (malformed/failed
+// upstream response) counts as an error. Returns true when this response tripped the rollback.
 fn record_canary_response(proxy: *RemoteIngressProxy, pick: *const CanaryPick, status: u16) bool {
-  if !pick.used || status == 0 { return false }
+  if !pick.used { return false }
+  is_err := status == 0 || status >= 500
   tripped := false
   sync.lock(&proxy.lock)
   for i in 0..proxy.routes_cache.routes.len {
@@ -138,7 +138,7 @@ fn record_canary_response(proxy: *RemoteIngressProxy, pick: *const CanaryPick, s
     key := canary_pick_of(r)
     if !same_canary_pick(&key, pick) { continue }
     was := r.canary_state.rolled_back
-    tripped = canary_record_outcome(&r.canary_state, status >= 500, r.canary_max_error_rate, r.canary_min_requests) && !was
+    tripped = canary_record_outcome(&r.canary_state, is_err, r.canary_max_error_rate, r.canary_min_requests) && !was
     break
   }
   sync.unlock(&proxy.lock)
@@ -172,19 +172,24 @@ nocopy struct RemoteIngressProxy {
   lock: sync.Mutex,
 }
 
-fn fetch_remote_routes(server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute in region {
-  return fetch_remote_routes_pooled(nil, server_url, token, cluster_out)
+struct RemoteRoutesFetch {
+  ok: bool,
+  routes: []RemoteIngressRoute,
 }
 
-fn fetch_remote_routes_pooled(pool: *http.ClientPool, server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute in region {
+fn fetch_remote_routes(server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute in region {
+  return fetch_remote_routes_pooled_checked(nil, server_url, token, cluster_out).routes
+}
+
+fn fetch_remote_routes_pooled_checked(pool: *http.ClientPool, server_url: str, token: str, cluster_out: *str) RemoteRoutesFetch in region {
   resp := cp_request_pooled(pool, server_url, token, "", "GET", "/api/v1/routes", "")
-  if !resp.ok { return [] }
-  parsed := json.parse_borrowed(resp.body) catch { return [] }
+  if !resp.ok { return .{ ok: false, routes: [] } }
+  parsed := json.parse_borrowed(resp.body) catch { return .{ ok: false, routes: [] } }
   cname := json.get<str>(parsed, "cluster") catch ""
   if cname.len > 0 { cluster_out.* = #clone(cname) }
 
   arr := json.object_get(parsed, "routes")
-  if !json.is_array(arr) { return [] }
+  if !json.is_array(arr) { return .{ ok: false, routes: [] } }
   list: [..]RemoteIngressRoute
   item := arr.first
   for item != nil {
@@ -264,7 +269,11 @@ fn fetch_remote_routes_pooled(pool: *http.ClientPool, server_url: str, token: st
   }
   out := #alloc([]RemoteIngressRoute, list.len)
   for k in 0..list.len { out[k] = list[k] }
-  return out
+  return .{ ok: true, routes: out }
+}
+
+fn fetch_remote_routes_pooled(pool: *http.ClientPool, server_url: str, token: str, cluster_out: *str) []RemoteIngressRoute in region {
+  return fetch_remote_routes_pooled_checked(pool, server_url, token, cluster_out).routes
 }
 
 fn remote_ingress_poll_loop(proxy: *RemoteIngressProxy) {
@@ -288,23 +297,30 @@ fn remote_ingress_poll_loop(proxy: *RemoteIngressProxy) {
     }
     if atomic.load_u32(&proxy.stop, atomic.Acquire) != 0 { break }
     next := RemoteRoutesCache{}
+    poll_ok := false
     in next.mem {
       cname: str = ""
-      next.routes = fetch_remote_routes_pooled(&poll_pool, proxy.server_url, proxy.token, &cname)
-      if cname.len > 0 {
-        next.cluster_name = cname
-        last_cname_len = if cname.len <= last_cname_buf.len { cname.len } else { last_cname_buf.len }
-        for k in 0..last_cname_len { last_cname_buf[k] = cname[k] }
-      } else if last_cname_len > 0 {
-        next.cluster_name = #clone(#cast(str, last_cname_buf[..last_cname_len]))
+      fetched := fetch_remote_routes_pooled_checked(&poll_pool, proxy.server_url, proxy.token, &cname)
+      poll_ok = fetched.ok
+      if poll_ok {
+        next.routes = fetched.routes
+        if cname.len > 0 {
+          next.cluster_name = cname
+          last_cname_len = if cname.len <= last_cname_buf.len { cname.len } else { last_cname_buf.len }
+          for k in 0..last_cname_len { last_cname_buf[k] = cname[k] }
+        } else if last_cname_len > 0 {
+          next.cluster_name = #clone(#cast(str, last_cname_buf[..last_cname_len]))
+        }
       }
     }
-    sync.lock(&proxy.lock)
-    carry_canary_state(proxy.routes_cache.routes, next.routes)
-    old := #take(&proxy.routes_cache)
-    proxy.routes_cache = #take(&next)
-    sync.unlock(&proxy.lock)
-    _ = &old
+    if poll_ok {
+      sync.lock(&proxy.lock)
+      carry_canary_state(proxy.routes_cache.routes, next.routes)
+      old := #take(&proxy.routes_cache)
+      proxy.routes_cache = #take(&next)
+      sync.unlock(&proxy.lock)
+      _ = &old
+    }
   }
 }
 
@@ -347,14 +363,21 @@ fn select_remote_endpoints(
   snap_n: usize = 0
   start: usize = 0
 
+  norm_buf: [4096]u8
+  norm_path := if req_path.len <= norm_buf.len { normalize_http_path_into(req_path, norm_buf[..]) } else { req_path }
+
   sync.lock(&proxy.lock)
   best_idx: usize = proxy.routes_cache.routes.len
+  best_exact := false
   best_len: usize = 0
   for i in 0..proxy.routes_cache.routes.len {
     r := &proxy.routes_cache.routes[i].base
     if !host_matches_route(r.host, req_host) { continue }
-    if path_prefix_matches(req_path, r.path) && r.path.len >= best_len {
+    if !path_prefix_matches(norm_path, r.path) { continue }
+    is_exact := r.host != "*"
+    if best_idx >= proxy.routes_cache.routes.len || (is_exact && !best_exact) || (is_exact == best_exact && r.path.len >= best_len) {
       best_idx = i
+      best_exact = is_exact
       best_len = r.path.len
     }
   }
@@ -451,19 +474,63 @@ fn remote_stream_serve_conn(
   req_count: usize = 0
   for {
     region req_mem {
-      if req_count > 0 {
+      if req_count == 0 {
+        socket.receive_timeout(client.descriptor, MaxIngressHeaderDurationNs) catch {}
+      } else {
         socket.receive_timeout(client.descriptor, 10 * time.Second) catch {}
       }
       total := buffered
-      hdr_end := find_header_end(buf[..total])
+      hdr_end := find_header_end_from(buf[..total], 0)
+      hdr_started_ns: i64 = if req_count == 0 || total > 0 { time.monotonic_ns() } else { 0 }
+      hdr_timed_out := false
       for hdr_end == 0 && total < buf.len {
+        if hdr_started_ns > 0 {
+          elapsed := time.monotonic_ns() - hdr_started_ns
+          if elapsed >= MaxIngressHeaderDurationNs {
+            hdr_timed_out = true
+            break
+          }
+          rem_ns := MaxIngressHeaderDurationNs - elapsed
+          if rem_ns < 100 * time.Millisecond { rem_ns = 100 * time.Millisecond }
+          socket.receive_timeout(client.descriptor, rem_ns) catch {}
+        }
+        prev_total := total
         n := net.connection_read(client, buf[total..]) catch 0
-        if n == 0 { break }
+        if n == 0 {
+          if hdr_started_ns > 0 && (time.monotonic_ns() - hdr_started_ns) >= MaxIngressHeaderDurationNs {
+            hdr_timed_out = true
+          }
+          break
+        }
+        if hdr_started_ns == 0 { hdr_started_ns = time.monotonic_ns() }
         total += n
-        hdr_end = find_header_end(buf[..total])
+        scan_from: usize = if prev_total >= 3 { prev_total - 3 } else { 0 }
+        hdr_end = find_header_end_from(buf[..total], scan_from)
+        if hdr_end == 0 && (time.monotonic_ns() - hdr_started_ns) >= MaxIngressHeaderDurationNs {
+          hdr_timed_out = true
+          break
+        }
       }
-      if hdr_end == 0 { break }
+      if hdr_end == 0 {
+        if hdr_timed_out {
+          write_http_response(client, 408, "Request Timeout", "text/plain", "desk ingress: request header timeout\n")
+        } else if total >= buf.len {
+          write_http_response(client, 431, "Request Header Fields Too Large", "text/plain", "desk ingress: request headers too large\n")
+        }
+        break
+      }
+      socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
       req_count += 1
+
+      parsed := parse_raw_http_headers(buf[..total], hdr_end)
+      if !parsed.ok {
+        write_http_response(client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
+        break
+      }
+      if !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length > MaxIngressBodyBytes {
+        write_http_response_ka_method(client, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+        break
+      }
 
       if proxy.rate_limiter.rps > 0 {
         ip_k := resolve_rate_limit_client_ip(client.descriptor, pp_ip, buf[..hdr_end], proxy.trust_proxy)
@@ -474,19 +541,15 @@ fn remote_stream_serve_conn(
         }
       }
 
-      parsed := parse_raw_http_headers(buf[..total], hdr_end)
-      if !parsed.ok {
-        write_http_response(client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
-        break
-      }
-
       allow_ka := parsed.keep_alive && req_count < IngressMaxKeepAliveReqs
       if allow_ka && active_workers != nil && max_workers > 1 {
         cur_w := atomic.load_u32(active_workers, atomic.Acquire)
         if cur_w * 4 >= max_workers * 3 { allow_ka = false }
       }
 
-      if parsed.path == "/_desk/health" {
+      norm_path := normalize_http_path(parsed.path)
+
+      if norm_path == "/_desk/health" {
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
         keep_conn := allow_ka && body_complete
@@ -500,8 +563,9 @@ fn remote_stream_serve_conn(
         ph := proxy.upstream_pool.hits
         pm := proxy.upstream_pool.misses
         sync.unlock(&proxy.upstream_pool.lock)
-        write_http_response_ka(
+        write_http_response_ka_method(
           client,
+          parsed.method,
           200,
           "OK",
           "application/json",
@@ -524,17 +588,18 @@ fn remote_stream_serve_conn(
       wl_name: str = ""
       matched := false
       pick := CanaryPick{}
-      eps := select_remote_endpoints(proxy, parsed.host, parsed.path, &wl_ns, &wl_name, &matched, &pick)
+      eps := select_remote_endpoints(proxy, parsed.host, norm_path, &wl_ns, &wl_name, &matched, &pick)
       if !matched {
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
         keep_conn := allow_ka && body_complete
-        write_http_response_ka(
+        write_http_response_ka_method(
           client,
+          parsed.method,
           404,
           "Not Found",
           "text/plain",
-          strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
+          strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, norm_path),
           keep_conn,
         )
         if !keep_conn { break }
@@ -549,9 +614,9 @@ fn remote_stream_serve_conn(
         continue
       }
       if parsed.is_upgrade {
-        socket.receive_timeout(client.descriptor, 0) catch {}
+        socket.receive_timeout(client.descriptor, PfIdleTimeoutNs) catch {}
       }
-      res := proxy_stream_to_endpoints_ka(
+      res := proxy_stream_to_endpoints_ka_trust(
         client,
         buf[..total],
         &parsed,
@@ -560,6 +625,7 @@ fn remote_stream_serve_conn(
         wl_name,
         &proxy.upstream_pool,
         allow_ka,
+        proxy.trust_proxy,
       )
       _ = record_canary_response(proxy, &pick, res.status)
       if !res.client_keep_alive { break }
@@ -748,10 +814,18 @@ pub fn serve_remote_ingress_full(
       }
       if workers == 0 { workers = 1 }
       queue_cap: usize = RemoteIngressQueueCap
-      if proxy.max_conns > 0 && proxy.max_conns < queue_cap {
-        queue_cap = proxy.max_conns
+      if proxy.max_conns > 0 && proxy.max_conns > workers {
+        want_q := proxy.max_conns - workers
+        if want_q < queue_cap { queue_cap = want_q }
+      } else if proxy.max_conns > 0 && proxy.max_conns <= workers {
+        queue_cap = 1
       }
       if queue_cap == 0 { queue_cap = 1 }
+      eff_max_conns: u32 = #cast(u32, workers + queue_cap)
+      if proxy.max_conns > 0 && proxy.max_conns < eff_max_conns {
+        eff_max_conns = proxy.max_conns
+      }
+      proxy.max_conns = eff_max_conns
       spawner := posix.spawner()
       dispatch := remote_dispatch_init(workers, queue_cap)
       pool := try tpool.start_spawned(workers, queue_cap, 256 * 1024, &spawner)
@@ -759,7 +833,7 @@ pub fn serve_remote_ingress_full(
         tpool.stop(pool) catch {}
         remote_dispatch_destroy(dispatch)
       }
-      console.println("desk ingress listening on http://{}:{} (polling {} -> {} route(s), HTTP/1.1 keep-alive + WebSocket + SSE + keepalive-pool, workers={}, max_conns={}, rate_limit={}/s)", disp_host, listen_port, server_url, proxy.routes_cache.routes.len, workers, max_c, rps)
+      console.println("desk ingress listening on http://{}:{} (polling {} -> {} route(s), HTTP/1.1 keep-alive + WebSocket + SSE + keepalive-pool, workers={}, max_conns={}, rate_limit={}/s)", disp_host, listen_port, server_url, proxy.routes_cache.routes.len, workers, eff_max_conns, rps)
       for {
         client := net.listener_accept(&ln) catch {
           time.sleep(10 * time.Millisecond)

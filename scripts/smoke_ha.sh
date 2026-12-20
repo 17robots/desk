@@ -337,9 +337,12 @@ notes() {
   [[ "$(http GET "$1/api/v1/history" "$TOKEN")" == 200 ]] || fail "history of $1: $(cat "$TMP_DIR/body")"
   python3 -I -c 'import json,sys; print(sum(r["note"] == sys.argv[2] for r in json.load(open(sys.argv[1]))["revisions"]))' "$TMP_DIR/body" "$2"
 }
-# S1 always scales to 3 and S2 to 2, values neither used before: each replica's history must hold
-# exactly one such revision per scale it applied, and none for one it was refused.
-[[ "$(notes "$S1" 'scale default/app -> 3')" == 0 && "$(notes "$S2" 'scale default/app -> 2')" == 0 ]] || fail "race notes already in use"
+# S1 always scales to 3 (never used before) and S2 to 2 (used once on line 326 and now synced to
+# every replica's full history): each replica's history must gain exactly one such revision per
+# scale it applied, and none for one it was refused.
+wait_for 5 test "$(notes "$S2" 'scale default/app -> 2')" -eq 1 2>/dev/null || true
+n2_before="$(notes "$S2" 'scale default/app -> 2')"
+[[ "$(notes "$S1" 'scale default/app -> 3')" == 0 && "$n2_before" -le 1 ]] || fail "race notes already in use (s1_3=$(notes "$S1" 'scale default/app -> 3'), s2_2=$n2_before)"
 shared_revs_before="$(sql 'SELECT count(*) FROM desk_revisions')"
 # race_pair OUT1 OUT2 [LOCK_MS]: fire concurrent scale POSTs to S1 (replicas=3) and S2 (replicas=2)
 # over pre-connected sockets released together by a barrier. When LOCK_MS > 0, hold desk's
@@ -403,7 +406,7 @@ applied=$((won1 + won2))
 [[ "$applied" -gt 0 ]] || fail "no concurrent scale was applied"
 [[ "$refused" -gt 0 ]] || fail "no scale was refused in $rounds rounds, so the refusal path went unchecked"
 [[ "$(notes "$S1" 'scale default/app -> 3')" == "$won1" ]] || fail "S1 applied $won1 scales but its history holds $(notes "$S1" 'scale default/app -> 3')"
-[[ "$(notes "$S2" 'scale default/app -> 2')" == "$won2" ]] || fail "S2 applied $won2 scales but its history holds $(notes "$S2" 'scale default/app -> 2')"
+[[ "$(notes "$S2" 'scale default/app -> 2')" == $((n2_before + won2)) ]] || fail "S2 applied $won2 scales (+$n2_before prior) but its history holds $(notes "$S2" 'scale default/app -> 2')"
 [[ "$(sql 'SELECT count(*) FROM desk_revisions')" == $((shared_revs_before + applied)) ]] || fail "$applied scales applied, but $(( $(sql 'SELECT count(*) FROM desk_revisions') - shared_revs_before )) shared revisions"
 want="$(shared_rev_replicas)"
 wait_for 10 replica_app "$S1" "$want" || fail "S1 shows $(cli "$S1" status | grep -c 'default/app') replicas, not $want"

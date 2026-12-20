@@ -12,6 +12,7 @@ pub fn ha_force_resync(ha: *HaPostgres) {
   sync.lock(&ha.lock)
   ha.placements_ver = -1
   ha.last_synced_ver = 0
+  ha.revisions_next_id = 0
   ha.volumes_next_seq = 0
   ha.assignments_next_seq = 0
   ha.revoked_next_seq = 0
@@ -67,8 +68,10 @@ pub fn apply_assignment_rows(store: *const StateStore, rows: []const pgdb.Row, f
   for row in rows {
     if row.fields.len < 13 { continue }
     ar := pg_assignment(row.fields)
-    if !assignment_matches_local(store, &ar) { out.changed = true }
-    upsert_assignment(store, &ar) catch {}
+    if !assignment_local_is_fresher(store, &ar) {
+      if !assignment_matches_local(store, &ar) { out.changed = true }
+      upsert_assignment(store, &ar) catch {}
+    }
     out.next = seq_next(out.next, &row, 12)
   }
   return out
@@ -119,6 +122,10 @@ struct HaSyncBatch {
   rev_cname: str,
   rev_hash: str,
   rev_dcf: str,
+  // Full revision history rows from `desk_revisions` preserving Postgres IDs
+  has_revs: bool,
+  rev_from: i64,
+  revs_res: HaQueryResult,
   // Volumes (pulled before placements so no placement is judged on stale volume records)
   has_vols: bool,
   vol_from: i64,
@@ -171,7 +178,7 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
   if !ha.enabled { return batch }
   sync.lock(&ha.lock)
   cur_synced_ver := ha.last_synced_ver
-  cur_synced_ts := ha.last_synced_ts
+  rev_from := ha.revisions_next_id
   vol_from := ha.volumes_next_seq
   have_placements := ha.placements_ver
   as_from := ha.assignments_next_seq
@@ -202,6 +209,18 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
           raw_rev_payload = res.rows[0].fields[0].value
         }
       }
+
+      // Sync full revision history preserving Postgres IDs so standbys support `desk rollback <rev>`.
+      revs_res := ha_query_on_conn(
+        cli,
+        "SELECT id, cluster_name, cluster_hash, canonical_dcf, created_at, note FROM desk_revisions WHERE id >= $1::bigint ORDER BY id",
+        seq_params(rev_from)[..],
+        &healthy,
+      )
+      if !revs_res.ok { break }
+      batch.has_revs = true
+      batch.rev_from = rev_from
+      batch.revs_res = revs_res
 
       // Volume records before any placement, in the order they were written (`seq`). When they
       // cannot be read nothing else is pulled, so no new placement is judged on stale volumes.
@@ -253,12 +272,12 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
         batch.p_cres = p_cres
       }
 
-      // Nodes pulled by heartbeat time.
-      ts_param: [1]str = [strings.format("{}", cur_synced_ts)]
+      // Sync all nodes from `desk_nodes` (small fleet table) so clock skew and non-heartbeat
+      // status changes (cordon, uncordon, not_ready) are never dropped.
       nres := ha_query_on_conn(
         cli,
-        "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
-        ts_param[..],
+        "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes",
+        none[..],
         &healthy,
       )
       if !nres.ok { break }
@@ -342,6 +361,7 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
 
   sync.lock(&ha.lock)
   cur_rev_ver := ha.last_synced_ver
+  cur_rev_id := ha.revisions_next_id
   cur_vol_seq := ha.volumes_next_seq
   cur_pl_ver := ha.placements_ver
   cur_as_seq := ha.assignments_next_seq
@@ -351,6 +371,7 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
   sync.unlock(&ha.lock)
 
   do_rev := batch.has_rev && batch.rev_ver > cur_rev_ver
+  do_revs := batch.has_revs && cur_rev_id == batch.rev_from && batch.revs_res.rows.len > 0
   do_vols := batch.has_vols && cur_vol_seq == batch.vol_from && batch.vres.rows.len > 0
   do_placements := batch.has_placements && batch.placements_ver > cur_pl_ver
   do_nodes := batch.has_nodes && batch.nres.rows.len > 0
@@ -359,7 +380,7 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
   do_secrets := batch.has_secrets && cur_sc_seq == batch.sc_from && batch.sres.rows.len > 0
   do_ops := batch.has_ops && cur_op_seq == batch.op_from && batch.ores.rows.len > 0
 
-  has_writes := do_rev || do_vols || do_placements || do_nodes || do_assigns || do_revoked || do_secrets || do_ops
+  has_writes := do_rev || do_revs || do_vols || do_placements || do_nodes || do_assigns || do_revoked || do_secrets || do_ops
   if !has_writes {
     if batch.completed {
       sync.lock(&ha.lock)
@@ -373,8 +394,23 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
 
   changed := false
   next_ver := cur_rev_ver
+  revs_next := batch.rev_from
+  if do_revs {
+    for row in batch.revs_res.rows {
+      if row.fields.len < 6 { continue }
+      f := row.fields
+      rid := pg_i64(f[0].value)
+      if rid > 0 {
+        upsert_revision_with_id(store, rid, f[1].value, f[2].value, f[3].value, pg_i64(f[4].value), f[5].value) catch {}
+        if rid + 1 > revs_next { revs_next = rid + 1 }
+        changed = true
+      }
+    }
+  }
   if do_rev {
-    _ = save_revision(store, batch.rev_cname, batch.rev_hash, batch.rev_dcf, "ha-postgres-sync") catch 0
+    if !do_revs {
+      _ = save_revision(store, batch.rev_cname, batch.rev_hash, batch.rev_dcf, "ha-postgres-sync") catch 0
+    }
     next_ver = batch.rev_ver
     changed = true
   }
@@ -444,7 +480,8 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
         l_addr := #cast(str, ln.address[..ln.address_len])
         l_wg := #cast(str, ln.wg_pubkey[..ln.wg_pubkey_len])
         l_ov := #cast(str, ln.overlay_ip[..ln.overlay_ip_len])
-        if l_addr != nr.address || (nr.wg_pubkey.len > 0 && l_wg != nr.wg_pubkey) || (nr.overlay_ip.len > 0 && l_ov != nr.overlay_ip) {
+        l_st := #cast(str, ln.status[..ln.status_len])
+        if l_addr != nr.address || l_st != nr.status || (nr.wg_pubkey.len > 0 && l_wg != nr.wg_pubkey) || (nr.overlay_ip.len > 0 && l_ov != nr.overlay_ip) {
           changed = true
         }
       } else {
@@ -470,6 +507,7 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
   if !store_commit(store) { return false }
 
   sync.lock(&ha.lock)
+  if do_revs && ha.revisions_next_id == batch.rev_from { ha.revisions_next_id = revs_next }
   if do_vols && ha.volumes_next_seq == batch.vol_from { ha.volumes_next_seq = vol_next }
   if do_placements {
     if batch.placements_ver > ha.placements_ver { ha.placements_ver = batch.placements_ver }

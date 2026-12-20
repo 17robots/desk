@@ -246,7 +246,7 @@ fn write_file_private_atomic(path: str, data: []const u8) bool {
     f := fs.create_private(tmp) catch { return false }
     w_ok := true
     fs.write(&f, data) catch { w_ok = false }
-    if w_ok { fs.sync(&f) catch {} }
+    if w_ok { fs.sync(&f) catch { w_ok = false } }
     fs.close(&f)
     if !w_ok {
       fs.remove(tmp) catch {}
@@ -267,7 +267,7 @@ fn write_file_atomic(path: str, data: []const u8) bool {
     f := fs.create_exclusive(tmp) catch { return false }
     w_ok := true
     fs.write(&f, data) catch { w_ok = false }
-    if w_ok { fs.sync(&f) catch {} }
+    if w_ok { fs.sync(&f) catch { w_ok = false } }
     fs.close(&f)
     if !w_ok {
       fs.remove(tmp) catch {}
@@ -418,7 +418,11 @@ fn acme_parse_url(url: str, is_https: *bool, host: *str, port: *u16, path: *str)
     if b == '@' || b == '?' || b == '#' || b <= 0x20 || b == 0x7f { return false }
   }
   if slash < rest.len {
-    path.* = rest[slash..]
+    p := rest[slash..]
+    for b in p {
+      if b <= 0x20 || b == 0x7f { return false }
+    }
+    path.* = p
   } else {
     path.* = "/"
   }
@@ -680,41 +684,47 @@ fn acme_jws_post(
   acct_priv: []const u8,
   acct_pub: []const u8,
 ) AcmeHttpResp in region {
-  prot_json: str = ""
-  if kid.len > 0 {
-    prot_json = strings.format(
-      "{{\"alg\":\"ES256\",\"kid\":{},\"nonce\":{},\"url\":{}}}",
-      json.write_string(kid),
-      json.write_string(nonce.*),
-      json.write_string(url),
+  for attempt in 0..3 {
+    prot_json: str = ""
+    if kid.len > 0 {
+      prot_json = strings.format(
+        "{{\"alg\":\"ES256\",\"kid\":{},\"nonce\":{},\"url\":{}}}",
+        json.write_string(kid),
+        json.write_string(nonce.*),
+        json.write_string(url),
+      )
+    } else {
+      prot_json = strings.format(
+        "{{\"alg\":\"ES256\",\"jwk\":{},\"nonce\":{},\"url\":{}}}",
+        p256_jwk_json(acct_pub),
+        json.write_string(nonce.*),
+        json.write_string(url),
+      )
+    }
+    prot_b64 := base64url_encode(prot_json)
+    pay_b64 := base64url_encode(payload)
+    signing_input := strings.format("{}.{}", prot_b64, pay_b64)
+    digest: [32]u8
+    _ = sha256.sum(digest[..], signing_input)
+    sig64: [64]u8
+    p256.sign_hash(sig64[..], digest[..], acct_priv) catch {
+      return .{ ok: false, error: "ES256 signing failed" }
+    }
+    sig_b64 := base64url_encode(sig64[..])
+    jws_body := strings.format(
+      "{{\"protected\":\"{}\",\"payload\":\"{}\",\"signature\":\"{}\"}}",
+      prot_b64,
+      pay_b64,
+      sig_b64,
     )
-  } else {
-    prot_json = strings.format(
-      "{{\"alg\":\"ES256\",\"jwk\":{},\"nonce\":{},\"url\":{}}}",
-      p256_jwk_json(acct_pub),
-      json.write_string(nonce.*),
-      json.write_string(url),
-    )
+    resp := acme_http_do("POST", url, jws_body, "application/jose+json")
+    if resp.nonce.len > 0 { nonce.* = resp.nonce }
+    if !resp.ok && resp.status == 400 && resp.nonce.len > 0 && strings.contains(resp.body, "badNonce") && attempt < 2 {
+      continue
+    }
+    return resp
   }
-  prot_b64 := base64url_encode(prot_json)
-  pay_b64 := base64url_encode(payload)
-  signing_input := strings.format("{}.{}", prot_b64, pay_b64)
-  digest: [32]u8
-  _ = sha256.sum(digest[..], signing_input)
-  sig64: [64]u8
-  p256.sign_hash(sig64[..], digest[..], acct_priv) catch {
-    return .{ ok: false, error: "ES256 signing failed" }
-  }
-  sig_b64 := base64url_encode(sig64[..])
-  jws_body := strings.format(
-    "{{\"protected\":\"{}\",\"payload\":\"{}\",\"signature\":\"{}\"}}",
-    prot_b64,
-    pay_b64,
-    sig_b64,
-  )
-  resp := acme_http_do("POST", url, jws_body, "application/jose+json")
-  if resp.nonce.len > 0 { nonce.* = resp.nonce }
-  return resp
+  return .{ ok: false, error: "ACME badNonce retries exhausted" }
 }
 
 // --- Built-in temporary HTTP-01 challenge responder ---
@@ -727,8 +737,9 @@ struct Http01ChallengeCtx {
 }
 
 fn http01_server_entry(ctx: *Http01ChallengeCtx) {
-  bind_addr := socket.ipv4(0, 0, 0, 0, ctx.port)
-  ln := net.listen_tcp_ipv4(&bind_addr, 16) catch { return }
+  ln := listen_tcp_dual_stack("::", ctx.port, 16) catch {
+    break listen_tcp_dual_stack("0.0.0.0", ctx.port, 16) catch { return }
+  }
   defer net.listener_close(&ln)
   region {
     expected_prefix := strings.format("GET /.well-known/acme-challenge/{} HTTP/1.", ctx.token)
@@ -746,9 +757,15 @@ fn http01_server_entry(ctx: *Http01ChallengeCtx) {
       socket.send_timeout(conn.descriptor, 5 * time.Second) catch {}
       region req {
         buf: [2048]u8
-        n := net.connection_read(&conn, buf[..]) catch 0
-        if n > 0 {
-          req_txt := #cast(str, buf[..n])
+        total: usize = 0
+        for total < buf.len {
+          n := net.connection_read(&conn, buf[total..]) catch 0
+          if n == 0 { break }
+          total += n
+          if strings.contains(#cast(str, buf[..total]), "\r\n") { break }
+        }
+        if total > 0 {
+          req_txt := #cast(str, buf[..total])
           matched := strings.starts_with(req_txt, expected_prefix) &&
             req_txt.len >= expected_prefix.len + 3 &&
             (req_txt[expected_prefix.len] == '0' || req_txt[expected_prefix.len] == '1') &&
@@ -775,15 +792,15 @@ fn acme_load_or_create_account_key(dir_path: str, priv32: []u8, pub65: []u8) boo
   region scratch {
     acct_key_path := strings.format("{}/account.key", dir_path)
     if fs.exists(acct_key_path) {
-      raw := fs.read_text(acct_key_path) catch ""
+      // Never overwrite an existing account key on a transient read or decode error.
+      raw := fs.read_text(acct_key_path) catch { return false }
       trimmed := strings.trim(raw)
-      decoded := base64.decode_str(trimmed) catch []
-      if decoded.len == 32 {
-        for i in 0..32 { priv32[i] = decoded[i] }
-        pub_ok := true
-        p256.public_key(pub65, priv32) catch { pub_ok = false }
-        if pub_ok { return true }
-      }
+      decoded := base64.decode_str(trimmed) catch { return false }
+      if decoded.len != 32 { return false }
+      for i in 0..32 { priv32[i] = decoded[i] }
+      pub_ok := true
+      p256.public_key(pub65, priv32) catch { pub_ok = false }
+      return pub_ok
     }
     if !generate_p256_keypair(priv32, pub65) { return false }
     encoded := strings.format("{}\n", base64.encode_str(priv32))
@@ -814,9 +831,19 @@ fn stop_http01_challenge_server(hctx: *Http01ChallengeCtx, http01_port: u16, hth
   if stopped.* { return }
   atomic.store_u32(&hctx.stop_flag, 1, atomic.SeqCst)
   region {
+    woke := false
     wake_addr := socket.ipv4(127, 0, 0, 1, http01_port)
     wconn := connect_tcp_with_timeout(socket.AddressFamilyIpv4, wake_addr.bytes[..], 1 * time.Second, 1 * time.Second) catch net.Connection{}
-    net.connection_close(&wconn)
+    if wconn.active {
+      woke = true
+      net.connection_close(&wconn)
+    }
+    if !woke {
+      v6_loop: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+      wake6 := socket.ipv6(v6_loop, http01_port, 0)
+      wconn6 := connect_tcp_with_timeout(socket.AddressFamilyIpv6, wake6.bytes[..], 1 * time.Second, 1 * time.Second) catch net.Connection{}
+      net.connection_close(&wconn6)
+    }
   }
   if hth != nil {
     posix.join(hth) catch {}
@@ -930,87 +957,85 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   authz_json := json.parse_borrowed(authz_resp.body) catch {
     return .{ ok: false, error: "invalid JSON in ACME authorization" }
   }
-  ch_url: str = ""
-  ch_token: str = ""
-  ch_arr := json.object_get(authz_json, "challenges")
-  if json.is_array(ch_arr) {
-    it := ch_arr.first
-    for it != nil {
-      if json.is_object(it) {
-        ct := json.get<str>(it, "type") catch ""
-        if ct == "http-01" {
-          ch_url = json.get<str>(it, "url") catch ""
-          ch_token = json.get<str>(it, "token") catch ""
-          break
-        }
-      }
-      it = it.next
-    }
-  }
-  if ch_url.len == 0 || !is_valid_acme_token(ch_token) {
-    return .{ ok: false, error: "ACME authorization did not offer a valid http-01 challenge token" }
-  }
-  if !acme_is_https_same_origin(dir_url, ch_url) {
-    return .{ ok: false, error: "ACME challenge URL has invalid origin" }
-  }
-
-  // 6. Start HTTP-01 responder and guarantee clean stop + wake + join via defer.
-  thumb := p256_jwk_thumbprint(acct_pub[..])
-  key_auth := strings.format("{}.{}", ch_token, thumb)
+  authz_status := json.get<str>(authz_json, "status") catch ""
+  authz_valid := authz_status == "valid"
+  hctx := Http01ChallengeCtx{}
   http01_port := cfg.http01_port
   if http01_port == 0 { http01_port = 80 }
-  hctx := Http01ChallengeCtx{
-    port: http01_port,
-    token: ch_token,
-    key_auth: key_auth,
-  }
   no_t: *posix.Thread = nil
-  hth := posix.spawn<Http01ChallengeCtx>(http01_server_entry, &hctx, .{ stack_size: 256 * 1024 }) catch no_t
-  http01_stopped := false
+  hth: *posix.Thread = nil
+  http01_stopped := true
   defer stop_http01_challenge_server(&hctx, http01_port, hth, &http01_stopped)
-  time.sleep(100 * time.Millisecond)
-
-  trig_resp := acme_jws_post(ch_url, "{}", &nonce, kid, acct_priv[..], acct_pub[..])
-  if !trig_resp.ok {
-    return .{ ok: false, error: strings.format("ACME challenge trigger failed: {}", trig_resp.error) }
-  }
-
-  // 7. Poll authorization until valid
-  authz_valid := false
-  for _ in 0..30 {
-    done := false
-    region scratch {
-      cur_nonce := nonce
-      poll_resp := acme_jws_post(authz_url, "", &cur_nonce, kid, acct_priv[..], acct_pub[..])
-      if cur_nonce != nonce {
-        in out { nonce = #clone(cur_nonce) }
-      }
-      if poll_resp.ok {
-        pj := json.parse_borrowed(poll_resp.body) catch {
-          break
+  if !authz_valid {
+    ch_url: str = ""
+    ch_token: str = ""
+    ch_arr := json.object_get(authz_json, "challenges")
+    if json.is_array(ch_arr) {
+      it := ch_arr.first
+      for it != nil {
+        if json.is_object(it) {
+          ct := json.get<str>(it, "type") catch ""
+          if ct == "http-01" {
+            ch_url = json.get<str>(it, "url") catch ""
+            ch_token = json.get<str>(it, "token") catch ""
+            break
+          }
         }
-        st := json.get<str>(pj, "status") catch ""
-        if st == "valid" {
-          authz_valid = true
-          done = true
-        } else if st == "invalid" {
-          done = true
-        }
+        it = it.next
       }
     }
-    if done { break }
-    time.sleep(1 * time.Second)
-  }
+    if ch_url.len == 0 || !is_valid_acme_token(ch_token) {
+      return .{ ok: false, error: "ACME authorization did not offer a valid http-01 challenge token" }
+    }
+    if !acme_is_https_same_origin(dir_url, ch_url) {
+      return .{ ok: false, error: "ACME challenge URL has invalid origin" }
+    }
 
-  // Stop HTTP-01 responder cleanly now (defer still protects all early returns).
-  atomic.store_u32(&hctx.stop_flag, 1, atomic.SeqCst)
-  wake_addr := socket.ipv4(127, 0, 0, 1, http01_port)
-  wconn := connect_tcp_with_timeout(socket.AddressFamilyIpv4, wake_addr.bytes[..], 1 * time.Second, 1 * time.Second) catch net.Connection{}
-  net.connection_close(&wconn)
-  if hth != nil {
-    posix.join(hth) catch {}
+    // 6. Start HTTP-01 responder and guarantee clean stop + wake + join via defer.
+    thumb := p256_jwk_thumbprint(acct_pub[..])
+    key_auth := strings.format("{}.{}", ch_token, thumb)
+    hctx = Http01ChallengeCtx{
+      port: http01_port,
+      token: ch_token,
+      key_auth: key_auth,
+    }
+    http01_stopped = false
+    hth = posix.spawn<Http01ChallengeCtx>(http01_server_entry, &hctx, .{ stack_size: 256 * 1024 }) catch no_t
+    time.sleep(100 * time.Millisecond)
+
+    trig_resp := acme_jws_post(ch_url, "{}", &nonce, kid, acct_priv[..], acct_pub[..])
+    if !trig_resp.ok {
+      return .{ ok: false, error: strings.format("ACME challenge trigger failed: {}", trig_resp.error) }
+    }
+
+    // 7. Poll authorization until valid
+    for _ in 0..30 {
+      done := false
+      region scratch {
+        cur_nonce := nonce
+        poll_resp := acme_jws_post(authz_url, "", &cur_nonce, kid, acct_priv[..], acct_pub[..])
+        if cur_nonce != nonce {
+          in out { nonce = #clone(cur_nonce) }
+        }
+        if poll_resp.ok {
+          pj := json.parse_borrowed(poll_resp.body) catch {
+            break
+          }
+          st := json.get<str>(pj, "status") catch ""
+          if st == "valid" {
+            authz_valid = true
+            done = true
+          } else if st == "invalid" {
+            done = true
+          }
+        }
+      }
+      if done { break }
+      time.sleep(1 * time.Second)
+    }
+
+    stop_http01_challenge_server(&hctx, http01_port, hth, &http01_stopped)
   }
-  http01_stopped = true
 
   if !authz_valid {
     return .{ ok: false, error: strings.format("ACME HTTP-01 authorization failed for '{}'", cfg.domain) }
@@ -1039,15 +1064,25 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   if cert_url.len == 0 && order_url.len > 0 {
     for _ in 0..20 {
       time.sleep(1 * time.Second)
-      op := acme_jws_post(order_url, "", &nonce, kid, acct_priv[..], acct_pub[..])
-      if op.ok {
-        oj := json.parse_borrowed(op.body) catch { continue }
-        cu := json.get<str>(oj, "certificate") catch ""
-        if cu.len > 0 {
-          cert_url = cu
-          break
+      got_cert := false
+      region scratch {
+        cur_nonce := nonce
+        op := acme_jws_post(order_url, "", &cur_nonce, kid, acct_priv[..], acct_pub[..])
+        if cur_nonce != nonce {
+          in out { nonce = #clone(cur_nonce) }
+        }
+        if op.ok {
+          oj := json.parse_borrowed(op.body) catch nil
+          if oj != nil {
+            cu := json.get<str>(oj, "certificate") catch ""
+            if cu.len > 0 {
+              in out { cert_url = #clone(cu) }
+              got_cert = true
+            }
+          }
         }
       }
+      if got_cert { break }
     }
   }
   if cert_url.len == 0 {

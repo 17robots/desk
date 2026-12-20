@@ -1,11 +1,28 @@
 // Health probe runner supporting http, tcp, and exec probes.
 
+use "core/sync/atomic"
 use "heap/strings"
+use "std/crypto/random"
 use "std/net"
 use "std/net/http"
 use "std/net/socket"
 use "std/process"
 use "std/time"
+
+g_exec_id_seq: atomic.AtomicU64
+
+fn next_exec_id(prefix: str) str in region {
+  seq := atomic.fetch_add_u64(&g_exec_id_seq, 1, atomic.SeqCst) + 1
+  rnd: [4]u8
+  random.fill(rnd[..]) catch {}
+  return strings.format("{}-{}-{}-{}", prefix, time.monotonic_ns(), seq, hex_encode(rnd[..]))
+}
+
+fn net_probe_timeout_ns(probe: *const ProbeSpec) i64 {
+  timeout_ns := #cast(i64, probe.timeout_ns)
+  if timeout_ns <= 0 { timeout_ns = 5 * time.Second }
+  return timeout_ns
+}
 
 pub struct ProbeResult {
   ok: bool,
@@ -32,7 +49,8 @@ pub fn run_probe(probe: *const ProbeSpec) ProbeResult in region {
     }
     .Tcp => {
       addr := socket.ipv4(127, 0, 0, 1, probe.port)
-      conn := net.connect_tcp_ipv4(&addr) catch {
+      to_ns := net_probe_timeout_ns(probe)
+      conn := connect_tcp_with_timeout(socket.AddressFamilyIpv4, addr.bytes[..], to_ns, to_ns) catch {
         return .{ ok: false, detail: strings.format("tcp connect 127.0.0.1:{} failed", probe.port) }
       }
       net.connection_close(&conn)
@@ -45,7 +63,8 @@ pub fn run_probe(probe: *const ProbeSpec) ProbeResult in region {
         return .{ ok: false, detail: "invalid http probe path (must start with '/' and contain no control chars, whitespace, '#' or '@')" }
       }
       addr := socket.ipv4(127, 0, 0, 1, probe.port)
-      conn := net.connect_tcp_ipv4(&addr) catch {
+      to_ns := net_probe_timeout_ns(probe)
+      conn := connect_tcp_with_timeout(socket.AddressFamilyIpv4, addr.bytes[..], to_ns, to_ns) catch {
         return .{ ok: false, detail: strings.format("http connect 127.0.0.1:{} failed", probe.port) }
       }
       defer net.connection_close(&conn)
@@ -97,6 +116,9 @@ pub fn run_instance_probe(inst: *const InstanceRecord, w: *const WorkloadSpec) P
   if probe.kind == .None { return run_probe(probe) }
   in_container := instance_in_container(inst)
   if probe.kind == .Exec {
+    if inst.runtime == "firecracker" {
+      return .{ ok: false, detail: "exec probe not supported for firecracker microVMs" }
+    }
     if !in_container { return run_probe(probe) }
     cli := instance_runtime_cli(inst.runtime)
     if cli.len == 0 {
@@ -165,8 +187,8 @@ pub fn resolve_probe_target(inst: *const InstanceRecord, w: *const WorkloadSpec,
   port := w.health.port
   if port == 0 { port = tcp }
   host := ProbeTarget{ kind: .Host, port: port }
-  // Process instances and crun containers (no network namespace of their own) listen on the host.
-  if !instance_in_container(inst) || inst.runtime == "crun" { return host }
+  // Process instances and host-networked crun containers listen on the host.
+  if !instance_in_container(inst) || (inst.runtime == "crun" && w.network == NetworkHost) { return host }
   if inst.runtime == "containerd" && !oci_cli_is(cli, "nerdctl") {
     // `ctr run` gives the container its own network namespace and publishes nothing.
     return .{ kind: .Container, port: port }
@@ -251,7 +273,7 @@ fn run_container_port_probe(cli: str, inst: *const InstanceRecord, probe: *const
   }
   if inst.container_id.len == 0 { return .{ ok: false, detail: strings.format("{} probe: instance has no container id", kind) } }
   if !oci_is_safe_arg(inst.container_id) { return .{ ok: false, detail: strings.format("{} probe: invalid container id", kind) } }
-  exec_id := strings.format("desk-probe-{}", time.monotonic_ns())
+  exec_id := next_exec_id("desk-probe")
   argv := container_exec_argv(cli, inst.runtime, inst.container_id, exec_id, container_port_probe_cmd(probe, port))
   cap := process.capture(
     cli,
@@ -289,7 +311,7 @@ fn run_container_exec_probe(cli: str, inst: *const InstanceRecord, probe: *const
   if probe.cmd.len == 0 { return .{ ok: false, detail: "empty exec probe cmd" } }
   if inst.container_id.len == 0 { return .{ ok: false, detail: "exec probe: instance has no container id" } }
   if !oci_is_safe_arg(inst.container_id) { return .{ ok: false, detail: "exec probe: invalid container id" } }
-  exec_id := strings.format("desk-probe-{}", time.monotonic_ns())
+  exec_id := next_exec_id("desk-probe")
   argv := container_exec_argv(cli, inst.runtime, inst.container_id, exec_id, probe.cmd)
   cap := process.capture(
     cli,

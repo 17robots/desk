@@ -44,7 +44,7 @@ const DeskRevokedLockId: i64 = 7357007
 const DeskAssignmentsLockId: i64 = 7357008
 // The same for `desk_operators` (operator registrations, see core/ha_operators.dyn).
 const DeskOperatorsLockId: i64 = 7357009
-const PgPoolSize: usize = 8
+const PgPoolSize: usize = 24
 
 pub struct PgUrl {
   user: str,
@@ -67,7 +67,8 @@ nocopy struct PgPoolSlot {
   tls_sess: *kitpg.TlsSession,
 }
 
-const MaxPendingVolumeReleases: usize = 16
+const WarnPendingVolumeReleases: usize = 16
+const MaxPendingVolumeReleases: usize = 256
 
 struct VolumeReleaseSlot {
   namespace: [64]u8,
@@ -81,7 +82,8 @@ struct VolumeReleaseSlot {
 
 nocopy struct HaReleasesState {
   items: [MaxPendingVolumeReleases]VolumeReleaseSlot,
-  len: usize,
+  head: usize,
+  count: usize,
 }
 
 nocopy struct HaRefusalState {
@@ -109,6 +111,8 @@ pub nocopy struct HaPostgres {
   // Version of the shared placement set (assignments, DNS records and custom resources) last
   // loaded or published.
   placements_ver: i64,
+  // Next `desk_revisions.id` to pull so standbys keep full revision history with identical IDs.
+  revisions_next_id: i64,
   // The `seq` of the next `desk_volumes` row to pull: rows are pulled in the order they were
   // written, not by their own timestamps (see `ha_write_volume`).
   volumes_next_seq: i64,
@@ -339,17 +343,39 @@ fn pg_encode_startup_with_app_name(user: str, database: str, app_name: str) []u8
 struct PgStartupAppNameWriter {
   inner: io.Writer,
   packet: []const u8,
+  offset: usize,
   sent: bool,
+}
+
+fn pg_write_all_bytes(inner: io.Writer, data: []const u8) !io.IoErr {
+  if inner.write == nil { fail .InvalidInput }
+  written: usize = 0
+  for written < data.len {
+    n := inner.write(inner.data, data[written..]) catch err {
+      if err == .Interrupted { continue }
+      fail err
+    }
+    if n == 0 || n > data.len - written { fail .System(-5) }
+    written += n
+  }
 }
 
 fn pg_startup_app_name_write(data: rawptr, source: []const u8) usize!io.IoErr {
   w := #cast(*PgStartupAppNameWriter, data)
   if !w.sent {
+    if w.inner.write == nil { fail .InvalidInput }
+    for w.offset < w.packet.len {
+      n := w.inner.write(w.inner.data, w.packet[w.offset..]) catch err {
+        if err == .Interrupted { continue }
+        fail err
+      }
+      if n == 0 || n > w.packet.len - w.offset { fail .System(-5) }
+      w.offset += n
+    }
     w.sent = true
-    try io.write(w.inner, w.packet)
     return source.len
   }
-  try io.write(w.inner, source)
+  try pg_write_all_bytes(w.inner, source)
   return source.len
 }
 
@@ -451,12 +477,12 @@ fn pg_dial_slot_in_region(pg_url: str, slot: *PgPoolSlot, init_schema: bool) boo
   return true
 }
 
-// Acquires an idle PostgreSQL connection from the 8-slot pool (or dials a fresh slot),
-// blocking on `ha.pool_cond` (up to 200ms) instead of busy-sleeping when all slots are in use.
+// Acquires an idle PostgreSQL connection from the 24-slot pool (or dials a fresh slot),
+// blocking on `ha.pool_cond` (up to 2000ms) instead of busy-sleeping when all slots are in use.
 // Returns slot index `< PgPoolSize` on success, or `PgPoolSize` on failure.
 fn ha_pool_acquire(ha: *HaPostgres) usize {
   if !ha.enabled { return PgPoolSize }
-  deadline := time.deadline_after(200 * time.Millisecond)
+  deadline := time.deadline_after(2000 * time.Millisecond)
   sync.lock(&ha.pool_lock)
   for {
     if !ha.protocol_ok {
@@ -730,15 +756,17 @@ pub fn ha_refusal(ha: *HaPostgres) str in region {
 
 pub fn ha_disconnect(ha: *HaPostgres) {
   old_ref := HaRefusalState{}
+  old_rel := HaReleasesState{}
   sync.lock(&ha.lock)
   if !ha.leader_conn_busy {
     ha_disconnect_locked(ha)
     #clear(&ha.leader.mem)
   }
   old_ref = #take(&ha.refusal_state)
-  ha.releases_state = HaReleasesState{}
+  old_rel = #take(&ha.releases_state)
   sync.unlock(&ha.lock)
   _ = &old_ref
+  _ = &old_rel
   sync.lock(&ha.pool_lock)
   for i in 0..PgPoolSize {
     if ha.pool[i].connected && !ha.pool[i].in_use {

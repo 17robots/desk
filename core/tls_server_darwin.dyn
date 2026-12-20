@@ -10,6 +10,7 @@ use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
 use "std/os/macos/sys"
+use "std/process/signal"
 use "std/sync"
 
 fn socket_clear_ipv6_v6only(fd: isize) {
@@ -29,6 +30,46 @@ fn tls_mtls_http_do(
   fail .Unsupported
 }
 
+fn format_bind_url_host(bind_host: str) str in region {
+  if is_ipv6_literal(bind_host) && !strings.starts_with(bind_host, "[") {
+    return strings.format("[{}]", bind_host)
+  }
+  return bind_host
+}
+
+fn validate_bind_host(bind_host: str, port: u16) bool in region {
+  if is_ipv6_literal(bind_host) { return true }
+  _ = socket.parse_ipv4(strings.format("{}:{}", bind_host, port)) catch { return false }
+  return true
+}
+
+fn serve_evented_on_bind<T>(
+  workers: []evented.Worker,
+  bind_host: str,
+  port: u16,
+  config: evented.Config,
+  handler: fn(*http.Response, *const http.Request, *T) !io.IoErr,
+  state: *T,
+) !io.IoErr in region {
+  if is_ipv6_literal(bind_host) {
+    signals := try signal.watch(signal.Set{ interrupt: true, terminate: true })
+    defer signal.close(&signals)
+    listener := try listen_tcp_dual_stack(bind_host, port, 1024)
+    defer net.listener_close(&listener)
+    try evented.start(workers, &listener, config, handler, state)
+    _ = signal.wait(&signals) catch err {
+      evented.stop(workers)
+      evented.join(workers) catch {}
+      fail err
+    }
+    evented.stop(workers)
+    try evented.join(workers)
+    return
+  }
+  bind_sa := try socket.parse_ipv4(strings.format("{}:{}", bind_host, port))
+  try evented.serve(workers, bind_sa, config, handler, state)
+}
+
 fn serve_control_plane_listener(
   config: evented.Config,
   bind_host_in: str,
@@ -41,8 +82,8 @@ fn serve_control_plane_listener(
 ) !io.IoErr in region {
   bind_host := bind_host_in
   if bind_host.len == 0 { bind_host = "127.0.0.1" }
-  bind_sa := socket.parse_ipv4(strings.format("{}:{}", bind_host, port)) catch {
-    console.eprintln("desk server: invalid --bind IPv4 address '{}'", bind_host)
+  if !validate_bind_host(bind_host, port) {
+    console.eprintln("desk server: invalid --bind address '{}'", bind_host)
     fail .InvalidInput
   }
   if tls_cert.len > 0 || tls_key.len > 0 || tls_client_ca.len > 0 {
@@ -52,12 +93,18 @@ fn serve_control_plane_listener(
   worker_count: usize = 4
   workers := #alloc([]evented.Worker, worker_count)
 
-  console.println("desk server listening on http://{}:{}", bind_host, port)
+  bind_disp := format_bind_url_host(bind_host)
+  console.println("desk server listening on http://{}:{}", bind_disp, port)
   if token.len > 0 {
-    console.println("join token: {}", token)
-    console.println("join worker: desk agent --server http://{}:{} --token {} --name worker-1", bind_host, port, token)
+    if token == "desk-dev-token" {
+      console.println("join token: desk-dev-token (dev mode)")
+      console.println("join worker: desk agent --server http://{}:{} --token desk-dev-token --name worker-1", bind_disp, port)
+    } else {
+      console.println("join token: <configured>")
+      console.println("join worker: DESK_TOKEN=<configured> desk agent --server http://{}:{} --name worker-1", bind_disp, port)
+    }
   } else {
-    console.println("join worker: desk agent --server http://{}:{} --token <OIDC token of a cluster admin> --name worker-1", bind_host, port)
+    console.println("join worker: desk agent --server http://{}:{} --token <OIDC token of a cluster admin> --name worker-1", bind_disp, port)
   }
   if router.failed { fail router.failure }
   sync.lock(&router.state.stream_lock)
@@ -69,7 +116,7 @@ fn serve_control_plane_listener(
     router.state.log_streams_opened = false
     sync.unlock(&router.state.stream_lock)
   }
-  try evented.serve(workers, bind_sa, config, cp_dispatch, router)
+  try serve_evented_on_bind(workers, bind_host, port, config, cp_dispatch, router)
 }
 
 fn serve_remote_ingress_tls_loop(

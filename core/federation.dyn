@@ -253,19 +253,32 @@ pub fn check_region_health(r: *const FederationRegion) RegionHealthStatus in reg
   n_total: usize = 0
   n_ready: usize = 0
   nresp := cp_request(r.server, tok, "GET", "/api/v1/nodes", "")
-  if nresp.ok {
-    nparsed := json.parse_borrowed(nresp.body) catch nil
-    if nparsed != nil {
-      nodes_arr := json.object_get(nparsed, "nodes")
-      if json.is_array(nodes_arr) {
-        n := nodes_arr.first
-        for n != nil {
-          n_total += 1
-          st := json.get<str>(n, "status") catch ""
-          if st == "ready" { n_ready += 1 }
-          n = n.next
-        }
-      }
+  if !nresp.ok {
+    return .{
+      name: r.name,
+      server: r.server,
+      healthy: false,
+      revision: rev,
+      error: strings.format("failed to query /api/v1/nodes: {}", nresp.error),
+    }
+  }
+  nparsed := json.parse_borrowed(nresp.body) catch {
+    return .{
+      name: r.name,
+      server: r.server,
+      healthy: false,
+      revision: rev,
+      error: "invalid JSON from /api/v1/nodes",
+    }
+  }
+  nodes_arr := json.object_get(nparsed, "nodes")
+  if json.is_array(nodes_arr) {
+    n := nodes_arr.first
+    for n != nil {
+      n_total += 1
+      st := json.get<str>(n, "status") catch ""
+      if st == "ready" { n_ready += 1 }
+      n = n.next
     }
   }
   assigns_arr := json.object_get(parsed, "assignments")
@@ -280,7 +293,17 @@ pub fn check_region_health(r: *const FederationRegion) RegionHealthStatus in reg
       a = a.next
     }
   }
-  ok := (n_total == 0 || n_ready > 0) && (a_total == 0 || a_healthy == a_total)
+  ok := n_total > 0 && n_ready > 0 && a_total > 0 && a_healthy == a_total
+  health_err: str = ""
+  if n_total == 0 {
+    health_err = "region has 0 registered nodes"
+  } else if n_ready == 0 {
+    health_err = strings.format("region has 0/{} ready nodes", n_total)
+  } else if a_total == 0 {
+    health_err = "region has 0 active assignments"
+  } else if a_healthy < a_total {
+    health_err = strings.format("{}/{} instances healthy", a_healthy, a_total)
+  }
   return .{
     name: r.name,
     server: r.server,
@@ -290,6 +313,7 @@ pub fn check_region_health(r: *const FederationRegion) RegionHealthStatus in reg
     nodes_ready: n_ready,
     instances_total: a_total,
     instances_healthy: a_healthy,
+    error: health_err,
   }
 }
 
@@ -439,14 +463,24 @@ pub fn probe_federation_json(spec: *const FederationSpec, fallback_token: str) s
           version_str = json.get<str>(hparsed, "version") catch ""
         }
 
+        if nodes_n == 0 {
+          status_str = "degraded"
+        }
+
         // Require explicit per-region token (r.token or r.token_env); never leak local cp.token.
         tok := fed_resolve_explicit_region_token(r)
         if tok.len > 0 {
           status_url := strings.format("{}/api/v1/status", base)
           sresp := kit.http_client_do_no_redirect(&cli, "GET", status_url, [.{ name: "Authorization", value: strings.format("Bearer {}", tok) }], "") catch empty_resp
-          if sresp.ok {
+          if !sresp.ok {
+            status_str = "degraded"
+            err_str = if sresp.status > 0 { strings.format("/api/v1/status HTTP {}", sresp.status) } else { "/api/v1/status request failed" }
+          } else {
             sparsed := json.parse_borrowed_bytes(sresp.body) catch nil
-            if sparsed != nil {
+            if sparsed == nil {
+              status_str = "degraded"
+              err_str = "invalid JSON from /api/v1/status"
+            } else {
               srev := json.get<i64>(sparsed, "revision") catch 0
               if srev > 0 { revision = srev }
               scl := json.get<str>(sparsed, "cluster") catch ""
@@ -462,7 +496,7 @@ pub fn probe_federation_json(spec: *const FederationSpec, fallback_token: str) s
                   a = a.next
                 }
               }
-              if inst_total > 0 && inst_healthy < inst_total {
+              if inst_total == 0 || inst_healthy < inst_total {
                 status_str = "degraded"
               }
             }
@@ -507,6 +541,41 @@ pub fn federation_rollout(
   return federation_rollout_with_images(spec, manifest_override, [])
 }
 
+fn fed_rollback_waves(
+  spec: *const FederationSpec,
+  applied_indices: []const usize,
+  rolled_back: *[..]str,
+  base_err: str,
+) str in region out {
+  if !spec.auto_rollback || applied_indices.len == 0 { return base_err }
+  rb_errs: [..]str
+  for ai in applied_indices {
+    prev := &spec.regions[ai]
+    rb_ok := false
+    rb_err: str = ""
+    region scratch {
+      ptok := fed_resolve_region_token(prev)
+      rb := cp_request(prev.server, ptok, "POST", "/api/v1/rollback", "{}")
+      rb_ok = rb.ok
+      if !rb.ok {
+        in out { rb_err = #clone(rb.error) }
+      }
+    }
+    if rb_ok {
+      #push(rolled_back, prev.name)
+      console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
+    } else {
+      msg := strings.format("{}: {}", prev.name, rb_err)
+      #push(&rb_errs, msg)
+      console.eprintln("federation '{}': auto-rollback FAILED for region '{}': {}", spec.name, prev.name, rb_err)
+    }
+  }
+  if rb_errs.len > 0 {
+    return strings.format("{} (rollback errors: {})", base_err, strings.join(rb_errs[..], "; "))
+  }
+  return base_err
+}
+
 pub fn federation_rollout_with_images(
   spec: *const FederationSpec,
   manifest_override: str,
@@ -523,11 +592,13 @@ pub fn federation_rollout_with_images(
     r := &spec.regions[i]
     srv_err := fed_validate_server_url(r.server)
     if srv_err.len > 0 {
+      err_msg := fed_rollback_waves(spec, applied_indices[..], &rolled_back, strings.format("region '{}' invalid server URL: {}", r.name, srv_err))
       return .{
         ok: false,
         applied_regions: applied[..],
+        rolled_back_regions: rolled_back[..],
         failed_region: r.name,
-        error: strings.format("region '{}' invalid server URL: {}", r.name, srv_err),
+        error: err_msg,
       }
     }
     from_override := manifest_override.len > 0
@@ -535,29 +606,35 @@ pub fn federation_rollout_with_images(
     if mpath.len == 0 { mpath = r.manifest }
     if mpath.len == 0 { mpath = spec.manifest }
     if mpath.len == 0 {
+      err_msg := fed_rollback_waves(spec, applied_indices[..], &rolled_back, strings.format("no manifest specified for region '{}'", r.name))
       return .{
         ok: false,
         applied_regions: applied[..],
+        rolled_back_regions: rolled_back[..],
         failed_region: r.name,
-        error: strings.format("no manifest specified for region '{}'", r.name),
+        error: err_msg,
       }
     }
     full_mpath := fed_confine_manifest_path(spec.base_dir, mpath, from_override)
     if full_mpath.len == 0 {
+      err_msg := fed_rollback_waves(spec, applied_indices[..], &rolled_back, strings.format("region '{}' manifest path '{}' escapes federation base directory", r.name, mpath))
       return .{
         ok: false,
         applied_regions: applied[..],
+        rolled_back_regions: rolled_back[..],
         failed_region: r.name,
-        error: strings.format("region '{}' manifest path '{}' escapes federation base directory", r.name, mpath),
+        error: err_msg,
       }
     }
     loaded := load_cluster_file_with_images(full_mpath, image_overrides)
     if !loaded.ok {
+      err_msg := fed_rollback_waves(spec, applied_indices[..], &rolled_back, strings.format("region '{}' manifest error: {}", r.name, loaded.error))
       return .{
         ok: false,
         applied_regions: applied[..],
+        rolled_back_regions: rolled_back[..],
         failed_region: r.name,
-        error: strings.format("region '{}' manifest error: {}", r.name, loaded.error),
+        error: err_msg,
       }
     }
 
@@ -570,34 +647,7 @@ pub fn federation_rollout_with_images(
     console.println("federation '{}': deploying wave {}/{} -> region '{}' ({})...", spec.name, i + 1, spec.regions.len, r.name, r.server)
     resp := cp_request(r.server, tok, "POST", "/api/v1/apply", body)
     if !resp.ok {
-      err_msg := strings.format("region '{}' apply failed: {}", r.name, resp.error)
-      rb_errs: [..]str
-      if spec.auto_rollback {
-        for ai in applied_indices[..] {
-          prev := &spec.regions[ai]
-          rb_ok := false
-          rb_err: str = ""
-          region scratch {
-            ptok := fed_resolve_region_token(prev)
-            rb := cp_request(prev.server, ptok, "POST", "/api/v1/rollback", "{}")
-            rb_ok = rb.ok
-            if !rb.ok {
-              in out { rb_err = #clone(rb.error) }
-            }
-          }
-          if rb_ok {
-            #push(&rolled_back, prev.name)
-            console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
-          } else {
-            msg := strings.format("{}: {}", prev.name, rb_err)
-            #push(&rb_errs, msg)
-            console.eprintln("federation '{}': auto-rollback FAILED for region '{}': {}", spec.name, prev.name, rb_err)
-          }
-        }
-      }
-      if rb_errs.len > 0 {
-        err_msg = strings.format("{} (rollback errors: {})", err_msg, strings.join(rb_errs[..], "; "))
-      }
+      err_msg := fed_rollback_waves(spec, applied_indices[..], &rolled_back, strings.format("region '{}' apply failed: {}", r.name, resp.error))
       return .{
         ok: false,
         applied_regions: applied[..],
@@ -618,35 +668,8 @@ pub fn federation_rollout_with_images(
       time.sleep(2 * time.Second)
     }
     if !st.healthy {
-      err_msg := strings.format("region '{}' failed post-deploy health gate after {}s ({})", r.name, timeout_s, st.error)
-      rb_errs: [..]str
       #push(&applied_indices, i)
-      if spec.auto_rollback {
-        for ai in applied_indices[..] {
-          prev := &spec.regions[ai]
-          rb_ok := false
-          rb_err: str = ""
-          region scratch {
-            ptok := fed_resolve_region_token(prev)
-            rb := cp_request(prev.server, ptok, "POST", "/api/v1/rollback", "{}")
-            rb_ok = rb.ok
-            if !rb.ok {
-              in out { rb_err = #clone(rb.error) }
-            }
-          }
-          if rb_ok {
-            #push(&rolled_back, prev.name)
-            console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
-          } else {
-            msg := strings.format("{}: {}", prev.name, rb_err)
-            #push(&rb_errs, msg)
-            console.eprintln("federation '{}': auto-rollback FAILED for region '{}': {}", spec.name, prev.name, rb_err)
-          }
-        }
-      }
-      if rb_errs.len > 0 {
-        err_msg = strings.format("{} (rollback errors: {})", err_msg, strings.join(rb_errs[..], "; "))
-      }
+      err_msg := fed_rollback_waves(spec, applied_indices[..], &rolled_back, strings.format("region '{}' failed post-deploy health gate after {}s ({})", r.name, timeout_s, st.error))
       return .{
         ok: false,
         applied_regions: applied[..],

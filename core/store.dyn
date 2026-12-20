@@ -74,17 +74,39 @@ pub struct AuditVerifyResult {
   error: str,
 }
 
+struct PendingAuditWebhook {
+  url: str,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+  prev_hash: str,
+  entry_hash: str,
+}
+
+nocopy struct AuditWebhookQueue {
+  mem: region,
+  in_tx: bool,
+  items: [..]PendingAuditWebhook,
+}
+
 pub struct StateStore {
   db: sq.Database,
   db_path: str,
   state_dir: str,
   // A file outside state_dir that workload `file://` refs must never read (the server's TLS key).
   protected_file: str,
+  // An additional protected file outside state_dir (the server's TLS client CA file).
+  extra_protected_file: str,
   master_key: [32]u8,
   audit_webhook_url: str,
   alert_webhook_url: str,
   // Cached prepared SQLite statements for hot paths (closed before db in close_store).
   stmts: *sq.Cache,
+  // Pending SIEM audit webhooks queued during an open `store_begin ... store_commit` transaction.
+  pending_webhooks: *AuditWebhookQueue,
   open: bool,
   // Set while a change calls external operators (see `cp_apply`): the secrets they return are noted
   // here too, so they are kept even when the change they came with is rolled back.
@@ -155,24 +177,52 @@ pub fn open_sqlite_store(db_path: str) StateStore!io.IoErr in region {
   sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_ha_outbox_secret ON ha_outbox(kind, a, b, base);") catch {}
   sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_schedule_runs_open ON schedule_runs(ran_at, due_at);") catch {}
   sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_schedule_runs_due ON schedule_runs(due_at);") catch {}
+  sq.execute_str(db, "ALTER TABLE node_jobs ADD COLUMN finished_at INTEGER NOT NULL DEFAULT 0;") catch {}
   key := try ensure_master_key(state_dir)
   stmts := #alloc(sq.Cache)
   stmts.* = sq.cache(db)
+  wh_q := #alloc(AuditWebhookQueue)
+  wh_q.* = .{}
   return .{
     db: db,
     db_path: #clone(db_path),
     state_dir: #clone(state_dir),
     protected_file: "",
+    extra_protected_file: "",
     master_key: key,
     stmts: stmts,
+    pending_webhooks: wh_q,
     open: true,
   }
+}
+
+fn clear_pending_audit_webhooks(store: *const StateStore) {
+  if store.pending_webhooks == nil { return }
+  store.pending_webhooks.in_tx = false
+  store.pending_webhooks.items = .{}
+  #clear(&store.pending_webhooks.mem)
+}
+
+fn flush_pending_audit_webhooks(store: *const StateStore) {
+  if store.pending_webhooks == nil { return }
+  q := store.pending_webhooks
+  q.in_tx = false
+  for w in q.items[..] {
+    dispatch_audit_webhook(w.url, w.subject, w.action, w.target, w.outcome, w.detail, w.created_at, w.prev_hash, w.entry_hash)
+  }
+  q.items = .{}
+  #clear(&q.mem)
 }
 
 // Opens a write transaction. False when it could not (another process held the database past the
 // busy timeout): there is then no transaction, and the caller must not write as if there were.
 pub fn store_begin(store: *const StateStore) bool {
   sq.execute_str(store.db, "BEGIN IMMEDIATE;") catch { return false }
+  if store.pending_webhooks != nil {
+    store.pending_webhooks.items = .{}
+    #clear(&store.pending_webhooks.mem)
+    store.pending_webhooks.in_tx = true
+  }
   return true
 }
 
@@ -183,12 +233,14 @@ pub fn store_commit(store: *const StateStore) bool {
     store_rollback(store)
     return false
   }
+  flush_pending_audit_webhooks(store)
   return true
 }
 
 // Undoes everything written since `store_begin`.
 pub fn store_rollback(store: *const StateStore) {
   sq.execute_str(store.db, "ROLLBACK;") catch {}
+  clear_pending_audit_webhooks(store)
 }
 
 // A stored secret as the HA replicas share it: still encrypted with the shared master key.
@@ -201,6 +253,7 @@ pub struct SecretCipher {
 
 pub fn close_store(store: *StateStore) {
   if store.open {
+    clear_pending_audit_webhooks(store)
     if store.stmts != nil { sq.cache_close(store.stmts) }
     sq.close(store.db)
     store.open = false
@@ -221,6 +274,32 @@ pub fn save_revision(store: *const StateStore, cluster_name: str, cluster_hash: 
   try sq.bind_str(stmt, 5, note)
   _ = try sq.step(stmt)
   return sq.last_insert_rowid(store.db)
+}
+
+// Persists a revision with an explicit ID (used by HA PostgreSQL sync so all replicas share
+// identical revision IDs and full history for `desk rollback <rev>`).
+pub fn upsert_revision_with_id(store: *const StateStore, id: i64, cluster_name: str, cluster_hash: str, canonical_dcf: str, created_at: i64, note: str) !io.IoErr {
+  stmt := try sq.cached_str(
+    store.stmts,
+    "INSERT OR REPLACE INTO revisions (id, cluster_name, cluster_hash, canonical_dcf, created_at, note) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, id)
+  try sq.bind_str(stmt, 2, cluster_name)
+  try sq.bind_str(stmt, 3, cluster_hash)
+  try sq.bind_str(stmt, 4, canonical_dcf)
+  try sq.bind_i64(stmt, 5, created_at)
+  try sq.bind_str(stmt, 6, note)
+  _ = try sq.step(stmt)
+}
+
+pub fn max_revision_id(store: *const StateStore) i64 {
+  stmt := sq.cached_str(store.stmts, "SELECT coalesce(max(id), 0) FROM revisions") catch { return 0 }
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if !(sq.next(stmt) catch false) { return 0 }
+  return sq.integer(stmt, 0)
 }
 
 pub fn latest_revision(store: *const StateStore) RevisionRecord!io.IoErr in region {
@@ -641,7 +720,7 @@ pub fn get_stored_secret(store: *const StateStore, namespace: str, name: str) st
 // or files (`server_secret_ref_denial`), which fails with PermissionDenied.
 pub fn resolve_server_secret(store: *const StateStore, namespace: str, name: str) str!io.IoErr in region {
   if is_external_secret_ref(name) {
-    if server_secret_ref_denial(name, store.state_dir, store.protected_file).len > 0 { fail .PermissionDenied }
+    if server_secret_ref_denial_extra(name, store.state_dir, store.protected_file, store.extra_protected_file).len > 0 { fail .PermissionDenied }
     return try resolve_explicit_external_secret(namespace, name)
   }
   return try get_stored_secret(store, namespace, name)
@@ -711,6 +790,42 @@ pub fn list_events(store: *const StateStore, limit: i64) []EventRecord!io.IoErr 
       kind: sq.text_str(stmt, 3),
       message: sq.text_str(stmt, 4),
       created_at: sq.integer(stmt, 5),
+    })
+  }
+  return rows[..]
+}
+
+// Lists the newest `limit` events restricted to `namespaces` (pushing filtering into SQLite so
+// high-volume namespaces cannot starve quieter namespaces out of the limit).
+pub fn list_events_in_namespaces(store: *const StateStore, namespaces: []const str, limit: i64) []EventRecord!io.IoErr in region {
+  if namespaces.len == 0 { return [] }
+  lim := limit
+  if lim <= 0 { lim = 50 }
+  if lim > 10000 { lim = 10000 }
+  sql := strings.Builder{}
+  strings.push(&sql, "SELECT id, namespace, workload, kind, message, created_at FROM events WHERE namespace IN (")
+  for i in 0..namespaces.len {
+    if i > 0 { strings.push(&sql, ",") }
+    strings.push(&sql, "?")
+  }
+  strings.push(&sql, ") ORDER BY id DESC LIMIT ?")
+  prep := try sq.prepare_str(store.db, strings.text(&sql))
+  defer sq.finalize(&prep.statement)
+  for i in 0..namespaces.len {
+    try sq.bind_str(&prep.statement, i + 1, namespaces[i])
+  }
+  try sq.bind_i64(&prep.statement, namespaces.len + 1, lim)
+  rows: [..]EventRecord
+  init_cap: usize = if lim > 64 { 64 } else { #cast(usize, lim) }
+  #reserve(&rows, init_cap)
+  for try sq.next(&prep.statement) {
+    #push(&rows, .{
+      id: sq.integer(&prep.statement, 0),
+      namespace: sq.text_str(&prep.statement, 1),
+      workload: sq.text_str(&prep.statement, 2),
+      kind: sq.text_str(&prep.statement, 3),
+      message: sq.text_str(&prep.statement, 4),
+      created_at: sq.integer(&prep.statement, 5),
     })
   }
   return rows[..]
@@ -800,8 +915,62 @@ fn format_i64_into(buf: []u8, val: i64) str {
   return fmt.format_to(buf, "{}", val) catch ""
 }
 
-// Allocation-free streaming SHA-256 hex digest of an audit record into a 64-byte buffer.
+fn format_usize_into(buf: []u8, val: usize) str {
+  return fmt.format_to(buf, "{}", val) catch ""
+}
+
+fn sha256_update_lp(st: *sha256.State, s: str) {
+  len_buf: [24]u8
+  sha256.update(st, format_usize_into(len_buf[..], s.len))
+  colon: [1]u8 = [':']
+  semi: [1]u8 = [';']
+  sha256.update(st, colon[..])
+  sha256.update(st, s)
+  sha256.update(st, semi[..])
+}
+
+fn str_has_pipe(s: str) bool {
+  for b in s {
+    if b == '|' { return true }
+  }
+  return false
+}
+
+// Allocation-free streaming SHA-256 hex digest of an audit record into a 64-byte buffer using
+// canonical length-prefixed encoding (`v2:`) so fields containing `|` can never collide.
 fn compute_audit_hash_into(
+  out: []u8,
+  prev_hash: str,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+) str {
+  st := sha256.make()
+  sha256.update(&st, "v2:")
+  sha256_update_lp(&st, prev_hash)
+  sha256_update_lp(&st, subject)
+  sha256_update_lp(&st, action)
+  sha256_update_lp(&st, target)
+  sha256_update_lp(&st, outcome)
+  sha256_update_lp(&st, detail)
+  ts_buf: [32]u8
+  sha256_update_lp(&st, format_i64_into(ts_buf[..], created_at))
+  dig: [32]u8
+  _ = sha256.finish(&st, dig[..])
+  for i in 0..32 {
+    b := dig[i]
+    out[i * 2] = AuditHexChars[b >> 4]
+    out[i * 2 + 1] = AuditHexChars[b & 15]
+  }
+  return #cast(str, out[..64])
+}
+
+// Legacy `|`-delimited SHA-256 digest used only for verifying pre-v2 historical rows that
+// contain no `|` delimiter character in any field.
+fn compute_audit_hash_legacy_into(
   out: []u8,
   prev_hash: str,
   subject: str,
@@ -906,7 +1075,24 @@ pub fn record_audit(store: *const StateStore, subject: str, action: str, target:
   sp_released = true
 
   if store.audit_webhook_url.len > 0 {
-    dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
+    if store.pending_webhooks != nil && store.pending_webhooks.in_tx {
+      q := store.pending_webhooks
+      in q.mem {
+        #push(&q.items, .{
+          url: #clone(store.audit_webhook_url),
+          subject: #clone(subj),
+          action: #clone(action),
+          target: #clone(target),
+          outcome: #clone(outcome),
+          detail: #clone(detail),
+          created_at: ts,
+          prev_hash: #clone(prev_hash),
+          entry_hash: #clone(entry_hash),
+        })
+      }
+    } else {
+      dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
+    }
   }
 }
 
@@ -1003,7 +1189,16 @@ pub fn audit_check_record(c: *AuditChainCheck, r: *const AuditRecord) bool {
   }
   hash_buf: [64]u8
   recomputed := compute_audit_hash_into(hash_buf[..], r.prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
-  if r.entry_hash != recomputed || r.entry_hash.len > c.prev.len {
+  matches := r.entry_hash == recomputed
+  if !matches {
+    has_pipe := str_has_pipe(r.prev_hash) || str_has_pipe(r.subject) || str_has_pipe(r.action) || str_has_pipe(r.target) || str_has_pipe(r.outcome) || str_has_pipe(r.detail)
+    if !has_pipe {
+      legacy_buf: [64]u8
+      legacy := compute_audit_hash_legacy_into(legacy_buf[..], r.prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
+      matches = r.entry_hash == legacy
+    }
+  }
+  if !matches || r.entry_hash.len > c.prev.len {
     c.broken = true
     c.broken_id = r.id
     c.err_len = (fmt.format_to(c.err_buf[..], "audit entry tampered at id={}: entry_hash mismatch (expected '{}', got '{}')", r.id, recomputed, r.entry_hash) catch "").len
@@ -1140,11 +1335,20 @@ pub fn claim_schedule_run(store: *const StateStore, ns: str, workload: str, sche
 // How much of a run's output is kept.
 pub const ScheduleRunOutputMax: usize = 4096
 
+// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
+pub fn truncate_utf8_bytes(s: str, max_bytes: usize) str {
+  if s.len <= max_bytes { return s }
+  end := max_bytes
+  for end > 0 && (s[end] & 0xc0) == 0x80 {
+    end -= 1
+  }
+  return s[..end]
+}
+
 // Records how a claimed run ended (`exit_code` -1: it could not start) and drops runs older
 // than a week.
 pub fn finish_schedule_run(store: *const StateStore, id: i64, exit_code: i64, output: str) !io.IoErr {
-  out := output
-  if out.len > ScheduleRunOutputMax { out = out[..ScheduleRunOutputMax] }
+  out := truncate_utf8_bytes(output, ScheduleRunOutputMax)
   now := now_unix_secs()
   prep := try sq.prepare_str(store.db, "UPDATE schedule_runs SET exit_code = ?, output = ?, ran_at = ? WHERE id = ?")
   defer sq.finalize(&prep.statement)
@@ -1227,8 +1431,7 @@ pub struct ClosedScheduleRun {
 // only if it is still open and, when `node` is set, was handed to that node (a node's result),
 // or, with `undelivered_only`, no node has received it (a run given up before delivery).
 pub fn close_schedule_run(store: *const StateStore, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun in region {
-  out := output
-  if out.len > ScheduleRunOutputMax { out = out[..ScheduleRunOutputMax] }
+  out := truncate_utf8_bytes(output, ScheduleRunOutputMax)
   now := now_unix_secs()
   undel: i64 = if undelivered_only { 1 } else { 0 }
   {

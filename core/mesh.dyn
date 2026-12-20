@@ -39,18 +39,17 @@ pub fn generate_wg_keypair() WgKeypair!io.IoErr in region {
 // Loads a persisted WireGuard keypair from `key_path` (or generates & saves one with 0600 perms).
 pub fn ensure_node_wg_keypair(key_path: str) WgKeypair!io.IoErr in region {
   if key_path.len > 0 && fs.exists(key_path) {
-    raw := fs.read_text(key_path) catch ""
+    // Never overwrite an existing persisted wg.key on a transient read or decode error.
+    raw := try fs.read_text(key_path)
     trimmed := strings.trim(raw)
-    if trimmed.len >= 40 {
-      priv_bytes := base64.decode_str(trimmed) catch []
-      if priv_bytes.len == 32 {
-        pub_bytes: [32]u8
-        x25519.public_key(pub_bytes[..], priv_bytes) catch { fail .InvalidInput }
-        return .{
-          private_key: #clone(trimmed),
-          public_key: base64.encode_str(pub_bytes[..]),
-        }
-      }
+    if trimmed.len < 40 { fail .InvalidInput }
+    priv_bytes := base64.decode_str(trimmed) catch { fail .InvalidInput }
+    if priv_bytes.len != 32 { fail .InvalidInput }
+    pub_bytes: [32]u8
+    x25519.public_key(pub_bytes[..], priv_bytes) catch { fail .InvalidInput }
+    return .{
+      private_key: #clone(trimmed),
+      public_key: base64.encode_str(pub_bytes[..]),
     }
   }
   kp := try generate_wg_keypair()
@@ -258,7 +257,7 @@ pub fn apply_wireguard_mesh(conf_path: str, conf_text: str) bool in region {
   }
   if !write_file_private_atomic(conf_path, conf_text) { return false }
   wg_bin := process.find_executable("wg") catch ""
-  if wg_bin.len == 0 { return true }
+  if wg_bin.len == 0 { return false }
 
   // Strip wg-quick-only directives (such as Address =) because `wg syncconf` rejects them.
   stripped := strings.Builder{}
@@ -292,11 +291,28 @@ pub fn apply_wireguard_mesh(conf_path: str, conf_text: str) bool in region {
     strings.push(&stripped, "\n")
   }
 
-  if addr_cidr.len > 0 {
-    ip_bin := process.find_executable("ip") catch ""
-    if ip_bin.len > 0 {
+  ip_bin := process.find_executable("ip") catch ""
+  if ip_bin.len > 0 {
+    no_ip := process.Captured{}
+    // Ensure wg0 interface exists before configuring its address and WireGuard peers.
+    show_args: [5]str = [ip_bin, "link", "show", "dev", "wg0"]
+    show_cap := process.capture(
+      ip_bin,
+      show_args[..],
+      .{ group: true },
+      .{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
+    ) catch no_ip
+    if !show_cap.exit.finished || show_cap.exit.code != 0 {
+      add_args: [7]str = [ip_bin, "link", "add", "dev", "wg0", "type", "wireguard"]
+      _ = process.capture(
+        ip_bin,
+        add_args[..],
+        .{ group: true },
+        .{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch no_ip
+    }
+    if addr_cidr.len > 0 {
       ip_args: [6]str = [ip_bin, "addr", "replace", addr_cidr, "dev", "wg0"]
-      no_ip := process.Captured{}
       _ = process.capture(
         ip_bin,
         ip_args[..],
@@ -304,6 +320,13 @@ pub fn apply_wireguard_mesh(conf_path: str, conf_text: str) bool in region {
         .{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
       ) catch no_ip
     }
+    up_args: [6]str = [ip_bin, "link", "set", "up", "dev", "wg0"]
+    _ = process.capture(
+      ip_bin,
+      up_args[..],
+      .{ group: true },
+      .{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
+    ) catch no_ip
   }
 
   sync_path := strings.format("{}.syncconf.{}", conf_path, random_hex_suffix())
