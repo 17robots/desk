@@ -14,6 +14,7 @@
 use json "heap/encoding/json"
 use "heap/strings"
 use pgdb "std/db/postgres"
+use "std/sync"
 use kit "../deps/kit"
 use sq "vendor/sqlite"
 
@@ -40,6 +41,7 @@ pub struct NodeJob {
   exit_code: i64,
   output: str,
   created_at: i64,
+  finished_at: i64,
 }
 
 // A fresh, unguessable id for a `desk exec` job ("" when the system has no randomness to give).
@@ -136,11 +138,54 @@ fn sqlite_enqueue_job_encoded(store: *const StateStore, j: *const NodeJob, cmd_j
   return sq.changes(store.db) == 1
 }
 
+g_nj_schema_lock: sync.Mutex
+g_nj_pg_seen: [8]usize
+g_nj_pg_seen_n: usize
+
+fn ensure_sqlite_node_jobs_finished_at(store: *const StateStore) {
+  sq.execute_str(store.db, "ALTER TABLE node_jobs ADD COLUMN finished_at INTEGER NOT NULL DEFAULT 0;") catch {}
+}
+
+fn ensure_pg_node_jobs_finished_at(ha: *HaPostgres) in region {
+  key := #cast(usize, ha)
+  sync.lock(&g_nj_schema_lock)
+  for i in 0..g_nj_pg_seen_n {
+    if g_nj_pg_seen[i] == key {
+      sync.unlock(&g_nj_schema_lock)
+      return
+    }
+  }
+  sync.unlock(&g_nj_schema_lock)
+  none: [0]str
+  chk := ha_query(
+    ha,
+    "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_node_jobs' AND column_name = 'finished_at'",
+    none[..],
+  )
+  if !chk.ok { return }
+  if chk.rows.len == 0 {
+    alt := ha_query(ha, "ALTER TABLE desk_node_jobs ADD COLUMN IF NOT EXISTS finished_at BIGINT NOT NULL DEFAULT 0", none[..])
+    if !alt.ok { return }
+  }
+  sync.lock(&g_nj_schema_lock)
+  idx := g_nj_pg_seen_n
+  if idx < 8 {
+    g_nj_pg_seen[idx] = key
+    g_nj_pg_seen_n += 1
+  } else {
+    g_nj_pg_seen[0] = key
+  }
+  sync.unlock(&g_nj_schema_lock)
+}
+
 fn sqlite_cancel_job(store: *const StateStore, req_id: str, reason: str) i32 {
-  prep := sq.prepare_str(store.db, "UPDATE node_jobs SET state = 'done', output = ? WHERE req_id = ? AND state = 'queued'") catch { return JobCancelFailed }
+  ensure_sqlite_node_jobs_finished_at(store)
+  now := now_unix_secs()
+  prep := sq.prepare_str(store.db, "UPDATE node_jobs SET state = 'done', output = ?, finished_at = ? WHERE req_id = ? AND state = 'queued'") catch { return JobCancelFailed }
   defer sq.finalize(&prep.statement)
   sq.bind_str(&prep.statement, 1, reason) catch { return JobCancelFailed }
-  sq.bind_str(&prep.statement, 2, req_id) catch { return JobCancelFailed }
+  sq.bind_i64(&prep.statement, 2, now) catch { return JobCancelFailed }
+  sq.bind_str(&prep.statement, 3, req_id) catch { return JobCancelFailed }
   _ = sq.step(&prep.statement) catch { return JobCancelFailed }
   if sq.changes(store.db) == 1 { return JobCancelled }
   return JobNotQueued
@@ -183,18 +228,22 @@ fn sqlite_take_jobs_locked(store: *const StateStore, node: str, now: i64) []Node
 }
 
 fn sqlite_finish_job(store: *const StateStore, req_id: str, node: str, exit_code: i64, output: str) bool {
-  prep := sq.prepare_str(store.db, "UPDATE node_jobs SET state = 'done', exit_code = ?, output = ? WHERE req_id = ? AND node_name = ? AND state = 'sent'") catch { return false }
+  ensure_sqlite_node_jobs_finished_at(store)
+  now := now_unix_secs()
+  prep := sq.prepare_str(store.db, "UPDATE node_jobs SET state = 'done', exit_code = ?, output = ?, finished_at = ? WHERE req_id = ? AND node_name = ? AND state = 'sent'") catch { return false }
   defer sq.finalize(&prep.statement)
   sq.bind_i64(&prep.statement, 1, exit_code) catch { return false }
   sq.bind_str(&prep.statement, 2, output) catch { return false }
-  sq.bind_str(&prep.statement, 3, req_id) catch { return false }
-  sq.bind_str(&prep.statement, 4, node) catch { return false }
+  sq.bind_i64(&prep.statement, 3, now) catch { return false }
+  sq.bind_str(&prep.statement, 4, req_id) catch { return false }
+  sq.bind_str(&prep.statement, 5, node) catch { return false }
   _ = sq.step(&prep.statement) catch { return false }
   return sq.changes(store.db) == 1
 }
 
 fn sqlite_prune_jobs(store: *const StateStore, now: i64) {
-  prep := sq.prepare_str(store.db, "DELETE FROM node_jobs WHERE created_at < ? OR (state = 'done' AND created_at < ?)") catch { return }
+  ensure_sqlite_node_jobs_finished_at(store)
+  prep := sq.prepare_str(store.db, "DELETE FROM node_jobs WHERE (state != 'done' AND created_at < ?) OR (state = 'done' AND (CASE WHEN finished_at > 0 THEN finished_at ELSE created_at END) < ?)") catch { return }
   defer sq.finalize(&prep.statement)
   sq.bind_i64(&prep.statement, 1, now - NodeJobKeepSecs) catch { return }
   sq.bind_i64(&prep.statement, 2, now - NodeJobDoneKeepSecs) catch { return }
@@ -261,7 +310,9 @@ fn pg_get_job(ha: *HaPostgres, req_id: str) NodeJob in region {
 }
 
 fn pg_finish_job(ha: *HaPostgres, req_id: str, node: str, exit_code: i64, output: str) bool in region {
-  res := ha_query(ha, "UPDATE desk_node_jobs SET state = 'done', exit_code = $3::bigint, output = $4 WHERE req_id = $1 AND node_name = $2 AND state = 'sent' RETURNING req_id", [req_id, node, strings.format("{}", exit_code), output])
+  ensure_pg_node_jobs_finished_at(ha)
+  now_s := strings.format("{}", now_unix_secs())
+  res := ha_query(ha, "UPDATE desk_node_jobs SET state = 'done', exit_code = $3::bigint, output = $4, finished_at = $5::bigint WHERE req_id = $1 AND node_name = $2 AND state = 'sent' RETURNING req_id", [req_id, node, strings.format("{}", exit_code), output, now_s])
   return res.ok && res.rows.len == 1
 }
 
@@ -302,7 +353,9 @@ fn jobs_finish(cp: *ControlPlane, req_id: str, node: str, exit_code: i64, output
 // Gives up a job no node has received yet, so it can never be sent.
 fn jobs_cancel(cp: *ControlPlane, req_id: str, reason: str) i32 in region {
   if cp.ha.enabled {
-    res := ha_query(&cp.ha, "UPDATE desk_node_jobs SET state = 'done', output = $2 WHERE req_id = $1 AND state = 'queued' RETURNING req_id", [req_id, reason])
+    ensure_pg_node_jobs_finished_at(&cp.ha)
+    now_s := strings.format("{}", now_unix_secs())
+    res := ha_query(&cp.ha, "UPDATE desk_node_jobs SET state = 'done', output = $2, finished_at = $3::bigint WHERE req_id = $1 AND state = 'queued' RETURNING req_id", [req_id, reason, now_s])
     if !res.ok { return JobCancelFailed }
     if res.rows.len == 1 { return JobCancelled }
     return JobNotQueued
@@ -322,10 +375,12 @@ fn jobs_get(cp: *ControlPlane, req_id: str) NodeJob in region {
   return jobs[0]
 }
 
-// Drops jobs past their keep time (see NodeJobKeepSecs).
+// Drops jobs past their keep time (see NodeJobKeepSecs); finished jobs are pruned relative to
+// `finished_at` (falling back to `created_at` for legacy rows).
 fn jobs_prune(cp: *ControlPlane, now: i64) in region {
   if cp.ha.enabled {
-    _ = ha_query(&cp.ha, "DELETE FROM desk_node_jobs WHERE created_at < $1::bigint OR (state = 'done' AND created_at < $2::bigint)", [strings.format("{}", now - NodeJobKeepSecs), strings.format("{}", now - NodeJobDoneKeepSecs)])
+    ensure_pg_node_jobs_finished_at(&cp.ha)
+    _ = ha_query(&cp.ha, "DELETE FROM desk_node_jobs WHERE (state <> 'done' AND created_at < $1::bigint) OR (state = 'done' AND (CASE WHEN finished_at > 0 THEN finished_at ELSE created_at END) < $2::bigint)", [strings.format("{}", now - NodeJobKeepSecs), strings.format("{}", now - NodeJobDoneKeepSecs)])
     return
   }
   sq.checkout(&cp.lock)

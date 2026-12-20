@@ -11,11 +11,18 @@ use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
+use "std/os/linux/sys"
 use "std/sync"
 use "core/sync/atomic"
 use "std/thread/posix"
 use "std/time"
 use kittls "../deps/kit/tls"
+
+fn socket_clear_ipv6_v6only(fd: isize) {
+  off: i32 = 0
+  // Linux IPPROTO_IPV6 = 41, IPV6_V6ONLY = 26
+  _ = sys.syscall5(sys.Setsockopt, fd, 41, 26, #cast(usize, &off), #sizeof(i32))
+}
 
 const SslCtrlSetTlsextServernameCb: i32 = kittls.SslCtrlSetTlsextServernameCb
 const SslCtrlSetTlsextServernameArg: i32 = kittls.SslCtrlSetTlsextServernameArg
@@ -31,16 +38,11 @@ fn c_path_z(s: str) *const u8 in region {
   return #cast(*const u8, &buf[0])
 }
 
-fn is_ipv4_literal(s: str) bool {
-  if s.len == 0 { return false }
-  dots: usize = 0
-  for i in 0..s.len {
-    c := s[i]
-    if c == '.' {
-      dots += 1
-    } else if c < '0' || c > '9' { return false }
+fn strip_ip_brackets(s: str) str {
+  if s.len >= 2 && s[0] == '[' && s[s.len - 1] == ']' {
+    return s[1..s.len - 1]
   }
-  return dots == 3
+  return s
 }
 
 fn tls_mtls_http_do(
@@ -51,27 +53,42 @@ fn tls_mtls_http_do(
   ca_path: str,
   req: http.ClientRequest,
 ) http.ClientResponse!io.IoErr in region {
-  ctx := try kittls.client_config_alloc()
+  ctx: kittls.Context = nil
+  if ca_path.len > 0 {
+    // Dedicated CA bundle: never mix in public system trust roots.
+    method := kittls.tls_client_method()
+    if method == nil { fail .Unsupported }
+    ctx = kittls.ssl_ctx_new(method)
+    if ctx == nil { fail .Unsupported }
+    if kittls.ssl_ctx_ctrl(ctx, kittls.SslCtrlSetMinProtoVersion, kittls.Tls12Version, nil) != 1 ||
+      kittls.ssl_ctx_load_verify_locations(ctx, c_path_z(ca_path), nil) != 1 {
+      kittls.config_release(&ctx)
+      fail .InvalidInput
+    }
+    kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyPeer, nil)
+  } else {
+    ctx = try kittls.client_config_alloc()
+  }
   defer kittls.config_release(&ctx)
   if cert_path.len > 0 && key_path.len > 0 {
     if kittls.ssl_ctx_use_certificate_chain_file(ctx, c_path_z(cert_path)) != 1 { fail .InvalidInput }
     if kittls.ssl_ctx_use_private_key_file(ctx, c_path_z(key_path), SslFiletypePem) != 1 { fail .InvalidInput }
+    if kittls.ssl_ctx_check_private_key(ctx) != 1 { fail .InvalidInput }
   }
-  if ca_path.len > 0 {
-    if kittls.ssl_ctx_load_verify_locations(ctx, c_path_z(ca_path), nil) != 1 { fail .InvalidInput }
-    kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyPeer, nil)
-  }
-  tconn := try kittls.client_connection_alloc(ctx, conn.descriptor, host)
+  bare_host := strip_ip_brackets(host)
+  tconn := try kittls.client_connection_alloc(ctx, conn.descriptor, bare_host)
   defer {
     _ = kittls.shutdown(tconn) catch .Nothing
     kittls.connection_release(&tconn)
   }
-  if is_ipv4_literal(host) {
+  oct4: [4]u8
+  oct6: [16]u8
+  if parse_ipv4_octets(bare_host, &oct4) || parse_ipv6_bytes(bare_host, &oct6) {
     vpm := kittls.ssl_get0_param(tconn)
-    if vpm != nil {
-      _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
-      _ = kittls.x509_verify_param_set1_ip_asc(vpm, c_path_z(host))
-    }
+    if vpm == nil { fail .InvalidInput }
+    _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
+    _ = kittls.ssl_ctrl(tconn, kittls.SslCtrlSetTlsextHostname, TlsextNametypeHostName, nil)
+    if kittls.x509_verify_param_set1_ip_asc(vpm, c_path_z(bare_host)) != 1 { fail .InvalidInput }
   }
   _ = try kittls.handshake(tconn)
   return try http.client_do_with(kittls.reader(&tconn), kittls.writer(&tconn), req)
@@ -169,13 +186,29 @@ nocopy struct TlsContextHolder {
   sni_cache: SniEntriesCache,
   sni_fp_buf: [64]u8,
   sni_fp_len: usize,
+  sni_stat_buf: [64]u8,
+  sni_stat_len: usize,
   cur_fp_buf: [64]u8,
   cur_fp_len: usize,
+  cert_stat_buf: [128]u8,
+  cert_stat_len: usize,
   acme_cfg: *const AcmeConfig,
   proxy: *RemoteIngressProxy,
   offer_h2: bool,
   gen: u64,
+  stop: atomic.AtomicU32,
   lock: sync.Mutex,
+}
+
+fn tls_holder_evented_open(data: rawptr, descriptor: isize) rawptr {
+  if data == nil { return nil }
+  holder := #cast(*TlsContextHolder, data)
+  sync.lock(&holder.lock)
+  // SSL_new(holder.ctx) increments OpenSSL's internal SSL_CTX refcount BEFORE unlock,
+  // preventing hot-reload SSL_CTX_free(old_ctx) from ever causing a UAF.
+  conn := kittls.server_connection_alloc(holder.ctx, descriptor) catch nil
+  sync.unlock(&holder.lock)
+  return conn
 }
 
 fn tls_holder_set_sni_fp(holder: *TlsContextHolder, fp: str) {
@@ -183,6 +216,63 @@ fn tls_holder_set_sni_fp(holder: *TlsContextHolder, fp: str) {
   if n > 64 { n = 64 }
   for i in 0..n { holder.sni_fp_buf[i] = fp[i] }
   holder.sni_fp_len = n
+}
+
+fn tls_holder_set_sni_stat(holder: *TlsContextHolder, sig: str) {
+  n := sig.len
+  if n > 64 { n = 64 }
+  for i in 0..n { holder.sni_stat_buf[i] = sig[i] }
+  holder.sni_stat_len = n
+}
+
+fn tls_holder_set_cert_stat(holder: *TlsContextHolder, sig: str) {
+  n := sig.len
+  if n > 128 { n = 128 }
+  for i in 0..n { holder.cert_stat_buf[i] = sig[i] }
+  holder.cert_stat_len = n
+}
+
+fn tls_cert_stat_sig(cert_path: str, key_path: str) str in region {
+  if cert_path.len == 0 || key_path.len == 0 { return "" }
+  cm := fs.metadata(cert_path) catch { return "" }
+  km := fs.metadata(key_path) catch { return "" }
+  return strings.format(
+    "{}:{}:{}:{}:{}:{}:{}:{}",
+    cm.size,
+    cm.inode,
+    cm.modified_seconds,
+    cm.modified_nanoseconds,
+    km.size,
+    km.inode,
+    km.modified_seconds,
+    km.modified_nanoseconds,
+  )
+}
+
+fn sni_dir_stat_sig(tls_dir: str) str in region out {
+  if tls_dir.len == 0 { return "" }
+  entries := fs.list(tls_dir) catch { return "" }
+  b := strings.Builder{}
+  for e in entries {
+    region scratch {
+      if !strings.ends_with(e.name, ".crt") && !strings.ends_with(e.name, ".pem") { continue }
+      base := e.name[..e.name.len - 4]
+      if base.len == 0 { continue }
+      cpath := strings.format("{}/{}", tls_dir, e.name)
+      kpath := strings.format("{}/{}.key", tls_dir, base)
+      sig := tls_cert_stat_sig(cpath, kpath)
+      if sig.len == 0 { continue }
+      in out {
+        strings.push(&b, base)
+        strings.push(&b, "=")
+        strings.push(&b, sig)
+        strings.push(&b, ";")
+      }
+    }
+  }
+  raw := strings.bytes(&b)
+  if raw.len == 0 { return "" }
+  return short_hash(raw)
 }
 
 fn sni_host_matches(entry: *const SniCertEntry, sni: str) bool {
@@ -343,22 +433,199 @@ fn tls_write_http_response(tconn: kittls.Connection, status: u16, reason: str, c
   io.write_str(kittls.writer(&tc), resp) catch {}
 }
 
-struct TlsPipeC2U {
+// Single-threaded non-blocking bidirectional TLS <-> TCP tunnel using socket.poll.
+// Eliminates concurrent SSL_read/SSL_write across threads on the same OpenSSL SSL*,
+// properly handles WANT_READ/WANT_WRITE, and propagates half-close via ShutdownWrite.
+fn tls_tunnel_bidirectional(
+  client_fd: isize,
   tconn: kittls.Connection,
   upstream: *net.Connection,
-}
+  initial_c2u: []const u8,
+) {
+  socket.nonblocking(client_fd, true) catch { return }
+  socket.nonblocking(upstream.descriptor, true) catch {
+    socket.nonblocking(client_fd, false) catch {}
+    return
+  }
+  defer {
+    socket.nonblocking(client_fd, false) catch {}
+    socket.nonblocking(upstream.descriptor, false) catch {}
+  }
 
-fn tls_pipe_c2u_loop(p: *TlsPipeC2U) {
-  buf: [16384]u8
+  c2u_buf: [16384]u8
+  c2u_off: usize = 0
+  c2u_len: usize = 0
+  u2c_buf: [16384]u8
+  u2c_off: usize = 0
+  u2c_len: usize = 0
+  init_pos: usize = 0
+
+  c_eof := false
+  u_eof := false
+  c_shut_w := false
+  u_shut_w := false
+  ssl_read_want_write := false
+  ssl_write_want_read := false
+  ssl_write_want_write := false
+
   for {
-    n := tls_read_some(p.tconn, buf[..])
-    if n == 0 { break }
-    write_all_conn(p.upstream, buf[..n]) catch { break }
+    // Seed c2u buffer from any pipelined post-upgrade client bytes.
+    if c2u_off == c2u_len && init_pos < initial_c2u.len {
+      take := initial_c2u.len - init_pos
+      if take > c2u_buf.len { take = c2u_buf.len }
+      for i in 0..take { c2u_buf[i] = initial_c2u[init_pos + i] }
+      c2u_off = 0
+      c2u_len = take
+      init_pos += take
+    }
+
+    progressed := false
+
+    // 1. Flush buffered upstream->client bytes over TLS.
+    if u2c_off < u2c_len {
+      w_ok := true
+      att := kittls.write(tconn, u2c_buf[u2c_off..u2c_len]) catch {
+        w_ok = false
+        break kittls.Attempt{}
+      }
+      if !w_ok { break }
+      if att.count > 0 {
+        u2c_off += att.count
+        ssl_write_want_read = false
+        ssl_write_want_write = false
+        progressed = true
+        if u2c_off == u2c_len {
+          u2c_off = 0
+          u2c_len = 0
+        }
+      } else if att.want == .Read {
+        ssl_write_want_read = true
+        ssl_write_want_write = false
+      } else if att.want == .Write {
+        ssl_write_want_write = true
+        ssl_write_want_read = false
+      }
+    }
+    if u_eof && u2c_off == u2c_len && !c_shut_w {
+      _ = kittls.shutdown(tconn) catch .Nothing
+      socket.shutdown(client_fd, socket.ShutdownWrite) catch {}
+      c_shut_w = true
+    }
+
+    // 2. Flush buffered client->upstream bytes over plain TCP.
+    if c2u_off < c2u_len {
+      s_ok := true
+      att := socket.try_send(upstream.descriptor, c2u_buf[c2u_off..c2u_len], 0) catch {
+        s_ok = false
+        break socket.Attempt{}
+      }
+      if !s_ok { break }
+      if !att.blocked && att.count > 0 {
+        c2u_off += att.count
+        progressed = true
+        if c2u_off == c2u_len {
+          c2u_off = 0
+          c2u_len = 0
+        }
+      }
+    }
+    if c_eof && c2u_off == c2u_len && init_pos >= initial_c2u.len && !u_shut_w {
+      socket.shutdown(upstream.descriptor, socket.ShutdownWrite) catch {}
+      u_shut_w = true
+    }
+
+    // 3. Read client TLS -> c2u_buf when buffer is empty and no SSL_write retry is pending.
+    if !c_eof && c2u_len == 0 && init_pos >= initial_c2u.len && !ssl_write_want_read && !ssl_write_want_write {
+      r_ok := true
+      att := kittls.read(tconn, c2u_buf[..]) catch {
+        r_ok = false
+        break kittls.Attempt{}
+      }
+      if !r_ok {
+        c_eof = true
+      } else if att.want == .Nothing {
+        ssl_read_want_write = false
+        if att.count == 0 {
+          c_eof = true
+          if !u_shut_w {
+            socket.shutdown(upstream.descriptor, socket.ShutdownWrite) catch {}
+            u_shut_w = true
+          }
+        } else {
+          c2u_off = 0
+          c2u_len = att.count
+          progressed = true
+        }
+      } else if att.want == .Write {
+        ssl_read_want_write = true
+      } else {
+        ssl_read_want_write = false
+      }
+    }
+
+    // 4. Read upstream TCP -> u2c_buf when buffer is empty.
+    if !u_eof && u2c_len == 0 {
+      r_ok := true
+      att := socket.try_receive(upstream.descriptor, u2c_buf[..], 0) catch {
+        r_ok = false
+        break socket.Attempt{}
+      }
+      if !r_ok {
+        u_eof = true
+      } else if !att.blocked {
+        if att.count == 0 {
+          u_eof = true
+          if !c_shut_w {
+            _ = kittls.shutdown(tconn) catch .Nothing
+            socket.shutdown(client_fd, socket.ShutdownWrite) catch {}
+            c_shut_w = true
+          }
+        } else {
+          u2c_off = 0
+          u2c_len = att.count
+          progressed = true
+        }
+      }
+    }
+
+    if c_eof && c2u_off == c2u_len && init_pos >= initial_c2u.len && u_eof && u2c_off == u2c_len {
+      break
+    }
+    if progressed { continue }
+    if !c_eof && c2u_len == 0 && init_pos >= initial_c2u.len && !ssl_write_want_read && !ssl_write_want_write && kittls.ssl_pending(tconn) > 0 {
+      continue
+    }
+
+    c_ev: i16 = 0
+    if (!c_eof && c2u_len == 0 && init_pos >= initial_c2u.len && !ssl_write_want_write) || ssl_write_want_read {
+      c_ev = c_ev | socket.PollReadable
+    }
+    if (u2c_off < u2c_len && (ssl_write_want_write || !ssl_write_want_read)) || ssl_read_want_write {
+      c_ev = c_ev | socket.PollWritable
+    }
+    u_ev: i16 = 0
+    if !u_eof && u2c_len == 0 {
+      u_ev = u_ev | socket.PollReadable
+    }
+    if c2u_off < c2u_len {
+      u_ev = u_ev | socket.PollWritable
+    }
+    if c_ev == 0 && u_ev == 0 { break }
+
+    fds: [2]socket.PollDescriptor = [
+      .{ descriptor: #cast(socket.Descriptor, client_fd), events: c_ev, returned: 0 },
+      .{ descriptor: #cast(socket.Descriptor, upstream.descriptor), events: u_ev, returned: 0 },
+    ]
+    ready := socket.poll(fds[..], 300 * time.Second) catch 0
+    if ready == 0 { break }
+    if (fds[0].returned & socket.PollError) != 0 || (fds[1].returned & socket.PollError) != 0 {
+      break
+    }
   }
 }
 
 // Proxies one HTTP/1.1 request and returns the status the client got: the upstream's, 502 or 503
-// from desk when no upstream answered, or 0 when it is unknown (a WebSocket upgrade).
+// from desk when no upstream answered, or 101 for a confirmed WebSocket upgrade.
 fn tls_proxy_stream_to_endpoints(
   client_fd: isize,
   tconn: kittls.Connection,
@@ -369,6 +636,26 @@ fn tls_proxy_stream_to_endpoints(
   wl_name: str,
   pool: *UpstreamConnPool,
 ) u16 in region {
+  extra := raw_req[parsed.hdr_end..]
+  body_already := extra
+  req_chunk_matcher := ChunkTailMatcher{}
+  req_chunk_done := false
+  if parsed.is_upgrade {
+    body_already = []
+  } else if parsed.is_chunked {
+    chunk_in_buf: usize = 0
+    req_chunk_done = chunk_tail_feed_at(&req_chunk_matcher, extra, &chunk_in_buf)
+    if req_chunk_matcher.failed {
+      tls_write_http_response(tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n")
+      return 400
+    }
+    body_already = extra[..chunk_in_buf]
+  } else {
+    in_buf := parsed.content_length
+    if in_buf > extra.len { in_buf = extra.len }
+    body_already = extra[..in_buf]
+  }
+
   if endpoints.len == 0 {
     tls_write_http_response(
       tconn,
@@ -381,7 +668,6 @@ fn tls_proxy_stream_to_endpoints(
   }
 
   use_pool := pool != nil && !parsed.is_upgrade
-  body_already := raw_req[parsed.hdr_end..]
   can_retry := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
   fwd_hdrs := build_forwarded_headers_proto_ka(raw_req, parsed, "https", use_pool)
 
@@ -442,38 +728,62 @@ fn tls_proxy_stream_to_endpoints(
 
     if parsed.is_upgrade {
       defer net.connection_close(&upstream)
-      region scratch {
-        p_c2u := #alloc(TlsPipeC2U)
-        p_c2u.* = .{ tconn: tconn, upstream: &upstream }
-        no_t: *posix.Thread = nil
-        th := posix.spawn<TlsPipeC2U>(tls_pipe_c2u_loop, p_c2u, .{ stack_size: 256 * 1024 }) catch no_t
-        ubuf: [16384]u8
-        for {
-          n := net.connection_read(&upstream, ubuf[..]) catch 0
-          if n == 0 { break }
-          tls_write_all(tconn, ubuf[..n]) catch { break }
-        }
-        socket.shutdown(client_fd, socket.ShutdownBoth) catch {}
-        socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
-        if th != nil {
-          posix.join(th) catch {}
-        }
+      // Confirm upstream 101 Switching Protocols BEFORE entering raw bidirectional tunnel.
+      up_total: usize = 0
+      up_hdr_end: usize = 0
+      for up_total < resp_buf.len {
+        n := net.connection_read(&upstream, resp_buf[up_total..]) catch 0
+        if n == 0 { break }
+        up_total += n
+        up_hdr_end = find_header_end(resp_buf[..up_total])
+        if up_hdr_end > 0 { break }
       }
-      return 0
+      if up_total == 0 {
+        region scratch {
+          tls_write_http_response(tconn, 502, "Bad Gateway", "text/plain", "desk ingress: upstream closed during upgrade\n")
+        }
+        return 502
+      }
+      up_meta := if up_hdr_end > 0 { parse_upstream_resp_meta(resp_buf[..up_hdr_end], parsed.method) } else { UpstreamRespMeta{ ok: false } }
+      up_status: u16 = if up_meta.ok { up_meta.status } else { 0 }
+      tls_write_all(tconn, resp_buf[..up_total]) catch {
+        return up_status
+      }
+      if !up_meta.ok || up_meta.status != 101 {
+        tbuf: [16384]u8
+        for {
+          n := net.connection_read(&upstream, tbuf[..]) catch 0
+          if n == 0 { break }
+          tls_write_all(tconn, tbuf[..n]) catch { break }
+        }
+        return up_status
+      }
+      tls_tunnel_bidirectional(client_fd, tconn, &upstream, extra)
+      return 101
     }
 
     if parsed.is_chunked {
-      matcher := ChunkTailMatcher{}
-      done := chunk_tail_feed(&matcher, body_already)
+      done := req_chunk_done
       tmp: [16384]u8
       for !done {
         n := tls_read_some(tconn, tmp[..])
-        if n == 0 { break }
-        write_all_conn(&upstream, tmp[..n]) catch {
+        if n == 0 {
           net.connection_close(&upstream)
           return 502
         }
-        done = chunk_tail_feed(&matcher, tmp[..n])
+        used: usize = 0
+        done = chunk_tail_feed_at(&req_chunk_matcher, tmp[..n], &used)
+        if req_chunk_matcher.failed {
+          net.connection_close(&upstream)
+          region scratch {
+            tls_write_http_response(tconn, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n")
+          }
+          return 400
+        }
+        write_all_conn(&upstream, tmp[..used]) catch {
+          net.connection_close(&upstream)
+          return 502
+        }
       }
     } else if parsed.content_length > body_already.len {
       rem := parsed.content_length - body_already.len
@@ -482,7 +792,10 @@ fn tls_proxy_stream_to_endpoints(
         want := rem
         if want > tmp.len { want = tmp.len }
         n := tls_read_some(tconn, tmp[..want])
-        if n == 0 { break }
+        if n == 0 {
+          net.connection_close(&upstream)
+          return 502
+        }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
           return 502
@@ -526,9 +839,15 @@ fn tls_proxy_stream_to_endpoints(
 
   if use_pool && meta.ok && meta.keep_alive {
     body_sent := resp_total - resp_hdr_end
+    pool_ok := true
     if meta.is_chunked {
       cm := ChunkTailMatcher{}
-      done := chunk_tail_feed(&cm, resp_buf[resp_hdr_end..resp_total])
+      init_used: usize = 0
+      done := chunk_tail_feed_at(&cm, resp_buf[resp_hdr_end..resp_total], &init_used)
+      if cm.failed || (done && init_used < body_sent) {
+        pool_ok = false
+        done = true
+      }
       buf: [16384]u8
       for !done {
         n := net.connection_read(&upstream, buf[..]) catch 0
@@ -536,31 +855,47 @@ fn tls_proxy_stream_to_endpoints(
           net.connection_close(&upstream)
           return status
         }
-        tls_write_all(tconn, buf[..n]) catch {
+        used: usize = 0
+        done = chunk_tail_feed_at(&cm, buf[..n], &used)
+        if cm.failed {
           net.connection_close(&upstream)
           return status
         }
-        done = chunk_tail_feed(&cm, buf[..n])
+        tls_write_all(tconn, buf[..used]) catch {
+          net.connection_close(&upstream)
+          return status
+        }
+        if done && used < n {
+          pool_ok = false
+        }
       }
-    } else if meta.has_content_length && meta.content_length > body_sent {
-      rem := meta.content_length - body_sent
-      buf: [16384]u8
-      for rem > 0 {
-        want := rem
-        if want > buf.len { want = buf.len }
-        n := net.connection_read(&upstream, buf[..want]) catch 0
-        if n == 0 {
-          net.connection_close(&upstream)
-          return status
+    } else if meta.has_content_length {
+      if body_sent > meta.content_length {
+        pool_ok = false
+      } else if meta.content_length > body_sent {
+        rem := meta.content_length - body_sent
+        buf: [16384]u8
+        for rem > 0 {
+          want := rem
+          if want > buf.len { want = buf.len }
+          n := net.connection_read(&upstream, buf[..want]) catch 0
+          if n == 0 {
+            net.connection_close(&upstream)
+            return status
+          }
+          tls_write_all(tconn, buf[..n]) catch {
+            net.connection_close(&upstream)
+            return status
+          }
+          rem -= n
         }
-        tls_write_all(tconn, buf[..n]) catch {
-          net.connection_close(&upstream)
-          return status
-        }
-        rem -= n
       }
     }
-    upstream_pool_release(pool, chosen_host, chosen_port, upstream)
+    if pool_ok {
+      upstream_pool_release(pool, chosen_host, chosen_port, upstream)
+    } else {
+      net.connection_close(&upstream)
+    }
     return status
   }
 
@@ -623,7 +958,7 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
     socket.receive_timeout(ctx.client.descriptor, 30 * time.Second) catch {}
     pp_ip: u32 = 0
     if ctx.proxy.proxy_protocol {
-      _ = consume_proxy_protocol_on_socket(&ctx.client, &pp_ip)
+      if !consume_proxy_protocol_on_socket(&ctx.client, &pp_ip) { return }
     }
 
     // Allocate TLS connection under the current live TLS context (OpenSSL refcounts SSL_CTX safely).
@@ -739,53 +1074,93 @@ fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
       }
     }
     if holder.cert_path.len > 0 && holder.key_path.len > 0 {
-      next_fp := tls_cert_fingerprint(holder.cert_path, holder.key_path)
+      cur_stat := tls_cert_stat_sig(holder.cert_path, holder.key_path)
       sync.lock(&holder.lock)
-      changed := next_fp.len > 0 && next_fp != #cast(str, holder.cur_fp_buf[..holder.cur_fp_len])
+      stat_changed := cur_stat.len > 0 && cur_stat != #cast(str, holder.cert_stat_buf[..holder.cert_stat_len])
       sync.unlock(&holder.lock)
-      if changed {
-        next_ctx := kittls.server_config_alloc(holder.cert_path, holder.key_path) catch {
-          return
-        }
-        if holder.tls_dir.len > 0 { attach_sni_callback(next_ctx, holder) }
+      if stat_changed {
+        next_fp := tls_cert_fingerprint(holder.cert_path, holder.key_path)
         sync.lock(&holder.lock)
-        old_ctx := holder.ctx
-        holder.ctx = next_ctx
-        tls_holder_set_fp(holder, next_fp)
-        holder.gen += 1
-        g := holder.gen
+        changed := next_fp.len > 0 && next_fp != #cast(str, holder.cur_fp_buf[..holder.cur_fp_len])
+        if !changed && cur_stat.len > 0 {
+          tls_holder_set_cert_stat(holder, cur_stat)
+        }
         sync.unlock(&holder.lock)
-        kittls.config_release(&old_ctx)
-        console.println("desk ingress: hot-reloaded TLS certificate in-place (gen={}, tls_fp={})", g, next_fp)
+        if changed {
+          next_ctx := kittls.server_config_alloc(holder.cert_path, holder.key_path) catch {
+            return
+          }
+          if holder.offer_h2 {
+            kittls.offer_http2(next_ctx) catch {
+              kittls.config_release(&next_ctx)
+              return
+            }
+          }
+          if holder.tls_dir.len > 0 { attach_sni_callback(next_ctx, holder) }
+          sync.lock(&holder.lock)
+          old_ctx := holder.ctx
+          holder.ctx = next_ctx
+          tls_holder_set_fp(holder, next_fp)
+          tls_holder_set_cert_stat(holder, cur_stat)
+          holder.gen += 1
+          g := holder.gen
+          sync.unlock(&holder.lock)
+          kittls.config_release(&old_ctx)
+          console.println("desk ingress: hot-reloaded TLS certificate in-place (gen={}, tls_fp={})", g, next_fp)
+        }
       }
     }
 
     if holder.tls_dir.len > 0 {
-      next_sni_fp := sni_dir_fingerprint(holder.tls_dir)
+      next_sni_stat := sni_dir_stat_sig(holder.tls_dir)
       sync.lock(&holder.lock)
-      sni_changed := next_sni_fp.len > 0 && next_sni_fp != #cast(str, holder.sni_fp_buf[..holder.sni_fp_len])
+      sni_stat_changed := next_sni_stat != #cast(str, holder.sni_stat_buf[..holder.sni_stat_len])
+      had_sni := holder.sni_cache.entries.len > 0 || holder.sni_fp_len > 0
       sync.unlock(&holder.lock)
-      if sni_changed {
-        next_sni := SniEntriesCache{}
-        in next_sni.mem {
-          next_sni.entries = load_sni_dir_entries(holder.tls_dir)
-        }
-        if next_sni.entries.len > 0 {
-          if holder.offer_h2 {
-            for i in 0..next_sni.entries.len {
-              kittls.offer_http2(next_sni.entries[i].ctx) catch {}
-            }
+      if sni_stat_changed {
+        if next_sni_stat.len == 0 {
+          if had_sni {
+            sync.lock(&holder.lock)
+            old_sni := #take(&holder.sni_cache)
+            holder.sni_cache = SniEntriesCache{}
+            holder.sni_fp_len = 0
+            holder.sni_stat_len = 0
+            holder.gen += 1
+            g := holder.gen
+            sync.unlock(&holder.lock)
+            release_sni_entries(old_sni.entries)
+            console.println("desk ingress: cleared SNI tenant cert cache for empty '{}' (gen={})", holder.tls_dir, g)
           }
-          n_sni := next_sni.entries.len
+        } else {
+          next_sni_fp := sni_dir_fingerprint(holder.tls_dir)
           sync.lock(&holder.lock)
-          old_sni := #take(&holder.sni_cache)
-          holder.sni_cache = #take(&next_sni)
-          tls_holder_set_sni_fp(holder, next_sni_fp)
-          holder.gen += 1
-          g := holder.gen
+          sni_changed := next_sni_fp != #cast(str, holder.sni_fp_buf[..holder.sni_fp_len])
+          if !sni_changed {
+            tls_holder_set_sni_stat(holder, next_sni_stat)
+          }
           sync.unlock(&holder.lock)
-          release_sni_entries(old_sni.entries)
-          console.println("desk ingress: hot-reloaded {} SNI tenant cert(s) from '{}' (gen={})", n_sni, holder.tls_dir, g)
+          if sni_changed {
+            next_sni := SniEntriesCache{}
+            in next_sni.mem {
+              next_sni.entries = load_sni_dir_entries(holder.tls_dir)
+            }
+            if holder.offer_h2 {
+              for i in 0..next_sni.entries.len {
+                kittls.offer_http2(next_sni.entries[i].ctx) catch {}
+              }
+            }
+            n_sni := next_sni.entries.len
+            sync.lock(&holder.lock)
+            old_sni := #take(&holder.sni_cache)
+            holder.sni_cache = #take(&next_sni)
+            tls_holder_set_sni_fp(holder, next_sni_fp)
+            tls_holder_set_sni_stat(holder, next_sni_stat)
+            holder.gen += 1
+            g := holder.gen
+            sync.unlock(&holder.lock)
+            release_sni_entries(old_sni.entries)
+            console.println("desk ingress: hot-reloaded {} SNI tenant cert(s) from '{}' (gen={})", n_sni, holder.tls_dir, g)
+          }
         }
       }
     }
@@ -794,8 +1169,12 @@ fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
 
 fn tls_hot_reload_watch_loop(holder: *TlsContextHolder) {
   ticks: u64 = 0
-  for {
-    time.sleep(2 * time.Second)
+  for atomic.load_u32(&holder.stop, atomic.Acquire) == 0 {
+    for _ in 0..20 {
+      if atomic.load_u32(&holder.stop, atomic.Acquire) != 0 { return }
+      time.sleep(100 * time.Millisecond)
+    }
+    if atomic.load_u32(&holder.stop, atomic.Acquire) != 0 { return }
     ticks += 1
     tls_hot_reload_tick(holder, ticks)
   }
@@ -855,19 +1234,29 @@ fn serve_remote_ingress_tls_loop(
   holder.lock = sync.mutex()
   tls_holder_set_fp(holder, init_fp)
   tls_holder_set_sni_fp(holder, init_sni_fp)
+  tls_holder_set_cert_stat(holder, tls_cert_stat_sig(tls_cert, tls_key))
+  tls_holder_set_sni_stat(holder, sni_dir_stat_sig(tls_dir))
   if tls_dir.len > 0 {
     attach_sni_callback(holder.ctx, holder)
   }
+  reload_th: *posix.Thread = nil
   defer {
+    atomic.store_u32(&holder.stop, 1, atomic.SeqCst)
+    if reload_th != nil {
+      posix.join(reload_th) catch {}
+    }
     kittls.config_release(&holder.ctx)
     release_sni_entries(holder.sni_cache.entries)
     holder.sni_cache = SniEntriesCache{}
   }
-  _ = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, holder, .{ stack_size: 512 * 1024 }) catch no_t
+  reload_th = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, holder, .{ stack_size: 512 * 1024 }) catch no_t
   console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), HTTPS + WSS + SSE, sni_certs={}, max_conns={}, rate_limit={}/s, hot-reload=on)", listen_port, server_url, proxy.routes_cache.routes.len, holder.sni_cache.entries.len, proxy.max_conns, proxy.rate_limiter.rps)
 
   for {
-    client := try net.listener_accept(ln)
+    client := net.listener_accept(ln) catch {
+      time.sleep(10 * time.Millisecond)
+      continue
+    }
     cur := atomic.fetch_add_u32(&proxy.active_conns, 1, atomic.SeqCst)
     if proxy.max_conns > 0 && cur >= proxy.max_conns {
       _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
@@ -892,10 +1281,116 @@ fn serve_remote_ingress_tls_loop(
       detach_posix_thread(ctx.thread)
       sync.semaphore_post(&ctx.ready)
     } else {
-      sync.semaphore_post(&ctx.ready)
-      remote_tls_stream_handle_conn(ctx)
+      net.connection_close(&ctx.client)
+      _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
+      release_tls_stream_slot(ctx)
     }
   }
+}
+
+fn collect_h2_forwarded_headers(raw_req: []const u8, hdr_len_in: usize, host: str, peer_ip: socket.Ip) []http.Header in region {
+  out: [..]http.Header
+  #reserve(&out, 16)
+  hdr_end := hdr_len_in
+  if hdr_end == 0 || hdr_end > raw_req.len {
+    hdr_end = find_header_end(raw_req)
+  }
+  if hdr_end >= 4 {
+    hdrs := raw_req[..hdr_end - 2]
+    line_end: usize = 0
+    for line_end + 1 < hdrs.len {
+      if hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n' { break }
+      line_end += 1
+    }
+
+    conn_tokens: [..]str
+    scan := line_end + 2
+    for scan < hdrs.len {
+      le := scan
+      for le + 1 < hdrs.len {
+        if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
+        le += 1
+      }
+      line := hdrs[scan..le]
+      scan = le + 2
+      if line.len == 0 { continue }
+      colon: usize = line.len
+      for i in 0..line.len {
+        if line[i] == ':' {
+          colon = i
+          break
+        }
+      }
+      if colon < line.len {
+        name := trim_http_ows(#cast(str, line[..colon]))
+        if strings.equal_ascii_fold(name, "Connection") {
+          val := trim_http_ows(#cast(str, line[colon + 1..]))
+          tp: usize = 0
+          for tp < val.len {
+            te := tp
+            for te < val.len && val[te] != ',' { te += 1 }
+            tok := trim_http_ows(val[tp..te])
+            if tok.len > 0 { #push(&conn_tokens, tok) }
+            tp = if te < val.len { te + 1 } else { val.len }
+          }
+        }
+      }
+    }
+
+    pos := line_end + 2
+    for pos < hdrs.len {
+      le := pos
+      for le + 1 < hdrs.len {
+        if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
+        le += 1
+      }
+      line := hdrs[pos..le]
+      pos = le + 2
+      if line.len == 0 { continue }
+      colon: usize = line.len
+      for i in 0..line.len {
+        if line[i] == ':' {
+          colon = i
+          break
+        }
+      }
+      if colon == 0 || colon >= line.len { continue }
+      name := trim_http_ows(#cast(str, line[..colon]))
+      val := trim_http_ows(#cast(str, line[colon + 1..]))
+      if name.len == 0 || name[0] == ':' { continue }
+      if strings.equal_ascii_fold(name, "Host") ||
+        strings.equal_ascii_fold(name, "Content-Length") ||
+        strings.equal_ascii_fold(name, "Transfer-Encoding") ||
+        strings.equal_ascii_fold(name, "X-Forwarded-Proto") ||
+        strings.equal_ascii_fold(name, "X-Forwarded-Host") ||
+        is_standard_hop_by_hop(name, false) ||
+        token_in_list_icase(conn_tokens[..], name) {
+        continue
+      }
+      #push(&out, .{ name: name, value: val })
+    }
+  }
+  #push(&out, .{ name: "X-Forwarded-Proto", value: "https" })
+  #push(&out, .{ name: "X-Forwarded-Host", value: host })
+  if peer_ip.length == 4 || peer_ip.length == 16 {
+    ip_buf: [48]u8
+    ip_txt := socket.ip_text(ip_buf[..], peer_ip)
+    if ip_txt.len > 0 {
+      // Append peer IP to X-Forwarded-For or add it when absent.
+      found_xff := false
+      for i in 0..out.len {
+        if strings.equal_ascii_fold(out[i].name, "X-Forwarded-For") {
+          out[i].value = strings.format("{}, {}", out[i].value, ip_txt)
+          found_xff = true
+          break
+        }
+      }
+      if !found_xff {
+        #push(&out, .{ name: "X-Forwarded-For", value: #clone(ip_txt) })
+      }
+    }
+  }
+  return out[..]
 }
 
 struct EventedH2IngressApp {
@@ -987,13 +1482,17 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
     }
 
     host := http.header(req.raw, "Host") catch "localhost"
+    peer_ip := evented.client_ip(res)
     if proxy.rate_limiter.rps > 0 {
       ip_k: u32 = 0
-      if proxy.trust_proxy {
+      if proxy.trust_proxy && is_trusted_proxy_ip(peer_ip) {
         ip_k = extract_xff_client_ip_key(req.raw)
       }
       if ip_k == 0 {
-        // Fallback key derived from Host when no trusted proxy client IP header is present.
+        ip_k = ip_to_rate_key(peer_ip)
+      }
+      if ip_k == 0 {
+        // Fallback key derived from Host only when no peer socket address is attached (e.g., unit tests).
         h: u32 = 2166136261
         for i in 0..host.len { h = #wrapping((h ^ host[i]) * 16777619) }
         ip_k = h
@@ -1032,21 +1531,13 @@ fn evented_h2_ingress_handler(res: *http.Response, req: *const http.Request, app
       return
     }
 
-    fwd_hdrs: [..]http.Header
-    #push(&fwd_hdrs, .{ name: "X-Forwarded-Proto", value: "https" })
-    #push(&fwd_hdrs, .{ name: "X-Forwarded-Host", value: host })
-    xff_in := http.header(req.raw, "X-Forwarded-For") catch ""
-    if xff_in.len > 0 { #push(&fwd_hdrs, .{ name: "X-Forwarded-For", value: xff_in }) }
-    ct_in := http.header(req.raw, "Content-Type") catch ""
-    if ct_in.len > 0 { #push(&fwd_hdrs, .{ name: "Content-Type", value: ct_in }) }
-    auth_in := http.header(req.raw, "Authorization") catch ""
-    if auth_in.len > 0 { #push(&fwd_hdrs, .{ name: "Authorization", value: auth_in }) }
+    fwd_hdrs := collect_h2_forwarded_headers(req.raw, req.header_length, host, peer_ip)
 
     up_req := http.ClientRequest{
       method: req.method,
       target: req.target,
       host: host,
-      headers: fwd_hdrs[..],
+      headers: fwd_hdrs,
       body: req.body,
       keep_alive: true,
     }
@@ -1171,18 +1662,25 @@ fn serve_remote_ingress_evented_h2(
   }
   tls_holder_set_fp(&holder, init_fp)
   tls_holder_set_sni_fp(&holder, init_sni_fp)
+  tls_holder_set_cert_stat(&holder, tls_cert_stat_sig(tls_cert, tls_key))
+  tls_holder_set_sni_stat(&holder, sni_dir_stat_sig(tls_dir))
   if tls_dir.len > 0 {
     attach_sni_callback(holder.ctx, &holder)
   }
+  reload_th: *posix.Thread = nil
   defer {
+    atomic.store_u32(&holder.stop, 1, atomic.SeqCst)
+    if reload_th != nil {
+      posix.join(reload_th) catch {}
+    }
     kittls.config_release(&holder.ctx)
     release_sni_entries(holder.sni_cache.entries)
     holder.sni_cache = SniEntriesCache{}
   }
-  _ = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, &holder, .{ stack_size: 512 * 1024 }) catch no_t
+  reload_th = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, &holder, .{ stack_size: 512 * 1024 }) catch no_t
 
   spawner := posix.spawner()
-  tls_tr := kittls.evented_transport(holder.ctx)
+  tls_tr := kittls.evented_transport_with_open(&holder, tls_holder_evented_open)
   config := evented.default_config()
   config.spawner = &spawner
   config.transport = &tls_tr
@@ -1204,6 +1702,7 @@ fn serve_remote_ingress_evented_h2(
     q_ctx_res := kittls.quic_context(use_cert, use_key) catch nil
     if q_ctx_res != nil {
       q_ctx = q_ctx_res
+      if tls_dir.len > 0 { attach_sni_callback(q_ctx, &holder) }
       q_stack = kittls.quic(q_ctx)
       config.http3 = evented.http3()
       config.quic = &q_stack
@@ -1214,13 +1713,20 @@ fn serve_remote_ingress_evented_h2(
     if q_ctx != nil { kittls.config_release(&q_ctx) }
   }
 
+  bind_host := proxy.bind_addr
+  if bind_host.len == 0 { bind_host = "0.0.0.0" }
+  bind_sa := socket.parse_ipv4(strings.format("{}:{}", bind_host, listen_port)) catch {
+    console.eprintln("desk ingress: invalid --bind IPv4 address '{}' for evented HTTP/2", bind_host)
+    fail .InvalidInput
+  }
+
   app := EventedH2IngressApp{ proxy: proxy, http3: h3_active }
   workers: [4]evented.Worker
 
   proto_desc: str = "HTTP/2 (ALPN h2) + HTTP/1.1"
   if h3_active { proto_desc = "HTTP/3 (QUIC h3) + HTTP/2 (ALPN h2) + HTTP/1.1" }
-  console.println("desk ingress listening on https://0.0.0.0:{} (polling {} -> {} route(s), {}, keepalive-pool, sni_certs={})", listen_port, server_url, proxy.routes_cache.routes.len, proto_desc, holder.sni_cache.entries.len)
+  console.println("desk ingress listening on https://{}:{} (polling {} -> {} route(s), {}, keepalive-pool, sni_certs={})", bind_host, listen_port, server_url, proxy.routes_cache.routes.len, proto_desc, holder.sni_cache.entries.len)
   region srv_mem {
-    try evented.serve(workers[..], socket.ipv4(0, 0, 0, 0, listen_port), config, evented_h2_ingress_handler, &app)
+    try evented.serve(workers[..], bind_sa, config, evented_h2_ingress_handler, &app)
   }
 }

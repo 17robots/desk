@@ -87,6 +87,17 @@ pub fn ha_set_node_status(ha: *HaPostgres, name: str, status: str) in region {
   _ = ha_query(ha, "UPDATE desk_nodes SET status = $2, last_heartbeat = GREATEST(last_heartbeat, $3::bigint) WHERE name = $1", [name, status, strings.format("{}", now_unix_secs())])
 }
 
+// Marks a dead node `not_ready` in `desk_nodes` if no newer heartbeat arrived since `expected_hb`,
+// stamping `last_heartbeat` so other control-plane replicas pull the status change.
+pub fn ha_mark_node_not_ready(ha: *HaPostgres, name: str, expected_hb: i64) in region {
+  if !ha.enabled { return }
+  _ = ha_query(
+    ha,
+    "UPDATE desk_nodes SET status = 'not_ready', last_heartbeat = GREATEST(last_heartbeat, $3::bigint) WHERE name = $1 AND status = 'ready' AND last_heartbeat <= $2::bigint",
+    [name, strings.format("{}", expected_hb), strings.format("{}", now_unix_secs())],
+  )
+}
+
 // Records the status an agent reported for one of its replicas in `desk_assignments`, so the
 // leader's rollout checks see replicas whose node heartbeats to another replica.
 pub fn ha_set_assignment_status(ha: *HaPostgres, node_name: str, instance_id: str, status: str, healthy: bool, now: i64) in region {
@@ -95,46 +106,112 @@ pub fn ha_set_assignment_status(ha: *HaPostgres, node_name: str, instance_id: st
   _ = pg_seq_write(ha, DeskAssignmentsLockId, "UPDATE desk_assignments SET status = $3, healthy = $4::boolean, updated_at = $5::bigint, seq = nextval('desk_assignments_seq') WHERE instance_id = $1 AND node_name = $2", [instance_id, node_name, status, h_str, strings.format("{}", now)])
 }
 
+const PgBatchAssignmentsRows: usize = 250
+const PgBatchDnsRows: usize = 500
+const PgBatchCrsRows: usize = 500
+
 // `nonce` is kept with the new version, so a publish whose COMMIT got no answer can tell whether it
-// landed (see `ha_publish_outcome`).
+// landed (see `ha_publish_outcome`). Inserts are batched into chunked multi-row statements to avoid
+// N+1 round trips and stay well under PostgreSQL's 65,535 parameter limit.
 fn pg_replace_placements(cli: *pgdb.Client, assigns: []const AssignmentRecord, dns: []const DnsRecord, crs: []const CustomResourceRecord, nonce: str, healthy: *bool) i64 in region {
   none: [0]str
   // Under the assignments lock the caller took, which orders these rows with the status updates
   // (see `pg_seq_write`).
   if !pg_tx_step(cli, "DELETE FROM desk_assignments", none[..], healthy) { return 0 }
-  for a in assigns {
+  ai: usize = 0
+  for ai < assigns.len {
+    end := ai + PgBatchAssignmentsRows
+    if end > assigns.len { end = assigns.len }
+    chunk := assigns[ai..end]
     region scratch {
-      h_str := if a.healthy { "true" } else { "false" }
-      params: [12]str = [
-        a.instance_id,
-        a.node_name,
-        a.namespace,
-        a.workload,
-        strings.format("{}", a.replica_index),
-        a.spec_hash,
-        a.workload_dcf,
-        a.status,
-        h_str,
-        strings.format("{}", a.port),
-        strings.format("{}", a.updated_at),
-        a.gpu_indices,
-      ]
-      if !pg_tx_step(cli, "INSERT INTO desk_assignments (instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices, seq) VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, $8, $9::boolean, $10::bigint, $11::bigint, $12, nextval('desk_assignments_seq'))", params[..], healthy) { return 0 }
+      params: [..]str
+      #reserve(&params, chunk.len * 12)
+      sql := strings.Builder{}
+      strings.push(&sql, "INSERT INTO desk_assignments (instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices, seq) VALUES ")
+      for k in 0..chunk.len {
+        a := &chunk[k]
+        base := k * 12
+        if k > 0 { strings.push(&sql, ", ") }
+        strings.push_format(&sql, "(${}, ${}, ${}, ${}, ${}::bigint, ${}, ${}, ${}, ${}::boolean, ${}::bigint, ${}::bigint, ${}, nextval('desk_assignments_seq'))", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10, base + 11, base + 12)
+        h_str := if a.healthy { "true" } else { "false" }
+        #push(&params, a.instance_id)
+        #push(&params, a.node_name)
+        #push(&params, a.namespace)
+        #push(&params, a.workload)
+        #push(&params, strings.format("{}", a.replica_index))
+        #push(&params, a.spec_hash)
+        #push(&params, a.workload_dcf)
+        #push(&params, a.status)
+        #push(&params, h_str)
+        #push(&params, strings.format("{}", a.port))
+        #push(&params, strings.format("{}", a.updated_at))
+        #push(&params, a.gpu_indices)
+      }
+      if !pg_tx_step(cli, strings.text(&sql), params[..], healthy) { return 0 }
     }
+    ai = end
   }
+
   if !pg_tx_step(cli, "DELETE FROM desk_dns_records", none[..], healthy) { return 0 }
-  for d in dns {
+  di: usize = 0
+  for di < dns.len {
+    end := di + PgBatchDnsRows
+    if end > dns.len { end = dns.len }
+    chunk := dns[di..end]
     region scratch {
-      params: [6]str = [d.fqdn, d.address, strings.format("{}", d.port), d.namespace, d.workload, strings.format("{}", d.updated_at)]
-      if !pg_tx_step(cli, "INSERT INTO desk_dns_records (fqdn, address, port, namespace, workload, updated_at) VALUES ($1, $2, $3::bigint, $4, $5, $6::bigint) ON CONFLICT DO NOTHING", params[..], healthy) { return 0 }
+      params: [..]str
+      #reserve(&params, chunk.len * 6)
+      sql := strings.Builder{}
+      strings.push(&sql, "INSERT INTO desk_dns_records (fqdn, address, port, namespace, workload, updated_at) VALUES ")
+      for k in 0..chunk.len {
+        d := &chunk[k]
+        base := k * 6
+        if k > 0 { strings.push(&sql, ", ") }
+        strings.push_format(&sql, "(${}, ${}, ${}::bigint, ${}, ${}, ${}::bigint)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6)
+        #push(&params, d.fqdn)
+        #push(&params, d.address)
+        #push(&params, strings.format("{}", d.port))
+        #push(&params, d.namespace)
+        #push(&params, d.workload)
+        #push(&params, strings.format("{}", d.updated_at))
+      }
+      strings.push(&sql, " ON CONFLICT DO NOTHING")
+      if !pg_tx_step(cli, strings.text(&sql), params[..], healthy) { return 0 }
     }
+    di = end
   }
+
   if !pg_tx_step(cli, "DELETE FROM desk_custom_resources", none[..], healthy) { return 0 }
-  for c in crs {
+  ci: usize = 0
+  for ci < crs.len {
+    end := ci + PgBatchCrsRows
+    if end > crs.len { end = crs.len }
+    chunk := crs[ci..end]
     region scratch {
-      if !pg_tx_step(cli, "INSERT INTO desk_custom_resources (namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint) ON CONFLICT DO NOTHING", [c.namespace, c.kind, c.name, c.spec_dcf, c.phase, c.message, c.children_dcf, strings.format("{}", c.updated_at)], healthy) { return 0 }
+      params: [..]str
+      #reserve(&params, chunk.len * 8)
+      sql := strings.Builder{}
+      strings.push(&sql, "INSERT INTO desk_custom_resources (namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at) VALUES ")
+      for k in 0..chunk.len {
+        c := &chunk[k]
+        base := k * 8
+        if k > 0 { strings.push(&sql, ", ") }
+        strings.push_format(&sql, "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::bigint)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8)
+        #push(&params, c.namespace)
+        #push(&params, c.kind)
+        #push(&params, c.name)
+        #push(&params, c.spec_dcf)
+        #push(&params, c.phase)
+        #push(&params, c.message)
+        #push(&params, c.children_dcf)
+        #push(&params, strings.format("{}", c.updated_at))
+      }
+      strings.push(&sql, " ON CONFLICT DO NOTHING")
+      if !pg_tx_step(cli, strings.text(&sql), params[..], healthy) { return 0 }
     }
+    ci = end
   }
+
   res := pgdb.query_params(cli, "INSERT INTO desk_ha_kv (k, v, ver, updated_at) VALUES ('placements', $2, 1, $1::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, ver = desk_ha_kv.ver + 1, updated_at = EXCLUDED.updated_at RETURNING ver", [strings.format("{}", now_unix_secs()), nonce]) catch {
     healthy.* = false
     return 0
@@ -506,10 +583,16 @@ pub fn ha_send_outbox_entry(ctx: rawptr, e: *const OutboxEntry) OutboxResult in 
   return .{ state: OutboxSent }
 }
 
-pub fn ha_is_token_revoked(ha: *HaPostgres, jti: str) bool in region {
-  if !ha.enabled || jti.len == 0 { return false }
+pub const TokenCheckNotRevoked: i32 = 0
+pub const TokenCheckRevoked: i32 = 1
+pub const TokenCheckError: i32 = -1
+
+// Tri-state token revocation check against PostgreSQL:
+// TokenCheckNotRevoked (0), TokenCheckRevoked (1), or TokenCheckError (-1) if Postgres failed.
+pub fn ha_check_token_revoked(ha: *HaPostgres, jti: str) i32 in region {
+  if !ha.enabled || jti.len == 0 { return TokenCheckNotRevoked }
   idx := ha_pool_acquire(ha)
-  if idx >= PgPoolSize { return false }
+  if idx >= PgPoolSize { return TokenCheckError }
   cli := &ha.pool[idx].client
   ok := true
   res := pgdb.query_params(cli, "SELECT 1 FROM desk_revoked_tokens WHERE jti = $1 LIMIT 1", [jti]) catch {
@@ -518,8 +601,21 @@ pub fn ha_is_token_revoked(ha: *HaPostgres, jti: str) bool in region {
   }
   if !ok {
     ha_pool_release(ha, idx, false)
-    return false
+    return TokenCheckError
   }
   ha_pool_release(ha, idx, true)
-  return !res.has_error && res.rows.len > 0
+  if res.has_error { return TokenCheckError }
+  if res.rows.len > 0 { return TokenCheckRevoked }
+  return TokenCheckNotRevoked
+}
+
+// Boolean revocation check: fails closed (returns true) when PostgreSQL cannot be queried so a
+// database outage never silently accepts revoked tokens.
+pub fn ha_is_token_revoked(ha: *HaPostgres, jti: str) bool in region {
+  st := ha_check_token_revoked(ha, jti)
+  if st == TokenCheckError {
+    console.eprintln("desk ha: token revocation check failed against PostgreSQL (failing closed)")
+    return true
+  }
+  return st == TokenCheckRevoked
 }

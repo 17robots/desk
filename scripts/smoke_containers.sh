@@ -206,8 +206,14 @@ remote_down() {
 }
 
 echo "==> exec probes on the agent's refresh pass run inside the container too"
+cat > "$TMP_DIR/probe_agent.dcf" <<DCF
+name = probe-smoke
+workloads = [
+  { name = valkey, namespace = cache, runtime = oci, image = "localhost/fake:1", health { kind = exec, cmd = ["valkey-cli", "ping"], interval = 250ms, unhealthy_after = 1 } }
+]
+DCF
 mark ---probe-agent---
-"$DESK" apply "$TMP_DIR/probe.dcf" --server "$SRV_URL" --token "$TOKEN" >/dev/null
+"$DESK" apply "$TMP_DIR/probe_agent.dcf" --server "$SRV_URL" --token "$TOKEN" >/dev/null
 agent_execs() {
   local cid; cid="$(run_cid ---probe-agent--- valkey)"
   [[ -n "$cid" ]] || return 1
@@ -251,8 +257,8 @@ cat > "$TMP_DIR/tgt.dcf" <<DCF
 name = tgt-smoke
 network { networks { "cache-net" { internal = true } } }
 workloads = [
-  { name = web, namespace = tgt, runtime = oci, image = "localhost/fake:1", replicas = 2, port = $WEB_PORT, health = "tcp:$WEB_PORT" }
-  { name = valkey, namespace = tgt, runtime = oci, image = "localhost/fake:1", networks = [cache-net], health = "tcp:6379" }
+  { name = web, namespace = tgt, runtime = oci, image = "localhost/fake:1", replicas = 2, port = $WEB_PORT, health { kind = tcp, port = $WEB_PORT, interval = 250ms, unhealthy_after = 1 } }
+  { name = valkey, namespace = tgt, runtime = oci, image = "localhost/fake:1", networks = [cache-net], health { kind = tcp, port = 6379, interval = 250ms, unhealthy_after = 1 } }
 ]
 DCF
 mark ---tgt-agent---

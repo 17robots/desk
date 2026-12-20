@@ -81,15 +81,55 @@ pub struct OperatorSeed {
   conflict: str,
 }
 
-// Uploads the registrations in `store` that Postgres does not hold (a tombstone is kept: the removal
-// was made through a running replica, after this state file was last written), then reads back what it holds for them: one registered there for another endpoint is a conflict.
+const PgBatchOperatorsRows: usize = 250
+
+// Uploads the registrations in `store` that Postgres does not hold in chunked multi-row inserts
+// (a tombstone is kept: the removal was made through a running replica, after this state file was
+// last written), then reads back what it holds for them: one registered there for another endpoint
+// is a conflict.
 pub fn ha_seed_operators_list(ha: *HaPostgres, local: []const OperatorRecord) OperatorSeed in region {
-  for op in local {
-    region scratch {
-      params := operator_params(&op)
-      ok := pg_seq_write(ha, DeskOperatorsLockId, "INSERT INTO desk_operators (kind, mode, endpoint, schema_dcf, registered_at, deleted, seq) VALUES ($1, $2, $3, $4, $5::bigint, false, nextval('desk_operators_seq')) ON CONFLICT (kind) DO NOTHING", params[..])
-      if !ok { return .{} }
+  if local.len > 0 {
+    idx := ha_pool_acquire(ha)
+    if idx >= PgPoolSize { return .{} }
+    cli := &ha.pool[idx].client
+    healthy := true
+    none: [0]str
+    ok := false
+    if pg_tx_step(cli, "BEGIN", none[..], &healthy) {
+      ok = pg_lock(cli, DeskOperatorsLockId, &healthy)
+      pos: usize = 0
+      for ok && pos < local.len {
+        end := pos + PgBatchOperatorsRows
+        if end > local.len { end = local.len }
+        chunk := local[pos..end]
+        region scratch {
+          params: [..]str
+          #reserve(&params, chunk.len * 5)
+          sql := strings.Builder{}
+          strings.push(&sql, "INSERT INTO desk_operators (kind, mode, endpoint, schema_dcf, registered_at, deleted, seq) VALUES ")
+          for k in 0..chunk.len {
+            op := &chunk[k]
+            base := k * 5
+            if k > 0 { strings.push(&sql, ", ") }
+            strings.push_format(&sql, "(${}, ${}, ${}, ${}, ${}::bigint, false, nextval('desk_operators_seq'))", base + 1, base + 2, base + 3, base + 4, base + 5)
+            #push(&params, op.kind)
+            #push(&params, op.mode)
+            #push(&params, op.endpoint)
+            #push(&params, op.schema_dcf)
+            #push(&params, strings.format("{}", op.registered_at))
+          }
+          strings.push(&sql, " ON CONFLICT (kind) DO NOTHING")
+          ok = pg_tx_step(cli, strings.text(&sql), params[..], &healthy)
+        }
+        pos = end
+      }
+      if healthy {
+        fin := if !ok { "ROLLBACK" } else { "COMMIT" }
+        if !pg_tx_step(cli, fin, none[..], &healthy) { ok = false }
+      }
     }
+    ha_pool_release(ha, idx, healthy)
+    if !ok || !healthy { return .{} }
   }
   none: [0]str
   res := ha_query(ha, "SELECT kind, mode, endpoint, deleted FROM desk_operators", none[..])

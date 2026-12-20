@@ -10,7 +10,9 @@ use "core/io"
 use "core/unicode/utf8"
 use "heap/strings"
 use "std/fs"
+use "std/sync"
 use dcf "../deps/dcf"
+use kit "../deps/kit"
 
 // The largest file desk writes for a workload (after rendering), and the most files one may declare.
 pub const MaxConfigFileBytes: usize = 1048576
@@ -460,12 +462,15 @@ fn toml_key(e: *Emitter, k: str, path: str) in region {
   toml_string(e, k, false, path)
 }
 
-// The text of key `k` as it appears in a section header.
-fn toml_key_text(k: str) str in region {
+// The text of key `k` as it appears in a section header, propagating UTF-8 errors to `parent`.
+fn toml_key_text(parent: *Emitter, k: str, path: str) str in region {
   if toml_bare_key_ok(k) { return k }
-  e := Emitter{ lang: "toml" }
-  toml_string(&e, k, false, "")
-  return strings.text(&e.out)
+  sub := Emitter{ lang: parent.lang }
+  toml_string(&sub, k, false, path)
+  if sub.err.len > 0 && parent.err.len == 0 {
+    parent.err = sub.err
+  }
+  return strings.text(&sub.out)
 }
 
 // A list every item of which is a table: written as `[[name]]` sections.
@@ -553,7 +558,8 @@ fn toml_table_body(e: *Emitter, t: *const dcf.Value, header: str, path: str) in 
     if e.err.len > 0 { return }
     if toml_is_section(c) {
       cpath := child_path(path, c.key)
-      sub := toml_key_text(c.key)
+      sub := toml_key_text(e, c.key, cpath)
+      if e.err.len > 0 { return }
       if header.len > 0 { sub = strings.format("{}.{}", header, sub) }
       if dcf.kind(c) == .Table {
         // A table holding only sub-tables needs no header of its own: theirs define it.
@@ -939,9 +945,33 @@ pub fn secret_ref_is_file(key: str) bool {
 
 // --- Writing ---------------------------------------------------------------------------------------
 
-// Where desk keeps the config files of every workload: `<state dir>/files`.
+g_mem_files_root_lock: sync.Mutex
+g_mem_files_root_buf: [128]u8
+g_mem_files_root_len: usize
+
+// Where desk keeps the config files of every workload: `<state dir>/files`, or a per-process
+// randomized private 0700 directory for in-memory stores (never a static shared `/tmp/desk-files`).
 pub fn config_files_root(state_dir: str) str in region {
-  if state_dir.len == 0 || state_dir == ":memory:" { return "/tmp/desk-files" }
+  if state_dir.len == 0 || state_dir == ":memory:" {
+    sync.lock(&g_mem_files_root_lock)
+    if g_mem_files_root_len == 0 {
+      sync.unlock(&g_mem_files_root_lock)
+      suffix := kit.random_hex(12) catch "000000000000000000000000"
+      cand := strings.format("/tmp/desk-files-{}", suffix)
+      sync.lock(&g_mem_files_root_lock)
+      if g_mem_files_root_len == 0 && cand.len <= g_mem_files_root_buf.len {
+        for i in 0..cand.len { g_mem_files_root_buf[i] = cand[i] }
+        g_mem_files_root_len = cand.len
+      }
+    }
+    n := g_mem_files_root_len
+    tmp: [128]u8
+    for i in 0..n { tmp[i] = g_mem_files_root_buf[i] }
+    sync.unlock(&g_mem_files_root_lock)
+    out := #alloc([]u8, n)
+    for i in 0..n { out[i] = tmp[i] }
+    return #cast(str, out)
+  }
   return absolute_path(strings.format("{}/files", state_dir))
 }
 
@@ -968,21 +998,37 @@ fn parent_path(p: str) str {
   return "."
 }
 
-// Creates `dir` owner-only when it does not exist yet (it holds secret files).
+fn verify_private_dir(dir: str) !io.IoErr {
+  md := try fs.link_metadata(dir)
+  if fs.is_symbolic_link(md) || !fs.is_directory(md) { fail .PermissionDenied }
+  if (md.mode & 0o077) != 0 { fail .PermissionDenied }
+}
+
+// Creates `dir` owner-only (0700) when it does not exist yet, and verifies an existing directory
+// is not a symlink and has no group/other permissions (it holds secret files).
 fn ensure_private_dir(dir: str) !io.IoErr {
-  if fs.exists(dir) { return }
+  exists := true
+  _ = fs.link_metadata(dir) catch {
+    exists = false
+    break fs.Metadata{}
+  }
+  if exists {
+    try verify_private_dir(dir)
+    return
+  }
   try fs.make_directory_all(parent_path(dir))
   fs.make_directory_mode(dir, 0o700) catch err {
     if err != .AlreadyExists { fail err }
   }
+  try verify_private_dir(dir)
 }
 
-// Writes `content` to `dest` through a sibling temporary file renamed into place, with `mode` and
-// (when uid >= 0) the owner set before any byte is written. A running replica keeps the file it
-// mounted; the next one mounts the new file.
+// Writes `content` to `dest` through a unique sibling temporary file renamed into place, with
+// `mode` and (when uid >= 0) the owner set before any byte is written. A running replica keeps
+// the file it mounted; the next one mounts the new file.
 fn write_config_file(dest: str, content: str, mode: u32, uid: i64, gid: i64) !io.IoErr in region {
-  tmp := strings.format("{}.desk-tmp", dest)
-  fs.remove(tmp) catch {}
+  suffix := kit.random_hex(8) catch "0000000000000000"
+  tmp := strings.format("{}.tmp.{}", dest, suffix)
   tx := try fs.atomic_begin(dest, tmp)
   defer fs.atomic_abort(&tx)
   try fs.set_permissions(&tx.file, mode)
@@ -1007,8 +1053,9 @@ pub fn write_config_files(
   secret_values: []const KvPair,
   keep: []const str,
 ) []FileMount!io.IoErr in region {
+  if !is_valid_object_name(ns) || !is_valid_object_name(name) { fail .InvalidInput }
   if files.len == 0 { return [] }
-  if rev.len == 0 || strings.contains(rev, "/") || rev == "." || rev == ".." { fail .InvalidInput }
+  if rev.len == 0 || strings.contains(rev, "/") || strings.contains(rev, "\\") || rev == "." || rev == ".." || path_has_control(rev) { fail .InvalidInput }
   // The host path is part of a `-v source:target:ro` argument.
   if strings.contains(root, ":") || strings.contains(root, ",") { fail .InvalidInput }
   try ensure_private_dir(root)
@@ -1053,6 +1100,7 @@ fn prune_config_revisions(wdir: str, rev: str, keep: []const str) in region {
 
 // Removes every config file desk wrote for workload `ns`/`name`.
 pub fn remove_workload_config_files(root: str, ns: str, name: str) in region {
+  if !is_valid_object_name(ns) || !is_valid_object_name(name) { return }
   wdir := strings.format("{}/{}/{}", root, ns, name)
   if fs.exists(wdir) {
     fs.remove_tree_in(wdir) catch {}

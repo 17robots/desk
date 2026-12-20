@@ -7,12 +7,13 @@ use "std/sync"
 use "heap/strings"
 
 const UpstreamPoolCap: usize = 256
+const UpstreamHostMaxLen: usize = 256
 
 const UpstreamIdleTtlMs: i64 = 30000
 
 struct UpstreamPoolSlot {
   occupied: bool,
-  host_buf: [64]u8,
+  host_buf: [UpstreamHostMaxLen]u8,
   host_len: usize,
   port: u16,
   conn: net.Connection,
@@ -39,27 +40,38 @@ pub fn upstream_pool_acquire(
   from_pool_out: *bool,
 ) net.Connection!io.IoErr {
   now := now_unix_ms()
-  if pool != nil && host.len <= 64 {
+  if pool != nil && host.len <= UpstreamHostMaxLen {
+    expired: [UpstreamPoolCap]net.Connection
+    expired_n: usize = 0
+    found := false
+    found_conn := net.Connection{}
     sync.lock(&pool.lock)
     for i in 0..UpstreamPoolCap {
       s := &pool.slots[i]
       if !s.occupied { continue }
       if now - s.idle_since_ms > UpstreamIdleTtlMs {
-        net.connection_close(&s.conn)
+        expired[expired_n] = s.conn
+        expired_n += 1
         s.occupied = false
         continue
       }
       if s.port == port && s.host_len == host.len && #cast(str, s.host_buf[..s.host_len]) == host {
-        c := s.conn
+        found_conn = s.conn
         s.occupied = false
         pool.hits += 1
-        sync.unlock(&pool.lock)
-        from_pool_out.* = true
-        return c
+        found = true
+        break
       }
     }
-    pool.misses += 1
+    if !found { pool.misses += 1 }
     sync.unlock(&pool.lock)
+    for k in 0..expired_n {
+      net.connection_close(&expired[k])
+    }
+    if found {
+      from_pool_out.* = true
+      return found_conn
+    }
   }
   from_pool_out.* = false
   return try connect_tcp_host_ipv4(host, port)
@@ -67,48 +79,63 @@ pub fn upstream_pool_acquire(
 
 pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn_in: net.Connection) {
   conn := conn_in
-  if pool == nil || host.len == 0 || host.len > 64 {
+  if pool == nil || host.len == 0 || host.len > UpstreamHostMaxLen {
     net.connection_close(&conn)
     return
   }
   now := now_unix_ms()
+  expired_conn := net.Connection{}
+  has_expired := false
+  placed := false
   sync.lock(&pool.lock)
-  free_idx: usize = UpstreamPoolCap
   for i in 0..UpstreamPoolCap {
     s := &pool.slots[i]
     if !s.occupied {
-      if free_idx == UpstreamPoolCap { free_idx = i }
+      s.occupied = true
+      for k in 0..host.len { s.host_buf[k] = host[k] }
+      s.host_len = host.len
+      s.port = port
+      s.conn = conn
+      s.idle_since_ms = now
+      placed = true
+      break
     } else if now - s.idle_since_ms > UpstreamIdleTtlMs {
-      net.connection_close(&s.conn)
-      s.occupied = false
-      if free_idx == UpstreamPoolCap { free_idx = i }
+      expired_conn = s.conn
+      has_expired = true
+      for k in 0..host.len { s.host_buf[k] = host[k] }
+      s.host_len = host.len
+      s.port = port
+      s.conn = conn
+      s.idle_since_ms = now
+      placed = true
+      break
     }
   }
-  if free_idx < UpstreamPoolCap {
-    s := &pool.slots[free_idx]
-    s.occupied = true
-    for k in 0..host.len { s.host_buf[k] = host[k] }
-    s.host_len = host.len
-    s.port = port
-    s.conn = conn
-    s.idle_since_ms = now
-    sync.unlock(&pool.lock)
-    return
-  }
   sync.unlock(&pool.lock)
-  net.connection_close(&conn)
+  if has_expired {
+    net.connection_close(&expired_conn)
+  }
+  if !placed {
+    net.connection_close(&conn)
+  }
 }
 
 pub fn upstream_pool_close_all(pool: *UpstreamConnPool) {
   if pool == nil { return }
+  to_close: [UpstreamPoolCap]net.Connection
+  close_n: usize = 0
   sync.lock(&pool.lock)
   for i in 0..UpstreamPoolCap {
     if pool.slots[i].occupied {
-      net.connection_close(&pool.slots[i].conn)
+      to_close[close_n] = pool.slots[i].conn
+      close_n += 1
       pool.slots[i].occupied = false
     }
   }
   sync.unlock(&pool.lock)
+  for k in 0..close_n {
+    net.connection_close(&to_close[k])
+  }
 }
 
 struct UpstreamRespMeta {
@@ -142,6 +169,7 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
   has_cl := false
   cl: usize = 0
   chunked := false
+  framing_bad := false
   sse := false
   conn_close := is_http10
   conn_ka := false
@@ -164,23 +192,40 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
       }
     }
     if colon < line.len {
-      name := strings.trim(#cast(str, line[..colon]))
-      val := strings.trim(#cast(str, line[colon + 1..]))
+      name := trim_http_ows(#cast(str, line[..colon]))
+      val := trim_http_ows(#cast(str, line[colon + 1..]))
       if strings.equal_ascii_fold(name, "Content-Length") {
-        cl = parse.value<usize>(val) catch 0
-        has_cl = true
-      } else if strings.equal_ascii_fold(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
-        chunked = true
+        parsed_cl: usize = 0
+        if !parse_strict_content_length(val, &parsed_cl) {
+          framing_bad = true
+        } else if has_cl && parsed_cl != cl {
+          framing_bad = true
+        } else {
+          cl = parsed_cl
+          has_cl = true
+        }
+      } else if strings.equal_ascii_fold(name, "Transfer-Encoding") {
+        if is_valid_single_chunked_te(val) {
+          chunked = true
+        } else {
+          framing_bad = true
+        }
       } else if strings.equal_ascii_fold(name, "Content-Type") && ascii_contains_icase(val, "text/event-stream") {
         sse = true
       } else if strings.equal_ascii_fold(name, "Connection") {
-        if ascii_contains_icase(val, "close") { conn_close = true }
-        if ascii_contains_icase(val, "keep-alive") { conn_ka = true }
+        if has_http_token_icase(val, "close") { conn_close = true }
+        if has_http_token_icase(val, "keep-alive") { conn_ka = true }
       }
     }
   }
+  if has_cl && chunked { framing_bad = true }
   no_body := status == 204 || status == 304 || (status >= 100 && status < 200) || req_method == "HEAD"
-  can_ka := !sse && (!conn_close || (is_http10 && conn_ka)) && (has_cl || chunked || no_body)
+  if no_body {
+    has_cl = false
+    cl = 0
+    chunked = false
+  }
+  can_ka := !sse && !framing_bad && (!conn_close || (is_http10 && conn_ka)) && (has_cl || chunked || no_body)
   return .{
     ok: true,
     status: status,

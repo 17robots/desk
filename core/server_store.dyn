@@ -102,6 +102,90 @@ fn locked_verify_audit_chain(cp: *ControlPlane) AuditVerifyResult in region {
   return verify_audit_chain(cp.store)
 }
 
+fn audit_checkpoint_still_intact_locked(cp: *ControlPlane) bool {
+  if !cp.audit_ckpt_valid || cp.audit_ckpt_last_id <= 0 { return false }
+  prep := sq.prepare_str(
+    cp.store.db,
+    "SELECT COUNT(*), (SELECT entry_hash FROM audit_log WHERE id = ?) FROM audit_log WHERE id <= ?",
+  ) catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, cp.audit_ckpt_last_id) catch { return false }
+  sq.bind_i64(&prep.statement, 2, cp.audit_ckpt_last_id) catch { return false }
+  if !(sq.next(&prep.statement) catch false) { return false }
+  cnt := #cast(usize, sq.integer(&prep.statement, 0))
+  h := sq.borrowed_str(&prep.statement, 1)
+  want := #cast(str, cp.audit_ckpt_hash[..cp.audit_ckpt_hash_len])
+  return cnt == cp.audit_ckpt_checked && h.len > 0 && h == want
+}
+
+// Verifies the local audit hash chain incrementally from the last verified checkpoint
+// `(last_verified_id, last_verified_hash)` when `full` is false, or from genesis when `full` is true.
+fn locked_verify_audit_chain_incremental(cp: *ControlPlane, full: bool) AuditVerifyResult in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  if !full && audit_checkpoint_still_intact_locked(cp) {
+    c := AuditChainCheck{
+      prev_len: cp.audit_ckpt_hash_len,
+      checked: cp.audit_ckpt_checked,
+    }
+    for k in 0..cp.audit_ckpt_hash_len { c.prev[k] = cp.audit_ckpt_hash[k] }
+    last_id := cp.audit_ckpt_last_id
+    prep := sq.prepare_str(
+      cp.store.db,
+      "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id > ? ORDER BY id ASC",
+    ) catch {
+      cp.audit_ckpt_valid = false
+      return verify_audit_chain(cp.store)
+    }
+    defer sq.finalize(&prep.statement)
+    sq.bind_i64(&prep.statement, 1, cp.audit_ckpt_last_id) catch {
+      cp.audit_ckpt_valid = false
+      return verify_audit_chain(cp.store)
+    }
+    for {
+      has_row := sq.next(&prep.statement) catch {
+        cp.audit_ckpt_valid = false
+        c.broken = true
+        c.err_len = (fmt.format_to(c.err_buf[..], "sqlite error iterating audit_log") catch "").len
+        return audit_check_result(&c)
+      }
+      if !has_row { break }
+      r := AuditRecord{
+        id: sq.integer(&prep.statement, 0),
+        subject: sq.borrowed_str(&prep.statement, 1),
+        action: sq.borrowed_str(&prep.statement, 2),
+        target: sq.borrowed_str(&prep.statement, 3),
+        outcome: sq.borrowed_str(&prep.statement, 4),
+        detail: sq.borrowed_str(&prep.statement, 5),
+        created_at: sq.integer(&prep.statement, 6),
+        prev_hash: sq.borrowed_str(&prep.statement, 7),
+        entry_hash: sq.borrowed_str(&prep.statement, 8),
+      }
+      if !audit_check_record(&c, &r) {
+        cp.audit_ckpt_valid = false
+        return audit_check_result(&c)
+      }
+      last_id = r.id
+    }
+    cp.audit_ckpt_last_id = last_id
+    cp.audit_ckpt_checked = c.checked
+    cp.audit_ckpt_hash_len = c.prev_len
+    for k in 0..c.prev_len { cp.audit_ckpt_hash[k] = c.prev[k] }
+    return audit_check_result(&c)
+  }
+  vr := verify_audit_chain(cp.store)
+  if vr.ok && vr.checked > 0 && vr.head_hash.len <= cp.audit_ckpt_hash.len {
+    cp.audit_ckpt_last_id = max_audit_id(cp.store)
+    cp.audit_ckpt_checked = vr.checked
+    cp.audit_ckpt_hash_len = vr.head_hash.len
+    for k in 0..vr.head_hash.len { cp.audit_ckpt_hash[k] = vr.head_hash[k] }
+    cp.audit_ckpt_valid = cp.audit_ckpt_last_id > 0
+  } else {
+    cp.audit_ckpt_valid = false
+  }
+  return vr
+}
+
 // Copies the next batch of local events and audit records to Postgres without holding `cp.lock`
 // during Postgres I/O.
 fn cp_copy_batch(cp: *ControlPlane) CopyBatch in region {

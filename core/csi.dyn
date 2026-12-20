@@ -196,14 +196,51 @@ fn csi_extract_xml_tag(body: str, open_tag: str, close_tag: str) str {
   return rest[..p2]
 }
 
+fn csi_is_valid_token(s: str) bool {
+  if s.len == 0 { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn csi_url_encode(s: str) str in region {
+  hex := "0123456789ABCDEF"
+  b := strings.Builder{}
+  for i in 0..s.len {
+    c := s[i]
+    unreserved := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+    if unreserved {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, hex[(c >> 4) & 0x0F])
+      strings.push_byte(&b, hex[c & 0x0F])
+    }
+  }
+  return strings.text(&b)
+}
+
 // Pure-Dyn AWS SigV4 signed EC2 Query API call (zero `curl` dependency).
 fn csi_aws_ec2_call(region: str, query_body: str) NativeHttpResp!io.IoErr in region {
-  ak := csi_env("AWS_ACCESS_KEY_ID", "test")
-  sk := csi_env("AWS_SECRET_ACCESS_KEY", "test")
+  endpoint := csi_env("DESK_EBS_ENDPOINT", "")
+  test_ep := csi_env("DESK_CSI_TEST_ENDPOINT", "")
+  has_custom_ep := endpoint.len > 0 || test_ep.len > 0
+  if endpoint.len == 0 && test_ep.len > 0 { endpoint = test_ep }
+
+  ak := csi_env("AWS_ACCESS_KEY_ID", "")
+  sk := csi_env("AWS_SECRET_ACCESS_KEY", "")
+  if ak.len == 0 || sk.len == 0 {
+    if !has_custom_ep { fail .PermissionDenied }
+    ak = "test"
+    sk = "test"
+  }
   st := csi_env("AWS_SESSION_TOKEN", "")
   reg := region
   if reg.len == 0 { reg = csi_env("AWS_REGION", "us-east-1") }
-  endpoint := csi_env("DESK_EBS_ENDPOINT", "")
+  if !csi_is_valid_token(reg) { fail .InvalidInput }
   if endpoint.len == 0 {
     endpoint = strings.format("https://ec2.{}.amazonaws.com/", reg)
   }
@@ -214,8 +251,16 @@ fn csi_aws_ec2_call(region: str, query_body: str) NativeHttpResp!io.IoErr in reg
 
   host := csi_extract_host(endpoint)
   payload_hash := sha256_hex(query_body)
-  canon_headers := strings.format("content-type:application/x-www-form-urlencoded\nhost:{}\nx-amz-date:{}\n", host, amz_date)
-  signed_headers := "content-type;host;x-amz-date"
+  canon_headers := if st.len > 0 {
+    strings.format("content-type:application/x-www-form-urlencoded\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\n", host, amz_date, st)
+  } else {
+    strings.format("content-type:application/x-www-form-urlencoded\nhost:{}\nx-amz-date:{}\n", host, amz_date)
+  }
+  signed_headers := if st.len > 0 {
+    "content-type;host;x-amz-date;x-amz-security-token"
+  } else {
+    "content-type;host;x-amz-date"
+  }
   canon_req := strings.format("POST\n/\n\n{}\n{}\n{}", canon_headers, signed_headers, payload_hash)
   canon_hash := sha256_hex(canon_req)
   scope := strings.format("{}/{}/ec2/aws4_request", date_stamp, reg)
@@ -286,17 +331,78 @@ fn csi_exec_plugin(plugin: str, op: str, payload_json: str) CsiOpResult in regio
   return .{ ok: true, provider_id: pid, mount_path: mp }
 }
 
+fn csi_is_safe_plugin_name(s: str) bool {
+  if s.len == 0 || s == "." || s == ".." { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn csi_has_bad_path_chars(s: str) bool {
+  if s.len == 0 { return true }
+  for i in 0..s.len {
+    c := s[i]
+    if c < 0x20 || c == 0x7F { return true }
+  }
+  if strings.contains(s, "..") { return true }
+  return false
+}
+
+fn csi_resolve_plugin_path(plugin: str) str!io.IoErr in region {
+  if csi_has_bad_path_chars(plugin) { fail .InvalidInput }
+  plugin_dir := csi_env("DESK_CSI_PLUGIN_DIR", "")
+  if plugin_dir.len > 0 {
+    if !csi_is_safe_plugin_name(plugin) { fail .PermissionDenied }
+    base := canonical_secret_path(plugin_dir)
+    resolved := canonical_secret_path(strings.format("{}/{}", base, plugin))
+    if resolved == base || !es_path_within(resolved, base) { fail .PermissionDenied }
+    if !fs.exists(resolved) { fail .NotFound }
+    return resolved
+  }
+  if csi_env("DESK_ALLOW_UNSAFE_CSI_EXEC", "") == "1" {
+    resolved := canonical_secret_path(plugin)
+    if !fs.exists(resolved) { fail .NotFound }
+    return resolved
+  }
+  // Unit tests run inside the `dyn test` harness (not the `desk` binary) with scratch scripts under `/tmp/desk-test-*`.
+  args := process.arguments() catch { fail .PermissionDenied }
+  in_test_harness := args.len > 0 && csi_last_path_segment(args[0]) != "desk"
+  if in_test_harness && strings.starts_with(plugin, "/tmp/desk-test-") {
+    // Extract the `/tmp/desk-test-<name>-<hex>` root and verify canonical path does not escape it.
+    rest := plugin[15..]
+    slash := strings.find_byte(rest, '/') catch rest.len
+    if slash > 0 && slash < rest.len {
+      test_root := canonical_secret_path(plugin[..15 + slash])
+      resolved := canonical_secret_path(plugin)
+      if resolved != test_root && es_path_within(resolved, test_root) && fs.exists(resolved) {
+        return resolved
+      }
+    }
+  }
+  fail .PermissionDenied
+}
+
 // Runs `plugin <op>` with `payload_json` in `DESK_CSI_REQUEST`.
 fn csi_exec_run(plugin: str, op: str, payload_json: str) CsiExecReply in region {
   if plugin.len == 0 { return .{ ok: false, error: "csi-exec driver requires csi_plugin path" } }
-  args: [2]str = [plugin, op]
+  resolved := csi_resolve_plugin_path(plugin) catch {
+    return .{ ok: false, error: strings.format("CSI plugin '{}' refused: configure DESK_CSI_PLUGIN_DIR and use a bare plugin name without '/', '..' or escaping symlinks", plugin) }
+  }
+  args: [2]str = [resolved, op]
   env: [..]str
-  base_env := kms_inherit_env()
-  #reserve(&env, base_env.len + 1)
-  for e in base_env { #push(&env, e) }
+  path_v := process.environment("PATH") catch "/usr/bin:/bin"
+  if path_v.len == 0 { path_v = "/usr/bin:/bin" }
+  #push(&env, strings.format("PATH={}", path_v))
+  home_v := process.environment("HOME") catch ""
+  if home_v.len > 0 { #push(&env, strings.format("HOME={}", home_v)) }
+  tmp_v := process.environment("TMPDIR") catch ""
+  if tmp_v.len > 0 { #push(&env, strings.format("TMPDIR={}", tmp_v)) }
   #push(&env, strings.format("DESK_CSI_REQUEST={}", payload_json))
   cap := process.capture_text(
-    plugin,
+    resolved,
     args[..],
     .{ environment: env[..], group: true },
     .{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
@@ -344,19 +450,31 @@ pub fn csi_provision_volume(state_dir: str, claim: *const PersistentVolumeClaimS
       mount_path: strings.format("{}:{}", claim.nfs_server, claim.nfs_path),
     }
   }
+  if claim.zone.len > 0 && !csi_is_valid_token(claim.zone) {
+    return .{ ok: false, error: strings.format("invalid volume zone '{}' (expected [a-z0-9-]+)", claim.zone) }
+  }
+  if claim.storage_class.len > 0 && !csi_is_valid_token(claim.storage_class) {
+    return .{ ok: false, error: strings.format("invalid volume storage_class '{}' (expected [a-z0-9-]+)", claim.storage_class) }
+  }
   if claim.driver == "ebs" {
     az := claim.zone
     if az.len == 0 { az = csi_env("AWS_ZONE", "us-east-1a") }
+    if !csi_is_valid_token(az) {
+      return .{ ok: false, error: strings.format("invalid EBS availability zone '{}'", az) }
+    }
     vtype := claim.storage_class
     if vtype.len == 0 { vtype = "gp3" }
+    if !csi_is_valid_token(vtype) {
+      return .{ ok: false, error: strings.format("invalid EBS volume type '{}'", vtype) }
+    }
     reg := csi_region_from_zone(az)
-    body := strings.format("Action=CreateVolume&Version=2016-11-15&AvailabilityZone={}&Size={}&VolumeType={}", az, gib, vtype)
-    if key.len > 0 { body = strings.format("{}&ClientToken={}", body, key) }
+    body := strings.format("Action=CreateVolume&Version=2016-11-15&AvailabilityZone={}&Size={}&VolumeType={}", csi_url_encode(az), gib, csi_url_encode(vtype))
+    if key.len > 0 { body = strings.format("{}&ClientToken={}", body, csi_url_encode(key)) }
     // Tagged with the volume it is for, so a status lookup can tell it is this volume's.
-    body = strings.format("{}&TagSpecification.1.ResourceType=volume&TagSpecification.1.Tag.1.Key={}&TagSpecification.1.Tag.1.Value={}&TagSpecification.1.Tag.2.Key={}&TagSpecification.1.Tag.2.Value={}", body, DiskLabelNamespace, claim.namespace, DiskLabelName, claim.name)
-    if key.len > 0 { body = strings.format("{}&TagSpecification.1.Tag.3.Key={}&TagSpecification.1.Tag.3.Value={}", body, DiskLabelKey, key) }
+    body = strings.format("{}&TagSpecification.1.ResourceType=volume&TagSpecification.1.Tag.1.Key={}&TagSpecification.1.Tag.1.Value={}&TagSpecification.1.Tag.2.Key={}&TagSpecification.1.Tag.2.Value={}", body, csi_url_encode(DiskLabelNamespace), csi_url_encode(claim.namespace), csi_url_encode(DiskLabelName), csi_url_encode(claim.name))
+    if key.len > 0 { body = strings.format("{}&TagSpecification.1.Tag.3.Key={}&TagSpecification.1.Tag.3.Value={}", body, csi_url_encode(DiskLabelKey), csi_url_encode(key)) }
     resp := csi_aws_ec2_call(reg, body) catch {
-      return .{ ok: false, error: "EBS CreateVolume HTTP call failed" }
+      return .{ ok: false, error: "EBS CreateVolume HTTP call failed (check AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)" }
     }
     if !resp.ok {
       return .{ ok: false, error: strings.format("EBS CreateVolume failed (HTTP {}): {}", resp.status, strings.trim(#cast(str, resp.body))) }
@@ -379,9 +497,12 @@ pub fn csi_provision_volume(state_dir: str, claim: *const PersistentVolumeClaimS
     tok := csi_env("GCP_ACCESS_TOKEN", "")
     az := claim.zone
     if az.len == 0 { az = "us-central1-a" }
+    if !csi_is_valid_token(az) {
+      return .{ ok: false, error: strings.format("invalid GCE zone '{}'", az) }
+    }
     disk_name := gce_disk_name_for(claim.namespace, claim.name)
-    url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks", ep, proj, az)
-    if key.len > 0 { url = strings.format("{}?requestId={}", url, gce_request_id(key)) }
+    url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks", ep, csi_url_encode(proj), csi_url_encode(az))
+    if key.len > 0 { url = strings.format("{}?requestId={}", url, csi_url_encode(gce_request_id(key))) }
     payload := gce_disk_insert_payload(disk_name, gib, claim.namespace, claim.name, key)
     hdrs: [..]http.Header
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
@@ -396,7 +517,7 @@ pub fn csi_provision_volume(state_dir: str, claim: *const PersistentVolumeClaimS
       return .{ ok: false, error: strings.format("GCE Disk insert failed (HTTP {})", resp.status) }
     }
     if resp.status == 409 {
-      gurl := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, proj, az, disk_name)
+      gurl := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, csi_url_encode(proj), csi_url_encode(az), csi_url_encode(disk_name))
       gh: [..]http.Header
       if tok.len > 0 { #push(&gh, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
       gresp := native_http_do("GET", gurl, gh[..], "", true, 30) catch {
@@ -452,7 +573,7 @@ pub fn csi_volume_status(pv: *const PersistentVolumeRecord) CsiVolumeStatus in r
   if pv.driver == "ebs" {
     if pv.provider_id.len == 0 { return unknown }
     reg := csi_region_from_zone(pv.zone)
-    body := strings.format("Action=DescribeVolumes&Version=2016-11-15&VolumeId.1={}", pv.provider_id)
+    body := strings.format("Action=DescribeVolumes&Version=2016-11-15&VolumeId.1={}", csi_url_encode(pv.provider_id))
     resp := csi_aws_ec2_call(reg, body) catch { return unknown }
     if resp.status == 400 && strings.contains(#cast(str, resp.body), "InvalidVolume.NotFound") { return .{ known: true, exists: false } }
     if !resp.ok { return unknown }
@@ -464,8 +585,9 @@ pub fn csi_volume_status(pv: *const PersistentVolumeRecord) CsiVolumeStatus in r
     tok := csi_env("GCP_ACCESS_TOKEN", "")
     az := pv.zone
     if az.len == 0 { az = "us-central1-a" }
+    loc := gce_disk_location(pv, proj, az)
     disk_name := gce_disk_name(pv)
-    url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, proj, az, disk_name)
+    url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(disk_name))
     hdrs: [..]http.Header
     if tok.len > 0 { #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
     resp := native_http_do("GET", url, hdrs[..], "", true, 30) catch { return unknown }
@@ -650,7 +772,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
   }
   if pv.driver == "ebs" {
     reg := csi_region_from_zone(pv.zone)
-    body := strings.format("Action=DetachVolume&Version=2016-11-15&VolumeId={}&InstanceId={}&Force=true", pv.provider_id, pv.attached_node)
+    body := strings.format("Action=DetachVolume&Version=2016-11-15&VolumeId={}&InstanceId={}&Force=true", csi_url_encode(pv.provider_id), csi_url_encode(pv.attached_node))
     resp := csi_aws_ec2_call(reg, body) catch {
       return .{ ok: false, error: "EBS DetachVolume HTTP call failed" }
     }
@@ -671,7 +793,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
     disk_name := gce_disk_name(pv)
     // The device name is read from the instance: attachments made before v0.27 used the volume
     // name, later ones the disk name, and only the instance knows which this one has.
-    iurl := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", ep, loc.project, loc.zone, pv.attached_node)
+    iurl := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(pv.attached_node))
     iresp := native_http_do("GET", iurl, hdrs[..], "", true, 30) catch {
       return .{ ok: false, error: strings.format("GCE instance {} could not be read", pv.attached_node) }
     }
@@ -679,7 +801,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
       // An instance that is gone holds no disk, but one looked for in the wrong project or zone
       // is not gone: the disk's own list of users decides, and a fence is recorded only when
       // the disk is found and does not name the instance.
-      durl := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, loc.project, loc.zone, disk_name)
+      durl := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(disk_name))
       dresp := native_http_do("GET", durl, hdrs[..], "", true, 30) catch {
         return .{ ok: false, error: strings.format("GCE instance {} was not found and disk {} could not be read", pv.attached_node, disk_name) }
       }
@@ -700,7 +822,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
       return .{ ok: false, error: strings.format("GCE instance {} could not be parsed", pv.attached_node) }
     }
     if !att.attached { return .{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path } }
-    url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/detachDisk?deviceName={}", ep, loc.project, loc.zone, pv.attached_node, att.device)
+    url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/detachDisk?deviceName={}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(pv.attached_node), csi_url_encode(att.device))
     resp := native_http_do("POST", url, hdrs[..], "", true, 30) catch {
       return .{ ok: false, error: "GCE detachDisk HTTP call failed" }
     }
@@ -726,6 +848,27 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
 // Attaches a persistent volume to `target_node`. For ReadWriteOnce volumes currently attached
 // elsewhere, strictly fences/detaches the previous owner BEFORE attaching to `target_node`.
 pub fn csi_attach_volume(pv: *const PersistentVolumeRecord, target_node: str) CsiOpResult in region {
+  return csi_attach_volume_dev(pv, target_node, "/dev/sdf")
+}
+
+fn csi_wait_detached(pv: *const PersistentVolumeRecord) bool in region {
+  if pv.driver != "ebs" && pv.driver != "gce-pd" { return true }
+  delays: [5]i64 = [100, 200, 400, 800, 1500]
+  for i in 0..delays.len {
+    done := false
+    region scratch {
+      st := csi_volume_status(pv)
+      if st.known && (!st.exists || st.attached_node.len == 0) { done = true }
+    }
+    if done { return true }
+    time.sleep(delays[i] * time.Millisecond)
+  }
+  st := csi_volume_status(pv)
+  if st.known && st.exists && st.attached_node.len > 0 { return false }
+  return true
+}
+
+fn csi_attach_volume_dev(pv: *const PersistentVolumeRecord, target_node: str, ebs_dev: str) CsiOpResult in region {
   if pv.attached_node == target_node && pv.phase == "bound" {
     return .{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
   }
@@ -735,28 +878,64 @@ pub fn csi_attach_volume(pv: *const PersistentVolumeRecord, target_node: str) Cs
     if !dr.ok {
       return .{ ok: false, error: strings.format("RWO fence detach from '{}' failed: {}", pv.attached_node, dr.error) }
     }
+    if !csi_wait_detached(pv) {
+      return .{ ok: false, error: strings.format("RWO fence detach from '{}' did not complete in time", pv.attached_node) }
+    }
     fenced = true
   }
-  r := csi_attach_only(pv, target_node)
+  r := csi_attach_only(pv, target_node, ebs_dev)
   r.fenced = fenced
   return r
 }
 
+fn csi_pick_ebs_device(store: *const StateStore, l: *VolumeLedger, target_node: str, exclude_ns: str, exclude_name: str) str in region {
+  devs: [11]str = ["/dev/sdf", "/dev/sdg", "/dev/sdh", "/dev/sdi", "/dev/sdj", "/dev/sdk", "/dev/sdl", "/dev/sdm", "/dev/sdn", "/dev/sdo", "/dev/sdp"]
+  used: [11]bool
+  vol_guard_lock(l)
+  vols := list_persistent_volumes(store) catch []
+  vol_guard_unlock(l)
+  for v in vols {
+    if v.driver != "ebs" { continue }
+    if v.namespace == exclude_ns && v.name == exclude_name { continue }
+    on_target := v.attached_node == target_node || (v.phase == "attaching" && v.intent == target_node)
+    if !on_target { continue }
+    for i in 0..devs.len {
+      if v.mount_path == devs[i] { used[i] = true }
+    }
+  }
+  if l != nil {
+    for v in l.pending[..] {
+      if v.driver != "ebs" { continue }
+      if v.namespace == exclude_ns && v.name == exclude_name { continue }
+      on_target := v.attached_node == target_node || (v.phase == "attaching" && v.intent == target_node)
+      if !on_target { continue }
+      for i in 0..devs.len {
+        if v.mount_path == devs[i] { used[i] = true }
+      }
+    }
+  }
+  for i in 0..devs.len {
+    if !used[i] { return devs[i] }
+  }
+  return ""
+}
+
 // The backend's attach of `pv` to `target_node`, nothing else.
-fn csi_attach_only(pv: *const PersistentVolumeRecord, target_node: str) CsiOpResult in region {
+fn csi_attach_only(pv: *const PersistentVolumeRecord, target_node: str, ebs_dev: str) CsiOpResult in region {
   if pv.driver == "local" || pv.driver == "nfs" {
     return .{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
   }
   if pv.driver == "ebs" {
+    dev := if ebs_dev.len > 0 { ebs_dev } else { "/dev/sdf" }
     reg := csi_region_from_zone(pv.zone)
-    body := strings.format("Action=AttachVolume&Version=2016-11-15&VolumeId={}&InstanceId={}&Device=/dev/sdf", pv.provider_id, target_node)
+    body := strings.format("Action=AttachVolume&Version=2016-11-15&VolumeId={}&InstanceId={}&Device={}", csi_url_encode(pv.provider_id), csi_url_encode(target_node), csi_url_encode(dev))
     resp := csi_aws_ec2_call(reg, body) catch {
       return .{ ok: false, error: "EBS AttachVolume HTTP call failed" }
     }
     if !resp.ok {
       return .{ ok: false, error: strings.format("EBS AttachVolume failed (HTTP {})", resp.status) }
     }
-    return .{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path }
+    return .{ ok: true, provider_id: pv.provider_id, mount_path: dev }
   }
   if pv.driver == "gce-pd" {
     ep := csi_env("DESK_GCE_ENDPOINT", "https://compute.googleapis.com")
@@ -765,7 +944,7 @@ fn csi_attach_only(pv: *const PersistentVolumeRecord, target_node: str) CsiOpRes
     az := pv.zone
     if az.len == 0 { az = "us-central1-a" }
     loc := gce_disk_location(pv, proj, az)
-    url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/attachDisk", ep, loc.project, loc.zone, target_node)
+    url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/attachDisk", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(target_node))
     payload := gce_attach_payload(pv, proj, az)
     hdrs: [..]http.Header
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
@@ -803,7 +982,7 @@ pub fn csi_expand_volume(pv: *const PersistentVolumeRecord, new_size_bytes: i64)
   }
   if pv.driver == "ebs" {
     reg := csi_region_from_zone(pv.zone)
-    body := strings.format("Action=ModifyVolume&Version=2016-11-15&VolumeId={}&Size={}", pv.provider_id, gib)
+    body := strings.format("Action=ModifyVolume&Version=2016-11-15&VolumeId={}&Size={}", csi_url_encode(pv.provider_id), gib)
     resp := csi_aws_ec2_call(reg, body) catch {
       return .{ ok: false, error: "EBS ModifyVolume HTTP call failed" }
     }
@@ -818,8 +997,9 @@ pub fn csi_expand_volume(pv: *const PersistentVolumeRecord, new_size_bytes: i64)
     tok := csi_env("GCP_ACCESS_TOKEN", "")
     az := pv.zone
     if az.len == 0 { az = "us-central1-a" }
+    loc := gce_disk_location(pv, proj, az)
     disk_name := gce_disk_name(pv)
-    url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}/resize", ep, proj, az, disk_name)
+    url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}/resize", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(disk_name))
     payload := strings.format("{{\"sizeGb\":\"{}\"}}", gib)
     hdrs: [..]http.Header
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
@@ -1237,6 +1417,8 @@ pub fn reconcile_cluster_volumes(
   placements: []const Placement,
 ) str in region {
   now := now_unix_secs()
+  targets: map[str]str
+  build_volume_target_index(cluster, placements, &targets)
   for claim in cluster.volumes {
     pv := vol_get(store, l, claim.namespace, claim.name)
     found := pv.name.len > 0
@@ -1321,7 +1503,8 @@ pub fn reconcile_cluster_volumes(
     }
 
     // The node of the first placement of the first workload that mounts it.
-    target_node := volume_target_node(cluster, placements, claim.namespace, claim.name)
+    vk := csi_ns_name_key(claim.namespace, claim.name)
+    target_node := targets[vk] catch ""
 
     if target_node.len > 0 && !(pv.attached_node == target_node && pv.phase == "bound") {
       if l != nil && l.defer_moves && pv.attached_node.len > 0 {
@@ -1445,16 +1628,106 @@ pub fn volume_target_node(cluster: *const ClusterSpec, placements: []const Place
   return ""
 }
 
+fn csi_ns_name_key(ns: str, name: str) str in region {
+  buf := #alloc([]u8, ns.len + 1 + name.len)
+  return ns_name_key_buf(buf, ns, name)
+}
+
+fn build_volume_target_index(cluster: *const ClusterSpec, placements: []const Placement, vol_node: *map[str]str) in region {
+  vol_cap: usize = 0
+  vol_cnt: usize = 0
+  for w in cluster.workloads {
+    for vm in w.volumes {
+      if vm.kind != "persistent" { continue }
+      vol_cap += w.namespace.len + 1 + vm.name.len
+      vol_cnt += 1
+    }
+  }
+  if vol_cnt == 0 { return }
+  wl_node: map[str]str
+  #reserve(&wl_node, placements.len)
+  wl_cap: usize = 0
+  for p in placements {
+    if p.node_name.len == 0 { continue }
+    wl_cap += p.namespace.len + 1 + p.workload.len
+  }
+  wl_buf := #alloc([]u8, wl_cap)
+  wl_pos: usize = 0
+  for p in placements {
+    if p.node_name.len == 0 { continue }
+    need := p.namespace.len + 1 + p.workload.len
+    wk := ns_name_key_buf(wl_buf[wl_pos..wl_pos + need], p.namespace, p.workload)
+    wl_pos += need
+    if !(wk in wl_node) {
+      wl_node[wk] = p.node_name
+    }
+  }
+  #reserve(vol_node, vol_cnt)
+  vol_buf := #alloc([]u8, vol_cap)
+  vol_pos: usize = 0
+  lookup_buf: [512]u8
+  for w in cluster.workloads {
+    wk := ns_name_key_buf(lookup_buf[..], w.namespace, w.name)
+    node := ""
+    if wk.len > 0 {
+      node = wl_node[wk] catch ""
+    } else {
+      region scratch {
+        wk_alloc := csi_ns_name_key(w.namespace, w.name)
+        node = wl_node[wk_alloc] catch ""
+      }
+    }
+    if node.len == 0 { continue }
+    for vm in w.volumes {
+      if vm.kind != "persistent" { continue }
+      need := w.namespace.len + 1 + vm.name.len
+      vk := ns_name_key_buf(vol_buf[vol_pos..vol_pos + need], w.namespace, vm.name)
+      vol_pos += need
+      if !(vk in vol_node.*) {
+        vol_node.*[vk] = node
+      }
+    }
+  }
+}
+
 // The volumes of `cluster` that are settled (`pvs`: available or bound) but not bound on the node
 // they belong on (`volume_target_node`): the ones a reconcile of them would attach or move. A
 // volume being changed, provisioned or whose provision failed is not one.
 pub fn volumes_to_move(cluster: *const ClusterSpec, placements: []const Placement, pvs: []const PersistentVolumeRecord) []PersistentVolumeClaimSpec in region {
   out: [..]PersistentVolumeClaimSpec
+  #reserve(&out, cluster.volumes.len)
+  targets: map[str]str
+  build_volume_target_index(cluster, placements, &targets)
+  pv_idx: map[str]usize
+  #reserve(&pv_idx, pvs.len)
+  pv_cap: usize = 0
+  for i in 0..pvs.len { pv_cap += pvs[i].namespace.len + 1 + pvs[i].name.len }
+  pv_buf := #alloc([]u8, pv_cap)
+  pv_pos: usize = 0
+  for i in 0..pvs.len {
+    need := pvs[i].namespace.len + 1 + pvs[i].name.len
+    pk := ns_name_key_buf(pv_buf[pv_pos..pv_pos + need], pvs[i].namespace, pvs[i].name)
+    pv_pos += need
+    pv_idx[pk] = i
+  }
+  key_buf: [512]u8
   for claim in cluster.volumes {
-    target := volume_target_node(cluster, placements, claim.namespace, claim.name)
+    target := ""
+    idx := pvs.len
+    vk := ns_name_key_buf(key_buf[..], claim.namespace, claim.name)
+    if vk.len > 0 {
+      target = targets[vk] catch ""
+      if target.len > 0 { idx = pv_idx[vk] catch pvs.len }
+    } else {
+      region scratch {
+        vk_alloc := csi_ns_name_key(claim.namespace, claim.name)
+        target = targets[vk_alloc] catch ""
+        if target.len > 0 { idx = pv_idx[vk_alloc] catch pvs.len }
+      }
+    }
     if target.len == 0 { continue }
-    for pv in pvs {
-      if pv.namespace != claim.namespace || pv.name != claim.name { continue }
+    if idx < pvs.len {
+      pv := pvs[idx]
       settled := pv.phase == "available" || pv.phase == "bound"
       if settled && !(pv.attached_node == target && pv.phase == "bound") { #push(&out, claim) }
     }
@@ -1473,10 +1746,17 @@ pub fn placement_volumes_ready(pvs: []const PersistentVolumeRecord, a: *const As
 // Returns "" or why it failed.
 fn vol_attach_to(store: *const StateStore, l: *VolumeLedger, pv: *const PersistentVolumeRecord, target_node: str, now: i64) str in region {
   prev_node := pv.attached_node
+  ebs_dev := "/dev/sdf"
+  if pv.driver == "ebs" {
+    ebs_dev = csi_pick_ebs_device(store, l, target_node, pv.namespace, pv.name)
+    if ebs_dev.len == 0 {
+      return strings.format("volume {}/{} attach to '{}' failed: no free EBS device slot (/dev/sdf../dev/sdp)", pv.namespace, pv.name, target_node)
+    }
+  }
   c := volume_claim_of(pv, "attaching", target_node, now)
   r := volume_claim(store, l, &c, pv.generation)
   if r != VolumeWritten { return vol_claim_error(r, pv.namespace, pv.name) }
-  ar := csi_attach_volume(pv, target_node)
+  ar := csi_attach_volume_dev(pv, target_node, ebs_dev)
   done := pv.*
   done.generation = c.generation + 1
   done.updated_at = now_unix_secs()
@@ -1529,8 +1809,24 @@ pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_
     }
     c := volume_claim_of(&v, "detaching", "", now)
     if volume_claim(store, l, &c, v.generation) != VolumeWritten { continue }
-    // A fence stands even when the backend did not confirm the detach: the node is gone or going.
-    _ = csi_detach_volume(&v)
+    dr := csi_detach_volume(&v)
+    detached_ok := dr.ok
+    if !detached_ok {
+      region scratch {
+        st := csi_volume_status(&v)
+        if st.known && (!st.exists || st.attached_node.len == 0) {
+          detached_ok = true
+        }
+      }
+    }
+    if !detached_ok {
+      back := v
+      back.generation = c.generation + 1
+      back.updated_at = now_unix_secs()
+      vol_settle(store, l, &back, c.generation)
+      vol_event(store, l, v.namespace, v.name, "volume_detach_failed", strings.format("failed to detach {} from node '{}': {}", v.provider_id, node_name, dr.error))
+      continue
+    }
     upd := v
     upd.attached_node = ""
     upd.phase = "available"

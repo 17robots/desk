@@ -956,6 +956,10 @@ const SIMPLE_TABS = ["workloads", "logs", "manifest"];
 
 let token = sessionStorage.getItem("desk_token") || "";
 let pollTimer = null;
+let refreshInFlight = false;
+let refreshQueued = false;
+let initialRefreshDone = false;
+let auditVerifiedOnce = false;
 let logAbortCtrl = null;
 let logReconnectTimer = null;
 let logAutoScroll = true;
@@ -966,6 +970,9 @@ let currentClusterName = "";
 let currentRevision = 0;
 let lastWorkloads = [];
 const pendingScales = new Map();
+const domHtmlCache = new Map();
+let lastLogSelKey = "";
+let lastExecSelKey = "";
 let lastAssigns = [];
 let lastEvents = [];
 let lastAudit = [];
@@ -974,13 +981,27 @@ let execHistory = [];
 let execHistIdx = -1;
 let manifestLoadedOnce = false;
 
+const MAX_LOG_BYTES = 512 * 1024;
+
 function $(id) { return document.getElementById(id); }
+
+function setHtmlIfChanged(idOrEl, html) {
+  const el = typeof idOrEl === "string" ? $(idOrEl) : idOrEl;
+  if (!el) return;
+  const key = el.id || "";
+  if (key && domHtmlCache.get(key) === html) return;
+  if (key) domHtmlCache.set(key, html);
+  el.innerHTML = html;
+}
 
 function tokenSubject(tok) {
   if (!tok) return "admin";
   if (tok.startsWith("dsk2.")) {
-    const sub = tok.split(".")[1];
-    if (sub) return sub;
+    const dparts = tok.split(".");
+    if (dparts.length >= 5) {
+      const sub = dparts.slice(1, dparts.length - 3).join(".");
+      if (sub) return sub;
+    }
   }
   const parts = tok.split(".");
   if (parts.length === 3) {
@@ -1046,6 +1067,7 @@ function applyMode(m) {
     switchTab("workloads");
   } else if (TAB_TITLES[currentTab]) {
     $("page-title").textContent = tabTitle(currentTab);
+    if (token && mode === "full") refreshAll({ initial: true });
   }
 }
 
@@ -1119,6 +1141,13 @@ function logout() {
   sessionStorage.removeItem("desk_token");
   token = "";
   pendingScales.clear();
+  domHtmlCache.clear();
+  lastLogSelKey = "";
+  lastExecSelKey = "";
+  refreshInFlight = false;
+  refreshQueued = false;
+  initialRefreshDone = false;
+  auditVerifiedOnce = false;
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   stopLogStream();
   manifestLoadedOnce = false;
@@ -1133,19 +1162,22 @@ function enterApp() {
   $("view-login").classList.add("hidden");
   $("view-app").classList.remove("hidden");
   $("hdr-user").textContent = tokenSubject(token);
-  switchTab(activeMode() === "simple" ? "workloads" : "overview");
-  refreshAll();
+  initialRefreshDone = false;
+  auditVerifiedOnce = false;
+  switchTab(activeMode() === "simple" ? "workloads" : "overview", true);
+  refreshAll({ initial: true });
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if (!isInteractiveBusy()) refreshAll();
+    if (!document.hidden && !isInteractiveBusy()) refreshAll();
   }, 5000);
 }
 
-function switchTab(name) {
+function switchTab(name, skipRefresh) {
   if (!TAB_TITLES[name]) return;
   if (activeMode() === "simple" && !SIMPLE_TABS.includes(name)) {
     name = "workloads";
   }
+  const changed = currentTab !== name;
   currentTab = name;
   $("page-title").textContent = tabTitle(name);
   for (const b of document.querySelectorAll(".nav-item[data-tab]")) {
@@ -1161,6 +1193,9 @@ function switchTab(name) {
   }
   if (name === "manifest" && !manifestLoadedOnce) {
     loadLiveManifest();
+  }
+  if (!skipRefresh && token && changed) {
+    refreshAll({ verifyAudit: name === "audit" });
   }
 }
 
@@ -1333,6 +1368,22 @@ function resetLogDom(placeholder) {
   if (vp) vp.textContent = placeholder || "";
 }
 
+function countNewlines(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) === 10) n++;
+  }
+  return n;
+}
+
+function trimLogBuffer(text) {
+  if (text.length <= MAX_LOG_BYTES) return { text, trimmed: false };
+  const cut = text.length - MAX_LOG_BYTES;
+  const nl = text.indexOf("\n", cut);
+  const start = (nl !== -1 && nl + 1 < text.length) ? nl + 1 : cut;
+  return { text: text.slice(start), trimmed: true };
+}
+
 function ensureLogInstanceDom(iid, node) {
   let rec = logInstances.get(iid);
   if (rec) {
@@ -1350,21 +1401,20 @@ function ensureLogInstanceDom(iid, node) {
   blockEl.appendChild(hdrEl);
   blockEl.appendChild(preEl);
   vp.appendChild(blockEl);
-  rec = { instance_id: iid, node: node || "", text: "", offset: 0, blockEl, hdrEl, preEl, shownLines: 0 };
+  rec = { instance_id: iid, node: node || "", text: "", offset: 0, blockEl, hdrEl, preEl, shownLines: 0, lineCount: 0 };
   logInstances.set(iid, rec);
   return rec;
 }
 
 function updateLogHeader(rec) {
-  const lines = rec.text ? rec.text.split("\n").length : 0;
-  rec.hdrEl.innerHTML = `<span>[${esc(rec.instance_id)} @ ${esc(rec.node)}]</span><span class="faint mono">${rec.shownLines} / ${lines} lines</span>`;
+  rec.hdrEl.innerHTML = `<span>[${esc(rec.instance_id)} @ ${esc(rec.node)}]</span><span class="faint mono">${rec.shownLines} / ${rec.lineCount} lines</span>`;
 }
 
 function renderLogInstanceFull(rec) {
   const filter = ($("log-filter").value || "").toLowerCase();
   if (!filter) {
     rec.preEl.textContent = rec.text || "(waiting for log output...)";
-    rec.shownLines = rec.text ? rec.text.split("\n").length : 0;
+    rec.shownLines = rec.lineCount;
   } else {
     const lines = String(rec.text || "").split("\n");
     const kept = lines.filter(l => l.toLowerCase().includes(filter));
@@ -1380,23 +1430,33 @@ function applyLogDelta(iid, node, delta, isReset, offset) {
   const filter = ($("log-filter").value || "").toLowerCase();
   const prevEmpty = rec.text.length === 0;
   if (isReset) {
-    rec.text = String(delta || "");
+    const capped = trimLogBuffer(String(delta || ""));
+    rec.text = capped.text;
+    rec.lineCount = rec.text ? countNewlines(rec.text) + 1 : 0;
     if (offset !== undefined) rec.offset = offset;
     renderLogInstanceFull(rec);
   } else if (delta && delta.length > 0) {
     const chunk = String(delta);
-    rec.text += chunk;
+    const combined = rec.text + chunk;
+    const capped = trimLogBuffer(combined);
+    rec.text = capped.text;
     if (offset !== undefined) rec.offset = offset;
-    if (!filter) {
-      if (prevEmpty) {
-        rec.preEl.textContent = rec.text;
-      } else {
-        rec.preEl.appendChild(document.createTextNode(chunk));
-      }
-      rec.shownLines = rec.text ? rec.text.split("\n").length : 0;
-      updateLogHeader(rec);
-    } else {
+    if (capped.trimmed) {
+      rec.lineCount = rec.text ? countNewlines(rec.text) + 1 : 0;
       renderLogInstanceFull(rec);
+    } else {
+      rec.lineCount = prevEmpty ? (countNewlines(chunk) + 1) : (rec.lineCount + countNewlines(chunk));
+      if (!filter) {
+        if (prevEmpty) {
+          rec.preEl.textContent = rec.text;
+        } else {
+          rec.preEl.appendChild(document.createTextNode(chunk));
+        }
+        rec.shownLines = rec.lineCount;
+        updateLogHeader(rec);
+      } else {
+        renderLogInstanceFull(rec);
+      }
     }
   }
   if (logAutoScroll && $("log-follow").checked && vp) {
@@ -1478,10 +1538,10 @@ async function startLogStream() {
       const { value, done } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const rawEv = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
+      let m;
+      while ((m = /\r?\n\r?\n/.exec(buf)) !== null) {
+        const rawEv = buf.slice(0, m.index);
+        buf = buf.slice(m.index + m[0].length);
         handleSseFrame(rawEv);
       }
     }
@@ -1987,12 +2047,13 @@ function renderWorkloadsTable() {
     ? `${rows.length} / ${total} workload${total === 1 ? "" : "s"}`
     : `${total} workload${total === 1 ? "" : "s"}`;
   if (!rows.length) {
-    $("tbl-workloads").innerHTML = total === 0
+    const emptyHtml = total === 0
       ? `<tr><td colspan="5" style="padding:0;"><div class="empty-cta"><div>No workloads deployed yet.</div><div class="faint">Paste a <code>cluster.dcf</code> manifest to launch your first app, or run <code>desk apply cluster.dcf</code> from your terminal.</div><button type="button" class="btn sm primary" data-act="goto-manifest">Open Deploy Manifest</button></div></td></tr>`
       : `<tr><td colspan="5" style="padding:0;"><div class="empty-cta"><div>No workloads match <code>${esc(q)}</code>.</div><button type="button" class="btn xs soft" data-act="wl-filter-clear">Clear filter</button></div></td></tr>`;
+    setHtmlIfChanged("tbl-workloads", emptyHtml);
     return;
   }
-  $("tbl-workloads").innerHTML = rows.map(w => {
+  const html = rows.map(w => {
     const hCls = w.healthy === w.total ? "ok" : (w.healthy > 0 ? "warn" : "bad");
     const nodeList = [...w.nodes].map(n => `<span class="badge mono">${esc(n)}</span>`).join("");
     const hasDraft = pendingScales.has(w.key);
@@ -2020,6 +2081,7 @@ function renderWorkloadsTable() {
       </td>
     </tr>`;
   }).join("");
+  setHtmlIfChanged("tbl-workloads", html);
 }
 function renderEventsTable() {
   const q = ($("events-filter").value || "").toLowerCase().trim();
@@ -2028,7 +2090,7 @@ function renderEventsTable() {
         `${e.namespace}/${e.workload} ${e.kind} ${e.message}`.toLowerCase().includes(q))
     : lastEvents;
   $("events-badge").textContent = `${rows.length} event${rows.length === 1 ? "" : "s"}`;
-  $("tbl-events").innerHTML = rows.length ? rows.map(e => {
+  const html = rows.length ? rows.map(e => {
     const kcls = /fail|err|denied/i.test(e.kind || "") ? "bad" :
       (/rotated|rollout|join/i.test(e.kind || "") ? "ok" : "info");
     return `<tr>
@@ -2040,12 +2102,13 @@ function renderEventsTable() {
   }).join("") : (lastEvents.length === 0
     ? `<tr><td colspan="4" class="empty">No cluster events yet. Events are recorded automatically as nodes join, manifests deploy, and workloads roll out.</td></tr>`
     : `<tr><td colspan="4" class="empty">No cluster events match your current filter.</td></tr>`);
+  setHtmlIfChanged("tbl-events", html);
 }
 
 function renderAuditTable(restricted) {
   if (restricted) {
     $("audit-badge").textContent = "admin only";
-    $("tbl-audit").innerHTML = `<tr><td colspan="8" class="empty">Cluster-wide admin permission required to inspect the audit log.</td></tr>`;
+    setHtmlIfChanged("tbl-audit", `<tr><td colspan="8" class="empty">Cluster-wide admin permission required to inspect the audit log.</td></tr>`);
     return;
   }
   const q = ($("audit-filter").value || "").toLowerCase().trim();
@@ -2054,7 +2117,7 @@ function renderAuditTable(restricted) {
         `${a.id} ${a.subject} ${a.action} ${a.target} ${a.outcome} ${a.detail}`.toLowerCase().includes(q))
     : lastAudit;
   $("audit-badge").textContent = `${rows.length} entr${rows.length === 1 ? "y" : "ies"}`;
-  $("tbl-audit").innerHTML = rows.length ? rows.map(a => {
+  const html = rows.length ? rows.map(a => {
     const cls = a.outcome === "ok" ? "ok" : (a.outcome === "bootstrap" ? "info" : "bad");
     return `<tr>
       <td class="mono">#${esc(a.id)}</td>
@@ -2067,29 +2130,39 @@ function renderAuditTable(restricted) {
       <td class="hash" title="${esc(a.entry_hash)}">${esc((a.entry_hash || "").slice(0, 14))}…</td>
     </tr>`;
   }).join("") : `<tr><td colspan="8" class="empty">No matching audit records.</td></tr>`;
+  setHtmlIfChanged("tbl-audit", html);
 }
 
 function syncSelectors(assigns) {
   const logSel = $("log-workload");
-  const curLog = logSel.value;
   const wlKeys = [...new Set(assigns.map(a => `${a.namespace}/${a.workload}`))];
-  logSel.innerHTML = `<option value="">Select workload...</option>` +
-    wlKeys.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
-  if (curLog && wlKeys.includes(curLog)) logSel.value = curLog;
-  else if (!curLog && wlKeys.length) {
-    logSel.value = wlKeys[0];
-    if (currentTab === "logs" && !logStreamKey) toggleLogFollow();
+  const logKeySig = wlKeys.join("\0");
+  if (document.activeElement !== logSel && logKeySig !== lastLogSelKey) {
+    const curLog = logSel.value;
+    lastLogSelKey = logKeySig;
+    logSel.innerHTML = `<option value="">Select workload...</option>` +
+      wlKeys.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
+    if (curLog && wlKeys.includes(curLog)) logSel.value = curLog;
+    else if (!curLog && wlKeys.length) {
+      logSel.value = wlKeys[0];
+      if (currentTab === "logs" && !logStreamKey) toggleLogFollow();
+    }
   }
 
   const exSel = $("exec-target");
-  const curEx = exSel.value;
-  exSel.innerHTML = `<option value="">Select target instance...</option>` +
-    assigns.map(a => {
-      const v = `${a.namespace}|${a.workload}|${a.instance_id}`;
-      return `<option value="${esc(v)}">${esc(a.namespace)}/${esc(a.workload)} — ${esc(a.instance_id)} @ ${esc(a.node || a.node_name)}</option>`;
-    }).join("");
-  if (curEx && assigns.some(a => `${a.namespace}|${a.workload}|${a.instance_id}` === curEx)) exSel.value = curEx;
-  else if (!curEx && assigns.length) exSel.value = `${assigns[0].namespace}|${assigns[0].workload}|${assigns[0].instance_id}`;
+  const exItems = assigns.map(a => ({
+    val: `${a.namespace}|${a.workload}|${a.instance_id}`,
+    lbl: `${a.namespace}/${a.workload} — ${a.instance_id} @ ${a.node || a.node_name}`,
+  }));
+  const exKeySig = exItems.map(x => `${x.val}=${x.lbl}`).join("\0");
+  if (document.activeElement !== exSel && exKeySig !== lastExecSelKey) {
+    const curEx = exSel.value;
+    lastExecSelKey = exKeySig;
+    exSel.innerHTML = `<option value="">Select target instance...</option>` +
+      exItems.map(x => `<option value="${esc(x.val)}">${esc(x.lbl)}</option>`).join("");
+    if (curEx && exItems.some(x => x.val === curEx)) exSel.value = curEx;
+    else if (!curEx && exItems.length) exSel.value = exItems[0].val;
+  }
 }
 
 /* ---------- Federation Fleet View ---------- */
@@ -2133,7 +2206,7 @@ function renderFederation(fed) {
   $("fed-st-workloads-sub").textContent = `${totalNodes} worker node${totalNodes === 1 ? "" : "s"} across fleet`;
   $("fed-strategy-badge").textContent = fed.strategy || "progressive";
 
-  $("fed-waves-strip").innerHTML = waveNums.length ? waveNums.map(w => {
+  setHtmlIfChanged("fed-waves-strip", waveNums.length ? waveNums.map(w => {
     const list = wavesMap.get(w);
     const allOk = list.every(c => c.status === "healthy");
     const anyBad = list.some(c => c.status === "unreachable");
@@ -2147,9 +2220,9 @@ function renderFederation(fed) {
       <div class="wave-top"><span>Wave ${esc(w)}</span><span class="badge ${cls}">${stLbl}</span></div>
       <div class="chip-list">${chips}</div>
     </div>`;
-  }).join("") : `<div class="empty">No rollout waves configured.</div>`;
+  }).join("") : `<div class="empty">No rollout waves configured.</div>`);
 
-  $("tbl-fed-cells").innerHTML = cells.length ? cells.map(c => {
+  setHtmlIfChanged("tbl-fed-cells", cells.length ? cells.map(c => {
     const stCls = c.status === "healthy" ? "ok" : (c.status === "degraded" ? "warn" : "bad");
     const errHtml = c.error ? `<div class="faint">${esc(c.error)}</div>` : "";
     const instMeta = (c.instances_total > 0) ? ` · ${c.instances_healthy}/${c.instances_total} inst` : "";
@@ -2164,7 +2237,7 @@ function renderFederation(fed) {
       <td class="mono">${esc(c.workloads || 0)} wl · ${esc(c.nodes || 0)} node(s)${esc(instMeta)}</td>
       <td class="mono">${esc(rtVer)}${c.ha_role ? ` <span class="badge">${esc(c.ha_role)}</span>` : ""}</td>
     </tr>`;
-  }).join("") : `<tr><td colspan="8" class="empty">No cells listed in federation.dcf.</td></tr>`;
+  }).join("") : `<tr><td colspan="8" class="empty">No cells listed in federation.dcf.</td></tr>`);
 }
 
 async function refreshFederationNow() {
@@ -2198,8 +2271,28 @@ async function safeGet(path, fallback) {
   }
 }
 
-async function refreshAll() {
+async function refreshAll(opts) {
   if (!token) return;
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+  refreshInFlight = true;
+  const o = opts || {};
+  const isFull = activeMode() === "full";
+  const tab = currentTab;
+  const isInit = !initialRefreshDone || !!o.initial;
+  const needNodes = isFull && (tab === "overview" || isInit);
+  const needRollout = tab === "workloads";
+  const needHistory = tab === "workloads";
+  const needEvents = isFull && (tab === "audit" || isInit);
+  const needAudit = isFull && tab === "audit";
+  // Never poll /api/v1/audit/verify every 5s: only on initial load, visiting Audit tab, or explicit verify button.
+  const needVerify = isFull && (!auditVerifiedOnce && (isInit || tab === "audit") || !!o.verifyAudit);
+  const needStorage = isFull && tab === "storage";
+  const needManifestMeta = isFull && tab === "manifest";
+  const needFederation = isFull && tab === "federation";
+
   try {
     const [
       , status, nodesResp, rollout, history,
@@ -2209,25 +2302,26 @@ async function refreshAll() {
     ] = await Promise.all([
       fetchPublicHealth(),
       api("GET", "/api/v1/status"),
-      safeGet("/api/v1/nodes", { nodes: [] }),
-      safeGet("/api/v1/rollout", { state: "idle", ready: 0, total: 0 }),
-      safeGet("/api/v1/history", { revisions: [] }),
-      safeGet("/api/v1/events", { events: [] }),
-      safeGet("/api/v1/audit", { audit: [] }),
-      api("GET", "/api/v1/audit/verify").catch(e => {
+      needNodes ? safeGet("/api/v1/nodes", { nodes: [] }) : Promise.resolve(null),
+      needRollout ? safeGet("/api/v1/rollout", { state: "idle", ready: 0, total: 0 }) : Promise.resolve(null),
+      needHistory ? safeGet("/api/v1/history", { revisions: [] }) : Promise.resolve(null),
+      needEvents ? safeGet("/api/v1/events", { events: [] }) : Promise.resolve(null),
+      needAudit ? safeGet("/api/v1/audit", { audit: [] }) : Promise.resolve(null),
+      needVerify ? api("GET", "/api/v1/audit/verify").catch(e => {
         if (e.status === 403) return { _restricted: true };
         return { ok: false, error: (e.data && e.data.error) || e.message };
-      }),
-      safeGet("/api/v1/volumes", { volumes: [] }),
-      safeGet("/api/v1/secrets", { secrets: [] }),
-      safeGet("/api/v1/dns", { records: [] }),
-      safeGet("/api/v1/routes", { routes: [] }),
-      safeGet("/api/v1/mesh", { peers: [] }),
-      safeGet("/api/v1/netpol", { policies: [], nftables: "" }),
-      safeGet("/api/v1/resources", { resources: [] }),
-      safeGet("/api/v1/operators", { operators: [] }),
-      safeGet("/api/v1/federation", { configured: false, clusters: [] }),
+      }) : Promise.resolve(null),
+      needStorage ? safeGet("/api/v1/volumes", { volumes: [] }) : Promise.resolve(null),
+      needStorage ? safeGet("/api/v1/secrets", { secrets: [] }) : Promise.resolve(null),
+      needStorage ? safeGet("/api/v1/dns", { records: [] }) : Promise.resolve(null),
+      needStorage ? safeGet("/api/v1/routes", { routes: [] }) : Promise.resolve(null),
+      needStorage ? safeGet("/api/v1/mesh", { peers: [] }) : Promise.resolve(null),
+      needStorage ? safeGet("/api/v1/netpol", { policies: [], nftables: "" }) : Promise.resolve(null),
+      needManifestMeta ? safeGet("/api/v1/resources", { resources: [] }) : Promise.resolve(null),
+      needManifestMeta ? safeGet("/api/v1/operators", { operators: [] }) : Promise.resolve(null),
+      needFederation ? safeGet("/api/v1/federation", { configured: false, clusters: [] }) : Promise.resolve(null),
     ]);
+    initialRefreshDone = true;
 
     currentClusterName = status.cluster || "";
     currentRevision = status.revision ?? 0;
@@ -2241,16 +2335,6 @@ async function refreshAll() {
     $("st-rev").textContent = "rev " + currentRevision;
     $("st-hash").textContent = status.hash || "No manifest applied";
 
-    const nodes = Array.isArray(nodesResp.nodes) ? nodesResp.nodes : [];
-    const readyN = nodes.filter(n => n.status === "ready").length;
-    const cordonedN = nodes.filter(n => n.status === "cordoned").length;
-    $("st-nodes").textContent = nodesResp._restricted ? `${status.nodes ?? 0}` : `${readyN} / ${nodes.length}`;
-    $("st-nodes-sub").textContent = nodesResp._restricted
-      ? "Namespace-scoped view"
-      : (nodes.length === 0 ? "No worker nodes yet" : (readyN === nodes.length ? "All nodes ready" : `${cordonedN} cordoned · ${nodes.length - readyN - cordonedN} unavailable`));
-    $("cnt-nodes").textContent = String(nodesResp._restricted ? (status.nodes ?? 0) : nodes.length);
-    $("nodes-badge").textContent = `${nodes.length} node${nodes.length === 1 ? "" : "s"}`;
-
     const assigns = Array.isArray(status.assignments) ? status.assignments : [];
     lastAssigns = assigns;
     syncSelectors(assigns);
@@ -2260,80 +2344,96 @@ async function refreshAll() {
     $("cnt-inst").textContent = String(assigns.length);
     $("inst-summary-badge").textContent = `${assigns.length} instance${assigns.length === 1 ? "" : "s"}`;
 
-    renderAuditVerify(verify);
-    const auditCntEl = $("cnt-audit");
-    auditCntEl.textContent = String((events.events || []).length);
-    auditCntEl.classList.toggle("alert", !!(verify && !verify._restricted && !verify.ok));
+    if (nodesResp) {
+      const nodes = Array.isArray(nodesResp.nodes) ? nodesResp.nodes : [];
+      const readyN = nodes.filter(n => n.status === "ready").length;
+      const cordonedN = nodes.filter(n => n.status === "cordoned").length;
+      $("st-nodes").textContent = nodesResp._restricted ? `${status.nodes ?? 0}` : `${readyN} / ${nodes.length}`;
+      $("st-nodes-sub").textContent = nodesResp._restricted
+        ? "Namespace-scoped view"
+        : (nodes.length === 0 ? "No worker nodes yet" : (readyN === nodes.length ? "All nodes ready" : `${cordonedN} cordoned · ${nodes.length - readyN - cordonedN} unavailable`));
+      $("cnt-nodes").textContent = String(nodesResp._restricted ? (status.nodes ?? 0) : nodes.length);
+      $("nodes-badge").textContent = `${nodes.length} node${nodes.length === 1 ? "" : "s"}`;
 
-    // Nodes Table
-    const hasNodeGpus = nodes.some(n => Number(n.gpu_total || 0) > 0);
-    $("th-nodes-gpus").classList.toggle("hidden", !hasNodeGpus);
-    const nodeCols = hasNodeGpus ? 8 : 7;
-    if (nodesResp._restricted) {
-      $("tbl-nodes").innerHTML = `<tr><td colspan="${nodeCols}" class="empty">Cluster-wide read permission required to list worker nodes.</td></tr>`;
-    } else {
-      $("tbl-nodes").innerHTML = nodes.length ? nodes.map(n => {
-        const cpuPct = n.cpu_total ? Math.min(100, Math.round((n.cpu_used || 0) * 100 / n.cpu_total)) : 0;
-        const memPct = n.mem_total ? Math.min(100, Math.round((n.mem_used || 0) * 100 / n.mem_total)) : 0;
-        const cpuBarCls = cpuPct >= 90 ? "bar bar-bad" : (cpuPct >= 75 ? "bar bar-warn" : "bar");
-        const memBarCls = memPct >= 90 ? "bar bar-bad" : (memPct >= 75 ? "bar bar-warn" : "bar");
-        const stCls = n.status === "ready" ? "ok" : (n.status === "cordoned" ? "warn" : "bad");
-        const labels = parseLabels(n.labels_dcf);
-        const lblHtml = labels.length
-          ? `<div class="chip-list">${labels.map(([k, v]) => `<span class="badge mono">${esc(k)}=${esc(v)}</span>`).join("")}</div>`
-          : `<span class="faint">—</span>`;
-        let gpuCell = "";
-        if (hasNodeGpus) {
-          let gpuHtml = `<span class="faint">—</span>`;
-          if (n.gpu_total > 0) {
-            const gpuPct = Math.min(100, Math.round((n.gpu_used || 0) * 100 / n.gpu_total));
-            gpuHtml = `<div class="bar-meta"><span>${n.gpu_used || 0}/${n.gpu_total} ${esc(n.gpu_model || "gpu")}</span><span>${gpuPct}%</span></div>` +
-              `<div class="bar"><span style="width:${gpuPct}%"></span></div>`;
+      // Nodes Table
+      const hasNodeGpus = nodes.some(n => Number(n.gpu_total || 0) > 0);
+      $("th-nodes-gpus").classList.toggle("hidden", !hasNodeGpus);
+      const nodeCols = hasNodeGpus ? 8 : 7;
+      if (nodesResp._restricted) {
+        setHtmlIfChanged("tbl-nodes", `<tr><td colspan="${nodeCols}" class="empty">Cluster-wide read permission required to list worker nodes.</td></tr>`);
+      } else {
+        setHtmlIfChanged("tbl-nodes", nodes.length ? nodes.map(n => {
+          const cpuPct = n.cpu_total ? Math.min(100, Math.round((n.cpu_used || 0) * 100 / n.cpu_total)) : 0;
+          const memPct = n.mem_total ? Math.min(100, Math.round((n.mem_used || 0) * 100 / n.mem_total)) : 0;
+          const cpuBarCls = cpuPct >= 90 ? "bar bar-bad" : (cpuPct >= 75 ? "bar bar-warn" : "bar");
+          const memBarCls = memPct >= 90 ? "bar bar-bad" : (memPct >= 75 ? "bar bar-warn" : "bar");
+          const stCls = n.status === "ready" ? "ok" : (n.status === "cordoned" ? "warn" : "bad");
+          const labels = parseLabels(n.labels_dcf);
+          const lblHtml = labels.length
+            ? `<div class="chip-list">${labels.map(([k, v]) => `<span class="badge mono">${esc(k)}=${esc(v)}</span>`).join("")}</div>`
+            : `<span class="faint">—</span>`;
+          let gpuCell = "";
+          if (hasNodeGpus) {
+            let gpuHtml = `<span class="faint">—</span>`;
+            if (n.gpu_total > 0) {
+              const gpuPct = Math.min(100, Math.round((n.gpu_used || 0) * 100 / n.gpu_total));
+              gpuHtml = `<div class="bar-meta"><span>${n.gpu_used || 0}/${n.gpu_total} ${esc(n.gpu_model || "gpu")}</span><span>${gpuPct}%</span></div>` +
+                `<div class="bar"><span style="width:${gpuPct}%"></span></div>`;
+            }
+            gpuCell = `<td style="min-width:110px;">${gpuHtml}</td>`;
           }
-          gpuCell = `<td style="min-width:110px;">${gpuHtml}</td>`;
-        }
-        const toggleAct = n.status === "cordoned" ? "uncordon" : "cordon";
-        const toggleLbl = n.status === "cordoned" ? "Uncordon" : "Cordon";
-        return `<tr>
-          <td class="mono"><b>${esc(n.name)}</b><div class="faint">${esc(fmtAge(n.last_heartbeat))}</div></td>
-          <td class="mono">${esc(n.address)}</td>
-          <td>${lblHtml}</td>
-          <td><span class="badge ${stCls}">${esc(n.status)}</span></td>
-          <td style="min-width:130px;">
-            <div class="bar-meta"><span>${n.cpu_used || 0} / ${n.cpu_total || 0}</span><span>${cpuPct}%</span></div>
-            <div class="${cpuBarCls}"><span style="width:${cpuPct}%"></span></div>
-          </td>
-          <td style="min-width:140px;">
-            <div class="bar-meta"><span>${esc(fmtBytes(n.mem_used))} / ${esc(fmtBytes(n.mem_total))}</span><span>${memPct}%</span></div>
-            <div class="${memBarCls}"><span style="width:${memPct}%"></span></div>
-          </td>
-          ${gpuCell}
-          <td class="actions-td">
-            <div class="actions-cell">
-              <button type="button" class="btn xs ghost" data-act="node" data-node="${esc(n.name)}" data-op="${toggleAct}">${toggleLbl}</button>
-              <button type="button" class="btn xs ghost-danger" data-act="node" data-node="${esc(n.name)}" data-op="drain">Drain</button>
-            </div>
-          </td>
-        </tr>`;
-      }).join("") : `<tr><td colspan="${nodeCols}" style="padding:0;"><div class="empty-cta"><div>No worker nodes connected yet.</div><div class="faint">Join a worker with <code>desk agent --server &lt;url&gt; --token &lt;token&gt; --name worker-1</code>, or start locally with <code>desk server --dev</code>.</div></div></td></tr>`;
+          const toggleAct = n.status === "cordoned" ? "uncordon" : "cordon";
+          const toggleLbl = n.status === "cordoned" ? "Uncordon" : "Cordon";
+          return `<tr>
+            <td class="mono"><b>${esc(n.name)}</b><div class="faint">${esc(fmtAge(n.last_heartbeat))}</div></td>
+            <td class="mono">${esc(n.address)}</td>
+            <td>${lblHtml}</td>
+            <td><span class="badge ${stCls}">${esc(n.status)}</span></td>
+            <td style="min-width:130px;">
+              <div class="bar-meta"><span>${n.cpu_used || 0} / ${n.cpu_total || 0}</span><span>${cpuPct}%</span></div>
+              <div class="${cpuBarCls}"><span style="width:${cpuPct}%"></span></div>
+            </td>
+            <td style="min-width:140px;">
+              <div class="bar-meta"><span>${esc(fmtBytes(n.mem_used))} / ${esc(fmtBytes(n.mem_total))}</span><span>${memPct}%</span></div>
+              <div class="${memBarCls}"><span style="width:${memPct}%"></span></div>
+            </td>
+            ${gpuCell}
+            <td class="actions-td">
+              <div class="actions-cell">
+                <button type="button" class="btn xs ghost" data-act="node" data-node="${esc(n.name)}" data-op="${toggleAct}">${toggleLbl}</button>
+                <button type="button" class="btn xs ghost-danger" data-act="node" data-node="${esc(n.name)}" data-op="drain">Drain</button>
+              </div>
+            </td>
+          </tr>`;
+        }).join("") : `<tr><td colspan="${nodeCols}" style="padding:0;"><div class="empty-cta"><div>No worker nodes connected yet.</div><div class="faint">Join a worker with <code>desk agent --server &lt;url&gt; --token &lt;token&gt; --name worker-1</code>, or start locally with <code>desk server --dev</code>.</div></div></td></tr>`);
+      }
     }
 
-    // Rollout Banner
-    const rState = rollout.state || "idle";
-    const rReady = rollout.ready ?? 0;
-    const rTotal = rollout.total ?? 0;
-    const rPct = rTotal > 0 ? Math.min(100, Math.round(rReady * 100 / rTotal)) : (rState === "complete" ? 100 : 0);
-    const rBannerCls = rState === "complete" ? "ok" : (rState === "progressing" ? "warn" : ((rState === "failed" || rState === "rolled_back") ? "bad" : "info"));
-    const rBadgeCls = rState === "complete" ? "ok" : (rState === "progressing" ? "warn" : ((rState === "failed" || rState === "rolled_back") ? "bad" : "info"));
-    $("rollout-banner").className = "banner " + rBannerCls;
-    $("rollout-state").className = "badge " + rBadgeCls;
-    $("rollout-state").textContent = rState;
-    $("rollout-ratio").textContent = `${rReady} / ${rTotal}`;
-    $("rollout-bar").style.width = `${rPct}%`;
-    const rParts = [`Current rev #${rollout.current_revision ?? currentRevision}`];
-    if (rollout.pending_revision > 0) rParts.push(`pending rev #${rollout.pending_revision} (${rollout.elapsed_secs || 0}s / ${rollout.timeout_secs || 0}s)`);
-    if (rollout.prev_healthy_revision > 0) rParts.push(`last healthy rev #${rollout.prev_healthy_revision}`);
-    $("rollout-detail").textContent = rParts.join(" · ");
+    if (verify) {
+      auditVerifiedOnce = true;
+      renderAuditVerify(verify);
+      const auditCntEl = $("cnt-audit");
+      auditCntEl.classList.toggle("alert", !!(verify && !verify._restricted && !verify.ok));
+    }
+
+    if (rollout) {
+      // Rollout Banner
+      const rState = rollout.state || "idle";
+      const rReady = rollout.ready ?? 0;
+      const rTotal = rollout.total ?? 0;
+      const rPct = rTotal > 0 ? Math.min(100, Math.round(rReady * 100 / rTotal)) : (rState === "complete" ? 100 : 0);
+      const rBannerCls = rState === "complete" ? "ok" : (rState === "progressing" ? "warn" : ((rState === "failed" || rState === "rolled_back") ? "bad" : "info"));
+      const rBadgeCls = rState === "complete" ? "ok" : (rState === "progressing" ? "warn" : ((rState === "failed" || rState === "rolled_back") ? "bad" : "info"));
+      $("rollout-banner").className = "banner " + rBannerCls;
+      $("rollout-state").className = "badge " + rBadgeCls;
+      $("rollout-state").textContent = rState;
+      $("rollout-ratio").textContent = `${rReady} / ${rTotal}`;
+      $("rollout-bar").style.width = `${rPct}%`;
+      const rParts = [`Current rev #${rollout.current_revision ?? currentRevision}`];
+      if (rollout.pending_revision > 0) rParts.push(`pending rev #${rollout.pending_revision} (${rollout.elapsed_secs || 0}s / ${rollout.timeout_secs || 0}s)`);
+      if (rollout.prev_healthy_revision > 0) rParts.push(`last healthy rev #${rollout.prev_healthy_revision}`);
+      $("rollout-detail").textContent = rParts.join(" · ");
+    }
 
     // Grouped Workloads Table (filtered, inline scale stepper, single-line actions)
     const wlMap = new Map();
@@ -2346,190 +2446,215 @@ async function refreshAll() {
       if (a.node) g.nodes.add(a.node);
     }
     lastWorkloads = [...wlMap.values()];
-    renderWorkloadsTable();
+    if (tab === "workloads" || isInit) {
+      renderWorkloadsTable();
 
-    // Instances Table (only show GPUs column when at least one running instance requests GPUs)
-    const hasAssignGpus = assigns.some(a => Boolean(a.gpu_indices) || Number(a.gpus || 0) > 0);
-    $("th-assigns-gpus").classList.toggle("hidden", !hasAssignGpus);
-    const assignCols = hasAssignGpus ? 7 : 6;
-    $("tbl-assigns").innerHTML = assigns.length ? assigns.map(a => {
-      const stCls = a.healthy ? "ok" : (a.status === "waiting_for_volume" ? "warn" : (a.status === "running" ? "info" : "warn"));
-      const reasonHtml = a.reason ? `<div class="faint">${esc(a.reason)}</div>` : "";
-      const gpuTd = hasAssignGpus ? `<td class="mono">${a.gpu_indices ? esc(a.gpu_indices) : "—"}</td>` : "";
-      return `<tr>
-        <td class="mono">${esc(a.instance_id)}</td>
-        <td class="mono"><b>${esc(a.namespace)}/${esc(a.workload)}</b></td>
-        <td class="mono">${esc(a.node || a.node_name)}</td>
-        <td class="mono">${a.port || "—"}</td>
-        ${gpuTd}
-        <td><span class="badge ${stCls}">${a.healthy ? "healthy" : esc(a.status)}</span>${reasonHtml}</td>
-        <td class="actions-td">
-          <div class="actions-cell">
-            <button type="button" class="btn xs ghost" data-act="open-logs" data-ns="${esc(a.namespace)}" data-wl="${esc(a.workload)}">Logs</button>
-            <button type="button" class="btn xs ghost full-only" data-act="open-exec" data-ns="${esc(a.namespace)}" data-wl="${esc(a.workload)}" data-iid="${esc(a.instance_id)}">Exec</button>
-          </div>
-        </td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="${assignCols}" class="empty">No running instances yet — instances appear here automatically once a manifest is applied to a ready worker node.</td></tr>`;
+      // Instances Table (only show GPUs column when at least one running instance requests GPUs)
+      const hasAssignGpus = assigns.some(a => Boolean(a.gpu_indices) || Number(a.gpus || 0) > 0);
+      $("th-assigns-gpus").classList.toggle("hidden", !hasAssignGpus);
+      const assignCols = hasAssignGpus ? 7 : 6;
+      setHtmlIfChanged("tbl-assigns", assigns.length ? assigns.map(a => {
+        const stCls = a.healthy ? "ok" : (a.status === "waiting_for_volume" ? "warn" : (a.status === "running" ? "info" : "warn"));
+        const reasonHtml = a.reason ? `<div class="faint">${esc(a.reason)}</div>` : "";
+        const gpuTd = hasAssignGpus ? `<td class="mono">${a.gpu_indices ? esc(a.gpu_indices) : "—"}</td>` : "";
+        return `<tr>
+          <td class="mono">${esc(a.instance_id)}</td>
+          <td class="mono"><b>${esc(a.namespace)}/${esc(a.workload)}</b></td>
+          <td class="mono">${esc(a.node || a.node_name)}</td>
+          <td class="mono">${a.port || "—"}</td>
+          ${gpuTd}
+          <td><span class="badge ${stCls}">${a.healthy ? "healthy" : esc(a.status)}</span>${reasonHtml}</td>
+          <td class="actions-td">
+            <div class="actions-cell">
+              <button type="button" class="btn xs ghost" data-act="open-logs" data-ns="${esc(a.namespace)}" data-wl="${esc(a.workload)}">Logs</button>
+              <button type="button" class="btn xs ghost full-only" data-act="open-exec" data-ns="${esc(a.namespace)}" data-wl="${esc(a.workload)}" data-iid="${esc(a.instance_id)}">Exec</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join("") : `<tr><td colspan="${assignCols}" class="empty">No running instances yet — instances appear here automatically once a manifest is applied to a ready worker node.</td></tr>`);
+    }
 
     // Revision History
-    const revs = Array.isArray(history.revisions) ? history.revisions : [];
-    $("tbl-history").innerHTML = revs.length ? revs.map(r => {
-      const isCur = r.id === currentRevision;
-      const clusterCol = r.cluster || r.cluster_name || "—";
-      const hashCol = r.hash || r.cluster_hash || "—";
-      return `<tr>
-        <td class="mono"><b>#${esc(r.id)}</b>${isCur ? ' <span class="badge accent">active</span>' : ""}</td>
-        <td>${esc(clusterCol)}</td>
-        <td class="hash">${esc(hashCol)}</td>
-        <td class="wrap">${esc(r.note || "—")}</td>
-        <td class="mono">${esc(fmtDateTime(r.created_at))}</td>
-        <td class="actions-td">${isCur
-          ? `<span class="faint">Current</span>`
-          : `<div class="actions-cell"><button type="button" class="btn xs ghost-danger" data-act="rollback-rev" data-rev="${esc(r.id)}">Rollback</button></div>`
-        }</td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="6" class="empty">No revisions recorded.</td></tr>`;
+    if (history) {
+      const revs = Array.isArray(history.revisions) ? history.revisions : [];
+      setHtmlIfChanged("tbl-history", revs.length ? revs.map(r => {
+        const isCur = r.id === currentRevision;
+        const clusterCol = r.cluster || r.cluster_name || "—";
+        const hashCol = r.hash || r.cluster_hash || "—";
+        return `<tr>
+          <td class="mono"><b>#${esc(r.id)}</b>${isCur ? ' <span class="badge accent">active</span>' : ""}</td>
+          <td>${esc(clusterCol)}</td>
+          <td class="hash">${esc(hashCol)}</td>
+          <td class="wrap">${esc(r.note || "—")}</td>
+          <td class="mono">${esc(fmtDateTime(r.created_at))}</td>
+          <td class="actions-td">${isCur
+            ? `<span class="faint">Current</span>`
+            : `<div class="actions-cell"><button type="button" class="btn xs ghost-danger" data-act="rollback-rev" data-rev="${esc(r.id)}">Rollback</button></div>`
+          }</td>
+        </tr>`;
+      }).join("") : `<tr><td colspan="6" class="empty">No revisions recorded.</td></tr>`);
+    }
 
     // Custom Resources & Operators
-    const crs = Array.isArray(resources.resources) ? resources.resources : [];
-    $("cnt-res").textContent = String(crs.length);
-    $("res-badge").textContent = `${crs.length} resource${crs.length === 1 ? "" : "s"}`;
-    $("tbl-resources").innerHTML = crs.length ? crs.map(c => {
-      const pCls = /ready|bound|ok/i.test(c.phase || "") ? "ok" : (/fail|err/i.test(c.phase || "") ? "bad" : "warn");
-      return `<tr>
-        <td class="mono"><b>${esc(c.namespace)}/${esc(c.name)}</b></td>
-        <td><span class="badge accent mono">${esc(c.kind)}</span></td>
-        <td><span class="badge ${pCls}">${esc(c.phase || "unknown")}</span></td>
-        <td class="wrap">${esc(c.message || "—")}</td>
-        <td class="mono wrap">${esc(c.children || "—")}</td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="5" class="empty">No custom resources declared.</td></tr>`;
+    if (resources) {
+      const crs = Array.isArray(resources.resources) ? resources.resources : [];
+      $("cnt-res").textContent = String(crs.length);
+      $("res-badge").textContent = `${crs.length} resource${crs.length === 1 ? "" : "s"}`;
+      setHtmlIfChanged("tbl-resources", crs.length ? crs.map(c => {
+        const pCls = /ready|bound|ok/i.test(c.phase || "") ? "ok" : (/fail|err/i.test(c.phase || "") ? "bad" : "warn");
+        return `<tr>
+          <td class="mono"><b>${esc(c.namespace)}/${esc(c.name)}</b></td>
+          <td><span class="badge accent mono">${esc(c.kind)}</span></td>
+          <td><span class="badge ${pCls}">${esc(c.phase || "unknown")}</span></td>
+          <td class="wrap">${esc(c.message || "—")}</td>
+          <td class="mono wrap">${esc(c.children || "—")}</td>
+        </tr>`;
+      }).join("") : `<tr><td colspan="5" class="empty">No custom resources declared.</td></tr>`);
+    }
 
-    const ops = Array.isArray(operators.operators) ? operators.operators : [];
-    $("ops-badge").textContent = operators._restricted ? "admin only" : `${ops.length} operator${ops.length === 1 ? "" : "s"}`;
-    if (operators._restricted) {
-      $("tbl-operators").innerHTML = `<tr><td colspan="6" class="empty">Cluster-wide admin permission required to manage operators.</td></tr>`;
-    } else {
-      $("tbl-operators").innerHTML = ops.length ? ops.map(o => `<tr>
-        <td class="mono"><b>${esc(o.kind)}</b></td>
-        <td><span class="badge">${esc(o.mode || "http")}</span></td>
-        <td class="mono wrap">${esc(o.endpoint)}</td>
-        <td class="mono">${esc(fmtBytes(o.schema_len))}</td>
-        <td class="mono">${esc(fmtDateTime(o.registered_at))}</td>
-        <td class="actions-td"><div class="actions-cell"><button type="button" class="btn xs ghost-danger" data-act="op-del" data-kind="${esc(o.kind)}">Remove</button></div></td>
-      </tr>`).join("") : `<tr><td colspan="6" style="padding:0;"><div class="empty-cta"><div>No external operators registered.</div><div class="faint">Register an HTTP operator endpoint to reconcile custom resource kinds.</div><button type="button" class="btn sm soft" data-act="open-panel" data-panel="panel-register-op">Register Operator</button></div></td></tr>`;
+    if (operators) {
+      const ops = Array.isArray(operators.operators) ? operators.operators : [];
+      $("ops-badge").textContent = operators._restricted ? "admin only" : `${ops.length} operator${ops.length === 1 ? "" : "s"}`;
+      if (operators._restricted) {
+        setHtmlIfChanged("tbl-operators", `<tr><td colspan="6" class="empty">Cluster-wide admin permission required to manage operators.</td></tr>`);
+      } else {
+        setHtmlIfChanged("tbl-operators", ops.length ? ops.map(o => `<tr>
+          <td class="mono"><b>${esc(o.kind)}</b></td>
+          <td><span class="badge">${esc(o.mode || "http")}</span></td>
+          <td class="mono wrap">${esc(o.endpoint)}</td>
+          <td class="mono">${esc(fmtBytes(o.schema_len))}</td>
+          <td class="mono">${esc(fmtDateTime(o.registered_at))}</td>
+          <td class="actions-td"><div class="actions-cell"><button type="button" class="btn xs ghost-danger" data-act="op-del" data-kind="${esc(o.kind)}">Remove</button></div></td>
+        </tr>`).join("") : `<tr><td colspan="6" style="padding:0;"><div class="empty-cta"><div>No external operators registered.</div><div class="faint">Register an HTTP operator endpoint to reconcile custom resource kinds.</div><button type="button" class="btn sm soft" data-act="open-panel" data-panel="panel-register-op">Register Operator</button></div></td></tr>`);
+      }
     }
 
     // Persistent Volumes
-    const volList = Array.isArray(vols.volumes) ? vols.volumes : [];
-    $("cnt-vols").textContent = String(volList.length);
-    $("vol-badge").textContent = `${volList.length} volume${volList.length === 1 ? "" : "s"}`;
-    $("tbl-volumes").innerHTML = volList.length ? volList.map(v => {
-      const pCls = v.phase === "bound" ? "ok" : (v.phase === "available" ? "warn" : "bad");
-      return `<tr>
-        <td class="mono"><b>${esc(v.namespace)}/${esc(v.name)}</b></td>
-        <td class="mono"><span class="badge">${esc(v.driver)}</span> ${esc(v.provider_id || "")}</td>
-        <td class="mono">${esc(fmtBytes(v.size_bytes))}</td>
-        <td class="mono">${esc(v.access_mode || "—")}${v.zone ? " · " + esc(v.zone) : ""}</td>
-        <td class="mono">${esc(v.attached_node || "—")}</td>
-        <td><span class="badge ${pCls}">${esc(v.phase)}</span> <span class="faint mono">gen ${esc(v.generation || 1)}</span></td>
-        <td class="actions-td">
-          <div class="actions-cell">
-            <button type="button" class="btn xs ghost" data-act="vol-expand" data-ns="${esc(v.namespace)}" data-name="${esc(v.name)}" data-bytes="${esc(v.size_bytes || 0)}">Expand</button>
-            <button type="button" class="btn xs ghost-danger" data-act="vol-detach" data-ns="${esc(v.namespace)}" data-name="${esc(v.name)}">Detach</button>
-          </div>
-        </td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="7" class="empty">No CSI persistent volumes declared.</td></tr>`;
+    if (vols) {
+      const volList = Array.isArray(vols.volumes) ? vols.volumes : [];
+      $("cnt-vols").textContent = String(volList.length);
+      $("vol-badge").textContent = `${volList.length} volume${volList.length === 1 ? "" : "s"}`;
+      setHtmlIfChanged("tbl-volumes", volList.length ? volList.map(v => {
+        const pCls = v.phase === "bound" ? "ok" : (v.phase === "available" ? "warn" : "bad");
+        return `<tr>
+          <td class="mono"><b>${esc(v.namespace)}/${esc(v.name)}</b></td>
+          <td class="mono"><span class="badge">${esc(v.driver)}</span> ${esc(v.provider_id || "")}</td>
+          <td class="mono">${esc(fmtBytes(v.size_bytes))}</td>
+          <td class="mono">${esc(v.access_mode || "—")}${v.zone ? " · " + esc(v.zone) : ""}</td>
+          <td class="mono">${esc(v.attached_node || "—")}</td>
+          <td><span class="badge ${pCls}">${esc(v.phase)}</span> <span class="faint mono">gen ${esc(v.generation || 1)}</span></td>
+          <td class="actions-td">
+            <div class="actions-cell">
+              <button type="button" class="btn xs ghost" data-act="vol-expand" data-ns="${esc(v.namespace)}" data-name="${esc(v.name)}" data-bytes="${esc(v.size_bytes || 0)}">Expand</button>
+              <button type="button" class="btn xs ghost-danger" data-act="vol-detach" data-ns="${esc(v.namespace)}" data-name="${esc(v.name)}">Detach</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join("") : `<tr><td colspan="7" class="empty">No CSI persistent volumes declared.</td></tr>`);
+    }
 
     // Secrets
-    const secList = Array.isArray(secrets.secrets) ? secrets.secrets : [];
-    $("sec-badge").textContent = `${secList.length} secret${secList.length === 1 ? "" : "s"}`;
-    $("tbl-secrets").innerHTML = secList.length ? secList.map(s => `<tr>
-      <td class="mono">${esc(s.namespace)}</td>
-      <td class="mono"><b>${esc(s.name)}</b></td>
-      <td class="mono">${esc(fmtDateTime(s.updated_at))}</td>
-      <td class="actions-td">
-        <div class="actions-cell">
-          <button type="button" class="btn xs ghost" data-act="sec-rotate" data-ns="${esc(s.namespace)}" data-name="${esc(s.name)}">Rotate</button>
-          <button type="button" class="btn xs ghost-danger" data-act="sec-del" data-ns="${esc(s.namespace)}" data-name="${esc(s.name)}">Delete</button>
-        </div>
-      </td>
-    </tr>`).join("") : `<tr><td colspan="4" style="padding:0;"><div class="empty-cta"><div>No encrypted secrets stored yet.</div><div class="faint">Add an encrypted secret (or run <code>desk secret set</code>) and reference it via <code>secret://name</code> in your manifest.</div><button type="button" class="btn sm soft" data-act="open-panel" data-panel="panel-add-secret">Add Secret</button></div></td></tr>`;
+    if (secrets) {
+      const secList = Array.isArray(secrets.secrets) ? secrets.secrets : [];
+      $("sec-badge").textContent = `${secList.length} secret${secList.length === 1 ? "" : "s"}`;
+      setHtmlIfChanged("tbl-secrets", secList.length ? secList.map(s => `<tr>
+        <td class="mono">${esc(s.namespace)}</td>
+        <td class="mono"><b>${esc(s.name)}</b></td>
+        <td class="mono">${esc(fmtDateTime(s.updated_at))}</td>
+        <td class="actions-td">
+          <div class="actions-cell">
+            <button type="button" class="btn xs ghost" data-act="sec-rotate" data-ns="${esc(s.namespace)}" data-name="${esc(s.name)}">Rotate</button>
+            <button type="button" class="btn xs ghost-danger" data-act="sec-del" data-ns="${esc(s.namespace)}" data-name="${esc(s.name)}">Delete</button>
+          </div>
+        </td>
+      </tr>`).join("") : `<tr><td colspan="4" style="padding:0;"><div class="empty-cta"><div>No encrypted secrets stored yet.</div><div class="faint">Add an encrypted secret (or run <code>desk secret set</code>) and reference it via <code>secret://name</code> in your manifest.</div><button type="button" class="btn sm soft" data-act="open-panel" data-panel="panel-add-secret">Add Secret</button></div></td></tr>`);
+    }
 
     // Ingress Routes
-    const routeList = Array.isArray(routes.routes) ? routes.routes : [];
-    $("routes-badge").textContent = `${routeList.length} route${routeList.length === 1 ? "" : "s"}`;
-    $("tbl-routes").innerHTML = routeList.length ? routeList.map(r => {
-      const eps = (r.endpoints || []).map(ep =>
-        `<span class="badge ${ep.healthy ? "ok" : "warn"} mono">${esc(ep.address)}:${esc(ep.port)}</span>`
-      ).join("") || `<span class="faint">none</span>`;
-      let canaryHtml = `<span class="faint">—</span>`;
-      if (r.canary_target) {
-        const ceps = (r.canary_endpoints || []).length;
-        canaryHtml = `<span class="badge accent mono">${esc(r.canary_target)} (${esc(r.canary_weight || 0)}%)</span> <span class="faint mono">${ceps} ep</span>`;
-      }
-      return `<tr>
-        <td class="mono"><b>${esc(r.host || "*")}</b>${esc(r.path || "/")}</td>
-        <td class="mono">${esc(r.namespace)}/${esc(r.workload)}:${esc(r.port)}</td>
-        <td><div class="chip-list">${eps}</div></td>
-        <td>${canaryHtml}</td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="4" class="empty">No ingress routes configured.</td></tr>`;
+    if (routes) {
+      const routeList = Array.isArray(routes.routes) ? routes.routes : [];
+      $("routes-badge").textContent = `${routeList.length} route${routeList.length === 1 ? "" : "s"}`;
+      setHtmlIfChanged("tbl-routes", routeList.length ? routeList.map(r => {
+        const eps = (r.endpoints || []).map(ep =>
+          `<span class="badge ${ep.healthy ? "ok" : "warn"} mono">${esc(ep.address)}:${esc(ep.port)}</span>`
+        ).join("") || `<span class="faint">none</span>`;
+        let canaryHtml = `<span class="faint">—</span>`;
+        if (r.canary_target) {
+          const ceps = (r.canary_endpoints || []).length;
+          canaryHtml = `<span class="badge accent mono">${esc(r.canary_target)} (${esc(r.canary_weight || 0)}%)</span> <span class="faint mono">${ceps} ep</span>`;
+        }
+        return `<tr>
+          <td class="mono"><b>${esc(r.host || "*")}</b>${esc(r.path || "/")}</td>
+          <td class="mono">${esc(r.namespace)}/${esc(r.workload)}:${esc(r.port)}</td>
+          <td><div class="chip-list">${eps}</div></td>
+          <td>${canaryHtml}</td>
+        </tr>`;
+      }).join("") : `<tr><td colspan="4" class="empty">No ingress routes configured.</td></tr>`);
+    }
 
     // DNS
-    const dnsList = Array.isArray(dns.records) ? dns.records : [];
-    $("dns-badge").textContent = `${dnsList.length} record${dnsList.length === 1 ? "" : "s"}`;
-    $("tbl-dns").innerHTML = dnsList.length ? dnsList.map(d => `<tr>
-      <td class="mono"><b>${esc(d.fqdn || d.dns_name)}</b></td>
-      <td class="mono">${esc(d.namespace)}/${esc(d.workload)}</td>
-      <td class="mono">${esc(d.address ? `${d.address}:${d.port || 0}` : (d.endpoints || []).join(", "))}</td>
-    </tr>`).join("") : `<tr><td colspan="3" class="empty">No DNS records yet.</td></tr>`;
+    if (dns) {
+      const dnsList = Array.isArray(dns.records) ? dns.records : [];
+      $("dns-badge").textContent = `${dnsList.length} record${dnsList.length === 1 ? "" : "s"}`;
+      setHtmlIfChanged("tbl-dns", dnsList.length ? dnsList.map(d => `<tr>
+        <td class="mono"><b>${esc(d.fqdn || d.dns_name)}</b></td>
+        <td class="mono">${esc(d.namespace)}/${esc(d.workload)}</td>
+        <td class="mono">${esc(d.address ? `${d.address}:${d.port || 0}` : (d.endpoints || []).join(", "))}</td>
+      </tr>`).join("") : `<tr><td colspan="3" class="empty">No DNS records yet.</td></tr>`);
+    }
 
     // Mesh Peers
-    const meshList = Array.isArray(mesh.peers) ? mesh.peers : [];
-    $("mesh-badge").textContent = mesh._restricted ? "restricted" : `${meshList.length} peer${meshList.length === 1 ? "" : "s"}`;
-    if (mesh._restricted) {
-      $("tbl-mesh").innerHTML = `<tr><td colspan="4" class="empty">Cluster-wide read permission required.</td></tr>`;
-    } else {
-      $("tbl-mesh").innerHTML = meshList.length ? meshList.map(p => {
-        const sCls = p.status === "ready" ? "ok" : (p.status === "cordoned" ? "warn" : "bad");
-        return `<tr>
-          <td class="mono"><b>${esc(p.node)}</b><div class="faint" title="${esc(p.public_key || "")}">${esc((p.public_key || "no wg key").slice(0, 14))}</div></td>
-          <td class="mono">${esc(p.overlay_ip || "—")}</td>
-          <td class="mono">${esc(p.endpoint || "—")}:${esc(p.wg_port || 0)}</td>
-          <td><span class="badge ${sCls}">${esc(p.status || "—")}</span></td>
-        </tr>`;
-      }).join("") : `<tr><td colspan="4" class="empty">No WireGuard mesh peers reported.</td></tr>`;
+    if (mesh) {
+      const meshList = Array.isArray(mesh.peers) ? mesh.peers : [];
+      $("mesh-badge").textContent = mesh._restricted ? "restricted" : `${meshList.length} peer${meshList.length === 1 ? "" : "s"}`;
+      if (mesh._restricted) {
+        setHtmlIfChanged("tbl-mesh", `<tr><td colspan="4" class="empty">Cluster-wide read permission required.</td></tr>`);
+      } else {
+        setHtmlIfChanged("tbl-mesh", meshList.length ? meshList.map(p => {
+          const sCls = p.status === "ready" ? "ok" : (p.status === "cordoned" ? "warn" : "bad");
+          return `<tr>
+            <td class="mono"><b>${esc(p.node)}</b><div class="faint" title="${esc(p.public_key || "")}">${esc((p.public_key || "no wg key").slice(0, 14))}</div></td>
+            <td class="mono">${esc(p.overlay_ip || "—")}</td>
+            <td class="mono">${esc(p.endpoint || "—")}:${esc(p.wg_port || 0)}</td>
+            <td><span class="badge ${sCls}">${esc(p.status || "—")}</span></td>
+          </tr>`;
+        }).join("") : `<tr><td colspan="4" class="empty">No WireGuard mesh peers reported.</td></tr>`);
+      }
     }
 
     // Network Policies
-    const polList = Array.isArray(netpol.policies) ? netpol.policies : [];
-    $("netpol-badge").textContent = netpol._restricted ? "restricted" : `${polList.length} polic${polList.length === 1 ? "y" : "ies"}`;
-    if (netpol._restricted) {
-      $("tbl-netpol").innerHTML = `<tr><td colspan="4" class="empty">Cluster-wide read permission required.</td></tr>`;
-      $("netpol-nft").textContent = "# restricted by RBAC";
-    } else {
-      $("tbl-netpol").innerHTML = polList.length ? polList.map(p => {
-        const allow = (p.allow_from || []).map(a => `<span class="badge mono">${esc(a)}</span>`).join("") || `<span class="faint">deny all</span>`;
-        return `<tr>
-          <td class="mono"><b>${esc(p.name)}</b></td>
-          <td class="mono">${esc(p.namespace)}</td>
-          <td class="mono">${esc(p.target)}</td>
-          <td><div class="chip-list">${allow}</div></td>
-        </tr>`;
-      }).join("") : `<tr><td colspan="4" class="empty">No network policies declared.</td></tr>`;
-      $("netpol-nft").textContent = netpol.nftables || "# no active cluster revision";
+    if (netpol) {
+      const polList = Array.isArray(netpol.policies) ? netpol.policies : [];
+      $("netpol-badge").textContent = netpol._restricted ? "restricted" : `${polList.length} polic${polList.length === 1 ? "y" : "ies"}`;
+      if (netpol._restricted) {
+        setHtmlIfChanged("tbl-netpol", `<tr><td colspan="4" class="empty">Cluster-wide read permission required.</td></tr>`);
+        $("netpol-nft").textContent = "# restricted by RBAC";
+      } else {
+        setHtmlIfChanged("tbl-netpol", polList.length ? polList.map(p => {
+          const allow = (p.allow_from || []).map(a => `<span class="badge mono">${esc(a)}</span>`).join("") || `<span class="faint">deny all</span>`;
+          return `<tr>
+            <td class="mono"><b>${esc(p.name)}</b></td>
+            <td class="mono">${esc(p.namespace)}</td>
+            <td class="mono">${esc(p.target)}</td>
+            <td><div class="chip-list">${allow}</div></td>
+          </tr>`;
+        }).join("") : `<tr><td colspan="4" class="empty">No network policies declared.</td></tr>`);
+        $("netpol-nft").textContent = netpol.nftables || "# no active cluster revision";
+      }
     }
 
     // Federation, Events & Audit
-    renderFederation(federation);
-    lastEvents = Array.isArray(events.events) ? events.events : [];
-    renderEventsTable();
-    lastAudit = Array.isArray(audit.audit) ? audit.audit : [];
-    auditRestricted = !!audit._restricted;
-    renderAuditTable(auditRestricted);
+    if (federation) renderFederation(federation);
+    if (events) {
+      lastEvents = Array.isArray(events.events) ? events.events : [];
+      $("cnt-audit").textContent = String(lastEvents.length);
+      renderEventsTable();
+    }
+    if (audit) {
+      lastAudit = Array.isArray(audit.audit) ? audit.audit : [];
+      auditRestricted = !!audit._restricted;
+      renderAuditTable(auditRestricted);
+    }
   } catch (e) {
     if (e.status === 401) {
       toast("Session expired or unauthorized — please sign in again.");
@@ -2537,6 +2662,12 @@ async function refreshAll() {
       return;
     }
     toast("Refresh error: " + e.message);
+  } finally {
+    refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      if (token && !document.hidden) setTimeout(() => refreshAll(), 0);
+    }
   }
 }
 
@@ -2673,6 +2804,9 @@ $("manifest-editor").addEventListener("input", updateEditorStats);
 $("manifest-editor").addEventListener("keydown", handleEditorKey);
 $("events-filter").addEventListener("input", renderEventsTable);
 $("audit-filter").addEventListener("input", () => renderAuditTable(auditRestricted));
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && token && !isInteractiveBusy()) refreshAll();
+});
 
 syncModeButtons();
 window.KitUI.initTheme("desk_theme");

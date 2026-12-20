@@ -3,12 +3,19 @@
 // instances in parallel with a drain timeout.
 
 use "core/io"
+use "core/sync/atomic"
 use "heap/strings"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
 
 const MaxParallelWorkers: usize = 16
+g_inst_id_seq: atomic.AtomicU32
+
+fn next_instance_id(w: *const WorkloadSpec, replica_idx: i64, hash_prefix: str, ts: i64) str in region {
+  seq := atomic.fetch_add_u32(&g_inst_id_seq, 1, atomic.SeqCst) + 1
+  return strings.format("desk-{}-{}-{}-{}-{}-{}", w.namespace, w.name, replica_idx, hash_prefix, ts, seq)
+}
 
 struct StopTask {
   inst: *const InstanceRecord,
@@ -106,7 +113,7 @@ fn run_launch_task(t: *LaunchTask) {
       namespace: t.w.namespace,
       workload: t.w.name,
       replica_index: t.replica_idx,
-      runtime: runtime_name(t.w.runtime),
+      runtime: effective_runtime_name(t.w),
       container_id: started.runtime_id,
       pid: started.pid,
       pid_start: started.pid_start,
@@ -202,6 +209,9 @@ fn parallel_launch_replicas(
     return .{ ok: false, error: strings.format("{}/{}: {}", w.namespace, w.name, fprep.error) }
   }
   if w.init_cmd.len > 0 {
+    if !allow_host_hooks_for_workload(w) {
+      return .{ ok: false, error: strings.format("refusing host init_cmd for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name) }
+    }
     ir := run_rollout_hook(w.init_cmd, env, w.workdir)
     if !ir.ok {
       return .{ ok: false, error: strings.format("init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output) }
@@ -227,7 +237,7 @@ fn parallel_launch_replicas(
 
     for i in 0..batch_len {
       ridx := indices[offset + i]
-      inst_id := strings.format("desk-{}-{}-{}-{}-{}", w.namespace, w.name, ridx, hash_prefix, ts)
+      inst_id := next_instance_id(w, ridx, hash_prefix, ts)
       log_path := strings.format("{}/logs/{}/{}/{}.log", log_dir, w.namespace, w.name, inst_id)
       tasks[i].w = w
       tasks[i].req = .{
@@ -309,7 +319,7 @@ fn parallel_launch_replicas(
         namespace: w.namespace,
         workload: w.name,
         replica_index: t.replica_idx,
-        runtime: runtime_name(w.runtime),
+        runtime: effective_runtime_name(w),
         container_id: cid_copy,
         pid: t.pid,
         pid_start: t.pid_start,
@@ -413,13 +423,27 @@ fn primary_port(w: *const WorkloadSpec) i64 {
 }
 
 fn launch_replica_opts(store: *const StateStore, w: *const WorkloadSpec, replica_idx: i64, ephemeral_port: bool) InstanceRecord!io.IoErr in region {
+  return try launch_replica_opts_ex(store, w, replica_idx, ephemeral_port, true)
+}
+
+fn launch_replica_opts_ex(
+  store: *const StateStore,
+  w: *const WorkloadSpec,
+  replica_idx: i64,
+  ephemeral_port: bool,
+  run_init: bool,
+) InstanceRecord!io.IoErr in region {
   env := try resolve_workload_env(store, w)
   fprep := prepare_workload_files(store, w, w.spec_hash)
   if fprep.error.len > 0 {
     console.eprintln("{}/{}: {}", w.namespace, w.name, fprep.error)
     fail .InvalidInput
   }
-  if w.init_cmd.len > 0 {
+  if run_init && w.init_cmd.len > 0 {
+    if !allow_host_hooks_for_workload(w) {
+      console.eprintln("refusing host init_cmd for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name)
+      fail .PermissionDenied
+    }
     ir := run_rollout_hook(w.init_cmd, env, w.workdir)
     if !ir.ok {
       console.eprintln("init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output)
@@ -429,7 +453,7 @@ fn launch_replica_opts(store: *const StateStore, w: *const WorkloadSpec, replica
   hash_prefix := w.spec_hash
   if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
   ts := now_unix_secs()
-  inst_id := strings.format("desk-{}-{}-{}-{}-{}", w.namespace, w.name, replica_idx, hash_prefix, ts)
+  inst_id := next_instance_id(w, replica_idx, hash_prefix, ts)
   log_dir := store.state_dir
   if log_dir == ":memory:" || log_dir.len == 0 {
     log_dir = "/tmp/desk-logs"
@@ -471,7 +495,7 @@ fn launch_replica_opts(store: *const StateStore, w: *const WorkloadSpec, replica
     namespace: w.namespace,
     workload: w.name,
     replica_index: replica_idx,
-    runtime: runtime_name(w.runtime),
+    runtime: effective_runtime_name(w),
     container_id: started.runtime_id,
     pid: started.pid,
     pid_start: started.pid_start,
@@ -496,8 +520,13 @@ fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, e
       j_timeout_ns := #cast(i64, w.rollout.ready_timeout_ns)
       if j_timeout_ns <= 0 { j_timeout_ns = 30 * time.Second }
       j_deadline := time.deadline_after(j_timeout_ns)
+      jpoll_ms: i64 = 100
       for {
-        time.sleep(50 * time.Millisecond)
+        time.sleep(jpoll_ms * time.Millisecond)
+        if jpoll_ms < 500 {
+          jpoll_ms *= 2
+          if jpoll_ms > 500 { jpoll_ms = 500 }
+        }
         region scratch {
           insp := runtime_inspect(inst)
           if !insp.running {
@@ -508,7 +537,10 @@ fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, e
             return .{ ok: true, detail: "completed" }
           }
         }
-        if time.deadline_expired(&j_deadline) { return .{ ok: true, detail: "running" } }
+        if time.deadline_expired(&j_deadline) {
+          exit_code.* = -1
+          return .{ ok: false, detail: "job timed out before completing" }
+        }
       }
     }
     // Brief grace check to make sure the process did not crash immediately on startup.
@@ -521,6 +553,7 @@ fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, e
   timeout_ns := #cast(i64, w.rollout.ready_timeout_ns)
   if timeout_ns <= 0 { timeout_ns = 15 * time.Second }
   deadline := time.deadline_after(timeout_ns)
+  poll_ms: i64 = 100
 
   for {
     region scratch {
@@ -533,6 +566,10 @@ fn wait_instance_ready_ex(inst: *const InstanceRecord, w: *const WorkloadSpec, e
         in out { return .{ ok: last.ok, detail: #clone(last.detail) } }
       }
     }
-    time.sleep(150 * time.Millisecond)
+    time.sleep(poll_ms * time.Millisecond)
+    if poll_ms < 500 {
+      poll_ms *= 2
+      if poll_ms > 500 { poll_ms = 500 }
+    }
   }
 }

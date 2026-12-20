@@ -6,6 +6,7 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
 use "std/net/http/evented"
+use "std/process"
 use "std/sync"
 use sq "vendor/sqlite"
 
@@ -163,7 +164,8 @@ fn cp_audit_verify(res: *http.Response, req: *const http.Request, cp: *ControlPl
       try send_json(res, 403, json_err("RBAC denied: cluster-wide admin permission required"))
       return
     }
-    vr := locked_verify_audit_chain(cp)
+    full_verify := parse_query_param(req.target, "full") == "1" || parse_query_param(req.target, "full") == "true"
+    vr := locked_verify_audit_chain_incremental(cp, full_verify)
     if cp.ha.enabled && vr.ok { cp_copy_now(cp) }
     legacy := AuditVerifyResult{ ok: true }
     if cp.ha.enabled && vr.ok {
@@ -228,35 +230,94 @@ struct LiveMetricSnapBuf {
   updated_at: i64,
 }
 
+fn prom_escape_label(s: str) str in region {
+  needs := false
+  for c in s {
+    if c == '\\' || c == '"' || c == '\n' || c == '\r' {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
+  b := strings.make_builder(s.len + 8)
+  for c in s {
+    if c == '\\' {
+      strings.push(&b, "\\\\")
+    } else if c == '"' {
+      strings.push(&b, "\\\"")
+    } else if c == '\n' {
+      strings.push(&b, "\\n")
+    } else if c == '\r' {
+      strings.push(&b, "\\r")
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.text(&b)
+}
+
 // Exposes Prometheus text exposition metrics at `GET /metrics`.
-fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) !io.IoErr {
+// Requires authentication and cluster-wide read RBAC unless `DESK_METRICS_PUBLIC=1`.
+fn cp_metrics(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
+    pub_env := process.environment("DESK_METRICS_PUBLIC") catch ""
+    if pub_env != "1" {
+      auth := auth_subject(req, cp)
+      if !auth.ok {
+        try send_json(res, 401, json_err("unauthorized"))
+        return
+      }
+      if !rbac_permits(cp, &auth, req, "*", "read") {
+        try send_json(res, 403, json_err("RBAC denied: cluster-wide read permission required"))
+        return
+      }
+    }
     nodes := locked_list_nodes(cp)
     assignments := locked_list_assignments(cp)
     sq.checkout(&cp.lock)
     rev_count := count_revisions(cp.store)
     outbox := outbox_depth(cp.store)
+    ignored_cnt := cp.ignored_status_count
     sq.checkin(&cp.lock)
-    sync.lock(&cp.metrics_lock)
-    m_cnt := cp.metrics_cache.items.len
-    sync.unlock(&cp.metrics_lock)
-    metrics_snap := #alloc([]LiveMetricSnapBuf, m_cnt)
+
+    metrics_snap: []LiveMetricSnapBuf
     snap_n: usize = 0
-    if m_cnt > 0 {
+    margin_m: usize = 8
+    for attempt in 0..4 {
       sync.lock(&cp.metrics_lock)
-      take_n := if cp.metrics_cache.items.len < metrics_snap.len { cp.metrics_cache.items.len } else { metrics_snap.len }
-      for i in 0..take_n {
-        m := &cp.metrics_cache.items[i]
-        metrics_snap[i].instance_id_len = copy_str_to_buf(metrics_snap[i].instance_id[..], m.instance_id)
-        metrics_snap[i].node_name_len = copy_str_to_buf(metrics_snap[i].node_name[..], m.node_name)
-        metrics_snap[i].namespace_len = copy_str_to_buf(metrics_snap[i].namespace[..], m.namespace)
-        metrics_snap[i].workload_len = copy_str_to_buf(metrics_snap[i].workload[..], m.workload)
-        metrics_snap[i].cpu_pct = m.cpu_pct
-        metrics_snap[i].mem_mib = m.mem_mib
-        metrics_snap[i].updated_at = m.updated_at
-      }
-      snap_n = take_n
+      m_cnt := cp.metrics_cache.items.len
       sync.unlock(&cp.metrics_lock)
+      if m_cnt == 0 {
+        snap_n = 0
+        break
+      }
+      cap_n := m_cnt + margin_m
+      margin_m *= 2
+      cand := #alloc([]LiveMetricSnapBuf, cap_n)
+      fit := true
+      sync.lock(&cp.metrics_lock)
+      cur_n := cp.metrics_cache.items.len
+      if cur_n > cand.len && attempt < 3 {
+        fit = false
+      } else {
+        take_n := if cur_n < cand.len { cur_n } else { cand.len }
+        for i in 0..take_n {
+          m := &cp.metrics_cache.items[i]
+          cand[i].instance_id_len = copy_str_to_buf(cand[i].instance_id[..], m.instance_id)
+          cand[i].node_name_len = copy_str_to_buf(cand[i].node_name[..], m.node_name)
+          cand[i].namespace_len = copy_str_to_buf(cand[i].namespace[..], m.namespace)
+          cand[i].workload_len = copy_str_to_buf(cand[i].workload[..], m.workload)
+          cand[i].cpu_pct = m.cpu_pct
+          cand[i].mem_mib = m.mem_mib
+          cand[i].updated_at = m.updated_at
+        }
+        snap_n = take_n
+      }
+      sync.unlock(&cp.metrics_lock)
+      if fit {
+        metrics_snap = cand
+        break
+      }
     }
 
     ready_n: usize = 0
@@ -285,7 +346,7 @@ fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane)
     strings.push_format(&b, "desk_instances_healthy {}\n", healthy_i)
     strings.push_format(&b, "desk_revisions_total {}\n", rev_count)
     strings.push(&b, "# HELP desk_ignored_heartbeat_statuses_total Heartbeat statuses dropped because the reporting node was not assigned the instance\n# TYPE desk_ignored_heartbeat_statuses_total counter\n")
-    strings.push_format(&b, "desk_ignored_heartbeat_statuses_total {}\n", cp.ignored_status_count)
+    strings.push_format(&b, "desk_ignored_heartbeat_statuses_total {}\n", ignored_cnt)
     leader_val: i64 = if cp.ha.enabled && !ha_is_leader(&cp.ha) { 0 } else { 1 }
     strings.push_format(&b, "desk_ha_is_leader {}\n", leader_val)
     strings.push(&b, "# HELP desk_ha_outbox_depth Shared writes (token revocations, secrets) made on this replica and not yet in PostgreSQL\n# TYPE desk_ha_outbox_depth gauge\n")
@@ -294,19 +355,19 @@ fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane)
       strings.push(&b, "# HELP desk_instance_cpu_percent Live container/process CPU percent\n# TYPE desk_instance_cpu_percent gauge\n")
       for i in 0..snap_n {
         m := &metrics_snap[i]
-        ns_s := #cast(str, m.namespace[..m.namespace_len])
-        wl_s := #cast(str, m.workload[..m.workload_len])
-        iid_s := #cast(str, m.instance_id[..m.instance_id_len])
-        node_s := #cast(str, m.node_name[..m.node_name_len])
+        ns_s := prom_escape_label(#cast(str, m.namespace[..m.namespace_len]))
+        wl_s := prom_escape_label(#cast(str, m.workload[..m.workload_len]))
+        iid_s := prom_escape_label(#cast(str, m.instance_id[..m.instance_id_len]))
+        node_s := prom_escape_label(#cast(str, m.node_name[..m.node_name_len]))
         strings.push_format(&b, "desk_instance_cpu_percent{{namespace=\"{}\",workload=\"{}\",instance=\"{}\",node=\"{}\"}} {}\n", ns_s, wl_s, iid_s, node_s, m.cpu_pct)
       }
       strings.push(&b, "# HELP desk_instance_memory_mib Live container/process resident memory MiB\n# TYPE desk_instance_memory_mib gauge\n")
       for i in 0..snap_n {
         m := &metrics_snap[i]
-        ns_s := #cast(str, m.namespace[..m.namespace_len])
-        wl_s := #cast(str, m.workload[..m.workload_len])
-        iid_s := #cast(str, m.instance_id[..m.instance_id_len])
-        node_s := #cast(str, m.node_name[..m.node_name_len])
+        ns_s := prom_escape_label(#cast(str, m.namespace[..m.namespace_len]))
+        wl_s := prom_escape_label(#cast(str, m.workload[..m.workload_len]))
+        iid_s := prom_escape_label(#cast(str, m.instance_id[..m.instance_id_len]))
+        node_s := prom_escape_label(#cast(str, m.node_name[..m.node_name_len]))
         strings.push_format(&b, "desk_instance_memory_mib{{namespace=\"{}\",workload=\"{}\",instance=\"{}\",node=\"{}\"}} {}\n", ns_s, wl_s, iid_s, node_s, m.mem_mib)
       }
     }
@@ -317,21 +378,59 @@ fn cp_metrics(res: *http.Response, _req: *const http.Request, cp: *ControlPlane)
   }
 }
 
+fn autoscale_get_last_at_locked(cp: *const ControlPlane, wl_key: str) i64 {
+  for i in 0..cp.autoscale_cooldown_len {
+    c := &cp.autoscale_cooldowns[i]
+    if #cast(str, c.key[..c.key_len]) == wl_key { return c.last_at }
+  }
+  return 0
+}
+
+fn autoscale_set_last_at_locked(cp: *ControlPlane, wl_key: str, now: i64) {
+  for i in 0..cp.autoscale_cooldown_len {
+    c := &cp.autoscale_cooldowns[i]
+    if #cast(str, c.key[..c.key_len]) == wl_key {
+      c.last_at = now
+      return
+    }
+  }
+  slot: usize = cp.autoscale_cooldown_len
+  if slot >= cp.autoscale_cooldowns.len {
+    // Evict oldest entry.
+    oldest: usize = 0
+    for i in 1..cp.autoscale_cooldowns.len {
+      if cp.autoscale_cooldowns[i].last_at < cp.autoscale_cooldowns[oldest].last_at {
+        oldest = i
+      }
+    }
+    slot = oldest
+  } else {
+    cp.autoscale_cooldown_len += 1
+  }
+  cp.autoscale_cooldowns[slot].key_len = copy_str_to_buf(cp.autoscale_cooldowns[slot].key[..], wl_key)
+  cp.autoscale_cooldowns[slot].last_at = now
+}
+
 // Autoscaler pass running OUTSIDE `cp.lock` (planning & scheduling unlocked, committing via
-// `cp_commit_change`).
+// `cp_commit_change`). Tracks cooldown per workload, rotates start index so later workloads are
+// never starved, and enforces merged `max_replicas_per_workload` policy limits.
 fn cp_autoscale_once(cp: *ControlPlane) usize in region {
   rev := locked_latest_revision(cp)
   if rev.id == 0 || rev.canonical_dcf.len == 0 { return 0 }
   loaded := parse_stored_cluster_source(rev.canonical_dcf, "cp_autoscale.dcf")
-  if !loaded.ok { return 0 }
+  if !loaded.ok || loaded.cluster.workloads.len == 0 { return 0 }
   now := now_unix_secs()
   sq.checkout(&cp.lock)
-  last_at := cp.last_autoscale_at
   ttl := cp.cloud_cfg.node_ttl_secs
+  srv_pol := cp.server_policy
+  start_cursor := cp.autoscale_cursor
   sq.checkin(&cp.lock)
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
 
+  base_eff_pol := merge_policies(&loaded.cluster.policies, &srv_pol)
+  w_cnt := loaded.cluster.workloads.len
   changed: usize = 0
+  chosen_idx: usize = 0
   next_loaded := LoadResult{ ok: false }
   sched := ScheduleResult{ ok: false }
   chosen := cp_change_secrets()
@@ -340,10 +439,16 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
   ev_msg := ""
   au_target := ""
   au_detail := ""
-  for w in loaded.cluster.workloads {
+  for step in 0..w_cnt {
+    wi := (start_cursor + step) % w_cnt
+    w := &loaded.cluster.workloads[wi]
     if !w.scale.enabled || w.mode == "daemon" || w.mode == "job" { continue }
     cd := w.scale.cooldown_secs
     if cd <= 0 { cd = 30 }
+    wl_key := strings.format("{}/{}", w.namespace, w.name)
+    sq.checkout(&cp.lock)
+    last_at := autoscale_get_last_at_locked(cp, wl_key)
+    sq.checkin(&cp.lock)
     if last_at > 0 && (now - last_at) < cd { continue }
     total_cpu: u32 = 0
     total_mem: u64 = 0
@@ -364,9 +469,13 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     target := #cast(u32, w.scale.target_cpu)
     if target == 0 { target = 70 }
     mem_t := w.scale.target_memory_mib
+    max_cap := w.scale.max
+    if base_eff_pol.max_replicas_per_workload > 0 && (max_cap == 0 || base_eff_pol.max_replicas_per_workload < max_cap) {
+      max_cap = base_eff_pol.max_replicas_per_workload
+    }
     scale_up := avg_cpu > target || (mem_t > 0 && avg_mem > mem_t)
     scale_down := avg_cpu < target / 2 && (mem_t == 0 || avg_mem < mem_t / 2)
-    desired := if scale_up && w.replicas < w.scale.max {
+    desired := if scale_up && w.replicas < max_cap {
       w.replicas + 1
     } else if scale_down && w.replicas > w.scale.min {
       w.replicas - 1
@@ -374,14 +483,25 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
       w.replicas
     }
     if desired == w.replicas { continue }
+    if base_eff_pol.max_replicas_per_workload > 0 && desired > base_eff_pol.max_replicas_per_workload { continue }
     cand_dcf := set_workload_replicas_dcf(rev.canonical_dcf, w.namespace, w.name, desired)
     if cand_dcf.len == 0 { continue }
     cand := parse_stored_cluster_source(cand_dcf, "cp_autoscale_next.dcf")
     if !cand.ok { continue }
     cs := cp_change_secrets()
     expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, cs, &cand.cluster, false)
-    // Never autoscale past a namespace quota: skip this workload and try the next one.
-    if !expanded.ok || check_namespace_quotas(&expanded.cluster).len > 0 {
+    // Never autoscale past a namespace quota or max_replicas_per_workload policy: skip and try next.
+    blocked := !expanded.ok
+    if !blocked {
+      region scratch {
+        cand_pol := merge_policies(&expanded.cluster.policies, &srv_pol)
+        exceeds_max_rep := cand_pol.max_replicas_per_workload > 0 && desired > cand_pol.max_replicas_per_workload
+        if exceeds_max_rep || check_namespace_quotas(&expanded.cluster).len > 0 {
+          blocked = true
+        }
+      }
+    }
+    if blocked {
       if cs.operator.len > 0 {
         sq.checkout(&cp.lock)
         cp_keep_operator_secrets_locked(cp, cs.operator[..])
@@ -401,10 +521,11 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
       continue
     }
     chosen = cs
+    chosen_idx = wi
     ev_ns = w.namespace
     ev_wl = w.name
     ev_msg = strings.format("cluster autoscale avg_cpu={}% avg_mem={}MiB ({} -> {})", avg_cpu, avg_mem, w.replicas, desired)
-    au_target = strings.format("{}/{}", w.namespace, w.name)
+    au_target = wl_key
     au_detail = strings.format("{}->{} cpu={}% mem={}MiB", w.replicas, desired, avg_cpu, avg_mem)
     next_loaded = cand
     sched = cand_sched
@@ -434,14 +555,42 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
   if cp_commit_change(cp, &plan, nil) != ChangeKept { return 0 }
   sq.checkout(&cp.lock)
   cp.last_autoscale_at = now
+  autoscale_set_last_at_locked(cp, au_target, now)
+  cp.autoscale_cursor = (chosen_idx + 1) % w_cnt
   sq.checkin(&cp.lock)
   return changed
+}
+
+fn cp_read_fed_cache(cp: *ControlPlane) str in region {
+  sync.lock(&cp.fed_lock)
+  fed_len := cp.fed_cache.json.len
+  sync.unlock(&cp.fed_lock)
+  if fed_len == 0 { return "" }
+  fed_buf := #alloc([]u8, fed_len + 256)
+  copied: usize = 0
+  sync.lock(&cp.fed_lock)
+  if cp.fed_cache.json.len > 0 && cp.fed_cache.json.len <= fed_buf.len {
+    copied = copy_str_to_buf(fed_buf[..], cp.fed_cache.json)
+  }
+  sync.unlock(&cp.fed_lock)
+  if copied == 0 { return "" }
+  return #cast(str, fed_buf[..copied])
 }
 
 fn cp_refresh_federation_cache(cp: *ControlPlane) str in region {
   if !cp.has_federation {
     return "{\"configured\":false,\"name\":\"\",\"strategy\":\"\",\"auto_rollback\":false,\"clusters\":[]}"
   }
+  sync.lock(&cp.fed_lock)
+  if cp.fed_refreshing {
+    sync.unlock(&cp.fed_lock)
+    cached := cp_read_fed_cache(cp)
+    if cached.len > 0 { return cached }
+    return "{\"configured\":true,\"name\":\"\",\"strategy\":\"\",\"auto_rollback\":false,\"clusters\":[]}"
+  }
+  cp.fed_refreshing = true
+  sync.unlock(&cp.fed_lock)
+
   fresh := probe_federation_json(&cp.federation, cp.token)
   next := CpFedCache{ at: now_unix_secs() }
   in next.mem {
@@ -450,6 +599,7 @@ fn cp_refresh_federation_cache(cp: *ControlPlane) str in region {
   sync.lock(&cp.fed_lock)
   old := #take(&cp.fed_cache)
   cp.fed_cache = #take(&next)
+  cp.fed_refreshing = false
   sync.unlock(&cp.fed_lock)
   _ = &old
   return fresh
@@ -471,22 +621,17 @@ fn cp_federation(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       return
     }
     force_refresh := parse_query_param(req.target, "refresh") == "1"
-    if !force_refresh {
-      sync.lock(&cp.fed_lock)
-      fed_len := cp.fed_cache.json.len
-      sync.unlock(&cp.fed_lock)
-      if fed_len > 0 {
-        fed_buf := #alloc([]u8, fed_len + 256)
-        copied: usize = 0
-        sync.lock(&cp.fed_lock)
-        if cp.fed_cache.json.len > 0 && cp.fed_cache.json.len <= fed_buf.len {
-          copied = copy_str_to_buf(fed_buf[..], cp.fed_cache.json)
-        }
-        sync.unlock(&cp.fed_lock)
-        if copied > 0 {
-          try send_json(res, 200, #cast(str, fed_buf[..copied]))
-          return
-        }
+    now := now_unix_secs()
+    sync.lock(&cp.fed_lock)
+    has_cached := cp.fed_cache.json.len > 0
+    recent := has_cached && cp.fed_cache.at > 0 && (now - cp.fed_cache.at) < 5
+    sync.unlock(&cp.fed_lock)
+    // Always serve cached response when `!force_refresh` or when `?refresh=1` is within the 5s rate limit.
+    if has_cached && (!force_refresh || recent) {
+      cached := cp_read_fed_cache(cp)
+      if cached.len > 0 {
+        try send_json(res, 200, cached)
+        return
       }
     }
     fresh := cp_refresh_federation_cache(cp)

@@ -19,9 +19,13 @@ pub enum UiTab {
   Events,
 }
 
+const MaxTuiLogTailBytes: usize = 64 * 1024
+const PollInvalid: i16 = 32
+
 pub struct UiState {
   tab: UiTab,
   cursor: usize,
+  scroll_offset: usize,
   show_detail: bool,
   show_logs: bool,
   filtering: bool,
@@ -38,6 +42,98 @@ fn row_matches_filter(ui: *const UiState, haystack: str) bool {
   q := filter_text(ui)
   if q.len == 0 { return true }
   return strings.contains(haystack, q)
+}
+
+// Strips ANSI CSI/OSC/DCS/2-byte escape sequences and C0/C1 control characters from untrusted
+// cluster text before writing it to the terminal.
+fn sanitize_tui_text(s: str, keep_newlines: bool) str in region {
+  needs := false
+  for i in 0..s.len {
+    b := s[i]
+    if b == '\n' && keep_newlines { continue }
+    if b < 0x20 || b == 0x7f || b == 0xc2 || (b >= 0x80 && b <= 0x9f) {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
+  b := strings.make_builder(s.len)
+  i: usize = 0
+  for i < s.len {
+    c := s[i]
+    if c == 0x1b {
+      i += 1
+      if i >= s.len { break }
+      nxt := s[i]
+      if nxt == '[' {
+        i += 1
+        for i < s.len && !(s[i] >= 0x40 && s[i] <= 0x7e) { i += 1 }
+        if i < s.len { i += 1 }
+      } else if nxt == ']' || nxt == 'P' || nxt == 'X' || nxt == '^' || nxt == '_' {
+        i += 1
+        for i < s.len {
+          if s[i] == 0x07 {
+            i += 1
+            break
+          }
+          if s[i] == 0x1b && i + 1 < s.len && s[i + 1] == '\\' {
+            i += 2
+            break
+          }
+          i += 1
+        }
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if c == 0xc2 && i + 1 < s.len && s[i + 1] >= 0x80 && s[i + 1] <= 0x9f {
+      c1 := s[i + 1]
+      i += 2
+      if c1 == 0x9b {
+        for i < s.len && !(s[i] >= 0x40 && s[i] <= 0x7e) { i += 1 }
+        if i < s.len { i += 1 }
+      } else if c1 == 0x9d {
+        for i < s.len {
+          if s[i] == 0x07 {
+            i += 1
+            break
+          }
+          if s[i] == 0x1b && i + 1 < s.len && s[i + 1] == '\\' {
+            i += 2
+            break
+          }
+          if s[i] == 0xc2 && i + 1 < s.len && s[i + 1] == 0x9c {
+            i += 2
+            break
+          }
+          i += 1
+        }
+      }
+      continue
+    }
+    if c >= 0x80 && c <= 0x9f {
+      i += 1
+      continue
+    }
+    if c == '\n' && keep_newlines {
+      strings.push_byte(&b, '\n')
+      i += 1
+      continue
+    }
+    if c == '\t' {
+      strings.push_byte(&b, ' ')
+      i += 1
+      continue
+    }
+    if c < 0x20 || c == 0x7f {
+      i += 1
+      continue
+    }
+    strings.push_byte(&b, c)
+    i += 1
+  }
+  return strings.text(&b)
 }
 
 fn tab_count(tab: UiTab, snap: *const ClusterSnapshot) usize {
@@ -73,6 +169,58 @@ fn tab_label(tab: UiTab) str {
   }
 }
 
+fn format_tab_row(snap: *const ClusterSnapshot, tab: UiTab, idx: usize) str in region {
+  raw: str = ""
+  case tab {
+    .Workloads => {
+      w := &snap.workloads[idx]
+      raw = strings.format("  {}/{}  [{}]  {}/{}  port={}", w.namespace, w.name, w.runtime, w.ready, w.desired, w.port)
+    }
+    .Instances => {
+      iv := &snap.instances[idx]
+      hl := if iv.healthy { "yes" } else { "no" }
+      raw = strings.format("  {}  node={}  {}  healthy={}  port={}  cpu={}%  mem={}MiB", iv.id, iv.node, instance_status_text(iv), hl, iv.port, iv.cpu_pct, iv.mem_mib)
+    }
+    .Nodes => {
+      n := &snap.nodes[idx]
+      raw = strings.format("  {}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
+    }
+    .Resources => {
+      cr := &snap.resources[idx]
+      raw = strings.format("  {}  {}/{}  [{}]  {} — {}", cr.namespace, cr.kind, cr.name, cr.phase, cr.children_dcf, cr.message)
+    }
+    .Dns => {
+      d := &snap.dns[idx]
+      raw = strings.format("  {}  ->  {}:{}", d.fqdn, d.address, d.port)
+    }
+    .Events => {
+      ev := &snap.events[idx]
+      raw = strings.format("  {}/{}  [{}]  {}", ev.namespace, ev.workload, ev.kind, ev.message)
+    }
+  }
+  return sanitize_tui_text(raw, false)
+}
+
+// Builds the list of snapshot indices matching the active `/` filter for the active tab.
+fn filtered_tab_indices(snap: *const ClusterSnapshot, ui: *const UiState) []usize in region out {
+  total := tab_count(ui.tab, snap)
+  indices: [..]usize
+  #reserve(&indices, total)
+  if ui.filter_len == 0 {
+    for i in 0..total { #push(&indices, i) }
+    return indices[..]
+  }
+  for i in 0..total {
+    region row_mem {
+      line := format_tab_row(snap, ui.tab, i)
+      if row_matches_filter(ui, line) {
+        in out { #push(&indices, i) }
+      }
+    }
+  }
+  return indices[..]
+}
+
 fn append_tab_chip(b: *strings.Builder, key: str, label: str, count: usize, active: bool) in region {
   if active {
     strings.push_format(b, "\x1b[1;30;46m {}:{} ({}) \x1b[0m ", key, label, count)
@@ -83,12 +231,18 @@ fn append_tab_chip(b: *strings.Builder, key: str, label: str, count: usize, acti
 
 // Renders a full terminal frame for the current snapshot & UI state.
 pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize, rows: usize, ansi: bool) str in region {
-  count := tab_count(ui.tab, snap)
+  total := tab_count(ui.tab, snap)
+  filtered := filtered_tab_indices(snap, ui)
+  count := filtered.len
   if count == 0 {
     ui.cursor = 0
+    ui.scroll_offset = 0
   } else if ui.cursor >= count {
     ui.cursor = count - 1
   }
+
+  cname := sanitize_tui_text(snap.cluster_name, false)
+  mode_s := sanitize_tui_text(snap.mode, false)
 
   b := strings.Builder{}
   if ansi {
@@ -97,9 +251,9 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
       &b,
       strings.format(
         "\x1b[1;36m DESK \x1b[0m \x1b[1m{}\x1b[0m  rev={}  mode={}  nodes={}\n",
-        snap.cluster_name,
+        cname,
         snap.revision,
-        snap.mode,
+        mode_s,
         snap.nodes.len,
       ),
     )
@@ -115,9 +269,9 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
       &b,
       strings.format(
         "DESK  cluster={}  rev={}  mode={}  nodes={}\n",
-        snap.cluster_name,
+        cname,
         snap.revision,
-        snap.mode,
+        mode_s,
         snap.nodes.len,
       ),
     )
@@ -141,116 +295,81 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
   for _ in 0..div_w { strings.push(&b, "-") }
   strings.push(&b, "\n")
 
-  // Main table body
+  // Main table body with viewport scrolling
   max_rows: usize = if rows > 10 { rows - 8 } else { 16 }
   if ui.show_detail || ui.show_logs {
     if max_rows > 8 { max_rows = max_rows / 2 }
   }
+  if max_rows == 0 { max_rows = 1 }
 
-  case ui.tab {
-    .Workloads => {
-      strings.push(&b, "  NAMESPACE/WORKLOAD        RUNTIME     READY   PORT\n")
-      if snap.workloads.len == 0 {
-        strings.push(&b, "  (no workloads)\n")
-      }
-      for i in 0..snap.workloads.len {
-        if i >= max_rows { break }
-        w := &snap.workloads[i]
-        line := strings.format("  {}/{}  [{}]  {}/{}  port={}", w.namespace, w.name, w.runtime, w.ready, w.desired, w.port)
-        if !row_matches_filter(ui, line) { continue }
-        append_row(&b, line, i == ui.cursor, ansi)
-      }
+  if count > 0 {
+    if ui.cursor < ui.scroll_offset {
+      ui.scroll_offset = ui.cursor
+    } else if ui.cursor >= ui.scroll_offset + max_rows {
+      ui.scroll_offset = ui.cursor - max_rows + 1
     }
-    .Instances => {
-      strings.push(&b, "  INSTANCE                               NODE       STATUS    HEALTHY  PORT    CPU    MEM\n")
-      if snap.instances.len == 0 {
-        strings.push(&b, "  (no instances)\n")
-      }
-      for i in 0..snap.instances.len {
-        if i >= max_rows { break }
-        iv := &snap.instances[i]
-        hl := if iv.healthy { "yes" } else { "no" }
-        line := strings.format("  {}  node={}  {}  healthy={}  port={}  cpu={}%  mem={}MiB", iv.id, iv.node, instance_status_text(iv), hl, iv.port, iv.cpu_pct, iv.mem_mib)
-        if !row_matches_filter(ui, line) { continue }
-        append_row(&b, line, i == ui.cursor, ansi)
-      }
-    }
-    .Nodes => {
-      strings.push(&b, "  NODE              ADDRESS         STATUS   CAPACITY\n")
-      if snap.nodes.len == 0 {
-        strings.push(&b, "  (no registered worker nodes — running in single-node mode)\n")
-      }
-      for i in 0..snap.nodes.len {
-        if i >= max_rows { break }
-        n := &snap.nodes[i]
-        line := strings.format("  {}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
-        append_row(&b, line, i == ui.cursor, ansi)
-      }
-    }
-    .Resources => {
-      strings.push(&b, "  NAMESPACE  KIND/NAME              PHASE   CHILDREN / MESSAGE\n")
-      if snap.resources.len == 0 {
-        strings.push(&b, "  (no custom resources)\n")
-      }
-      for i in 0..snap.resources.len {
-        if i >= max_rows { break }
-        cr := &snap.resources[i]
-        line := strings.format("  {}  {}/{}  [{}]  {} — {}", cr.namespace, cr.kind, cr.name, cr.phase, cr.children_dcf, cr.message)
-        append_row(&b, line, i == ui.cursor, ansi)
-      }
-    }
-    .Dns => {
-      strings.push(&b, "  FQDN                                 ENDPOINT\n")
-      if snap.dns.len == 0 {
-        strings.push(&b, "  (no DNS records)\n")
-      }
-      for i in 0..snap.dns.len {
-        if i >= max_rows { break }
-        d := &snap.dns[i]
-        line := strings.format("  {}  ->  {}:{}", d.fqdn, d.address, d.port)
-        append_row(&b, line, i == ui.cursor, ansi)
-      }
-    }
-    .Events => {
-      strings.push(&b, "  NAMESPACE/TARGET      KIND        MESSAGE\n")
-      if snap.events.len == 0 {
-        strings.push(&b, "  (no recent events)\n")
-      }
-      for i in 0..snap.events.len {
-        if i >= max_rows { break }
-        ev := &snap.events[i]
-        line := strings.format("  {}/{}  [{}]  {}", ev.namespace, ev.workload, ev.kind, ev.message)
-        append_row(&b, line, i == ui.cursor, ansi)
-      }
+    if ui.scroll_offset >= count {
+      ui.scroll_offset = 0
     }
   }
 
-  // Optional detail / logs inspector drawer
+  case ui.tab {
+    .Workloads => { strings.push(&b, "  NAMESPACE/WORKLOAD        RUNTIME     READY   PORT\n") }
+    .Instances => { strings.push(&b, "  INSTANCE                               NODE       STATUS    HEALTHY  PORT    CPU    MEM\n") }
+    .Nodes => { strings.push(&b, "  NODE              ADDRESS         STATUS   CAPACITY\n") }
+    .Resources => { strings.push(&b, "  NAMESPACE  KIND/NAME              PHASE   CHILDREN / MESSAGE\n") }
+    .Dns => { strings.push(&b, "  FQDN                                 ENDPOINT\n") }
+    .Events => { strings.push(&b, "  NAMESPACE/TARGET      KIND        MESSAGE\n") }
+  }
+
+  if count == 0 {
+    if total > 0 && ui.filter_len > 0 {
+      strings.push(&b, "  (no matching rows)\n")
+    } else {
+      case ui.tab {
+        .Workloads => { strings.push(&b, "  (no workloads)\n") }
+        .Instances => { strings.push(&b, "  (no instances)\n") }
+        .Nodes => { strings.push(&b, "  (no registered worker nodes — running in single-node mode)\n") }
+        .Resources => { strings.push(&b, "  (no custom resources)\n") }
+        .Dns => { strings.push(&b, "  (no DNS records)\n") }
+        .Events => { strings.push(&b, "  (no recent events)\n") }
+      }
+    }
+  } else {
+    end_idx := ui.scroll_offset + max_rows
+    if end_idx > count { end_idx = count }
+    for vi in ui.scroll_offset..end_idx {
+      line := format_tab_row(snap, ui.tab, filtered[vi])
+      append_row(&b, line, vi == ui.cursor, ansi)
+    }
+  }
+
+  // Optional detail / logs inspector drawer (resolved through the filtered selection)
   if ui.show_detail && count > 0 {
     strings.push(&b, "\n--- Detail ---\n")
-    target := selected_describe_target(snap, ui)
+    target := selected_describe_target(snap, ui.tab, filtered[ui.cursor])
     if target.len > 0 {
-      strings.push(&b, format_describe(snap, target))
+      strings.push(&b, sanitize_tui_text(format_describe(snap, target), true))
     }
   } else if ui.show_logs && count > 0 {
     strings.push(&b, "\n--- Logs (tail 12) ---\n")
-    log_text := selected_log_tail(snap, ui)
+    log_text := selected_log_tail(snap, ui.tab, filtered[ui.cursor])
     if log_text.len == 0 {
       strings.push(&b, "(no local log output available for selected item)\n")
     } else {
-      strings.push(&b, log_text)
+      strings.push(&b, sanitize_tui_text(log_text, true))
     }
   }
 
   // Footer help bar
   strings.push(&b, "\n")
   if ui.filtering {
-    strings.push_format(&b, "Filter: /{}_  (Enter apply, Esc clear)\n", filter_text(ui))
+    strings.push_format(&b, "Filter: /{}_  (Enter apply, Esc clear)\n", sanitize_tui_text(filter_text(ui), false))
   } else if ui.filter_len > 0 {
-    strings.push_format(&b, "Active filter: '{}'  (/ edit, Esc clear)\n", filter_text(ui))
+    strings.push_format(&b, "Active filter: '{}'  (/ edit, Esc clear)\n", sanitize_tui_text(filter_text(ui), false))
   }
   if ui.status_msg.len > 0 {
-    strings.push_format(&b, "Status: {}\n", ui.status_msg)
+    strings.push_format(&b, "Status: {}\n", sanitize_tui_text(ui.status_msg, false))
   }
   if ansi {
     strings.push(&b, "\x1b[7m [1-6/Tab] View  [j/k] Move  [Enter/d] Describe  [l] Logs  [/] Filter  [+/-] Scale  [R] Restart  [b] Rollback  [q] Quit \x1b[0m")
@@ -280,26 +399,26 @@ fn append_row(b: *strings.Builder, line: str, selected: bool, ansi: bool) in reg
   }
 }
 
-fn selected_describe_target(snap: *const ClusterSnapshot, ui: *const UiState) str in region {
-  case ui.tab {
+fn selected_describe_target(snap: *const ClusterSnapshot, tab: UiTab, real_idx: usize) str in region {
+  case tab {
     .Workloads => {
-      if ui.cursor < snap.workloads.len {
-        w := &snap.workloads[ui.cursor]
+      if real_idx < snap.workloads.len {
+        w := &snap.workloads[real_idx]
         return strings.format("{}/{}", w.namespace, w.name)
       }
     }
     .Instances => {
-      if ui.cursor < snap.instances.len {
-        iv := &snap.instances[ui.cursor]
+      if real_idx < snap.instances.len {
+        iv := &snap.instances[real_idx]
         return strings.format("{}/{}", iv.namespace, iv.workload)
       }
     }
     .Nodes => {
-      if ui.cursor < snap.nodes.len { return strings.format("node/{}", snap.nodes[ui.cursor].name) }
+      if real_idx < snap.nodes.len { return strings.format("node/{}", snap.nodes[real_idx].name) }
     }
     .Resources => {
-      if ui.cursor < snap.resources.len {
-        cr := &snap.resources[ui.cursor]
+      if real_idx < snap.resources.len {
+        cr := &snap.resources[real_idx]
         return strings.format("{}/{}", cr.kind, cr.name)
       }
     }
@@ -308,15 +427,15 @@ fn selected_describe_target(snap: *const ClusterSnapshot, ui: *const UiState) st
   return ""
 }
 
-fn selected_log_tail(snap: *const ClusterSnapshot, ui: *const UiState) str in region {
+fn selected_log_tail(snap: *const ClusterSnapshot, tab: UiTab, real_idx: usize) str in region {
   log_path: str = ""
-  case ui.tab {
+  case tab {
     .Instances => {
-      if ui.cursor < snap.instances.len { log_path = snap.instances[ui.cursor].log_path }
+      if real_idx < snap.instances.len { log_path = snap.instances[real_idx].log_path }
     }
     .Workloads => {
-      if ui.cursor < snap.workloads.len {
-        w := &snap.workloads[ui.cursor]
+      if real_idx < snap.workloads.len {
+        w := &snap.workloads[real_idx]
         for iv in snap.instances {
           if iv.namespace == w.namespace && iv.workload == w.name && iv.log_path.len > 0 {
             log_path = iv.log_path
@@ -328,13 +447,34 @@ fn selected_log_tail(snap: *const ClusterSnapshot, ui: *const UiState) str in re
     _ => {}
   }
   if log_path.len == 0 || !fs.exists(log_path) { return "" }
-  raw := fs.read_text(log_path) catch { return "" }
+  f := fs.open(log_path) catch { return "" }
+  defer fs.close(&f)
+  size := fs.seek(&f, 0, fs.SeekEnd) catch 0
+  start: usize = if size > MaxTuiLogTailBytes { size - MaxTuiLogTailBytes } else { 0 }
+  _ = fs.seek(&f, #cast(isize, start), fs.SeekStart) catch 0
+  buf := #alloc([]u8, MaxTuiLogTailBytes)
+  used: usize = 0
+  for used < buf.len {
+    n := fs.read(&f, buf[used..]) catch 0
+    if n == 0 { break }
+    used += n
+  }
+  raw := #cast(str, buf[..used])
+  if start > 0 {
+    nl := strings.find_byte(raw, '\n') catch raw.len
+    if nl + 1 < raw.len { raw = raw[nl + 1..] }
+  }
   return tail_text_lines(raw, 12)
+}
+
+nocopy struct TuiSnapHolder {
+  mem: region,
+  snap: ClusterSnapshot,
 }
 
 // Runs the interactive `desk ui` TUI (or prints one snapshot frame when `once == true` or non-TTY).
 pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool) !io.IoErr {
-  ui := UiState{ tab: .Workloads, cursor: 0, show_detail: false, show_logs: false }
+  ui := UiState{ tab: .Workloads, cursor: 0, scroll_offset: 0, show_detail: false, show_logs: false }
 
   if once || !terminal.is_attached(0) || !terminal.is_attached(1) {
     region {
@@ -363,26 +503,86 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
   stdin_file := fs.adopt_handle(0)
   stdout_file := fs.adopt_handle(1)
 
+  holder := TuiSnapHolder{}
+  need_refresh := true
+  need_redraw := true
+  next_refresh := time.deadline_after(0)
+
   for {
-    region frame_mem {
-      snap := fetch_snapshot(store, server_url, token)
-      default_sz := terminal.Size{ columns: 100, rows: 30 }
-      sz := terminal.size(1) catch default_sz
-      frame := render_tui_frame(&snap, &ui, sz.columns, sz.rows, true)
-      io.write_str(fs.writer(&stdout_file), frame) catch {}
+    if need_refresh || time.deadline_expired(&next_refresh) {
+      next_holder := TuiSnapHolder{}
+      in next_holder.mem {
+        next_holder.snap = fetch_snapshot(store, server_url, token)
+      }
+      holder = #take(&next_holder)
+      need_refresh = false
+      need_redraw = true
+      next_refresh = time.deadline_after(time.Second)
     }
 
-    // Wait up to 1s for keyboard input, then auto-refresh.
+    if need_redraw {
+      write_ok := true
+      region frame_mem {
+        default_sz := terminal.Size{ columns: 100, rows: 30 }
+        sz := terminal.size(1) catch default_sz
+        frame := render_tui_frame(&holder.snap, &ui, sz.columns, sz.rows, true)
+        io.write_str(fs.writer(&stdout_file), frame) catch {
+          write_ok = false
+        }
+      }
+      if !write_ok { break }
+      need_redraw = false
+    }
+
+    // Wait up to remaining refresh budget for keyboard input.
+    wait_ns := time.deadline_remaining(&next_refresh)
+    if wait_ns <= 0 {
+      need_refresh = true
+      continue
+    }
     fds: [1]socket.PollDescriptor = [
       .{ descriptor: 0, events: socket.PollReadable },
     ]
-    ready := socket.poll(fds[..], time.Second) catch 0
-    if ready == 0 || !socket.poll_has(&fds[0], socket.PollReadable) { continue }
+    poll_retry := false
+    poll_stop := false
+    ready := socket.poll(fds[..], wait_ns) catch err {
+      case err {
+        .Interrupted => { poll_retry = true }
+        _ => { poll_stop = true }
+      }
+      break 0
+    }
+    if poll_stop { break }
+    if poll_retry {
+      need_redraw = true
+      continue
+    }
+    if ready == 0 {
+      need_refresh = true
+      continue
+    }
+    if socket.poll_has(&fds[0], socket.PollError | PollInvalid) { break }
+    if socket.poll_has(&fds[0], socket.PollHangup) && !socket.poll_has(&fds[0], socket.PollReadable) { break }
+    if !socket.poll_has(&fds[0], socket.PollReadable) { continue }
 
     buf: [32]u8
-    n := fs.read(&stdin_file, buf[..]) catch 0
+    read_retry := false
+    read_stop := false
+    n := fs.read(&stdin_file, buf[..]) catch err {
+      case err {
+        .Interrupted, .WouldBlock => { read_retry = true }
+        _ => { read_stop = true }
+      }
+      break 0
+    }
+    if read_stop { break }
+    if read_retry {
+      need_redraw = true
+      continue
+    }
     if n == 0 { break }
     key := terminal.key_decode(buf[..n])
+    need_redraw = true
 
     case key.kind {
       .Up => {
@@ -403,8 +603,12 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
         if ui.filtering {
           ui.filtering = false
           ui.filter_len = 0
+          ui.cursor = 0
+          ui.scroll_offset = 0
         } else if ui.filter_len > 0 {
           ui.filter_len = 0
+          ui.cursor = 0
+          ui.scroll_offset = 0
         } else if ui.show_detail || ui.show_logs {
           ui.show_detail = false
           ui.show_logs = false
@@ -419,9 +623,13 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
             ui.filtering = false
           } else if (cp == 127 || cp == 8) && ui.filter_len > 0 {
             ui.filter_len -= 1
+            ui.cursor = 0
+            ui.scroll_offset = 0
           } else if cp >= 32 && cp < 127 && ui.filter_len < 63 {
             ui.filter_buf[ui.filter_len] = #cast(u8, cp)
             ui.filter_len += 1
+            ui.cursor = 0
+            ui.scroll_offset = 0
           }
           continue
         }
@@ -435,30 +643,37 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
         if cp == '\t' {
           ui.tab = next_tab(ui.tab)
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '1' {
           ui.tab = .Workloads
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '2' {
           ui.tab = .Instances
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '3' {
           ui.tab = .Nodes
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '4' {
           ui.tab = .Resources
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '5' {
           ui.tab = .Dns
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '6' {
           ui.tab = .Events
           ui.cursor = 0
+          ui.scroll_offset = 0
         }
         if cp == '\r' || cp == '\n' || cp == 'd' {
           ui.show_detail = !ui.show_detail
@@ -477,21 +692,23 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
               } else {
                 ui.status_msg = "rollback failed"
               }
+              need_refresh = true
             } else if cp == 'R' {
-              snap_cur := collect_local_snapshot(store)
-              if ui.tab == .Workloads && ui.cursor < snap_cur.workloads.len {
-                w := &snap_cur.workloads[ui.cursor]
+              filtered := filtered_tab_indices(&holder.snap, &ui)
+              if ui.tab == .Workloads && ui.cursor < filtered.len {
+                w := &holder.snap.workloads[filtered[ui.cursor]]
                 rr := restart_workload(store, w.namespace, w.name)
                 if rr.ok {
                   ui.status_msg = "restarted selected workload"
                 } else {
                   ui.status_msg = "restart failed"
                 }
+                need_refresh = true
               }
             } else if cp == '+' || cp == '-' {
-              snap_cur := collect_local_snapshot(store)
-              if ui.tab == .Workloads && ui.cursor < snap_cur.workloads.len {
-                sel := &snap_cur.workloads[ui.cursor]
+              filtered := filtered_tab_indices(&holder.snap, &ui)
+              if ui.tab == .Workloads && ui.cursor < filtered.len {
+                sel := &holder.snap.workloads[filtered[ui.cursor]]
                 desired := sel.desired
                 if cp == '+' {
                   desired += 1
@@ -504,6 +721,7 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
                 } else {
                   ui.status_msg = "scale failed"
                 }
+                need_refresh = true
               }
             }
           }

@@ -3,6 +3,8 @@
 // exponential restart backoff.
 
 use "heap/strings"
+use "std/process"
+use "std/sync"
 use "std/time"
 use sq "vendor/sqlite"
 
@@ -124,7 +126,7 @@ fn schedule_alert_url(store: *const StateStore) str {
   return store.audit_webhook_url
 }
 
-// `desk dev`: claims, runs (on this machine, with the workload's env and secrets) and records
+// `desk dev`: claims, runs (with the workload's env and secrets) and records
 // every schedule run due in [since_unix, now_unix]; `desk dev` passes its start time as
 // `since_unix`. Returns how many ran. `desk server` claims the same way but has an agent run
 // the command (cp_cron_tick).
@@ -132,7 +134,50 @@ pub fn run_due_schedules(store: *const StateStore, cluster: *const ClusterSpec, 
   due := claim_due_schedules(store, cluster, now_unix, since_unix, claim_schedule_run_in_store, nil)
   for d in due {
     region scratch {
-      env := resolve_workload_env(store, d.spec) catch d.spec.env
+      env_failed := false
+      no_env: []KvPair
+      env := resolve_workload_env(store, d.spec) catch {
+        env_failed = true
+        break no_env
+      }
+      if env_failed {
+        msg := record_schedule_result(store, d.run_id, d.namespace, d.workload, d.name, false, -1, "failed to resolve workload secrets/env")
+        alert_schedule_failure(schedule_alert_url(store), d.namespace, d.workload, d.name, msg)
+        continue
+      }
+      if d.spec.runtime != .Process || d.spec.security.sandbox == "firecracker" {
+        // Execute inside a running container instance if available; never silently fall back
+        // to unsandboxed host execution without explicit DESK_ALLOW_HOST_HOOKS=1.
+        insts := list_workload_instances(store, d.namespace, d.workload) catch []
+        target: *const InstanceRecord = nil
+        for i in 0..insts.len {
+          if insts[i].status == "running" && instance_in_container(&insts[i]) {
+            target = &insts[i]
+            break
+          }
+        }
+        if target != nil {
+          empty_cap := process.Captured{}
+          cap := runtime_exec(target, d.cmd) catch empty_cap
+          ok := cap.exit.finished && cap.exit.code == 0
+          ec: i64 = if cap.exit.finished { cap.exit.code } else if cap.timed_out { 124 } else { -1 }
+          out_str := if cap.errors.len > 0 && cap.output.len > 0 {
+            strings.format("{}{}", process.output_str(&cap), process.errors_str(&cap))
+          } else if cap.output.len > 0 {
+            process.output_str(&cap)
+          } else {
+            process.errors_str(&cap)
+          }
+          msg := record_schedule_result(store, d.run_id, d.namespace, d.workload, d.name, ok, ec, out_str)
+          alert_schedule_failure(schedule_alert_url(store), d.namespace, d.workload, d.name, msg)
+          continue
+        }
+        if !allow_host_hooks_for_workload(d.spec) {
+          msg := record_schedule_result(store, d.run_id, d.namespace, d.workload, d.name, false, -1, "refusing host cron schedule for sandboxed workload without a running container (or DESK_ALLOW_HOST_HOOKS=1)")
+          alert_schedule_failure(schedule_alert_url(store), d.namespace, d.workload, d.name, msg)
+          continue
+        }
+      }
       hr := run_rollout_hook(d.cmd, env, d.spec.workdir)
       msg := record_schedule_result(store, d.run_id, d.namespace, d.workload, d.name, hr.ok, hr.exit_code, hr.output)
       alert_schedule_failure(schedule_alert_url(store), d.namespace, d.workload, d.name, msg)
@@ -157,71 +202,202 @@ pub fn check_dial_secret_rotations_once(store: *const StateStore, cluster: *cons
         continue
       }
       if prev == fp { continue }
-      put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
       msg := strings.format("dial:// secret rotated ({} -> {}); rolling restart triggered", prev, fp)
       record_event(store, w.namespace, w.name, "secret_rotated", msg) catch {}
       res := restart_workload(store, w.namespace, w.name)
-      if res.ok { restarted += 1 }
+      if res.ok {
+        put_secret_version_fp(store, w.namespace, w.name, fp) catch {}
+        restarted += 1
+      }
     }
   }
   return restarted
 }
 
-// Evaluates `scale { min, max, target_cpu }` policies using live CPU metrics and scales within [min, max].
-pub fn autoscale_cluster_once(store: *const StateStore, cluster: *const ClusterSpec) usize {
-  changes: usize = 0
-  for i in 0..cluster.workloads.len {
-    region scratch {
-      w := &cluster.workloads[i]
-      if !w.scale.enabled { continue }
-      insts := list_workload_instances(store, w.namespace, w.name) catch []
-      oci_cids: [..]str
-      proc_insts: [..]InstanceRecord
-      for inst in insts {
-        if inst.status != "running" { continue }
-        if inst.runtime == "oci" {
-          #push(&oci_cids, inst.container_id)
-        } else {
-          #push(&proc_insts, inst)
-        }
+const MaxLocalAutoscaleCooldowns: usize = 128
+
+struct LocalAutoscaleCooldownEntry {
+  key: [256]u8,
+  key_len: usize,
+  last_at: i64,
+}
+
+g_autoscale_cd_lock: sync.Mutex
+g_autoscale_cd_entries: [MaxLocalAutoscaleCooldowns]LocalAutoscaleCooldownEntry
+g_autoscale_cd_len: usize
+
+fn autoscale_cd_key(store: *const StateStore, ns: str, name: str) str in region {
+  return strings.format("{}:{}:{}/{}", store.db_path, #cast(usize, store.stmts), ns, name)
+}
+
+fn autoscale_in_cooldown(store: *const StateStore, ns: str, name: str, cooldown_secs: i64, now: i64) bool {
+  cd := if cooldown_secs > 0 { cooldown_secs } else { 30 }
+  region scratch {
+    k := autoscale_cd_key(store, ns, name)
+    if k.len > 256 { k = k[k.len - 256..] }
+    last: i64 = 0
+    sync.lock(&g_autoscale_cd_lock)
+    for i in 0..g_autoscale_cd_len {
+      c := &g_autoscale_cd_entries[i]
+      if #cast(str, c.key[..c.key_len]) == k {
+        last = c.last_at
+        break
       }
-      running_n: u32 = 0
-      total_cpu: u32 = 0
-      if oci_cids.len > 0 {
-        batch := collect_oci_metrics_batch(oci_cids[..])
-        for m in batch {
-          if m.ok {
-            total_cpu += m.cpu_pct
-            running_n += 1
+    }
+    sync.unlock(&g_autoscale_cd_lock)
+    return last > 0 && (now - last) < cd
+  }
+}
+
+fn autoscale_record_scaled(store: *const StateStore, ns: str, name: str, now: i64) {
+  region scratch {
+    k := autoscale_cd_key(store, ns, name)
+    if k.len > 256 { k = k[k.len - 256..] }
+    sync.lock(&g_autoscale_cd_lock)
+    found := false
+    for i in 0..g_autoscale_cd_len {
+      c := &g_autoscale_cd_entries[i]
+      if #cast(str, c.key[..c.key_len]) == k {
+        c.last_at = now
+        found = true
+        break
+      }
+    }
+    if !found {
+      slot: usize = g_autoscale_cd_len
+      if slot >= MaxLocalAutoscaleCooldowns {
+        oldest: usize = 0
+        for i in 1..MaxLocalAutoscaleCooldowns {
+          if g_autoscale_cd_entries[i].last_at < g_autoscale_cd_entries[oldest].last_at {
+            oldest = i
           }
         }
+        slot = oldest
+      } else {
+        g_autoscale_cd_len += 1
       }
-      for pinst in proc_insts[..] {
+      for j in 0..k.len { g_autoscale_cd_entries[slot].key[j] = k[j] }
+      g_autoscale_cd_entries[slot].key_len = k.len
+      g_autoscale_cd_entries[slot].last_at = now
+    }
+    sync.unlock(&g_autoscale_cd_lock)
+  }
+}
+
+struct AutoscaleWlWork {
+  wl_idx: usize,
+  oci_start: usize,
+  oci_len: usize,
+  proc_start: usize,
+  proc_len: usize,
+}
+
+// Evaluates `scale { min, max, target_cpu, target_memory_mib, cooldown_secs }` policies using
+// live CPU/memory metrics (batched across all OCI workloads in one call) and scales within [min, max].
+pub fn autoscale_cluster_once(store: *const StateStore, cluster: *const ClusterSpec) usize {
+  changes: usize = 0
+  now := now_unix_secs()
+  has_enabled := false
+  for i in 0..cluster.workloads.len {
+    w := &cluster.workloads[i]
+    if w.scale.enabled && w.mode != "daemon" && w.mode != "job" {
+      has_enabled = true
+      break
+    }
+  }
+  if !has_enabled { return 0 }
+  region scratch {
+    all_insts := list_instances(store) catch []
+    all_oci_cids: [..]str
+    all_proc_insts: [..]InstanceRecord
+    work: [..]AutoscaleWlWork
+    #reserve(&all_oci_cids, all_insts.len)
+    #reserve(&all_proc_insts, all_insts.len)
+    #reserve(&work, cluster.workloads.len)
+    for i in 0..cluster.workloads.len {
+      w := &cluster.workloads[i]
+      if !w.scale.enabled || w.mode == "daemon" || w.mode == "job" { continue }
+      if autoscale_in_cooldown(store, w.namespace, w.name, w.scale.cooldown_secs, now) { continue }
+      oci_start := all_oci_cids.len
+      proc_start := all_proc_insts.len
+      for inst in all_insts {
+        if inst.namespace != w.namespace || inst.workload != w.name { continue }
+        if inst.status != "running" { continue }
+        if inst.runtime == "oci" {
+          #push(&all_oci_cids, inst.container_id)
+        } else {
+          #push(&all_proc_insts, inst)
+        }
+      }
+      #push(&work, .{
+        wl_idx: i,
+        oci_start: oci_start,
+        oci_len: all_oci_cids.len - oci_start,
+        proc_start: proc_start,
+        proc_len: all_proc_insts.len - proc_start,
+      })
+    }
+    if work.len == 0 { return 0 }
+    all_oci_metrics := collect_oci_metrics_batch(all_oci_cids[..])
+
+    for item in work[..] {
+      w := &cluster.workloads[item.wl_idx]
+      running_n: u32 = 0
+      total_cpu: u32 = 0
+      total_mem: u64 = 0
+      for j in 0..item.oci_len {
+        idx := item.oci_start + j
+        if idx < all_oci_metrics.len && all_oci_metrics[idx].ok {
+          total_cpu += all_oci_metrics[idx].cpu_pct
+          total_mem += all_oci_metrics[idx].mem_mib
+          running_n += 1
+        }
+      }
+      for j in 0..item.proc_len {
+        pinst := all_proc_insts[item.proc_start + j]
         region m_mem {
           m := collect_instance_metrics(&pinst)
           if m.ok {
             total_cpu += m.cpu_pct
+            total_mem += m.mem_mib
             running_n += 1
           }
         }
       }
       if running_n == 0 { continue }
       avg_cpu := total_cpu / running_n
+      avg_mem := #cast(u32, total_mem / running_n)
       target := #cast(u32, w.scale.target_cpu)
       if target == 0 { target = 70 }
+      mem_t := w.scale.target_memory_mib
 
-      desired := if avg_cpu > target && running_n < w.scale.max {
-        running_n + 1
-      } else if avg_cpu < target / 2 && running_n > w.scale.min {
-        running_n - 1
-      } else {
-        running_n
+      min_r := w.scale.min
+      max_r := w.scale.max
+      if max_r < min_r { max_r = min_r }
+      scale_up := avg_cpu > target || (mem_t > 0 && avg_mem > mem_t)
+      scale_down := avg_cpu < target / 2 && (mem_t == 0 || avg_mem < mem_t / 2)
+
+      desired := running_n
+      if running_n < min_r {
+        desired = min_r
+      } else if max_r > 0 && running_n > max_r {
+        desired = max_r
+      } else if scale_up && running_n < max_r {
+        desired = running_n + 1
+      } else if scale_down && running_n > min_r {
+        desired = running_n - 1
       }
+      if desired < min_r { desired = min_r }
+      if max_r > 0 && desired > max_r { desired = max_r }
+
       if desired != running_n {
-        res := scale_workload(store, w.namespace, w.name, desired)
-        if res.ok {
-          record_event(store, w.namespace, w.name, "autoscale", strings.format("avg_cpu={}% target={}% scaled {} -> {}", avg_cpu, target, running_n, desired)) catch {}
-          changes += 1
+        region scale_mem {
+          res := scale_workload(store, w.namespace, w.name, desired)
+          if res.ok {
+            autoscale_record_scaled(store, w.namespace, w.name, now)
+            record_event(store, w.namespace, w.name, "autoscale", strings.format("avg_cpu={}% avg_mem={}MiB target_cpu={}% scaled {} -> {}", avg_cpu, avg_mem, target, running_n, desired)) catch {}
+            changes += 1
+          }
         }
       }
     }
@@ -295,7 +471,7 @@ pub fn supervise_cluster_at(store: *const StateStore, cluster: *const ClusterSpe
     }
     if !other_changes { return 0 }
   }
-  res := reconcile_cluster_impl(store, &eff, "supervisor auto-restart", false, hold[..])
+  res := reconcile_cluster_ex(store, &eff, "supervisor auto-restart", false, hold[..], false)
   if !res.ok { return 0 }
   return res.started
 }

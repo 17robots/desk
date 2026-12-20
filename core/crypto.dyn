@@ -43,6 +43,7 @@ pub fn generate_key() [32]u8!io.IoErr {
 }
 
 // Derives a 32-byte cluster master key from a hex-encoded 32-byte key or arbitrary passphrase.
+// Non-hex passphrases are stretched with PBKDF2-HMAC-SHA256 (100,000 iterations).
 pub fn parse_master_key_env(raw_env: str) [32]u8 in region {
   trimmed := strings.trim(raw_env)
   if trimmed.len == KeyLen * 2 {
@@ -54,9 +55,21 @@ pub fn parse_master_key_env(raw_env: str) [32]u8 in region {
       return key
     }
   }
-  key: [32]u8
-  _ = sha256.sum(key[..], strings.format("desk-master-key-v1:{}", trimmed))
-  return key
+  // PBKDF2-HMAC-SHA256(password=trimmed, salt="desk-master-key-v2-salt", iterations=100000, dkLen=32)
+  salt_block := "desk-master-key-v2-salt\x00\x00\x00\x01"
+  u: [32]u8
+  t: [32]u8
+  _ = hmac.sha256(u[..], trimmed, salt_block)
+  for i in 0..KeyLen { t[i] = u[i] }
+  for _ in 1..100000 {
+    next_u: [32]u8
+    _ = hmac.sha256(next_u[..], trimmed, u[..])
+    for i in 0..KeyLen {
+      u[i] = next_u[i]
+      t[i] = t[i] ^ next_u[i]
+    }
+  }
+  return t
 }
 
 // Loads master key from `DESK_MASTER_KEY` (for stateless HA replicas), or `<state_dir>/master.key`,
@@ -106,14 +119,24 @@ pub fn derive_namespace_key(master_key: *const [32]u8, namespace: str) [32]u8 in
 }
 
 fn secret_aad_namespace(aad: str) str {
-  sl := find_byte(aad, '/')
-  if sl > 0 && sl < aad.len { return aad[..sl] }
+  s := if strings.starts_with(aad, "desk-secret:") { aad[12..] } else { aad }
+  sl := find_byte(s, '/')
+  if sl > 0 && sl < s.len { return s[..sl] }
   return "default"
+}
+
+fn secret_aad_has_multi_slash(aad: str) bool {
+  s := if strings.starts_with(aad, "desk-secret:") { aad[12..] } else { aad }
+  sl := find_byte(s, '/')
+  if sl >= s.len { return false }
+  rest := s[sl + 1..]
+  return find_byte(rest, '/') < rest.len
 }
 
 // Encrypts plaintext under a per-namespace derived DEK + associated data using ChaCha20-Poly1305.
 // Output format: "v2:<24-hex-nonce>:<32-hex-tag>:<hex-ciphertext>".
 pub fn encrypt_secret(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr in region {
+  if secret_aad_has_multi_slash(aad) { fail .InvalidInput }
   ns_key := derive_namespace_key(key, secret_aad_namespace(aad))
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
@@ -150,7 +173,18 @@ pub fn decrypt_secret(key: *const [32]u8, aad: str, encoded: str) str!io.IoErr i
 
   eff_key: [32]u8 = if is_v2 { derive_namespace_key(key, secret_aad_namespace(aad)) } else { key.* }
   plain := #alloc([]u8, cipher.len)
-  aead.open(plain, cipher, tag, aad, eff_key[..], nonce) catch { fail .PermissionDenied }
+  opened := true
+  aead.open(plain, cipher, tag, aad, eff_key[..], nonce) catch { opened = false }
+  if !opened && is_v2 && strings.starts_with(aad, "desk-secret:") {
+    // Backwards compatibility for v2 ciphertexts stored before stripping the "desk-secret:" prefix.
+    raw_sl := find_byte(aad, '/')
+    if raw_sl > 0 && raw_sl < aad.len {
+      legacy_key := derive_namespace_key(key, aad[..raw_sl])
+      opened = true
+      aead.open(plain, cipher, tag, aad, legacy_key[..], nonce) catch { opened = false }
+    }
+  }
+  if !opened { fail .PermissionDenied }
   return #cast(str, plain)
 }
 

@@ -4,7 +4,6 @@
 // schema-valid `cluster.dcf`.
 
 use "core/parse"
-use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/process"
@@ -175,28 +174,95 @@ fn k8s_parse_u32(text: str) K8sNumber {
   return .{ value: v }
 }
 
-// Kubernetes memory (`512Mi`, `2Gi`, `65536Ki`, `1G`) as a DCF size. Fails with TooLarge for a
-// `Ki` count past u64; the other units pass their digits through and DCF range-checks them.
+fn k8s_parse_mem_u64(num: str) u64!parse.ParseErr {
+  if num.len == 0 { fail .Invalid(0) }
+  for c in num {
+    if c < '0' || c > '9' { fail .Invalid(0) }
+  }
+  return try parse.value<u64>(num)
+}
+
+// Kubernetes memory (`512Mi`, `2Gi`, `65536Ki`, `1G`) as a DCF size. Strictly validates the
+// numeric prefix via `parse.value<u64>` so malformed strings can never inject DCF syntax; fails
+// with TooLarge for a count past u64.
 fn k8s_normalize_memory(raw: str) str!parse.ParseErr in region {
   s := strings.trim(raw)
   if s.len == 0 { return "" }
-  if strings.ends_with(s, "Mi") { return strings.format("{}MiB", s[..s.len - 2]) }
-  if strings.ends_with(s, "Gi") { return strings.format("{}GiB", s[..s.len - 2]) }
-  if strings.ends_with(s, "Ki") {
-    kib := parse.value<u64>(s[..s.len - 2]) catch err {
+  if strings.ends_with(s, "MiB") {
+    n := k8s_parse_mem_u64(s[..s.len - 3]) catch err {
       case err {
         .TooLarge(at) => { fail .TooLarge(at) }
-        _ => { return "4MiB" }
+        _ => { return "" }
+      }
+    }
+    return strings.format("{}MiB", n)
+  }
+  if strings.ends_with(s, "GiB") {
+    n := k8s_parse_mem_u64(s[..s.len - 3]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "" }
+      }
+    }
+    return strings.format("{}GiB", n)
+  }
+  if strings.ends_with(s, "Mi") {
+    n := k8s_parse_mem_u64(s[..s.len - 2]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "" }
+      }
+    }
+    return strings.format("{}MiB", n)
+  }
+  if strings.ends_with(s, "Gi") {
+    n := k8s_parse_mem_u64(s[..s.len - 2]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "" }
+      }
+    }
+    return strings.format("{}GiB", n)
+  }
+  if strings.ends_with(s, "Ki") {
+    kib := k8s_parse_mem_u64(s[..s.len - 2]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "" }
       }
     }
     mib := kib / 1024
     if mib < 4 { mib = 4 }
     return strings.format("{}MiB", mib)
   }
-  if strings.ends_with(s, "M") { return strings.format("{}MiB", s[..s.len - 1]) }
-  if strings.ends_with(s, "G") { return strings.format("{}GiB", s[..s.len - 1]) }
-  if strings.ends_with(s, "MiB") || strings.ends_with(s, "GiB") { return s }
+  if strings.ends_with(s, "M") {
+    n := k8s_parse_mem_u64(s[..s.len - 1]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "" }
+      }
+    }
+    return strings.format("{}MiB", n)
+  }
+  if strings.ends_with(s, "G") {
+    n := k8s_parse_mem_u64(s[..s.len - 1]) catch err {
+      case err {
+        .TooLarge(at) => { fail .TooLarge(at) }
+        _ => { return "" }
+      }
+    }
+    return strings.format("{}GiB", n)
+  }
   return ""
+}
+
+fn k8s_sanitize_comment(s: str) str in region {
+  b := strings.make_builder(s.len)
+  for c in s {
+    if c == '\r' || c == '\n' || c < 0x20 || c == 0x7f { continue }
+    strings.push_byte(&b, c)
+  }
+  return strings.text(&b)
 }
 
 fn k8s_safe_ident(raw: str) str in region {
@@ -719,7 +785,7 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
     strings.push(&b, "// Note: create cluster secrets before applying: ")
     for i in 0..secret_names.len {
       if i > 0 { strings.push(&b, ", ") }
-      strings.push(&b, secret_names[i])
+      strings.push(&b, k8s_sanitize_comment(secret_names[i]))
     }
     strings.push(&b, "\n")
   }
@@ -730,19 +796,19 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
     w := workloads[wi]
     wkey := k8s_safe_ident(w.name)
     if k8s_needs_quote(wkey) {
-      strings.push_format(&b, "  {} {{\n", json.write_string(wkey))
+      strings.push_format(&b, "  {} {{\n", dcf_quote_str(wkey))
     } else {
       strings.push_format(&b, "  {} {{\n", wkey)
     }
     if w.namespace.len > 0 && w.namespace != "default" {
-      strings.push_format(&b, "    namespace = {}\n", json.write_string(w.namespace))
+      strings.push_format(&b, "    namespace = {}\n", dcf_quote_str(w.namespace))
     }
     if w.kind == "DaemonSet" {
       strings.push(&b, "    mode = daemon\n")
     } else if w.kind == "Job" {
       strings.push(&b, "    mode = job\n")
     }
-    strings.push_format(&b, "    image = {}\n", json.write_string(w.image))
+    strings.push_format(&b, "    image = {}\n", dcf_quote_str(w.image))
     if w.replicas != 1 && w.kind != "DaemonSet" && w.kind != "Job" {
       strings.push_format(&b, "    replicas = {}\n", w.replicas)
     }
@@ -750,7 +816,7 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
       strings.push(&b, "    cmd = [")
       for ci in 0..w.cmd.len {
         if ci > 0 { strings.push(&b, ", ") }
-        strings.push(&b, json.write_string(w.cmd[ci]))
+        strings.push(&b, dcf_quote_str(w.cmd[ci]))
       }
       strings.push(&b, "]\n")
     }
@@ -781,16 +847,16 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
     }
     if w.health_path.len > 0 {
       if w.health_port > 0 {
-        strings.push_format(&b, "    health = {}\n", json.write_string(strings.format("http://:{}{}", w.health_port, w.health_path)))
+        strings.push_format(&b, "    health = {}\n", dcf_quote_str(strings.format("http://:{}{}", w.health_port, w.health_path)))
       } else {
-        strings.push_format(&b, "    health = {}\n", json.write_string(w.health_path))
+        strings.push_format(&b, "    health = {}\n", dcf_quote_str(w.health_path))
       }
     }
     if w.ingress_host.len > 0 {
       strings.push(&b, "    ingress {\n")
-      strings.push_format(&b, "      host = {}\n", json.write_string(w.ingress_host))
+      strings.push_format(&b, "      host = {}\n", dcf_quote_str(w.ingress_host))
       if w.ingress_path.len > 0 {
-        strings.push_format(&b, "      path = {}\n", json.write_string(w.ingress_path))
+        strings.push_format(&b, "      path = {}\n", dcf_quote_str(w.ingress_path))
       }
       if w.ingress_port > 0 {
         strings.push_format(&b, "      port = {}\n", w.ingress_port)
@@ -801,11 +867,19 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
       strings.push(&b, "    }\n")
     }
     if w.kind == "CronJob" && w.cron_schedule.len > 0 {
-      sched_cmd: str = if w.cmd.len > 0 { w.cmd[0] } else { "/bin/sh" }
       strings.push(&b, "    schedules = [{\n")
-      strings.push_format(&b, "      name = {}\n", json.write_string(w.name))
-      strings.push_format(&b, "      cron = {}\n", json.write_string(w.cron_schedule))
-      strings.push_format(&b, "      cmd = {}\n", json.write_string(sched_cmd))
+      strings.push_format(&b, "      name = {}\n", dcf_quote_str(w.name))
+      strings.push_format(&b, "      cron = {}\n", dcf_quote_str(w.cron_schedule))
+      if w.cmd.len > 0 {
+        strings.push(&b, "      cmd = [")
+        for ci in 0..w.cmd.len {
+          if ci > 0 { strings.push(&b, ", ") }
+          strings.push(&b, dcf_quote_str(w.cmd[ci]))
+        }
+        strings.push(&b, "]\n")
+      } else {
+        strings.push(&b, "      cmd = [\"/bin/sh\"]\n")
+      }
       strings.push(&b, "    }]\n")
     }
 
@@ -820,9 +894,9 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
       for ev in w.env[..] {
         if ev.is_secret { continue }
         if k8s_needs_quote(ev.key) {
-          strings.push_format(&b, "      {} = {}\n", json.write_string(ev.key), json.write_string(ev.value))
+          strings.push_format(&b, "      {} = {}\n", dcf_quote_str(ev.key), dcf_quote_str(ev.value))
         } else {
-          strings.push_format(&b, "      {} = {}\n", ev.key, json.write_string(ev.value))
+          strings.push_format(&b, "      {} = {}\n", ev.key, dcf_quote_str(ev.value))
         }
       }
       strings.push(&b, "    }\n")
@@ -832,9 +906,9 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
       for ev in w.env[..] {
         if !ev.is_secret { continue }
         if k8s_needs_quote(ev.key) {
-          strings.push_format(&b, "      {} = {}\n", json.write_string(ev.key), json.write_string(ev.secret_name))
+          strings.push_format(&b, "      {} = {}\n", dcf_quote_str(ev.key), dcf_quote_str(ev.secret_name))
         } else {
-          strings.push_format(&b, "      {} = {}\n", ev.key, json.write_string(ev.secret_name))
+          strings.push_format(&b, "      {} = {}\n", ev.key, dcf_quote_str(ev.secret_name))
         }
       }
       strings.push(&b, "    }\n")
@@ -843,9 +917,9 @@ pub fn import_k8s_yaml_source(src: str, default_cluster_name: str) K8sImportResu
       strings.push(&b, "    labels {\n")
       for lb in w.labels[..] {
         if k8s_needs_quote(lb.key) {
-          strings.push_format(&b, "      {} = {}\n", json.write_string(lb.key), json.write_string(lb.value))
+          strings.push_format(&b, "      {} = {}\n", dcf_quote_str(lb.key), dcf_quote_str(lb.value))
         } else {
-          strings.push_format(&b, "      {} = {}\n", lb.key, json.write_string(lb.value))
+          strings.push_format(&b, "      {} = {}\n", lb.key, dcf_quote_str(lb.value))
         }
       }
       strings.push(&b, "    }\n")
@@ -879,6 +953,22 @@ pub fn import_helm_chart(
   }
   rel := release_name
   if rel.len == 0 { rel = "app" }
+  if rel[0] == '-' || path_has_control(rel) {
+    return .{ ok: false, error: strings.format("invalid Helm release name '{}'", printable_name(rel)) }
+  }
+  if chart_ref.len == 0 || chart_ref[0] == '-' || path_has_control(chart_ref) {
+    return .{ ok: false, error: strings.format("invalid Helm chart reference '{}'", printable_name(chart_ref)) }
+  }
+  for vf in values_files {
+    if vf.len == 0 || path_has_control(vf) {
+      return .{ ok: false, error: "invalid Helm values file path" }
+    }
+  }
+  for sv in set_args {
+    if sv.len == 0 || path_has_control(sv) {
+      return .{ ok: false, error: "invalid Helm --set argument" }
+    }
+  }
   argv: [..]str
   #reserve(&argv, 4 + values_files.len * 2 + set_args.len * 2)
   #push(&argv, helm_bin)

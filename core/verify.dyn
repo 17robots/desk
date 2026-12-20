@@ -16,8 +16,57 @@ pub struct ImageVerifyResult {
   error: str,
 }
 
-// Verifies raw `.sig.json` envelope bytes against `pub_key_arg` (path to `.pub` file or base64 Ed25519 key).
-pub fn verify_draw_envelope_bytes(raw: []const u8, pub_key_arg: str) ImageVerifyResult in region {
+fn verify_is_hex64(s: str) bool {
+  if s.len != 64 { return false }
+  for c in s {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+  }
+  return true
+}
+
+fn verify_payload_matches_image_ref(pp: *const json.Value, image_ref: str) bool {
+  if image_ref.len == 0 || pp == nil || !json.is_object(pp) { return false }
+  ppt := json.get<str>(pp, "primary_tag") catch ""
+  pdig := json.get<str>(pp, "digest") catch ""
+  if ppt.len > 0 && ppt == image_ref { return true }
+  if pdig.len > 0 && pdig == image_ref { return true }
+  // Also allow digest-pinned image references (`repo@sha256:<64-hex>`) to match `digest` in payload.
+  at := strings.find(image_ref, "@sha256:") catch image_ref.len
+  if at < image_ref.len {
+    want_dig := image_ref[at + 1..]
+    if want_dig.len == 71 && verify_is_hex64(want_dig[7..]) && pdig.len > 0 {
+      if pdig == want_dig { return true }
+      if verify_is_hex64(pdig) && want_dig[7..] == pdig { return true }
+    }
+  }
+  return false
+}
+
+fn verify_load_ed25519_pubkey(pub_key_arg: str) []u8 in region {
+  trimmed := strings.trim(pub_key_arg)
+  if trimmed.len == 0 { return [] }
+  if strings.starts_with(trimmed, "file://") {
+    p := trimmed[7..]
+    pk_raw := fs.read_text(p) catch { return [] }
+    b := base64.decode_str(strings.trim(pk_raw)) catch { return [] }
+    if b.len == 32 && ed25519.valid_public_key(b) { return b }
+    return []
+  }
+  // Try inline base64 key first without touching the filesystem (avoids file-existence probing).
+  direct := base64.decode_str(trimmed) catch []
+  if direct.len == 32 && ed25519.valid_public_key(direct) {
+    return direct
+  }
+  // Fallback: read key file directly without separate exists() check or leaking path in errors.
+  pk_raw := fs.read_text(trimmed) catch { return [] }
+  b := base64.decode_str(strings.trim(pk_raw)) catch { return [] }
+  if b.len == 32 && ed25519.valid_public_key(b) { return b }
+  return []
+}
+
+// Verifies raw `.sig.json` envelope bytes against `pub_key_arg` (path to `.pub` file or base64 Ed25519 key),
+// and when `expected_image_ref` is non-empty, binds the cryptographically verified payload to `expected_image_ref`.
+fn verify_draw_envelope_for_image(raw: []const u8, pub_key_arg: str, expected_image_ref: str) ImageVerifyResult in region {
   parsed := json.parse_borrowed_bytes(raw) catch {
     return .{ ok: false, error: "invalid JSON in draw signature envelope" }
   }
@@ -28,18 +77,9 @@ pub fn verify_draw_envelope_bytes(raw: []const u8, pub_key_arg: str) ImageVerify
   sig_b64 := json.get<str>(parsed, "signature") catch ""
   payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
 
-  use_pub_b64 := strings.trim(pub_key_arg)
-  if fs.exists(use_pub_b64) {
-    pk_raw := fs.read_text(use_pub_b64) catch {
-      return .{ ok: false, error: strings.format("cannot read verify_key '{}'", use_pub_b64) }
-    }
-    use_pub_b64 = strings.trim(pk_raw)
-  }
-  pub_bytes := base64.decode_str(use_pub_b64) catch {
-    return .{ ok: false, error: "invalid base64 Ed25519 verify_key" }
-  }
-  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
-    return .{ ok: false, error: "malformed Ed25519 verify_key" }
+  pub_bytes := verify_load_ed25519_pubkey(pub_key_arg)
+  if pub_bytes.len != 32 {
+    return .{ ok: false, error: "invalid Ed25519 verify_key" }
   }
   sig_bytes := base64.decode_str(sig_b64) catch {
     return .{ ok: false, error: "invalid base64 Ed25519 signature" }
@@ -51,7 +91,20 @@ pub fn verify_draw_envelope_bytes(raw: []const u8, pub_key_arg: str) ImageVerify
   if !ed25519.verify(sig_bytes, payload_bytes, pub_bytes) {
     return .{ ok: false, error: "Ed25519 image signature verification FAILED (untrusted or tampered image)" }
   }
+  if expected_image_ref.len > 0 {
+    pp := json.parse_borrowed_bytes(payload_bytes) catch {
+      return .{ ok: false, error: "invalid JSON inside signed attestation payload" }
+    }
+    if !verify_payload_matches_image_ref(pp, expected_image_ref) {
+      return .{ ok: false, error: strings.format("signed draw attestation payload does not match image '{}'", expected_image_ref) }
+    }
+  }
   return .{ ok: true, source: "ed25519" }
+}
+
+// Verifies raw `.sig.json` envelope bytes against `pub_key_arg` (path to `.pub` file or base64 Ed25519 key).
+pub fn verify_draw_envelope_bytes(raw: []const u8, pub_key_arg: str) ImageVerifyResult in region {
+  return verify_draw_envelope_for_image(raw, pub_key_arg, "")
 }
 
 fn load_docker_basic_auth(registry: str) str in region {
@@ -100,11 +153,131 @@ pub fn oci_extract_challenge_param(hdr: str, key: str) str in region {
   return hdr[start..end]
 }
 
+fn oci_authority_host(authority: str) str {
+  if authority.len == 0 { return "" }
+  if authority[0] == '[' {
+    rb := strings.find_byte(authority, ']') catch authority.len
+    if rb >= authority.len { return "" }
+    return authority[1..rb]
+  }
+  col := strings.find_byte(authority, ':') catch authority.len
+  return authority[..col]
+}
+
+fn oci_is_exact_loopback_host(host: str) bool {
+  return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+fn oci_is_private_or_metadata_host(host: str) bool {
+  if host.len == 0 { return true }
+  // Reject whitespace/control chars or suspicious hostnames.
+  for c in host {
+    if c <= 0x20 || c >= 0x7f { return true }
+  }
+  if host == "localhost" || strings.ends_with(host, ".localhost") || host == "metadata.google.internal" || host == "metadata" {
+    return true
+  }
+  // Check IPv4 literal (strict: host has no port).
+  if !strings.contains(host, ":") {
+    v4 := parse_ipv4_key(host)
+    if v4 != 0 || host == "0.0.0.0" {
+      a := (v4 >> 24) & 0xff
+      b := (v4 >> 16) & 0xff
+      if a == 0 || a == 10 || a == 127 { return true }
+      if a == 169 && b == 254 { return true }
+      if a == 172 && b >= 16 && b <= 31 { return true }
+      if a == 192 && b == 168 { return true }
+      if a == 100 && b >= 64 && b <= 127 { return true }
+      return false
+    }
+  }
+  // Check IPv6 literal.
+  v6: [16]u8
+  if parse_ipv6_bytes(host, &v6) {
+    all_zero := true
+    for i in 0..16 {
+      if v6[i] != 0 {
+        all_zero = false
+        break
+      }
+    }
+    if all_zero { return true }
+    // ::1 loopback
+    is_loop := v6[15] == 1
+    for i in 0..15 {
+      if v6[i] != 0 { is_loop = false }
+    }
+    if is_loop { return true }
+    // fc00::/7 (ULA) and fe80::/10 (link-local)
+    if (v6[0] & 0xfe) == 0xfc { return true }
+    if v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80 { return true }
+    // ::ffff:0:0/96 IPv4-mapped IPv6
+    mapped := v6[10] == 0xff && v6[11] == 0xff
+    for i in 0..10 {
+      if v6[i] != 0 { mapped = false }
+    }
+    if mapped {
+      a := v6[12]
+      b := v6[13]
+      if a == 0 || a == 10 || a == 127 { return true }
+      if a == 169 && b == 254 { return true }
+      if a == 172 && b >= 16 && b <= 31 { return true }
+      if a == 192 && b == 168 { return true }
+      if a == 100 && b >= 64 && b <= 127 { return true }
+    }
+    return false
+  }
+  return false
+}
+
+fn verify_url_encode(s: str) str in region {
+  hex := "0123456789ABCDEF"
+  b := strings.make_builder(s.len + 16)
+  for c in s {
+    unreserved := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+    if unreserved {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, hex[(c >> 4) & 0x0f])
+      strings.push_byte(&b, hex[c & 0x0f])
+    }
+  }
+  return strings.text(&b)
+}
+
+fn oci_realm_allows_basic_auth(reg_host: str, realm_host: str, realm_tls: bool, reg_loopback: bool) bool in region {
+  if !realm_tls && !(reg_loopback && oci_is_exact_loopback_host(realm_host)) { return false }
+  if realm_host == reg_host { return true }
+  if reg_host == "registry-1.docker.io" && realm_host == "auth.docker.io" { return true }
+  if reg_host.len > 0 && strings.ends_with(realm_host, strings.format(".{}", reg_host)) { return true }
+  return false
+}
+
+fn oci_realm_url_safe(realm: str, reg_loopback: bool) bool {
+  if realm.len == 0 { return false }
+  for c in realm {
+    if c <= 0x20 || c >= 0x7f { return false }
+  }
+  ep := parse_server_url(realm)
+  if !ep.ok || ep.host.len == 0 { return false }
+  if !ep.tls {
+    // Only allow plaintext http:// realm when the original registry is exact loopback AND realm is exact loopback.
+    if !reg_loopback || !oci_is_exact_loopback_host(ep.host) { return false }
+    return true
+  }
+  if reg_loopback && oci_is_exact_loopback_host(ep.host) { return true }
+  if oci_is_private_or_metadata_host(ep.host) { return false }
+  return true
+}
+
 fn oci_resolve_registry_auth(scheme: str, registry: str, repo: str, actions: str) str in region {
   direct_tok := process.environment("REGISTRY_TOKEN") catch ""
   if direct_tok.len > 0 { return strings.format("Bearer {}", direct_tok) }
 
   basic_b64 := load_docker_basic_auth(registry)
+  reg_host := oci_authority_host(registry)
+  reg_loopback := oci_is_exact_loopback_host(reg_host)
 
   probe_url := strings.format("{}://{}/v2/", scheme, registry)
   empty_hdrs: [0]http.Header
@@ -129,12 +302,18 @@ fn oci_resolve_registry_auth(scheme: str, registry: str, repo: str, actions: str
   if strings.starts_with(challenge, "Bearer ") || strings.starts_with(challenge, "bearer ") {
     realm := oci_extract_challenge_param(challenge, "realm")
     service := oci_extract_challenge_param(challenge, "service")
-    if realm.len > 0 {
+    if realm.len > 0 && oci_realm_url_safe(realm, reg_loopback) {
+      realm_ep := parse_server_url(realm)
       scope := strings.format("repository:{}:{}", repo, actions)
       sep := if strings.contains(realm, "?") { "&" } else { "?" }
-      tok_url: str = if service.len > 0 { strings.format("{}{}service={}&scope={}", realm, sep, service, scope) } else { strings.format("{}{}scope={}", realm, sep, scope) }
+      enc_scope := verify_url_encode(scope)
+      tok_url: str = if service.len > 0 {
+        strings.format("{}{}service={}&scope={}", realm, sep, verify_url_encode(service), enc_scope)
+      } else {
+        strings.format("{}{}scope={}", realm, sep, enc_scope)
+      }
       thdrs: [..]http.Header
-      if basic_b64.len > 0 {
+      if basic_b64.len > 0 && oci_realm_allows_basic_auth(reg_host, realm_ep.host, realm_ep.tls, reg_loopback) {
         #push(&thdrs, .{ name: "Authorization", value: strings.format("Basic {}", basic_b64) })
       }
       tresp := native_http_do("GET", tok_url, thdrs[..], "", true, 15) catch {
@@ -173,7 +352,7 @@ fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
   }
   if slash == 0 || slash + 1 >= s.len { return "" }
   registry := s[..slash]
-  if strings.starts_with(registry, "127.0.0.1") || strings.starts_with(registry, "localhost") {
+  if oci_is_exact_loopback_host(oci_authority_host(registry)) {
     scheme = "http"
   }
   rest := s[slash + 1..]
@@ -212,7 +391,7 @@ fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
   layers := json.object_get(mp, "layers")
   if !json.is_array(layers) || json.count(layers) == 0 { return "" }
   dig := json.get<str>(json.at(layers, 0), "digest") catch ""
-  if dig.len == 0 { return "" }
+  if !strings.starts_with(dig, "sha256:") || dig.len != 71 || !verify_is_hex64(dig[7..]) { return "" }
   blob_url := strings.format("{}/blobs/{}", base, dig)
   bhdrs: [..]http.Header
   if auth_hdr.len > 0 {
@@ -220,28 +399,22 @@ fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
   }
   bresp := native_http_do("GET", blob_url, bhdrs[..], "", true, 15) catch { return "" }
   if !bresp.ok { return "" }
+  if sha256_hex(bresp.body) != dig[7..] { return "" }
   return bresp.body
 }
 
 fn envelope_matches_image_ref(raw: []const u8, image_ref: str) bool in region {
   if image_ref.len == 0 { return false }
   parsed := json.parse_borrowed_bytes(raw) catch { return false }
-  pt := json.get<str>(parsed, "primary_tag") catch ""
-  dig := json.get<str>(parsed, "digest") catch ""
-  if pt == image_ref || dig == image_ref { return true }
   payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
-  if payload_b64.len > 0 {
-    pb := base64.decode_str(payload_b64) catch { return false }
-    pp := json.parse_borrowed_bytes(pb) catch { return false }
-    ppt := json.get<str>(pp, "primary_tag") catch ""
-    pdig := json.get<str>(pp, "digest") catch ""
-    if ppt == image_ref || pdig == image_ref { return true }
-  }
-  return false
+  if payload_b64.len == 0 { return false }
+  pb := base64.decode_str(payload_b64) catch { return false }
+  pp := json.parse_borrowed_bytes(pb) catch { return false }
+  return verify_payload_matches_image_ref(pp, image_ref)
 }
 
 // Verifies an OCI image signature against `verify_key` using local `.draw/<workload>.sig.json`,
-// any matching `.draw/*.sig.json` (matched by `primary_tag`/`digest` when recipe name differs from workload name),
+// any matching `.draw/*.sig.json` (matched by signed `primary_tag`/`digest` when recipe name differs from workload name),
 // or the OCI 1.1 registry attestation `<registry>/<repo>:<tag>.sig`.
 pub fn verify_image_signature(workload_name: str, image_ref: str, verify_key: str) ImageVerifyResult in region {
   return verify_image_signature_in(".draw", workload_name, image_ref, verify_key)
@@ -255,7 +428,7 @@ fn verify_image_signature_in(draw_dir: str, workload_name: str, image_ref: str, 
     empty_b: []u8
     raw := fs.read_all(local_sig, 2 * (1024 * 1024)) catch empty_b
     if raw.len > 0 {
-      vr := verify_draw_envelope_bytes(raw, verify_key)
+      vr := verify_draw_envelope_for_image(raw, verify_key, image_ref)
       if vr.ok { return .{ ok: true, source: local_sig } }
       return vr
     }
@@ -268,7 +441,7 @@ fn verify_image_signature_in(draw_dir: str, workload_name: str, image_ref: str, 
       empty_b: []u8
       raw := fs.read_all(cand, 2 * (1024 * 1024)) catch empty_b
       if raw.len > 0 && envelope_matches_image_ref(raw, image_ref) {
-        vr := verify_draw_envelope_bytes(raw, verify_key)
+        vr := verify_draw_envelope_for_image(raw, verify_key, image_ref)
         if vr.ok { return .{ ok: true, source: cand } }
         return vr
       }
@@ -276,7 +449,7 @@ fn verify_image_signature_in(draw_dir: str, workload_name: str, image_ref: str, 
   }
   remote_raw := fetch_remote_sig_envelope(image_ref)
   if remote_raw.len > 0 {
-    vr := verify_draw_envelope_bytes(remote_raw, verify_key)
+    vr := verify_draw_envelope_for_image(remote_raw, verify_key, image_ref)
     if vr.ok { return .{ ok: true, source: strings.format("{}.sig", image_ref) } }
     return vr
   }

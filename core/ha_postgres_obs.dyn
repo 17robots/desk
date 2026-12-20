@@ -11,11 +11,15 @@ use pgdb "std/db/postgres"
 pub const AuditSegment: i64 = 1
 pub const AuditLegacySegment: i64 = 0
 
+const PgBatchAuditRows: usize = 500
+const PgBatchEventsRows: usize = 500
+const PgBatchMetricsRows: usize = 250
+
 // Appends this replica's audit records (oldest first) to the shared hash chain in `desk_audit_log`
 // (segment AuditSegment), keyed by (`origin`, local id) so a record copied twice is kept once.
 // Appends are serialized by an advisory lock, so the chain links every replica's records in the
-// order they were copied. The records not copied before are written with one statement. Returns
-// false when Postgres failed (they are copied again later).
+// order they were copied. Writes are chunked to stay well under PostgreSQL's 65,535 parameter limit.
+// Returns false when Postgres failed (they are copied again later).
 pub fn ha_share_audit(ha: *HaPostgres, origin: str, recs: []const AuditRecord) bool in region {
   if !ha.enabled || recs.len == 0 { return true }
   idx := ha_pool_acquire(ha)
@@ -48,39 +52,63 @@ pub fn ha_share_audit(ha: *HaPostgres, origin: str, recs: []const AuditRecord) b
         if row.fields.len > 0 { #push(&done, pg_i64(row.fields[0].value)) }
       }
     }
-    params: [..]str
-    #reserve(&params, recs.len * 10)
-    sql := strings.Builder{}
-    strings.push(&sql, "INSERT INTO desk_audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, origin, origin_id, segment) VALUES ")
-    n: usize = 0
-    for r in recs {
-      if !ok { break }
-      copied := false
-      for d in done[..] {
-        if d == r.id {
-          copied = true
-          break
+    pending: [..]usize
+    #reserve(&pending, recs.len)
+    if ok {
+      for ri in 0..recs.len {
+        copied := false
+        for d in done[..] {
+          if d == recs[ri].id {
+            copied = true
+            break
+          }
+        }
+        if !copied { #push(&pending, ri) }
+      }
+    }
+    prev_buf: [64]u8
+    prev_len: usize = 0
+    if prev_hash.len <= prev_buf.len {
+      for i in 0..prev_hash.len { prev_buf[i] = prev_hash[i] }
+      prev_len = prev_hash.len
+    }
+    pi: usize = 0
+    for ok && pi < pending.len {
+      end := pi + PgBatchAuditRows
+      if end > pending.len { end = pending.len }
+      chunk := pending[pi..end]
+      region scratch {
+        params: [..]str
+        #reserve(&params, chunk.len * 10)
+        sql := strings.Builder{}
+        strings.push(&sql, "INSERT INTO desk_audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash, origin, origin_id, segment) VALUES ")
+        cur_prev := #cast(str, prev_buf[..prev_len])
+        for k in 0..chunk.len {
+          r := &recs[chunk[k]]
+          entry_hash := compute_audit_hash(cur_prev, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
+          base := k * 10
+          if k > 0 { strings.push(&sql, ", ") }
+          strings.push_format(&sql, "(${}, ${}, ${}, ${}, ${}, ${}::bigint, ${}, ${}, ${}, ${}::bigint, 1)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10)
+          #push(&params, r.subject)
+          #push(&params, r.action)
+          #push(&params, r.target)
+          #push(&params, r.outcome)
+          #push(&params, r.detail)
+          #push(&params, strings.format("{}", r.created_at))
+          #push(&params, cur_prev)
+          #push(&params, entry_hash)
+          #push(&params, origin)
+          #push(&params, strings.format("{}", r.id))
+          cur_prev = entry_hash
+        }
+        ok = pg_tx_step(cli, strings.text(&sql), params[..], &healthy)
+        if cur_prev.len <= prev_buf.len {
+          for i in 0..cur_prev.len { prev_buf[i] = cur_prev[i] }
+          prev_len = cur_prev.len
         }
       }
-      if copied { continue }
-      entry_hash := compute_audit_hash(prev_hash, r.subject, r.action, r.target, r.outcome, r.detail, r.created_at)
-      base := n * 10
-      if n > 0 { strings.push(&sql, ", ") }
-      strings.push_format(&sql, "(${}, ${}, ${}, ${}, ${}, ${}::bigint, ${}, ${}, ${}, ${}::bigint, 1)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10)
-      #push(&params, r.subject)
-      #push(&params, r.action)
-      #push(&params, r.target)
-      #push(&params, r.outcome)
-      #push(&params, r.detail)
-      #push(&params, strings.format("{}", r.created_at))
-      #push(&params, prev_hash)
-      #push(&params, entry_hash)
-      #push(&params, origin)
-      #push(&params, strings.format("{}", r.id))
-      prev_hash = entry_hash
-      n += 1
+      pi = end
     }
-    if ok && n > 0 { ok = pg_tx_step(cli, strings.text(&sql), params[..], &healthy) }
     if healthy {
       fin := if !ok { "ROLLBACK" } else { "COMMIT" }
       if !pg_tx_step(cli, fin, none[..], &healthy) { ok = false }
@@ -122,11 +150,12 @@ pub struct HaAudit {
   records: []AuditRecord,
 }
 
-// The newest `limit` shared audit records, newest first.
+// The newest `limit` shared audit records, newest first (clamped to 1..10000 and parameterized).
 pub fn ha_list_audit(ha: *HaPostgres, limit: i64) HaAudit in region {
-  none: [0]str
-  sql := strings.format("SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM desk_audit_log ORDER BY id DESC LIMIT {}", limit)
-  res := ha_query(ha, sql, none[..])
+  lim := limit
+  if lim <= 0 { lim = 50 }
+  if lim > 10000 { lim = 10000 }
+  res := ha_query(ha, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM desk_audit_log ORDER BY id DESC LIMIT $1::bigint", [strings.format("{}", lim)])
   if !res.ok { return .{} }
   rows: [..]AuditRecord
   #reserve(&rows, res.rows.len)
@@ -184,30 +213,42 @@ pub fn ha_origin_ids(ha: *HaPostgres, origin: str) HaOriginIds in region {
 
 // ---- Events, live metrics and log tails: written by the replica that has them, read by all ----
 
-// Copies this replica's events (named by `origin` and their local ids) to `desk_events` in one
-// statement; an event copied before is kept once. Returns false when Postgres failed (they are
-// copied again later).
-pub fn ha_share_events(ha: *HaPostgres, origin: str, evs: []const EventRecord) bool in region {
+// Copies this replica's events (named by `origin` and their local ids) to `desk_events` in chunked
+// multi-row statements (staying under PostgreSQL's 65,535 parameter limit); an event copied before
+// is kept once. Returns false when Postgres failed (they are copied again later).
+pub fn ha_share_events(ha: *HaPostgres, origin: str, evs: []const EventRecord) bool {
   if !ha.enabled || evs.len == 0 { return true }
-  params: [..]str
-  #reserve(&params, evs.len * 7)
-  sql := strings.Builder{}
-  strings.push(&sql, "INSERT INTO desk_events (origin, origin_id, namespace, workload, kind, message, created_at) VALUES ")
-  for k in 0..evs.len {
-    e := &evs[k]
-    base := k * 7
-    if k > 0 { strings.push(&sql, ", ") }
-    strings.push_format(&sql, "(${}, ${}::bigint, ${}, ${}, ${}, ${}, ${}::bigint)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7)
-    #push(&params, origin)
-    #push(&params, strings.format("{}", e.id))
-    #push(&params, e.namespace)
-    #push(&params, e.workload)
-    #push(&params, e.kind)
-    #push(&params, e.message)
-    #push(&params, strings.format("{}", e.created_at))
+  pos: usize = 0
+  for pos < evs.len {
+    end := pos + PgBatchEventsRows
+    if end > evs.len { end = evs.len }
+    chunk := evs[pos..end]
+    ok := false
+    region scratch {
+      params: [..]str
+      #reserve(&params, chunk.len * 7)
+      sql := strings.Builder{}
+      strings.push(&sql, "INSERT INTO desk_events (origin, origin_id, namespace, workload, kind, message, created_at) VALUES ")
+      for k in 0..chunk.len {
+        e := &chunk[k]
+        base := k * 7
+        if k > 0 { strings.push(&sql, ", ") }
+        strings.push_format(&sql, "(${}, ${}::bigint, ${}, ${}, ${}, ${}, ${}::bigint)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7)
+        #push(&params, origin)
+        #push(&params, strings.format("{}", e.id))
+        #push(&params, e.namespace)
+        #push(&params, e.workload)
+        #push(&params, e.kind)
+        #push(&params, e.message)
+        #push(&params, strings.format("{}", e.created_at))
+      }
+      strings.push(&sql, " ON CONFLICT (origin, origin_id) DO NOTHING")
+      ok = ha_query(ha, strings.text(&sql), params[..]).ok
+    }
+    if !ok { return false }
+    pos = end
   }
-  strings.push(&sql, " ON CONFLICT (origin, origin_id) DO NOTHING")
-  return ha_query(ha, strings.text(&sql), params[..]).ok
+  return true
 }
 
 pub struct HaEvents {
@@ -215,9 +256,12 @@ pub struct HaEvents {
   events: []EventRecord,
 }
 
-// The newest `limit` events of every replica, newest first.
+// The newest `limit` events of every replica, newest first (clamped to 1..10000).
 pub fn ha_list_events(ha: *HaPostgres, limit: i64) HaEvents in region {
-  res := ha_query(ha, "SELECT id, namespace, workload, kind, message, created_at FROM desk_events ORDER BY created_at DESC, id DESC LIMIT $1::bigint", [strings.format("{}", limit)])
+  lim := limit
+  if lim <= 0 { lim = 50 }
+  if lim > 10000 { lim = 10000 }
+  res := ha_query(ha, "SELECT id, namespace, workload, kind, message, created_at FROM desk_events ORDER BY created_at DESC, id DESC LIMIT $1::bigint", [strings.format("{}", lim)])
   if !res.ok { return .{} }
   rows: [..]EventRecord
   #reserve(&rows, res.rows.len)
@@ -229,30 +273,61 @@ pub fn ha_list_events(ha: *HaPostgres, limit: i64) HaEvents in region {
   return .{ ok: true, events: rows[..] }
 }
 
-// Writes the live metrics and log tails an agent reported to this replica. Returns false when a
-// write failed.
+// Writes the live metrics and log tails an agent reported to this replica in chunked multi-row
+// upserts (deduplicated per `instance_id` so ON CONFLICT DO UPDATE never hits a row twice).
+// Returns false when a write failed.
 pub fn ha_share_live_metrics(ha: *HaPostgres, rows: []const LiveMetric) bool {
-  if !ha.enabled { return true }
+  if !ha.enabled || rows.len == 0 { return true }
   all_ok := true
-  for m in rows {
-    region scratch {
-      // An empty log tail keeps the one stored (the agent sends it only when it has one).
-      params: [8]str = [
-        m.instance_id,
-        m.node_name,
-        m.namespace,
-        m.workload,
-        strings.format("{}", m.cpu_pct),
-        strings.format("{}", m.mem_mib),
-        m.log_tail,
-        strings.format("{}", m.updated_at),
-      ]
-      res := ha_query(
-        ha,
-        "INSERT INTO desk_live_metrics (instance_id, node_name, namespace, workload, cpu_pct, mem_mib, log_tail, updated_at) VALUES ($1, $2, $3, $4, $5::bigint, $6::bigint, $7, $8::bigint) ON CONFLICT (instance_id) DO UPDATE SET node_name = EXCLUDED.node_name, namespace = EXCLUDED.namespace, workload = EXCLUDED.workload, cpu_pct = EXCLUDED.cpu_pct, mem_mib = EXCLUDED.mem_mib, log_tail = CASE WHEN EXCLUDED.log_tail = '' THEN desk_live_metrics.log_tail ELSE EXCLUDED.log_tail END, updated_at = EXCLUDED.updated_at WHERE EXCLUDED.updated_at >= desk_live_metrics.updated_at",
-        params[..],
-      )
-      if !res.ok { all_ok = false }
+  region dedup_mem {
+    dedup: [..]LiveMetric
+    #reserve(&dedup, rows.len)
+    for m in rows {
+      found := false
+      for i in 0..dedup.len {
+        if dedup[i].instance_id == m.instance_id {
+          found = true
+          if m.updated_at >= dedup[i].updated_at {
+            prev_tail := dedup[i].log_tail
+            dedup[i] = m
+            if dedup[i].log_tail.len == 0 { dedup[i].log_tail = prev_tail }
+          } else if dedup[i].log_tail.len == 0 && m.log_tail.len > 0 {
+            dedup[i].log_tail = m.log_tail
+          }
+          break
+        }
+      }
+      if !found { #push(&dedup, m) }
+    }
+    pos: usize = 0
+    for pos < dedup.len {
+      end := pos + PgBatchMetricsRows
+      if end > dedup.len { end = dedup.len }
+      chunk := dedup[pos..end]
+      region scratch {
+        params: [..]str
+        #reserve(&params, chunk.len * 8)
+        sql := strings.Builder{}
+        strings.push(&sql, "INSERT INTO desk_live_metrics (instance_id, node_name, namespace, workload, cpu_pct, mem_mib, log_tail, updated_at) VALUES ")
+        for k in 0..chunk.len {
+          m := &chunk[k]
+          base := k * 8
+          if k > 0 { strings.push(&sql, ", ") }
+          strings.push_format(&sql, "(${}, ${}, ${}, ${}, ${}::bigint, ${}::bigint, ${}, ${}::bigint)", base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8)
+          #push(&params, m.instance_id)
+          #push(&params, m.node_name)
+          #push(&params, m.namespace)
+          #push(&params, m.workload)
+          #push(&params, strings.format("{}", m.cpu_pct))
+          #push(&params, strings.format("{}", m.mem_mib))
+          #push(&params, m.log_tail)
+          #push(&params, strings.format("{}", m.updated_at))
+        }
+        strings.push(&sql, " ON CONFLICT (instance_id) DO UPDATE SET node_name = EXCLUDED.node_name, namespace = EXCLUDED.namespace, workload = EXCLUDED.workload, cpu_pct = EXCLUDED.cpu_pct, mem_mib = EXCLUDED.mem_mib, log_tail = CASE WHEN EXCLUDED.log_tail = '' THEN desk_live_metrics.log_tail ELSE EXCLUDED.log_tail END, updated_at = EXCLUDED.updated_at WHERE EXCLUDED.updated_at >= desk_live_metrics.updated_at")
+        res := ha_query(ha, strings.text(&sql), params[..])
+        if !res.ok { all_ok = false }
+      }
+      pos = end
     }
   }
   return all_ok

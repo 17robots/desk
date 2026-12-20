@@ -8,31 +8,21 @@ use "std/time"
 use sq "vendor/sqlite"
 
 // Checks for `dial://` secret rotations OUTSIDE `cp.lock`, committing any rolling restarts via
-// `cp_commit_change`.
+// `cp_commit_change`. Inspects stored assignment `workload_dcf` directly so external operators are
+// never re-invoked on background ticks.
 fn cp_check_dial_secret_rotations(cp: *ControlPlane) usize in region out {
-  rev := locked_latest_revision(cp)
-  if rev.canonical_dcf.len == 0 { return 0 }
-  loaded := parse_stored_cluster_source(rev.canonical_dcf, "secret_watch.dcf")
-  if !loaded.ok { return 0 }
-  cs := cp_change_secrets()
-  expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, cs, &loaded.cluster, false)
-  if !expanded.ok {
-    if cs.operator.len > 0 {
-      sq.checkout(&cp.lock)
-      cp_keep_operator_secrets_locked(cp, cs.operator[..])
-      sq.checkin(&cp.lock)
-    }
-    return 0
-  }
   assigns := locked_list_assignments(cp)
+  if assigns.len == 0 { return 0 }
+  workloads := workloads_of_assignments(assigns)
+  if workloads.len == 0 { return 0 }
   rolled: usize = 0
   now := now_unix_secs()
   fp_updates: [..]SecretFpUpdate
   asgn_updates: [..]AssignmentRecord
   events: [..]ChangeEvent
   audits: [..]ChangeAudit
-  for i in 0..expanded.cluster.workloads.len {
-    w := &expanded.cluster.workloads[i]
+  for i in 0..workloads.len {
+    w := &workloads[i]
     region scratch {
       fp := compute_workload_dial_secret_fingerprint(w)
       if fp.len == 0 { continue }
@@ -46,7 +36,7 @@ fn cp_check_dial_secret_rotations(cp: *ControlPlane) usize in region out {
       sq.checkin(&cp.lock)
       if prev == fp { continue }
       in out {
-        #push(&fp_updates, .{ namespace: w.namespace, workload: w.name, fp: #clone(fp) })
+        #push(&fp_updates, .{ namespace: #clone(w.namespace), workload: #clone(w.name), fp: #clone(fp) })
       }
       for j in 0..assigns.len {
         if assigns[j].namespace != w.namespace || assigns[j].workload != w.name { continue }
@@ -65,21 +55,19 @@ fn cp_check_dial_secret_rotations(cp: *ControlPlane) usize in region out {
       }
       in out {
         msg := strings.format("dial:// secret rotated ({} -> {}); rolling restart scheduled", prev, fp)
-        #push(&events, .{ namespace: w.namespace, workload: w.name, kind: "secret_rotated", message: msg })
+        #push(&events, .{ namespace: #clone(w.namespace), workload: #clone(w.name), kind: "secret_rotated", message: msg })
         #push(&audits, .{ subject: "dial-watch", action: "secret_rotated", target: strings.format("{}/{}", w.namespace, w.name), outcome: "ok", detail: msg })
       }
       rolled += 1
     }
   }
-  if rolled == 0 && cs.written.len == 0 {
+  if rolled == 0 {
     return 0
   }
   plan := PlannedChange{
     upsert_assigns_only: asgn_updates.len > 0,
     assigns: asgn_updates[..],
     fp_updates: fp_updates[..],
-    secrets: cs.written[..],
-    operator_secrets: cs.operator[..],
     events: events[..],
     audits: audits[..],
   }
@@ -358,7 +346,7 @@ fn cp_health_loop(cp: *ControlPlane) {
         was_reheal := cp.reheal_pending
         otlp_ep := cp.otlp_endpoint
         sq.checkin(&cp.lock)
-        healed := heal_failed_nodes_once(cp.store, &vl, node_ttl)
+        healed := heal_failed_nodes_once_ha(cp.store, &cp.ha, &vl, node_ttl)
         changed := healed > 0
         if healed == 0 && was_reheal {
           ttl := node_ttl

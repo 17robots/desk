@@ -35,12 +35,8 @@ fn auth_subject(req: *const http.Request, cp: *ControlPlane) AuthSubject in regi
     return res
   }
   if res.jti.len > 0 {
-    // The revoked snapshot, not the state store: no cp.lock on the request path.
-    revoked := cp_is_revoked(cp, res.jti)
-    if !revoked && cp.ha.enabled {
-      revoked = ha_is_token_revoked(&cp.ha, res.jti)
-    }
-    if revoked {
+    // Check the synced in-memory revoked snapshot (no cp.lock or synchronous PG round-trip on the request path).
+    if cp_is_revoked(cp, res.jti) {
       rev_detail := strings.format("jti={} revoked", res.jti)
       sq.checkout(&cp.lock)
       record_audit(cp.store, res.subject, "auth", req.target, "revoked_token", rev_detail) catch {}
@@ -225,34 +221,64 @@ fn rbac_ns_filter(cp: *ControlPlane, auth: *const AuthSubject, req: *const http.
   subj := effective_rbac_subject(auth, req)
   if subj.len == 0 { return .{ all: auth.is_admin } }
   rbac_ensure_fresh(cp)
-  ns_bufs: [64][64]u8
-  ns_lens: [64]usize
-  ns_n: usize = 0
   all := false
-  sync.lock(&cp.rbac_lock)
-  if cp.rbac_cache.has_policy {
-    if rbac_allows(&cp.rbac_cache.policy, subj, "*", verb) {
-      all = true
-    } else {
-      for ns in cp.rbac_cache.namespaces {
-        if !rbac_allows(&cp.rbac_cache.policy, subj, ns, verb) { continue }
-        dup := false
-        for i in 0..ns_n {
-          if #cast(str, ns_bufs[i][..ns_lens[i]]) == ns {
-            dup = true
-            break
+  ns_slice: []str
+  for attempt in 0..4 {
+    cnt: usize = 0
+    byte_need: usize = 0
+    sync.lock(&cp.rbac_lock)
+    if cp.rbac_cache.has_policy {
+      if rbac_allows(&cp.rbac_cache.policy, subj, "*", verb) {
+        all = true
+      } else {
+        for ns in cp.rbac_cache.namespaces {
+          if rbac_allows(&cp.rbac_cache.policy, subj, ns, verb) {
+            cnt += 1
+            byte_need += ns.len
           }
         }
-        if !dup && ns_n < ns_bufs.len {
-          ns_lens[ns_n] = copy_str_to_buf(ns_bufs[ns_n][..], ns)
+      }
+    }
+    sync.unlock(&cp.rbac_lock)
+    if all || cnt == 0 { break }
+    cand := #alloc([]str, cnt + 8)
+    buf := #alloc([]u8, byte_need + 256)
+    pos: usize = 0
+    ns_n: usize = 0
+    fit := true
+    sync.lock(&cp.rbac_lock)
+    if cp.rbac_cache.has_policy {
+      if rbac_allows(&cp.rbac_cache.policy, subj, "*", verb) {
+        all = true
+      } else {
+        for ns in cp.rbac_cache.namespaces {
+          if !rbac_allows(&cp.rbac_cache.policy, subj, ns, verb) { continue }
+          dup := false
+          for i in 0..ns_n {
+            if cand[i] == ns {
+              dup = true
+              break
+            }
+          }
+          if dup { continue }
+          if ns_n >= cand.len || pos + ns.len > buf.len {
+            if attempt < 3 {
+              fit = false
+            }
+            break
+          }
+          cand[ns_n] = copy_str_append(buf, &pos, ns)
           ns_n += 1
         }
       }
     }
+    sync.unlock(&cp.rbac_lock)
+    if all { break }
+    if fit {
+      ns_slice = cand[..ns_n]
+      break
+    }
   }
-  sync.unlock(&cp.rbac_lock)
-  ns_slice := #alloc([]str, ns_n)
-  for i in 0..ns_n { ns_slice[i] = #clone(#cast(str, ns_bufs[i][..ns_lens[i]])) }
   f := NsFilter{ all: all, namespaces: ns_slice }
   if !ns_filter_any(&f) {
     deny_detail := strings.format("missing permission '{}' in every namespace", verb)
@@ -377,11 +403,19 @@ fn workload_had_secret_ref(prev: *const ClusterSpec, ns: str, name: str, value: 
 // Secret references no caller may use on the server, the master token and cluster admins included:
 // `env://` naming the server's own credentials and `file://` into its state directory or /proc.
 fn server_secret_ref_refusal(cluster: *const ClusterSpec, state_dir: str, protected_file: str) str in region {
+  return server_secret_ref_refusal_extra(cluster, state_dir, protected_file, "")
+}
+
+fn server_secret_ref_refusal_extra(cluster: *const ClusterSpec, state_dir: str, protected_file: str, extra_protected: str) str in region {
   for w in cluster.workloads {
     for sec in workload_secret_refs(&w) {
-      d := server_secret_ref_denial(sec.value, state_dir, protected_file)
+      d := server_secret_ref_denial_extra(sec.value, state_dir, protected_file, extra_protected)
       if d.len > 0 { return strings.format("{}/{}: {}", w.namespace, w.name, d) }
     }
   }
   return ""
+}
+
+fn server_secret_ref_refusal_cp(cluster: *const ClusterSpec, cp: *const ControlPlane) str in region {
+  return server_secret_ref_refusal_extra(cluster, cp.store.state_dir, cp.store.protected_file, cp.cloud_cfg.tls_client_ca)
 }

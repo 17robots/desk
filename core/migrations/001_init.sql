@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS instances (
   started_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_instances_ns_wl ON instances(namespace, workload);
 
 CREATE TABLE IF NOT EXISTS secrets (
   namespace TEXT NOT NULL,
@@ -105,6 +106,8 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   node TEXT NOT NULL DEFAULT '',
   dispatched_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_schedule_runs_open ON schedule_runs(ran_at, due_at);
+CREATE INDEX IF NOT EXISTS idx_schedule_runs_due ON schedule_runs(due_at);
 
 -- Jobs for node agents on `desk server`: remote `desk exec` commands and cron schedule runs
 -- (cron_run is the schedule_runs id). A job is queued, then sent when a heartbeat of its node

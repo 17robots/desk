@@ -47,7 +47,10 @@ fn cmd_context(args: []str) i32 in region {
       console.eprintln("usage: desk context use <name>")
       return 2
     }
-    cfg := core.load_context_config(cfg_path)
+    cfg := core.load_context_config_strict(cfg_path) catch {
+      console.eprintln("error: failed to read or parse {}", cfg_path)
+      return 1
+    }
     found := false
     for c in cfg.contexts {
       if c.name == name {
@@ -71,14 +74,37 @@ fn cmd_context(args: []str) i32 in region {
   if sub == "set" {
     name := first_positional(rest)
     if name.len == 0 {
-      console.eprintln("usage: desk context set <name> [--server URL --token TOK] [--state PATH]")
+      console.eprintln("usage: desk context set <name> [--server URL [--token TOK | --token-env VAR]] [--state PATH]")
       return 2
     }
-    cfg := core.load_context_config(cfg_path)
+    if !core.is_valid_context_name(name) {
+      console.eprintln("error: invalid context name '{}' (must be 1-128 characters without control characters)", name)
+      return 2
+    }
+    server := find_flag(rest, "--server", "")
+    token := find_flag(rest, "--token", "")
+    token_env := find_flag(rest, "--token-env", "")
+    if token_env.len > 0 {
+      if token.len > 0 {
+        console.eprintln("error: pass either --token or --token-env, not both")
+        return 2
+      }
+      token = env_or(token_env, "")
+      if token.len == 0 {
+        console.eprintln("error: --token-env {}: the variable is unset or empty", token_env)
+        return 2
+      }
+    } else if token.len == 0 && server.len > 0 {
+      token = env_or("DESK_TOKEN", "")
+    }
+    cfg := core.load_context_config_strict(cfg_path) catch {
+      console.eprintln("error: failed to read or parse {} (refusing to overwrite)", cfg_path)
+      return 1
+    }
     entry := core.ContextEntry{
       name: name,
-      server: find_flag(rest, "--server", ""),
-      token: find_flag(rest, "--token", ""),
+      server: server,
+      token: token,
       state_path: find_flag(rest, "--state", ""),
     }
     core.upsert_context(&cfg, entry)
@@ -92,6 +118,18 @@ fn cmd_context(args: []str) i32 in region {
 
   console.eprintln("unknown context subcommand '{}'", sub)
   return 2
+}
+
+fn is_valid_operator_kind(kind: str) bool {
+  if kind.len == 0 || kind.len > 64 { return false }
+  c0 := kind[0]
+  if c0 < 'a' || c0 > 'z' { return false }
+  for i in 1..kind.len {
+    c := kind[i]
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' { continue }
+    return false
+  }
+  return true
 }
 
 fn cmd_operator(args: []str) i32 in region {
@@ -139,21 +177,8 @@ fn cmd_operator(args: []str) i32 in region {
   rest := args[1..]
 
   // Collect positional args
-  pos0: str = ""
-  pos1: str = ""
-  i: usize = 0
-  for i < rest.len {
-    if strings.starts_with(rest[i], "--") {
-      i += 2
-      continue
-    }
-    if pos0.len == 0 {
-      pos0 = rest[i]
-    } else if pos1.len == 0 {
-      pos1 = rest[i]
-    }
-    i += 1
-  }
+  pos0 := nth_positional(rest, 0)
+  pos1 := nth_positional(rest, 1)
 
   if sub == "init" {
     if pos0.len == 0 {
@@ -161,6 +186,10 @@ fn cmd_operator(args: []str) i32 in region {
       return 2
     }
     kind := pos0
+    if !is_valid_operator_kind(kind) {
+      console.eprintln("error: invalid operator kind '{}' (must match ^[a-z][a-z0-9_-]{{0,63}}$)", kind)
+      return 2
+    }
     out_dir := pos1
     if out_dir.len == 0 {
       out_dir = strings.format("desk-operator-{}", kind)
@@ -179,7 +208,7 @@ fn cmd_operator(args: []str) i32 in region {
       return 1
     }
     main_dyn := strings.format(
-      "// desk-operator-{}: Pure-Dyn HTTP CRD Operator for `desk`.\n// Build:    dyn build . --output desk-operator-{}\n// Run:      ./desk-operator-{} --port 17920\n// Register: desk operator register {} http://127.0.0.1:17920\n\nuse \"core/io\"\nuse \"core/parse\"\nuse json \"heap/encoding/json\"\nuse \"heap/strings\"\nuse \"std/console\"\nuse \"std/net/http\"\nuse \"std/net/http/evented\"\nuse \"std/net/socket\"\nuse \"std/process\"\nuse \"std/thread/posix\"\n\nconst CrdSchema: str = \"image: string = \\\"docker.io/library/alpine:3.20\\\"\\nport: u16 = 8080 min 1\\nreplicas: u32 = 1 min 1\\n\"\n\nstruct OperatorApp {{\n  kind: str,\n}}\n\nop_routes: [2]http.Route<OperatorApp> = [\n  http.get(\"/schema\", handle_schema),\n  http.post(\"/reconcile\", handle_reconcile),\n]\n\nfn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *OperatorApp) !io.IoErr {{\n  try http.respond_str(res, \"{{\\\"error\\\":\\\"not found\\\"}}\", http.ResponseOptions{{ status: 404, content_type: \"application/json\" }})\n}}\n\nfn handle_schema(res: *http.Response, _req: *const http.Request, _app: *OperatorApp) !io.IoErr {{\n  try http.respond_str(res, CrdSchema, http.ResponseOptions{{ status: 200, content_type: \"text/plain\" }})\n}}\n\nfn handle_reconcile(res: *http.Response, req: *const http.Request, app: *OperatorApp) !io.IoErr {{\n  region {{\n    parsed := json.parse_borrowed_bytes(req.body) catch {{\n      try http.respond_str(res, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\", http.ResponseOptions{{ status: 400, content_type: \"application/json\" }})\n      return\n    }}\n    name := json.get<str>(parsed, \"name\") catch \"default\"\n    ns := json.get<str>(parsed, \"namespace\") catch \"default\"\n    wl_dcf := strings.format(\n      \"name = \\\"{{}}-{{}}\\\"\\nnamespace = \\\"{{}}\\\"\\nruntime = process\\ncmd = [/bin/sh, \\\"-c\\\", \\\"echo {{}}-{{}}-ready && sleep 3600\\\"]\\nreplicas = 1\\n\",\n      app.kind,\n      name,\n      ns,\n      app.kind,\n      name,\n    )\n    msg := strings.format(\"reconciled {{}}/{{}}\", app.kind, name)\n    body := strings.format(\n      \"{{{{\\\"phase\\\":\\\"Ready\\\",\\\"message\\\":{{}},\\\"workloads\\\":[{{}}],\\\"secrets\\\":[]}}}}\",\n      json.write_string(msg),\n      json.write_string(wl_dcf),\n    )\n    try http.respond_str(res, body, http.ResponseOptions{{ status: 200, content_type: \"application/json\" }})\n  }}\n}}\n\nfn dispatch_op(res: *http.Response, req: *const http.Request, router: *http.Router<OperatorApp>) !io.IoErr {{\n  try http.dispatch(router, res, req)\n}}\n\nfn main() i32 {{\n  program := process.start()\n  port: u16 = 17920\n  i: usize = 1\n  for i < program.args.len {{\n    if program.args[i] == \"--port\" && i + 1 < program.args.len {{\n      port = parse.value<u16>(program.args[i + 1]) catch 17920\n      i += 2\n      continue\n    }}\n    i += 1\n  }}\n\n  app := OperatorApp{{ kind: \"{}\" }}\n  spawner := posix.spawner()\n  router := http.router(op_routes[..], &app)\n  router.fallback = handle_fallback\n\n  config := evented.default_config()\n  config.spawner = &spawner\n  config.connections_per_worker = 16\n  config.send_size = 16 * 1024\n  config.overflow_send_size = 256 * 1024\n  config.overflow_send_count = config.connections_per_worker\n\n  workers: [1]evented.Worker\n  region {{\n    console.println(\"desk-operator-{} listening on http://127.0.0.1:{{}}\", port)\n    evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_op, &router) catch {{\n      console.eprintln(\"error: operator server failed\")\n      return 1\n    }}\n  }}\n  return 0\n}}\n",
+      "// desk-operator-{}: Pure-Dyn HTTP CRD Operator for `desk`.\n// Build:    dyn build . --output desk-operator-{}\n// Run:      ./desk-operator-{} --port 17920\n// Register: desk operator register {} http://127.0.0.1:17920\n\nuse \"core/io\"\nuse \"core/parse\"\nuse json \"heap/encoding/json\"\nuse \"heap/strings\"\nuse \"std/console\"\nuse \"std/net/http\"\nuse \"std/net/http/evented\"\nuse \"std/net/socket\"\nuse \"std/process\"\nuse \"std/thread/posix\"\n\nconst CrdSchema: str = \"image: string = \\\"docker.io/library/alpine:3.20\\\"\\nport: u16 = 8080 min 1\\nreplicas: u32 = 1 min 1\\n\"\n\nstruct OperatorApp {{\n  kind: str,\n}}\n\nop_routes: [2]http.Route<OperatorApp> = [\n  http.get(\"/schema\", handle_schema),\n  http.post(\"/reconcile\", handle_reconcile),\n]\n\nfn is_valid_ident(s: str) bool {{\n  if s.len == 0 || s.len > 63 {{ return false }}\n  c0 := s[0]\n  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {{ return false }}\n  for i in 1..s.len {{\n    c := s[i]\n    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {{ continue }}\n    return false\n  }}\n  return true\n}}\n\nfn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *OperatorApp) !io.IoErr {{\n  try http.respond_str(res, \"{{\\\"error\\\":\\\"not found\\\"}}\", http.ResponseOptions{{ status: 404, content_type: \"application/json\" }})\n}}\n\nfn handle_schema(res: *http.Response, _req: *const http.Request, _app: *OperatorApp) !io.IoErr {{\n  try http.respond_str(res, CrdSchema, http.ResponseOptions{{ status: 200, content_type: \"text/plain\" }})\n}}\n\nfn handle_reconcile(res: *http.Response, req: *const http.Request, app: *OperatorApp) !io.IoErr {{\n  region {{\n    parsed := json.parse_borrowed_bytes(req.body) catch {{\n      try http.respond_str(res, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\", http.ResponseOptions{{ status: 400, content_type: \"application/json\" }})\n      return\n    }}\n    name := json.get<str>(parsed, \"name\") catch \"default\"\n    ns := json.get<str>(parsed, \"namespace\") catch \"default\"\n    if !is_valid_ident(name) || !is_valid_ident(ns) {{\n      try http.respond_str(res, \"{{\\\"error\\\":\\\"invalid resource name or namespace\\\"}}\", http.ResponseOptions{{ status: 400, content_type: \"application/json\" }})\n      return\n    }}\n    wl_dcf := strings.format(\n      \"name = \\\"{{}}-{{}}\\\"\\nnamespace = \\\"{{}}\\\"\\nruntime = process\\ncmd = [\\\"/bin/sleep\\\", \\\"3600\\\"]\\nreplicas = 1\\n\",\n      app.kind,\n      name,\n      ns,\n    )\n    msg := strings.format(\"reconciled {{}}/{{}}\", app.kind, name)\n    body := strings.format(\n      \"{{{{\\\"phase\\\":\\\"Ready\\\",\\\"message\\\":{{}},\\\"workloads\\\":[{{}}],\\\"secrets\\\":[]}}}}\",\n      json.write_string(msg),\n      json.write_string(wl_dcf),\n    )\n    try http.respond_str(res, body, http.ResponseOptions{{ status: 200, content_type: \"application/json\" }})\n  }}\n}}\n\nfn dispatch_op(res: *http.Response, req: *const http.Request, router: *http.Router<OperatorApp>) !io.IoErr {{\n  try http.dispatch(router, res, req)\n}}\n\nfn main() i32 {{\n  program := process.start()\n  port: u16 = 17920\n  i: usize = 1\n  for i < program.args.len {{\n    if program.args[i] == \"--port\" && i + 1 < program.args.len {{\n      port = parse.value<u16>(program.args[i + 1]) catch 17920\n      i += 2\n      continue\n    }}\n    i += 1\n  }}\n\n  app := OperatorApp{{ kind: \"{}\" }}\n  spawner := posix.spawner()\n  router := http.router(op_routes[..], &app)\n  router.fallback = handle_fallback\n\n  config := evented.default_config()\n  config.spawner = &spawner\n  config.connections_per_worker = 16\n  config.send_size = 16 * 1024\n  config.overflow_send_size = 256 * 1024\n  config.overflow_send_count = config.connections_per_worker\n\n  workers: [1]evented.Worker\n  region {{\n    console.println(\"desk-operator-{} listening on http://127.0.0.1:{{}}\", port)\n    evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_op, &router) catch {{\n      console.eprintln(\"error: operator server failed\")\n      return 1\n    }}\n  }}\n  return 0\n}}\n",
       kind,
       kind,
       kind,
@@ -245,7 +274,11 @@ fn cmd_operator(args: []str) i32 in region {
       return 2
     }
     if target.server.len > 0 {
-      resp := core.cp_request(target.server, target.token, "DELETE", strings.format("/api/v1/operators/{}", pos0), "")
+      if !is_safe_path_segment(pos0) {
+        console.eprintln("error: invalid operator kind '{}'", pos0)
+        return 2
+      }
+      resp := core.cp_request(target.server, target.token, "DELETE", strings.format("/api/v1/operators/{}", url_encode_segment(pos0)), "")
       if !resp.ok {
         console.eprintln("error: {}", resp.error)
         return 1
@@ -302,9 +335,9 @@ fn cmd_gitops(args: []str) i32 in region {
     return 2
   }
 
-  tgt := resolve_target(args, manifest_state)
-  store := core.open_sqlite_store(tgt.state_path) catch {
-    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
+  state_path := resolve_local_target_state(args, manifest_state)
+  store := core.open_sqlite_store(state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -316,9 +349,18 @@ fn cmd_gitops(args: []str) i32 in region {
 }
 
 fn cmd_volumes(args: []str) i32 in region {
-  sub: str = if args.len > 0 && !strings.starts_with(args[0], "-") { args[0] } else { "list" }
+  sub := nth_positional(args, 0)
+  if sub.len == 0 { sub = "list" }
   target := resolve_target(args, "")
   if target.server.len == 0 {
+    if sub == "expand" || sub == "detach" {
+      console.eprintln("error: `desk volumes {}` requires a remote control plane (--server or active context)", sub)
+      return 2
+    }
+    if sub != "list" {
+      console.eprintln("usage: desk volumes list|expand|detach [--server URL --token TOK]")
+      return 2
+    }
     store := core.open_sqlite_store(target.state_path) catch {
       console.eprintln("error: cannot open state store '{}'", target.state_path)
       return 1
@@ -379,13 +421,14 @@ fn cmd_volumes(args: []str) i32 in region {
   }
 
   if sub == "expand" {
-    if args.len < 3 {
+    name := nth_positional(args, 1)
+    gib_s := nth_positional(args, 2)
+    if name.len == 0 || gib_s.len == 0 {
       console.eprintln("usage: desk volumes expand <name> <size_gib> [--ns NS] [--server URL --token TOK]")
       return 2
     }
     ns := find_flag(args, "--ns", "default")
-    name := args[1]
-    gib := parse.value<i64>(args[2]) catch 0
+    gib := parse.value<i64>(gib_s) catch 0
     if gib <= 0 {
       console.eprintln("error: size_gib must be a positive integer")
       return 2
@@ -405,12 +448,12 @@ fn cmd_volumes(args: []str) i32 in region {
   }
 
   if sub == "detach" {
-    if args.len < 2 {
+    name := nth_positional(args, 1)
+    if name.len == 0 {
       console.eprintln("usage: desk volumes detach <name> [--ns NS] [--server URL --token TOK]")
       return 2
     }
     ns := find_flag(args, "--ns", "default")
-    name := args[1]
     body := strings.format("{{\"namespace\":{},\"name\":{}}}", json.write_string(ns), json.write_string(name))
     resp := core.cp_request(target.server, target.token, "POST", "/api/v1/volumes/detach", body)
     if !resp.ok {
@@ -427,6 +470,35 @@ fn cmd_volumes(args: []str) i32 in region {
 
 fn cmd_nodes(args: []str) i32 in region {
   tgt := resolve_target(args, ".desk/server.db")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/nodes", "")
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse_borrowed(resp.body) catch {
+      console.eprintln("error: invalid JSON from /api/v1/nodes")
+      return 1
+    }
+    arr := json.object_get(parsed, "nodes")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("No nodes registered.")
+      return 0
+    }
+    it := arr.first
+    for it != nil {
+      if json.is_object(it) {
+        nm := json.get<str>(it, "name") catch ""
+        addr := json.get<str>(it, "address") catch ""
+        st := json.get<str>(it, "status") catch ""
+        cpu := json.get<i64>(it, "cpu_total") catch 0
+        mem := json.get<i64>(it, "mem_total") catch 0
+        console.println("{}  addr={}  status={}  cpu={}m  mem={}", nm, addr, st, cpu, mem)
+      }
+      it = it.next
+    }
+    return 0
+  }
   snap := collect_snapshot(&tgt)
   if !snap.ok {
     console.eprintln("error: {}", snap.error)
@@ -444,6 +516,33 @@ fn cmd_nodes(args: []str) i32 in region {
 
 fn cmd_dns(args: []str) i32 in region {
   tgt := resolve_target(args, ".desk/server.db")
+  if tgt.server.len > 0 {
+    resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/dns", "")
+    if !resp.ok {
+      console.eprintln("error: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse_borrowed(resp.body) catch {
+      console.eprintln("error: invalid JSON from /api/v1/dns")
+      return 1
+    }
+    arr := json.object_get(parsed, "records")
+    if !json.is_array(arr) || arr.first == nil {
+      console.println("No DNS records.")
+      return 0
+    }
+    it := arr.first
+    for it != nil {
+      if json.is_object(it) {
+        fqdn := json.get<str>(it, "fqdn") catch ""
+        addr := json.get<str>(it, "address") catch ""
+        port := json.get<i64>(it, "port") catch 0
+        console.println("{} -> {}:{}", fqdn, addr, port)
+      }
+      it = it.next
+    }
+    return 0
+  }
   snap := collect_snapshot(&tgt)
   if !snap.ok {
     console.eprintln("error: {}", snap.error)
@@ -500,8 +599,14 @@ fn cmd_mesh(args: []str) i32 in region {
     }
     peers = core.build_mesh_topology(snap.nodes)
   }
-  if args.len >= 2 && args[0] == "config" {
-    console.print("{}", core.format_wireguard_config(args[1], peers))
+  p0 := nth_positional(args, 0)
+  if p0 == "config" {
+    node_arg := nth_positional(args, 1)
+    if node_arg.len == 0 {
+      console.eprintln("usage: desk mesh config <node> [--server URL --token TOK]")
+      return 2
+    }
+    console.print("{}", core.format_wireguard_config(node_arg, peers))
     return 0
   }
   if peers.len == 0 {
@@ -601,25 +706,8 @@ fn cmd_snapshot(args: []str) i32 in region {
   }
   sub := args[0]
   rest := args[1..]
-  pos0: str = ""
-  pos1: str = ""
-  i: usize = 0
-  for i < rest.len {
-    if is_bool_flag(rest[i]) {
-      i += 1
-      continue
-    }
-    if strings.starts_with(rest[i], "--") {
-      i += 2
-      continue
-    }
-    if pos0.len == 0 {
-      pos0 = rest[i]
-    } else if pos1.len == 0 {
-      pos1 = rest[i]
-    }
-    i += 1
-  }
+  pos0 := nth_positional(rest, 0)
+  pos1 := nth_positional(rest, 1)
   if pos0.len == 0 || pos1.len == 0 {
     console.eprintln("usage: desk snapshot push|restore <arg1> <arg2> [--region us-east-1] [--endpoint URL] [--state PATH]")
     return 2
@@ -666,8 +754,12 @@ fn cmd_node_maint(action: str, args: []str) i32 in region {
     console.eprintln("error: `desk {}` requires a remote control plane (--server or active context)", action)
     return 2
   }
+  if !is_safe_path_segment(node) {
+    console.eprintln("error: invalid node name '{}'", node)
+    return 2
+  }
   as_subj := find_flag(args, "--as", "")
-  ep := strings.format("/api/v1/nodes/{}/{}", node, action)
+  ep := strings.format("/api/v1/nodes/{}/{}", url_encode_segment(node), action)
   body := if has_flag(args, "--force") { "{\"force\":true}" } else { "{}" }
   resp := core.cp_request_as(tgt.server, tgt.token, as_subj, "POST", ep, body)
   if !resp.ok {
@@ -685,25 +777,8 @@ fn cmd_federation(args: []str) i32 in region {
   }
   sub := args[0]
   rest := args[1..]
-  pos0: str = ""
-  pos1: str = ""
-  i: usize = 0
-  for i < rest.len {
-    if is_bool_flag(rest[i]) {
-      i += 1
-      continue
-    }
-    if strings.starts_with(rest[i], "--") {
-      i += 2
-      continue
-    }
-    if pos0.len == 0 {
-      pos0 = rest[i]
-    } else if pos1.len == 0 {
-      pos1 = rest[i]
-    }
-    i += 1
-  }
+  pos0 := nth_positional(rest, 0)
+  pos1 := nth_positional(rest, 1)
   if pos0.len == 0 {
     console.eprintln("usage: desk federation {} <federation.dcf> [cluster.dcf]", sub)
     return 2

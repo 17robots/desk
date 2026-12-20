@@ -9,6 +9,7 @@ use "std/fs"
 use "std/process"
 use "std/time"
 use dcf "../deps/dcf"
+use kit "../deps/kit"
 
 pub struct LockedPackage {
   name: str,
@@ -48,11 +49,11 @@ pub fn save_lockfile(lock_path: str, items: []const LockedPackage) !io.IoErr in 
   strings.push(&b, "// Managed by `desk pkg` — deterministic DCF package lockfile.\n")
   strings.push(&b, "packages {\n")
   for p in items {
-    strings.push_format(&b, "  \"{}\" {{\n", p.name)
-    strings.push_format(&b, "    source = \"{}\"\n", p.source)
-    strings.push_format(&b, "    rev = \"{}\"\n", p.rev)
-    strings.push_format(&b, "    sha256 = \"{}\"\n", p.sha256)
-    strings.push_format(&b, "    dir = \"{}\"\n", p.install_dir)
+    strings.push_format(&b, "  \"{}\" {{\n", dcf_escape_str(p.name))
+    strings.push_format(&b, "    source = \"{}\"\n", dcf_escape_str(p.source))
+    strings.push_format(&b, "    rev = \"{}\"\n", dcf_escape_str(p.rev))
+    strings.push_format(&b, "    sha256 = \"{}\"\n", dcf_escape_str(p.sha256))
+    strings.push_format(&b, "    dir = \"{}\"\n", dcf_escape_str(p.install_dir))
     strings.push(&b, "  }\n")
   }
   strings.push(&b, "}\n")
@@ -117,9 +118,25 @@ fn is_commit_sha(rev: str) bool {
   return true
 }
 
+fn pkg_has_control_chars(s: str) bool {
+  for c in s {
+    if c < 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
 // True when `source` has a tag or branch named `rev` (`refs/tags/<rev>` or `refs/heads/<rev>`).
 fn git_remote_has_ref(source: str, rev: str) bool in region {
-  args: [5]str = ["ls-remote", "--exit-code", source, strings.format("refs/tags/{}", rev), strings.format("refs/heads/{}", rev)]
+  args: [8]str = [
+    "-c",
+    "protocol.ext.allow=never",
+    "ls-remote",
+    "--exit-code",
+    "--",
+    source,
+    strings.format("refs/tags/{}", rev),
+    strings.format("refs/heads/{}", rev),
+  ]
   cap := run_git(args[..]) catch .{}
   return cap.exit.finished && cap.exit.code == 0 && strings.trim(cap.output).len > 0
 }
@@ -135,21 +152,26 @@ pub struct PkgInstallResult {
   error: str,
 }
 
-// Fetches `source` at `rev` into `<root>/.fetch-<name>` and returns the full commit SHA checked out.
+// Fetches `source` at `rev` into `fetch_dir` and returns the full commit SHA checked out.
 // A commit SHA is fetched by SHA (falling back to a full clone + checkout); anything else is a
 // branch or tag cloned with `--branch`.
 fn fetch_git_package(fetch_dir: str, source: str, rev: str) str in region {
+  if source.len == 0 || source[0] == '-' || pkg_has_control_chars(source) { return "" }
+  if rev.len == 0 || rev[0] == '-' || pkg_has_control_chars(rev) { return "" }
+  if fetch_dir.len == 0 || fetch_dir[0] == '-' || pkg_has_control_chars(fetch_dir) { return "" }
   ok := false
-  // A hex-looking rev (e.g. a date tag "20241201") is a ref when the remote has a tag or branch of
-  // that name; only otherwise is it a commit SHA.
-  as_sha := is_commit_sha(rev) && !git_remote_has_ref(source, rev)
+  // Full 40-char (SHA-1) or 64-char (SHA-256) hex revs are always commit SHAs — skip the
+  // extra `git ls-remote` network round-trip. Shorter hex-looking revs (e.g. "20241201")
+  // are checked against remote tags/branches first.
+  is_full_sha := (rev.len == 40 || rev.len == 64) && is_commit_sha(rev)
+  as_sha := is_full_sha || (is_commit_sha(rev) && !git_remote_has_ref(source, rev))
   if as_sha {
-    if rev.len == 40 || rev.len == 64 {
-      icap := run_git(["init", "-q", fetch_dir]) catch .{}
+    if is_full_sha {
+      icap := run_git(["-c", "protocol.ext.allow=never", "init", "-q", "--", fetch_dir]) catch .{}
       if icap.exit.finished && icap.exit.code == 0 {
-        fcap := run_git(["-C", fetch_dir, "fetch", "-q", "--depth", "1", source, rev]) catch .{}
+        fcap := run_git(["-c", "protocol.ext.allow=never", "-C", fetch_dir, "fetch", "-q", "--depth", "1", "--", source, rev]) catch .{}
         if fcap.exit.finished && fcap.exit.code == 0 {
-          co_args: [6]str = ["-C", fetch_dir, "checkout", "-q", "--detach", "FETCH_HEAD"]
+          co_args: [8]str = ["-c", "protocol.ext.allow=never", "-C", fetch_dir, "checkout", "-q", "--detach", "FETCH_HEAD"]
           ccap := run_git(co_args[..]) catch .{}
           ok = ccap.exit.finished && ccap.exit.code == 0
         }
@@ -157,25 +179,25 @@ fn fetch_git_package(fetch_dir: str, source: str, rev: str) str in region {
     }
     if !ok {
       remove_tree_quiet(fetch_dir)
-      clone_args: [4]str = ["clone", "-q", source, fetch_dir]
+      clone_args: [7]str = ["-c", "protocol.ext.allow=never", "clone", "-q", "--", source, fetch_dir]
       cap := run_git(clone_args[..]) catch .{}
       if cap.exit.finished && cap.exit.code == 0 {
         // Only a commit object is accepted (`<rev>^{commit}`), never a ref of the same name.
-        vcap := run_git(["-C", fetch_dir, "rev-parse", "-q", "--verify", strings.format("{}^{{commit}}", rev)]) catch .{}
+        vcap := run_git(["-c", "protocol.ext.allow=never", "-C", fetch_dir, "rev-parse", "-q", "--verify", strings.format("{}^{{commit}}", rev)]) catch .{}
         if !vcap.exit.finished || vcap.exit.code != 0 || !strings.starts_with(strings.trim(vcap.output), rev) {
           remove_tree_quiet(fetch_dir)
           return ""
         }
-        ccap := run_git(["-C", fetch_dir, "checkout", "-q", "--detach", rev]) catch .{}
+        ccap := run_git(["-c", "protocol.ext.allow=never", "-C", fetch_dir, "checkout", "-q", "--detach", rev, "--"]) catch .{}
         ok = ccap.exit.finished && ccap.exit.code == 0
       }
     }
   } else {
-    cap := run_git(["clone", "-q", "--depth", "1", "--branch", rev, source, fetch_dir]) catch .{}
+    cap := run_git(["-c", "protocol.ext.allow=never", "clone", "-q", "--depth", "1", "--branch", rev, "--", source, fetch_dir]) catch .{}
     ok = cap.exit.finished && cap.exit.code == 0
   }
   if !ok { return "" }
-  scap := run_git(["-C", fetch_dir, "rev-parse", "HEAD"]) catch .{}
+  scap := run_git(["-c", "protocol.ext.allow=never", "-C", fetch_dir, "rev-parse", "HEAD"]) catch .{}
   if !scap.exit.finished || scap.exit.code != 0 { return "" }
   full := strings.trim(scap.output)
   if as_sha && !strings.starts_with(full, rev) { return "" }
@@ -194,25 +216,33 @@ pub fn install_package_checked(
   rev: str,
   expected_sha256: str,
 ) PkgInstallResult in region {
+  if packages_root.len == 0 || packages_root[0] == '-' || pkg_has_control_chars(packages_root) {
+    return .{ error: strings.format("invalid packages directory '{}'", packages_root) }
+  }
   if !is_valid_package_name(name) {
     return .{ error: strings.format("invalid package name '{}': use 1-64 letters, digits, '-' or '_'", name) }
   }
-  if source.len == 0 || source[0] == '-' {
+  if source.len == 0 || source[0] == '-' || pkg_has_control_chars(source) {
     return .{ error: strings.format("invalid package source '{}'", source) }
+  }
+  effective_rev := rev
+  if effective_rev.len == 0 { effective_rev = "main" }
+  if effective_rev[0] == '-' || pkg_has_control_chars(effective_rev) {
+    return .{ error: strings.format("invalid package revision '{}'", effective_rev) }
   }
   fs.make_directory_all(packages_root) catch {
     return .{ error: strings.format("cannot create '{}'", packages_root) }
   }
+  pid := process.process_id()
+  nonce := kit.random_hex(4) catch strings.format("{}", time.monotonic_now().nanoseconds)
+  suffix := strings.format("{}-{}", pid, nonce)
   dest := strings.format("{}/{}", packages_root, name)
-  staging := strings.format("{}/.staging-{}", packages_root, name)
-  fetch_dir := strings.format("{}/.fetch-{}", packages_root, name)
-  old_dir := strings.format("{}/.old-{}", packages_root, name)
+  staging := strings.format("{}/.staging-{}-{}", packages_root, name, suffix)
+  fetch_dir := strings.format("{}/.fetch-{}-{}", packages_root, name, suffix)
+  old_dir := strings.format("{}/.old-{}-{}", packages_root, name, suffix)
   remove_tree_quiet(staging)
   remove_tree_quiet(fetch_dir)
   remove_tree_quiet(old_dir)
-
-  effective_rev := rev
-  if effective_rev.len == 0 { effective_rev = "main" }
   lines: [..]str
   if is_git_source(source) {
     full_sha := fetch_git_package(fetch_dir, source, effective_rev)

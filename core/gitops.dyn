@@ -30,7 +30,46 @@ fn run_git(args: []const str) process.CapturedText!io.IoErr in region {
   )
 }
 
-// Performs a single GitOps sync against `repo_url` (supports https://, file://, or local git path).
+fn git_has_control_or_ws(s: str) bool {
+  for c in s {
+    if c <= 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
+fn git_valid_repo_url(url: str) bool {
+  if url.len == 0 || url[0] == '-' || git_has_control_or_ws(url) { return false }
+  if strings.starts_with(url, "https://") { return url.len > 8 && url[8] != '-' }
+  if strings.starts_with(url, "http://") { return url.len > 7 && url[7] != '-' }
+  if strings.starts_with(url, "ssh://") { return url.len > 6 && url[6] != '-' }
+  if strings.starts_with(url, "git@") { return url.len > 4 && url[4] != '-' && strings.contains(url[4..], ":") }
+  if strings.starts_with(url, "file:///") { return url.len > 8 && !strings.contains(url, "::") }
+  // Reject any other scheme (e.g. ext::, fd::, git://)
+  if strings.contains(url, "://") || strings.contains(url, "::") { return false }
+  // Explicit local path without '-' prefix: disallow ':' before the first '/' (prevents host:path / ext::)
+  for c in url {
+    if c == '/' { break }
+    if c == ':' { return false }
+  }
+  return true
+}
+
+fn git_valid_branch(branch: str) bool {
+  if branch.len == 0 || branch[0] == '-' || git_has_control_or_ws(branch) { return false }
+  return true
+}
+
+fn git_valid_checkout_dir(dir: str) bool {
+  if dir.len == 0 || dir[0] == '-' || path_has_control(dir) { return false }
+  return true
+}
+
+fn git_valid_manifest_rel(rel: str) bool {
+  if rel.len == 0 || rel[0] == '/' || path_has_control(rel) || path_has_parent_traversal(rel) { return false }
+  return true
+}
+
+// Performs a single GitOps sync against `repo_url` (supports https://, http://, ssh://, git@, or local git path).
 pub fn gitops_sync_once(
   store: *const StateStore,
   repo_url: str,
@@ -38,22 +77,44 @@ pub fn gitops_sync_once(
   manifest_rel_path: str,
   checkout_dir: str,
 ) GitOpsSyncResult in region {
+  if !git_valid_repo_url(repo_url) {
+    return .{ ok: false, error: strings.format("invalid gitops repo URL '{}'", printable_name(repo_url)) }
+  }
+  if !git_valid_branch(branch) {
+    return .{ ok: false, error: strings.format("invalid gitops branch '{}'", printable_name(branch)) }
+  }
+  if !git_valid_checkout_dir(checkout_dir) {
+    return .{ ok: false, error: strings.format("invalid gitops checkout directory '{}'", printable_name(checkout_dir)) }
+  }
+  if !git_valid_manifest_rel(manifest_rel_path) {
+    return .{ ok: false, error: strings.format("invalid gitops manifest path '{}': must be relative without '..'", printable_name(manifest_rel_path)) }
+  }
+
   git_dir := strings.format("{}/.git", checkout_dir)
   if !fs.exists(git_dir) {
     parent := parent_dir_of(checkout_dir)
     if parent.len > 0 && parent != "." {
       fs.make_directory_all(parent) catch {}
     }
-    clone_args: [6]str = ["clone", "--depth", "1", "--branch", branch, repo_url]
-    // Append destination checkout_dir
-    cap := run_git([clone_args[0], clone_args[1], clone_args[2], clone_args[3], clone_args[4], clone_args[5], checkout_dir]) catch {
+    cap := run_git(["-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--branch", branch, "--", repo_url, checkout_dir]) catch {
       return .{ ok: false, error: "git clone failed to spawn" }
     }
     if !cap.exit.finished || cap.exit.code != 0 {
       return .{ ok: false, error: strings.format("git clone failed: {}", strings.trim(cap.errors)) }
     }
   } else {
-    fcap := run_git(["-C", checkout_dir, "fetch", "origin", branch]) catch {
+    // Keep remote origin aligned if repo_url changed.
+    ucap := run_git(["-C", checkout_dir, "remote", "get-url", "origin"]) catch .{}
+    cur_url := if ucap.exit.finished && ucap.exit.code == 0 { strings.trim(ucap.output) } else { "" }
+    if cur_url != repo_url {
+      set_cap := run_git(["-C", checkout_dir, "remote", "set-url", "origin", "--", repo_url]) catch {
+        return .{ ok: false, error: "git remote set-url failed to spawn" }
+      }
+      if !set_cap.exit.finished || set_cap.exit.code != 0 {
+        return .{ ok: false, error: strings.format("git remote set-url failed: {}", strings.trim(set_cap.errors)) }
+      }
+    }
+    fcap := run_git(["-C", checkout_dir, "-c", "protocol.ext.allow=never", "fetch", "--", "origin", branch]) catch {
       return .{ ok: false, error: "git fetch failed to spawn" }
     }
     if !fcap.exit.finished || fcap.exit.code != 0 {
@@ -68,12 +129,23 @@ pub fn gitops_sync_once(
   }
 
   scap := run_git(["-C", checkout_dir, "rev-parse", "--short", "HEAD"]) catch {
-    return .{ ok: false, error: "git rev-parse failed" }
+    return .{ ok: false, error: "git rev-parse failed to spawn" }
+  }
+  if !scap.exit.finished || scap.exit.code != 0 {
+    return .{ ok: false, error: strings.format("git rev-parse failed: {}", strings.trim(scap.errors)) }
   }
   commit := strings.trim(scap.output)
+  if commit.len == 0 {
+    return .{ ok: false, error: "git rev-parse returned empty commit hash" }
+  }
 
+  canon_checkout := spec_canonical_path(checkout_dir)
   manifest_path := strings.format("{}/{}", checkout_dir, manifest_rel_path)
-  loaded := load_cluster_file(manifest_path)
+  canon_manifest := spec_canonical_path(manifest_path)
+  if canon_checkout.len == 0 || canon_manifest.len == 0 || !spec_path_within(canon_manifest, canon_checkout) || canon_manifest == canon_checkout {
+    return .{ commit: commit, ok: false, error: strings.format("manifest path '{}' escapes checkout directory", printable_name(manifest_rel_path)) }
+  }
+  loaded := load_cluster_file(canon_manifest)
   if !loaded.ok {
     return .{ commit: commit, ok: false, error: strings.format("manifest '{}': {}", manifest_path, loaded.error) }
   }

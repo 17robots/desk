@@ -2,7 +2,6 @@
 // headers, X-Forwarded-For client keys, and ACME certificate sync for routes.
 
 use "core/bytes"
-use "core/io"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -34,11 +33,91 @@ pub fn edge_rate_limiter_init(rl: *EdgeRateLimiter, rps: u32) {
   rl.lock = sync.mutex()
 }
 
+fn hash_ipv6_key(v6: []const u8) u32 {
+  // Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d) to its IPv4 u32 key.
+  mapped := true
+  for i in 0..10 {
+    if v6[i] != 0 {
+      mapped = false
+      break
+    }
+  }
+  if mapped && v6[10] == 0xff && v6[11] == 0xff {
+    return (#cast(u32, v6[12]) << 24) | (#cast(u32, v6[13]) << 16) | (#cast(u32, v6[14]) << 8) | #cast(u32, v6[15])
+  }
+  h: u32 = 2166136261
+  for i in 0..16 {
+    h = #wrapping((h ^ v6[i]) * 16777619)
+  }
+  if h == 0 { h = 1 }
+  return h
+}
+
+fn ip_to_rate_key(ip: socket.Ip) u32 {
+  if ip.length == 4 {
+    return (#cast(u32, ip.bytes[0]) << 24) | (#cast(u32, ip.bytes[1]) << 16) | (#cast(u32, ip.bytes[2]) << 8) | #cast(u32, ip.bytes[3])
+  }
+  if ip.length == 16 {
+    return hash_ipv6_key(ip.bytes[..16])
+  }
+  return 0
+}
+
+fn is_trusted_proxy_v4_key(k: u32) bool {
+  if k == 0 { return false }
+  a := (k >> 24) & 0xff
+  b := (k >> 16) & 0xff
+  // 127.0.0.0/8 (loopback), 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10
+  if a == 127 || a == 10 { return true }
+  if a == 172 && b >= 16 && b <= 31 { return true }
+  if a == 192 && b == 168 { return true }
+  if a == 169 && b == 254 { return true }
+  if a == 100 && b >= 64 && b <= 127 { return true }
+  return false
+}
+
+fn is_trusted_proxy_v6_bytes(v6: []const u8) bool {
+  // Check IPv4-mapped ::ffff:a.b.c.d
+  mapped := true
+  for i in 0..10 {
+    if v6[i] != 0 {
+      mapped = false
+      break
+    }
+  }
+  if mapped && v6[10] == 0xff && v6[11] == 0xff {
+    k := (#cast(u32, v6[12]) << 24) | (#cast(u32, v6[13]) << 16) | (#cast(u32, v6[14]) << 8) | #cast(u32, v6[15])
+    return is_trusted_proxy_v4_key(k)
+  }
+  // ::1 loopback
+  is_loop := true
+  for i in 0..15 {
+    if v6[i] != 0 {
+      is_loop = false
+      break
+    }
+  }
+  if is_loop && v6[15] == 1 { return true }
+  // fc00::/7 (ULA) and fe80::/10 (link-local)
+  if (v6[0] & 0xfe) == 0xfc { return true }
+  if v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80 { return true }
+  return false
+}
+
+fn is_trusted_proxy_ip(ip: socket.Ip) bool {
+  if ip.length == 4 {
+    return is_trusted_proxy_v4_key(ip_to_rate_key(ip))
+  }
+  if ip.length == 16 {
+    return is_trusted_proxy_v6_bytes(ip.bytes[..16])
+  }
+  return false
+}
+
 fn peer_ipv4_key(fd: isize) u32 {
   addr := socket.Address{}
   socket.peer_address(fd, &addr) catch { return 0 }
-  if addr.length < 8 { return 0 }
-  return (#cast(u32, addr.bytes[4]) << 24) | (#cast(u32, addr.bytes[5]) << 16) | (#cast(u32, addr.bytes[6]) << 8) | #cast(u32, addr.bytes[7])
+  return ip_to_rate_key(socket.address_ip(&addr))
 }
 
 /// Parses a dotted-quad IPv4 text string (stripping optional `:port`) into a big-endian u32 key.
@@ -77,22 +156,43 @@ pub fn parse_ipv4_key(raw: str) u32 {
   return (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
 }
 
-/// Extracts the leftmost client IPv4 key from `X-Forwarded-For` (falling back to `X-Real-IP`).
+/// Extracts the rightmost untrusted client IP key from `X-Forwarded-For`
+/// (skipping trusted private/loopback proxy hops from right to left; falling back to `X-Real-IP`).
 pub fn extract_xff_client_ip_key(raw_hdrs: []const u8) u32 {
   xff := http.header(raw_hdrs, "X-Forwarded-For") catch ""
   if xff.len > 0 {
-    comma := xff.len
-    for i in 0..xff.len {
-      if xff[i] == ',' {
-        comma = i
-        break
+    rightmost_valid: u32 = 0
+    end := xff.len
+    for end > 0 {
+      start := end
+      for start > 0 && xff[start - 1] != ',' { start -= 1 }
+      part := strings.trim(xff[start..end])
+      if part.len > 0 {
+        v4 := parse_ipv4_key(part)
+        if v4 != 0 {
+          if rightmost_valid == 0 { rightmost_valid = v4 }
+          if !is_trusted_proxy_v4_key(v4) { return v4 }
+        } else {
+          v6: [16]u8
+          if parse_ipv6_bytes(part, &v6) {
+            k6 := hash_ipv6_key(v6[..])
+            if rightmost_valid == 0 { rightmost_valid = k6 }
+            if !is_trusted_proxy_v6_bytes(v6[..]) { return k6 }
+          }
+        }
       }
+      if start == 0 { break }
+      end = start - 1
     }
-    k := parse_ipv4_key(xff[..comma])
-    if k != 0 { return k }
+    if rightmost_valid != 0 { return rightmost_valid }
   }
   xri := http.header(raw_hdrs, "X-Real-IP") catch ""
-  if xri.len > 0 { return parse_ipv4_key(xri) }
+  if xri.len > 0 {
+    v4 := parse_ipv4_key(xri)
+    if v4 != 0 { return v4 }
+    v6: [16]u8
+    if parse_ipv6_bytes(xri, &v6) { return hash_ipv6_key(v6[..]) }
+  }
   return 0
 }
 
@@ -112,16 +212,18 @@ pub fn parse_proxy_protocol_v2_header(buf: []const u8, out_ip: *u32, out_consume
   total := 16 + addr_len
   if buf.len < total { return false }
   out_consumed.* = total
-  // cmd == 1 (PROXY) and family == AF_INET (0x10) with at least 12 bytes (src4 + dst4 + sp2 + dp2)
+  // cmd == 1 (PROXY): AF_INET (0x10) has 12 bytes, AF_INET6 (0x20) has 36 bytes
   if (ver_cmd & 0x0F) == 1 && (fam_proto & 0xF0) == 0x10 && addr_len >= 12 {
     out_ip.* = (#cast(u32, buf[16]) << 24) | (#cast(u32, buf[17]) << 16) | (#cast(u32, buf[18]) << 8) | #cast(u32, buf[19])
+  } else if (ver_cmd & 0x0F) == 1 && (fam_proto & 0xF0) == 0x20 && addr_len >= 36 {
+    out_ip.* = hash_ipv6_key(buf[16..32])
   } else {
     out_ip.* = 0
   }
   return true
 }
 
-/// Parses a PROXY Protocol v1 text header (`PROXY TCP4 <src> <dst> <sp> <dp>\r\n`).
+/// Parses a PROXY Protocol v1 text header (`PROXY TCP4/TCP6 <src> <dst> <sp> <dp>\r\n`).
 pub fn parse_proxy_protocol_v1_header(buf: []const u8, out_ip: *u32, out_consumed: *usize) bool {
   if !bytes.starts_with(buf, "PROXY ") { return false }
   eol := buf.len
@@ -139,34 +241,49 @@ pub fn parse_proxy_protocol_v1_header(buf: []const u8, out_ip: *u32, out_consume
     rest := line[5..]
     sp := strings.find_byte(rest, ' ') catch rest.len
     out_ip.* = parse_ipv4_key(rest[..sp])
+  } else if strings.starts_with(line, "TCP6 ") {
+    rest := line[5..]
+    sp := strings.find_byte(rest, ' ') catch rest.len
+    v6: [16]u8
+    if parse_ipv6_bytes(rest[..sp], &v6) {
+      out_ip.* = hash_ipv6_key(v6[..])
+    }
   }
   return true
 }
 
 // Consumes a PROXY Protocol v2 (binary) or v1 (text) header directly from a newly accepted TCP socket
-// before TLS handshake or HTTP parsing. Returns true if a valid PROXY header was consumed.
+// before TLS handshake or HTTP parsing. Reads only exact header bytes (never over-reading past
+// short v1 headers like `PROXY UNKNOWN\r\n`). Returns true if a valid PROXY header was consumed.
 fn consume_proxy_protocol_on_socket(client: *net.Connection, out_ip: *u32) bool {
   out_ip.* = 0
+  // Read first 6 bytes first to distinguish v1 ("PROXY ") from v2 without over-reading past a short v1 line.
   hdr: [16]u8
   got: usize = 0
+  for got < 6 {
+    n := net.connection_read(client, hdr[got..6]) catch 0
+    if n == 0 { return false }
+    got += n
+  }
+  if bytes.starts_with(hdr[..6], "PROXY ") {
+    line_buf: [108]u8
+    for k in 0..6 { line_buf[k] = hdr[k] }
+    pos: usize = 6
+    for pos < line_buf.len {
+      m := net.connection_read(client, line_buf[pos..pos + 1]) catch 0
+      if m == 0 { return false }
+      pos += m
+      if pos >= 2 && line_buf[pos - 2] == '\r' && line_buf[pos - 1] == '\n' {
+        consumed: usize = 0
+        return parse_proxy_protocol_v1_header(line_buf[..pos], out_ip, &consumed)
+      }
+    }
+    return false
+  }
   for got < 16 {
     n := net.connection_read(client, hdr[got..16]) catch 0
     if n == 0 { return false }
     got += n
-    // Early check for v1 text line if first 6 bytes are "PROXY "
-    if got >= 6 && bytes.starts_with(hdr[..6], "PROXY ") {
-      line_buf: [128]u8
-      for k in 0..got { line_buf[k] = hdr[k] }
-      pos := got
-      for pos < line_buf.len {
-        consumed: usize = 0
-        if parse_proxy_protocol_v1_header(line_buf[..pos], out_ip, &consumed) { return true }
-        m := net.connection_read(client, line_buf[pos..pos + 1]) catch 0
-        if m == 0 { return false }
-        pos += m
-      }
-      return false
-    }
   }
   // Check v2 magic signature
   for i in 0..12 {
@@ -189,17 +306,20 @@ fn consume_proxy_protocol_on_socket(client: *net.Connection, out_ip: *u32) bool 
 
 fn resolve_rate_limit_client_ip(fd: isize, pp_ip: u32, raw_hdrs: []const u8, trust_proxy: bool) u32 {
   if pp_ip != 0 { return pp_ip }
-  if trust_proxy {
+  addr := socket.Address{}
+  socket.peer_address(fd, &addr) catch { return 0 }
+  peer_ip := socket.address_ip(&addr)
+  if trust_proxy && is_trusted_proxy_ip(peer_ip) {
     xff := extract_xff_client_ip_key(raw_hdrs)
     if xff != 0 { return xff }
   }
-  return peer_ipv4_key(fd)
+  return ip_to_rate_key(peer_ip)
 }
 
 /// Returns true if `host` is a valid public FQDN eligible for automatic ACME certificate provisioning.
 pub fn is_acme_eligible_host(host: str) bool {
   if host.len < 4 || host.len > 253 { return false }
-  if host == "localhost" || strings.contains(host, "*") || strings.contains(host, ":") { return false }
+  if host == "localhost" || strings.contains(host, "*") || strings.contains(host, ":") || strings.contains(host, "..") { return false }
   if parse_ipv4_key(host) != 0 { return false }
   has_dot := false
   for i in 0..host.len {
@@ -241,7 +361,7 @@ pub fn acme_sync_routes_to_tls_dir(
     region scratch {
       dst_crt := strings.format("{}/{}.crt", tls_dir, h)
       dst_key := strings.format("{}/{}.key", tls_dir, h)
-      if fs.exists(dst_crt) && fs.exists(dst_key) { continue }
+      if fs.exists(dst_crt) && fs.exists(dst_key) && !acme_cert_needs_renewal(dst_crt) { continue }
 
       cfg := base_cfg.*
       cfg.domain = h
@@ -254,10 +374,8 @@ pub fn acme_sync_routes_to_tls_dir(
       cbytes := fs.read_all(res.cert_path, 512 * 1024) catch empty_b
       kbytes := fs.read_all(res.key_path, 512 * 1024) catch empty_b
       if cbytes.len == 0 || kbytes.len == 0 { continue }
-      fs.write_all(dst_crt, cbytes) catch { continue }
-      kf := fs.create_private(dst_key) catch { continue }
-      io.write(fs.writer(&kf), kbytes) catch {}
-      fs.close(&kf)
+      if !write_file_private_atomic(dst_key, kbytes) { continue }
+      if !write_file_atomic(dst_crt, cbytes) { continue }
       console.println("desk acme-auto: provisioned SNI cert for '{}' -> {}", h, dst_crt)
       provisioned += 1
     }
@@ -265,19 +383,41 @@ pub fn acme_sync_routes_to_tls_dir(
   return provisioned
 }
 
-// Per-client-IP token-bucket rate limiter. Returns true if allowed, false if rate-limited (HTTP 429).
+// Per-client-IP token-bucket rate limiter with 8-way set-associative probing
+// to prevent single-slot hash-collision eviction/reset attacks.
+// Returns true if allowed, false if rate-limited (HTTP 429).
 pub fn edge_rate_limit_allow(rl: *EdgeRateLimiter, ip_key: u32, now_ms: i64) bool {
   if rl.rps == 0 { return true }
-  idx := #cast(usize, (#cast(u64, ip_key) * 2654435761) & #cast(u64, RateBucketCount - 1))
+  base := #cast(usize, (#cast(u64, ip_key) * 2654435761) & #cast(u64, RateBucketCount - 1))
   sync.lock(&rl.lock)
-  b := &rl.buckets[idx]
-  if b.ip_key != ip_key || b.last_ms == 0 {
+  found_idx: usize = RateBucketCount
+  empty_idx: usize = RateBucketCount
+  oldest_idx: usize = base
+  oldest_ms: i64 = rl.buckets[base].last_ms
+  for p in 0..8 {
+    idx := (base + p) & (RateBucketCount - 1)
+    cand := &rl.buckets[idx]
+    if cand.last_ms != 0 && cand.ip_key == ip_key {
+      found_idx = idx
+      break
+    }
+    if cand.last_ms == 0 {
+      if empty_idx == RateBucketCount { empty_idx = idx }
+    } else if cand.last_ms < oldest_ms {
+      oldest_ms = cand.last_ms
+      oldest_idx = idx
+    }
+  }
+  if found_idx == RateBucketCount {
+    target := if empty_idx < RateBucketCount { empty_idx } else { oldest_idx }
+    b := &rl.buckets[target]
     b.ip_key = ip_key
     b.tokens_milli = rl.burst_milli - 1000
     b.last_ms = now_ms
     sync.unlock(&rl.lock)
     return true
   }
+  b := &rl.buckets[found_idx]
   elapsed := now_ms - b.last_ms
   if elapsed > 0 {
     add := elapsed * rl.rps

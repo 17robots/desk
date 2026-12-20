@@ -26,7 +26,7 @@ fn parse_percent_u32(s: str) u32 {
 }
 
 fn parse_mem_usage_mib(s: str) u64 {
-  // Formats like "12.5MiB / 64MiB", "812KiB / 64MiB", "1.2GiB / 4GiB"
+  // Formats like "12.5MiB / 64MiB", "812KiB / 64MiB", "1.2GiB / 4GiB", "512B / 64MiB", "1.5TiB / 4TiB"
   t := strings.trim(s)
   slash := t.len
   for i in 0..t.len {
@@ -41,29 +41,51 @@ fn parse_mem_usage_mib(s: str) u64 {
     num_end += 1
   }
   if num_end == 0 { return 0 }
-  whole := parse.value<u64>(part[..num_end]) catch 0
+  whole := parse.value<u64>(part[..num_end]) catch { return 0 }
   unit := part[num_end..]
-  // Skip fractional part like ".45"
+  // Parse up to 6 fractional digits (e.g. ".45") without overflowing u64 when scaling.
+  frac: u64 = 0
+  pow10: u64 = 1
   u_start: usize = 0
   if u_start < unit.len && unit[u_start] == '.' {
     u_start += 1
+    digits: usize = 0
     for u_start < unit.len && unit[u_start] >= '0' && unit[u_start] <= '9' {
+      if digits < 6 {
+        frac = frac * 10 + (unit[u_start] - '0')
+        pow10 *= 10
+        digits += 1
+      }
       u_start += 1
     }
   }
   suffix := unit[u_start..]
-  if strings.starts_with(suffix, "GiB") || strings.starts_with(suffix, "GB") {
+  if suffix == "TiB" || suffix == "TB" {
+    if whole > #max(u64) / 1048576 { return 0 }
+    base := whole * 1048576
+    extra: u64 = if pow10 > 1 { (frac * 1048576) / pow10 } else { 0 }
+    if extra > #max(u64) - base { return 0 }
+    return base + extra
+  }
+  if suffix == "GiB" || suffix == "GB" {
     // A count past what MiB can hold is unreadable, like a malformed line: 0.
     if whole > #max(u64) / 1024 { return 0 }
-    return whole * 1024
+    base := whole * 1024
+    extra: u64 = if pow10 > 1 { (frac * 1024) / pow10 } else { 0 }
+    if extra > #max(u64) - base { return 0 }
+    return base + extra
   }
-  if strings.starts_with(suffix, "MiB") || strings.starts_with(suffix, "MB") { return whole }
-  if strings.starts_with(suffix, "KiB") || strings.starts_with(suffix, "kB") || strings.starts_with(suffix, "KB") {
-    if whole >= 512 { return (whole + 512) / 1024 }
+  if suffix == "MiB" || suffix == "MB" { return whole }
+  if suffix == "KiB" || suffix == "kB" || suffix == "KB" {
+    if whole >= 512 { return (whole - 512) / 1024 + 1 }
+    if whole > 0 || frac > 0 { return 1 }
+    return 0
+  }
+  if suffix == "B" {
     if whole > 0 { return 1 }
     return 0
   }
-  return whole
+  return 0
 }
 
 fn collect_proc_metrics(pid: i64) InstanceMetrics in region {
@@ -135,8 +157,9 @@ fn read_cgroup_v2_path(pid: i64) str in region {
   return ""
 }
 
-fn read_cgroup_cpu_usec(cg_dir: str) u64 in region {
-  if cg_dir.len == 0 { return 0 }
+fn read_cgroup_cpu_usec_checked(cg_dir: str, out_val: *u64) bool in region {
+  out_val.* = 0
+  if cg_dir.len == 0 { return false }
   p := strings.format("{}/cpu.stat", cg_dir)
   buf: [1024]u8
   raw := read_small_file_into(p, buf[..])
@@ -147,10 +170,18 @@ fn read_cgroup_cpu_usec(cg_dir: str) u64 in region {
     line := strings.trim(raw[pos..nl])
     pos = nl + 1
     if strings.starts_with(line, "usage_usec ") {
-      return parse.value<u64>(strings.trim(line[11..])) catch 0
+      v := parse.value<u64>(strings.trim(line[11..])) catch { return false }
+      out_val.* = v
+      return true
     }
   }
-  return 0
+  return false
+}
+
+fn read_cgroup_cpu_usec(cg_dir: str) u64 in region {
+  v: u64 = 0
+  _ = read_cgroup_cpu_usec_checked(cg_dir, &v)
+  return v
 }
 
 fn read_cgroup_mem_mib(cg_dir: str) u64 in region {
@@ -190,6 +221,7 @@ fn collect_oci_cgroup_batch(cli: str, cids: []const str, out: []InstanceMetrics)
 
   cg_dirs := #alloc([]str, cids.len)
   u0 := #alloc([]u64, cids.len)
+  have_u0 := #alloc([]bool, cids.len)
   have_any := false
 
   pos: usize = 0
@@ -240,7 +272,7 @@ fn collect_oci_cgroup_batch(cli: str, cids: []const str, out: []InstanceMetrics)
   t0 := time.monotonic_now()
   for i in 0..cids.len {
     if cg_dirs[i].len > 0 {
-      u0[i] = read_cgroup_cpu_usec(cg_dirs[i])
+      have_u0[i] = read_cgroup_cpu_usec_checked(cg_dirs[i], &u0[i])
     }
   }
   time.sleep(250 * time.Millisecond)
@@ -255,7 +287,9 @@ fn collect_oci_cgroup_batch(cli: str, cids: []const str, out: []InstanceMetrics)
   for i in 0..cids.len {
     if cg_dirs[i].len == 0 { continue }
     region scratch {
-      u1 := read_cgroup_cpu_usec(cg_dirs[i])
+      u1: u64 = 0
+      have_u1 := read_cgroup_cpu_usec_checked(cg_dirs[i], &u1)
+      if !have_u0[i] || !have_u1 { continue }
       cpu_pct: u32 = 0
       if u1 > u0[i] {
         delta := u1 - u0[i]

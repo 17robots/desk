@@ -75,6 +75,21 @@ nocopy struct CpCronCache {
   cluster: ClusterSpec,
 }
 
+nocopy struct CpSpecCache {
+  mem: region,
+  rev_id: i64,
+  ver: u64,
+  initialized: bool,
+  has_cluster: bool,
+  cluster: ClusterSpec,
+}
+
+struct AutoscaleCooldown {
+  key: [128]u8,
+  key_len: usize,
+  last_at: i64,
+}
+
 nocopy struct CpRevokedCache {
   mem: region,
   initialized: bool,
@@ -113,12 +128,16 @@ nocopy struct ControlPlane {
   federation_file: str,
   fed_lock: sync.Mutex,
   fed_cache: CpFedCache,
+  fed_refreshing: bool,
   metrics_cache: CpMetricsCache,
   metrics_lock: sync.Mutex,
   // Cached persistent volume names per assignment instance_id (under cp.lock, invalidated on assignments_version change).
   vol_reqs_cache: CpVolReqsCache,
   // Cached parsed + expanded ClusterSpec for cron ticks (under cp.lock, invalidated on rev_id or assignments_version change).
   cron_cache: CpCronCache,
+  // Cached parsed ClusterSpec for `/api/v1/routes` and `/api/v1/netpol` (under cp.spec_lock, keyed by rev_id + assignments_version).
+  spec_cache: CpSpecCache,
+  spec_lock: sync.Mutex,
   rbac_cache: CpRbacCache,
   rbac_lock: sync.Mutex,
   pending_rollout_rev: i64,
@@ -127,6 +146,15 @@ nocopy struct ControlPlane {
   rollout_timeout_secs: i64,
   last_rollout_state: str,
   last_autoscale_at: i64,
+  autoscale_cooldowns: [64]AutoscaleCooldown,
+  autoscale_cooldown_len: usize,
+  autoscale_cursor: usize,
+  // Incremental audit verification checkpoint (under cp.lock).
+  audit_ckpt_valid: bool,
+  audit_ckpt_last_id: i64,
+  audit_ckpt_checked: usize,
+  audit_ckpt_hash: [64]u8,
+  audit_ckpt_hash_len: usize,
   // HA: rescheduling off a dead node could not be shared (another replica changed the
   // assignments first), so the leader places again on its next pass.
   reheal_pending: bool,
@@ -226,9 +254,14 @@ server_routes: [46]http.Route<ControlPlane> = [
 ]
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
+  hdrs: [2]http.Header = [
+    .{ name: "Cache-Control", value: "no-store" },
+    .{ name: "X-Content-Type-Options", value: "nosniff" },
+  ]
   try http.respond_str(res, body, .{
     status: status,
     content_type: "application/json",
+    headers: hdrs[..],
   })
 }
 
@@ -352,54 +385,84 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
 
 // Snapshots all live metrics into a caller-owned region without allocating while holding
 // `cp.metrics_lock`. Also returns the cache generation for optimistic CAS swaps.
+// Uses a bounded retry loop instead of unbounded recursion.
 fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in region {
-  sync.lock(&cp.metrics_lock)
-  n := cp.metrics_cache.items.len
+  n: usize = 0
   byte_need: usize = 0
-  for i in 0..n {
-    m := &cp.metrics_cache.items[i]
-    byte_need += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
-  }
-  gen := cp.metrics_cache.gen
-  sync.unlock(&cp.metrics_lock)
-  if n == 0 {
-    out_gen.* = gen
-    return []
-  }
-  items := #alloc([]LiveMetric, n + 4)
-  buf := #alloc([]u8, byte_need + 1024)
-  pos: usize = 0
-  fit := true
-  sync.lock(&cp.metrics_lock)
-  out_gen.* = cp.metrics_cache.gen
-  cur_n := cp.metrics_cache.items.len
-  if cur_n > items.len {
-    fit = false
-  } else {
-    for i in 0..cur_n {
-      m := &cp.metrics_cache.items[i]
-      need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
-      if pos + need > buf.len {
-        fit = false
-        break
+  margin_n: usize = 4
+  margin_b: usize = 1024
+  for attempt in 0..8 {
+    if attempt == 0 {
+      sync.lock(&cp.metrics_lock)
+      n = cp.metrics_cache.items.len
+      byte_need = 0
+      for i in 0..n {
+        m := &cp.metrics_cache.items[i]
+        byte_need += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
       }
-      items[i] = .{
-        instance_id: copy_str_append(buf, &pos, m.instance_id),
-        node_name: copy_str_append(buf, &pos, m.node_name),
-        namespace: copy_str_append(buf, &pos, m.namespace),
-        workload: copy_str_append(buf, &pos, m.workload),
-        cpu_pct: m.cpu_pct,
-        mem_mib: m.mem_mib,
-        log_tail: copy_str_append(buf, &pos, m.log_tail),
-        log_offset: m.log_offset,
-        updated_at: m.updated_at,
-        log_dirty: m.log_dirty,
+      gen := cp.metrics_cache.gen
+      sync.unlock(&cp.metrics_lock)
+      if n == 0 {
+        out_gen.* = gen
+        return []
+      }
+    } else if attempt <= 4 {
+      margin_n *= 2
+      margin_b *= 2
+    }
+    items := #alloc([]LiveMetric, n + margin_n)
+    buf := #alloc([]u8, byte_need + margin_b)
+    pos: usize = 0
+    fit := true
+    copied_n: usize = 0
+    next_n: usize = 0
+    next_bytes: usize = 0
+    sync.lock(&cp.metrics_lock)
+    out_gen.* = cp.metrics_cache.gen
+    cur_n := cp.metrics_cache.items.len
+    if cur_n > items.len && attempt < 7 {
+      fit = false
+    } else {
+      take_n := if cur_n < items.len { cur_n } else { items.len }
+      for i in 0..take_n {
+        m := &cp.metrics_cache.items[i]
+        need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
+        if pos + need > buf.len {
+          if attempt < 7 {
+            fit = false
+          }
+          break
+        }
+        items[i] = .{
+          instance_id: copy_str_append(buf, &pos, m.instance_id),
+          node_name: copy_str_append(buf, &pos, m.node_name),
+          namespace: copy_str_append(buf, &pos, m.namespace),
+          workload: copy_str_append(buf, &pos, m.workload),
+          cpu_pct: m.cpu_pct,
+          mem_mib: m.mem_mib,
+          log_tail: copy_str_append(buf, &pos, m.log_tail),
+          log_offset: m.log_offset,
+          updated_at: m.updated_at,
+          log_dirty: m.log_dirty,
+        }
+        copied_n += 1
       }
     }
+    if !fit {
+      next_n = cur_n
+      next_bytes = 0
+      for i in 0..cur_n {
+        m := &cp.metrics_cache.items[i]
+        next_bytes += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
+      }
+    }
+    sync.unlock(&cp.metrics_lock)
+    if fit { return items[..copied_n] }
+    n = next_n
+    byte_need = next_bytes
+    if n == 0 { return [] }
   }
-  sync.unlock(&cp.metrics_lock)
-  if fit { return items[..cur_n] }
-  return snapshot_metrics_cache(cp, out_gen)
+  return []
 }
 
 fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in region {
@@ -716,6 +779,7 @@ pub fn serve_control_plane_opts(
       federation_file: fed_path,
       fed_lock: sync.mutex(),
       metrics_lock: sync.mutex(),
+      spec_lock: sync.mutex(),
       rbac_lock: sync.mutex(),
       outbox_lock: sync.mutex(),
       auth_lock: sync.mutex(),

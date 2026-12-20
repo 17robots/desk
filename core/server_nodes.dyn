@@ -3,6 +3,7 @@
 
 use "core/io"
 use slice_ops "core/slice"
+use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
@@ -163,6 +164,18 @@ fn plan_waiting_placements(
   changes: *[..]StatusChange,
   vol_updates: *[..]StatusChange,
 ) []const AssignmentRecord in region {
+  return plan_waiting_placements_cached(nil, 0, pvs, node, own, changes, vol_updates)
+}
+
+fn plan_waiting_placements_cached(
+  cp: *ControlPlane,
+  cur_ver: u64,
+  pvs: []const PersistentVolumeRecord,
+  node: str,
+  own: []const AssignmentRecord,
+  changes: *[..]StatusChange,
+  vol_updates: *[..]StatusChange,
+) []const AssignmentRecord in region out {
   if own.len == 0 { return [] }
   if pvs.len == 0 {
     has_waiting := false
@@ -215,6 +228,67 @@ fn plan_waiting_placements(
     pv_kpos += need
     pv_map[k] = i
   }
+
+  // Look up cached persistent volume names per assignment under a single brief cp.lock checkout.
+  cached_vols := #alloc([][]str, own.len)
+  cache_hit := #alloc([]bool, own.len)
+  any_miss := false
+  if cp != nil {
+    sq.checkout(&cp.lock)
+    if cp.vol_reqs_cache.initialized && cp.vol_reqs_cache.ver == cur_ver {
+      in cp.vol_reqs_cache.mem {
+        for i in 0..own.len {
+          a := &own[i]
+          entry := cp.vol_reqs_cache.reqs[a.instance_id] catch {
+            any_miss = true
+            continue
+          }
+          if entry.spec_hash == a.spec_hash {
+            in out {
+              cached_vols[i] = clone_str_slice(entry.vol_names)
+            }
+            cache_hit[i] = true
+          } else {
+            any_miss = true
+          }
+        }
+      }
+    } else {
+      any_miss = true
+    }
+    sq.checkin(&cp.lock)
+  } else {
+    any_miss = true
+  }
+
+  // Parse only cache misses OUTSIDE cp.lock.
+  if any_miss {
+    for i in 0..own.len {
+      if cache_hit[i] { continue }
+      cached_vols[i] = extract_persistent_vol_names(own[i].workload_dcf)
+    }
+    if cp != nil {
+      old_cache := CpVolReqsCache{}
+      sq.checkout(&cp.lock)
+      if !cp.vol_reqs_cache.initialized || cp.vol_reqs_cache.ver != cur_ver {
+        old_cache = #take(&cp.vol_reqs_cache)
+        cp.vol_reqs_cache = CpVolReqsCache{ ver: cur_ver, initialized: true }
+      }
+      in cp.vol_reqs_cache.mem {
+        for i in 0..own.len {
+          if cache_hit[i] { continue }
+          a := &own[i]
+          cp.vol_reqs_cache.reqs[#clone(a.instance_id)] = .{
+            spec_hash: #clone(a.spec_hash),
+            vol_names: clone_str_slice(cached_vols[i]),
+          }
+        }
+      }
+      sq.checkin(&cp.lock)
+      _ = &old_cache
+    }
+  }
+
   ready := #alloc([]AssignmentRecord, own.len)
   ready_n: usize = 0
   for i in 0..own.len {
@@ -223,8 +297,7 @@ fn plan_waiting_placements(
     next := ""
     wait_len: usize = 0
     region scratch {
-      vol_names := extract_persistent_vol_names(a.workload_dcf)
-      wait_len = placement_volume_wait_indexed(pvs, &pv_map, a.namespace, vol_names, node).len
+      wait_len = placement_volume_wait_indexed(pvs, &pv_map, a.namespace, cached_vols[i], node).len
     }
     if wait_len == 0 {
       ready[ready_n] = a.*
@@ -424,6 +497,55 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
   }
 }
 
+fn node_is_strict_ipv4(s: str) bool {
+  if s.len < 7 || s.len > 15 { return false }
+  part: usize = 0
+  val: u32 = 0
+  digits: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    if c == '.' {
+      if digits == 0 || part >= 3 || val > 255 { return false }
+      part += 1
+      val = 0
+      digits = 0
+    } else if c >= '0' && c <= '9' {
+      val = val * 10 + (c - '0')
+      digits += 1
+      if digits > 3 || val > 255 { return false }
+    } else {
+      return false
+    }
+  }
+  return part == 3 && digits > 0 && val <= 255
+}
+
+fn node_is_strict_ipv6(s: str) bool {
+  if s.len < 2 || s.len > 45 { return false }
+  for c in s {
+    ok_ch := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.'
+    if !ok_ch { return false }
+  }
+  buf: [16]u8
+  return parse_ipv6_bytes(s, &buf)
+}
+
+fn node_is_valid_address(addr: str) bool {
+  return node_is_strict_ipv4(addr) || node_is_strict_ipv6(addr)
+}
+
+fn node_is_valid_wg_pubkey(key: str) bool in region {
+  if key.len == 0 { return true }
+  if key.len != 44 || key[43] != '=' { return false }
+  for i in 0..43 {
+    c := key[i]
+    ok_ch := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+    if !ok_ch { return false }
+  }
+  decoded := base64.decode_str(key) catch []
+  return decoded.len == 32
+}
+
 fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
     auth := auth_subject(req, cp)
@@ -451,6 +573,18 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 400, json_err(strings.format("invalid node name \"{}\": use letters, digits, '.', '-' or '_'", printable_name(name))))
       return
     }
+    if !node_is_valid_address(address) {
+      try send_json(res, 400, json_err("invalid node address: expected a valid IPv4 or IPv6 literal"))
+      return
+    }
+    if !node_is_valid_wg_pubkey(wg_pubkey) {
+      try send_json(res, 400, json_err("invalid wg_pubkey: expected a 44-character base64 WireGuard public key"))
+      return
+    }
+    if cpu_total < 0 || cpu_total > 100000000 || mem_total < 0 || mem_total > 1125899906842624 || gpu_total < 0 || gpu_total > 1024 {
+      try send_json(res, 400, json_err("invalid node capacity: cpu_total, mem_total, and gpu_total must be non-negative bounded integers"))
+      return
+    }
     // Joining needs the master cluster token, a cluster-wide admin, or (re-registration) the node's own credential.
     may_join := false
     if auth.node.len > 0 {
@@ -475,14 +609,21 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     overlay_ip := assign_overlay_ip(existing_nodes, name)
     // Re-registration (e.g. an agent restart) must not un-cordon a node: like heartbeats, it keeps
     // `cordoned`; only `desk uncordon` makes the node schedulable again.
+    // On node self-re-registration (`auth.node.len > 0`), preserve server-side `labels_dcf` so a
+    // worker cannot overwrite its own labels to attract privileged workloads/secrets.
     reg_status: str = "ready"
+    eff_labels := labels_dcf
     for en in existing_nodes {
-      if en.name == name && en.status == "cordoned" { reg_status = "cordoned" }
+      if en.name == name {
+        if en.status == "cordoned" { reg_status = "cordoned" }
+        if auth.node.len > 0 { eff_labels = en.labels_dcf }
+        break
+      }
     }
     node := NodeRecord{
       name: name,
       address: address,
-      labels_dcf: labels_dcf,
+      labels_dcf: eff_labels,
       cpu_total: cpu_total,
       mem_total: mem_total,
       cpu_used: 0,
@@ -535,43 +676,82 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
   for c in changes {
     ha_set_assignment_status(&cp.ha, node_name, c.instance_id, c.status, c.healthy, now)
   }
-  rep_n: usize = 0
-  rep_bytes: usize = 0
-  sync.lock(&cp.metrics_lock)
-  for i in 0..cp.metrics_cache.items.len {
-    m := &cp.metrics_cache.items[i]
-    if m.updated_at == now && m.node_name == node_name {
-      rep_n += 1
-      rep_bytes += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
-      if m.log_dirty { rep_bytes += m.log_tail.len }
-    }
-  }
-  sync.unlock(&cp.metrics_lock)
-  if rep_n == 0 { return }
-  reported := #alloc([]LiveMetric, rep_n + 4)
-  rep_buf := #alloc([]u8, rep_bytes + 4096)
+  reported: []LiveMetric
   written: usize = 0
-  rpos: usize = 0
-  sync.lock(&cp.metrics_lock)
-  for i in 0..cp.metrics_cache.items.len {
-    m := &cp.metrics_cache.items[i]
-    if m.updated_at != now || m.node_name != node_name { continue }
-    if written >= reported.len { break }
-    lt: str = if m.log_dirty { copy_str_append(rep_buf, &rpos, m.log_tail) } else { "" }
-    m.log_dirty = false
-    reported[written] = .{
-      instance_id: copy_str_append(rep_buf, &rpos, m.instance_id),
-      node_name: copy_str_append(rep_buf, &rpos, m.node_name),
-      namespace: copy_str_append(rep_buf, &rpos, m.namespace),
-      workload: copy_str_append(rep_buf, &rpos, m.workload),
-      cpu_pct: m.cpu_pct,
-      mem_mib: m.mem_mib,
-      log_tail: lt,
-      updated_at: m.updated_at,
+  for attempt in 0..4 {
+    rep_n: usize = 0
+    rep_bytes: usize = 0
+    sync.lock(&cp.metrics_lock)
+    for i in 0..cp.metrics_cache.items.len {
+      m := &cp.metrics_cache.items[i]
+      if m.updated_at == now && m.node_name == node_name {
+        rep_n += 1
+        rep_bytes += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+        if m.log_dirty { rep_bytes += m.log_tail.len }
+      }
     }
-    written += 1
+    sync.unlock(&cp.metrics_lock)
+    if rep_n == 0 { return }
+    cand := #alloc([]LiveMetric, rep_n + 4)
+    rep_buf := #alloc([]u8, rep_bytes + 4096)
+    fit := true
+    w_cnt: usize = 0
+    rpos: usize = 0
+    sync.lock(&cp.metrics_lock)
+    // Verify capacity before mutating any `log_dirty` flag unless on the final attempt.
+    if attempt < 3 {
+      need_n: usize = 0
+      need_b: usize = 0
+      for i in 0..cp.metrics_cache.items.len {
+        m := &cp.metrics_cache.items[i]
+        if m.updated_at != now || m.node_name != node_name { continue }
+        need_n += 1
+        need_b += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+        if m.log_dirty { need_b += m.log_tail.len }
+      }
+      if need_n > cand.len || need_b > rep_buf.len {
+        fit = false
+      }
+    }
+    if fit {
+      for i in 0..cp.metrics_cache.items.len {
+        m := &cp.metrics_cache.items[i]
+        if m.updated_at != now || m.node_name != node_name { continue }
+        if w_cnt >= cand.len { break }
+        base_need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len
+        log_need: usize = if m.log_dirty { m.log_tail.len } else { 0 }
+        if rpos + base_need + log_need > rep_buf.len {
+          // Leave `m.log_dirty = true` intact so it will be copied cleanly on the next heartbeat.
+          if rpos + base_need > rep_buf.len { break }
+          log_need = 0
+        }
+        lt: str = ""
+        if m.log_dirty && log_need == m.log_tail.len && log_need > 0 {
+          lt = copy_str_append(rep_buf, &rpos, m.log_tail)
+          if lt.len == m.log_tail.len { m.log_dirty = false }
+        } else if m.log_dirty && m.log_tail.len == 0 {
+          m.log_dirty = false
+        }
+        cand[w_cnt] = .{
+          instance_id: copy_str_append(rep_buf, &rpos, m.instance_id),
+          node_name: copy_str_append(rep_buf, &rpos, m.node_name),
+          namespace: copy_str_append(rep_buf, &rpos, m.namespace),
+          workload: copy_str_append(rep_buf, &rpos, m.workload),
+          cpu_pct: m.cpu_pct,
+          mem_mib: m.mem_mib,
+          log_tail: lt,
+          updated_at: m.updated_at,
+        }
+        w_cnt += 1
+      }
+    }
+    sync.unlock(&cp.metrics_lock)
+    if fit {
+      reported = cand
+      written = w_cnt
+      break
+    }
   }
-  sync.unlock(&cp.metrics_lock)
   if written == 0 { return }
   if ha_share_live_metrics(&cp.ha, reported[..written]) { return }
   // Not written: send the log tails again with the next heartbeat.
@@ -610,6 +790,14 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     gpu_used := json.get<i64>(parsed, "gpu_used") catch 0
     client_ver := json.get<u64>(parsed, "version") catch 0
     wg_pubkey := json.get<str>(parsed, "wg_pubkey") catch ""
+    if !node_is_valid_wg_pubkey(wg_pubkey) {
+      try send_json(res, 400, json_err("invalid wg_pubkey: expected a 44-character base64 WireGuard public key"))
+      return
+    }
+    if cpu_used < 0 || mem_used < 0 || gpu_used < 0 {
+      try send_json(res, 400, json_err("invalid usage metrics: cpu_used, mem_used, and gpu_used must be non-negative"))
+      return
+    }
 
     // Jobs are claimed in the shared store, so a node gets them through whichever replica it asks.
     pending_execs_json := cp_take_pending_execs(cp, node_name)
@@ -653,6 +841,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     base_ver := cp.assignments_version
     state_dir := cp.store.state_dir
     protected_file := cp.store.protected_file
+    tls_client_ca := cp.cloud_cfg.tls_client_ca
     sq.checkin(&cp.lock)
 
     // Placements whose persistent volume is not ready on this node yet (being attached or moved,
@@ -660,7 +849,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     // so its next heartbeat gets the full set again rather than "unchanged".
     pvs := if pv_cnt > 0 { locked_list_persistent_volumes(cp) } else { [] }
     vol_updates: [..]StatusChange
-    ready := plan_waiting_placements(pvs, node_name, own_assigned, &status_changes, &vol_updates)
+    ready := plan_waiting_placements_cached(cp, base_ver, pvs, node_name, own_assigned, &status_changes, &vol_updates)
     if vol_updates.len > 0 {
       sq.checkout(&cp.lock)
       for vu in vol_updates[..] {
@@ -763,7 +952,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
           refused := false
           val: str = ""
           if is_external_secret_ref(ref.name) {
-            if server_secret_ref_denial(ref.name, state_dir, protected_file).len > 0 {
+            if server_secret_ref_denial_extra(ref.name, state_dir, protected_file, tls_client_ca).len > 0 {
               missing = true
               refused = true
             } else {
@@ -789,7 +978,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
           if missing {
             if secret_errs[i].len == 0 {
               if refused {
-                secret_errs[i] = server_secret_ref_denial(ref.name, state_dir, protected_file)
+                secret_errs[i] = server_secret_ref_denial_extra(ref.name, state_dir, protected_file, tls_client_ca)
               } else if is_external_secret_ref(ref.name) {
                 secret_errs[i] = strings.format("secret {} not found (for {})", ref.name, s.key)
               } else {

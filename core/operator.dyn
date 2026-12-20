@@ -3,14 +3,149 @@
 // - Out-of-process HTTP Operator Plugins (`GET /schema`, `POST /reconcile`)
 
 use "core/io"
+use "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/net/http"
+use "std/sync"
 use dcf "../deps/dcf"
+use kit "../deps/kit"
 use sq "vendor/sqlite"
 
 pub const PostgresCrdSchema: str = "version: string = \"16\" min 1\nreplicas: u32 = 1 min 1 max 9\nstorage: size = 10GB min 100MiB\nport: u16 = 5432 min 1\ndatabase: string = app min 1\nuser: string = app min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\nbackups?: { retention: duration = 7d min 1h }\n"
 
 pub const RedisCrdSchema: str = "version: string = \"7-alpine\" min 1\nreplicas: u32 = 1 min 1 max 9\nmemory: size = 256MiB min 16MiB\nport: u16 = 6379 min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\n"
+
+g_op_schema_lock: sync.Mutex
+g_pg_crd_schema_cache: EmbeddedSchemaCache
+g_redis_crd_schema_cache: EmbeddedSchemaCache
+g_pg_crd_schema_ptr: atomic.AtomicUsize
+g_redis_crd_schema_ptr: atomic.AtomicUsize
+
+fn compile_builtin_crd_schema(src: str, out_cache: *EmbeddedSchemaCache) bool {
+  ok := true
+  in out_cache.mem {
+    problem: dcf.Problem
+    _ = problem
+    compiled := dcf.schema(src, &problem) catch {
+      ok = false
+      break nil
+    }
+    if ok { out_cache.schema = compiled }
+  }
+  return ok && out_cache.schema != nil
+}
+
+fn get_postgres_crd_schema() *const dcf.Schema {
+  ptr := atomic.load_usize(&g_pg_crd_schema_ptr, atomic.Acquire)
+  if ptr != 0 { return #cast(*const dcf.Schema, ptr) }
+  next := EmbeddedSchemaCache{}
+  if !compile_builtin_crd_schema(PostgresCrdSchema, &next) { return nil }
+  sync.lock(&g_op_schema_lock)
+  ptr = atomic.load_usize(&g_pg_crd_schema_ptr, atomic.Acquire)
+  if ptr == 0 {
+    ptr = #cast(usize, next.schema)
+    g_pg_crd_schema_cache = #take(&next)
+    atomic.store_usize(&g_pg_crd_schema_ptr, ptr, atomic.Release)
+  }
+  sync.unlock(&g_op_schema_lock)
+  return #cast(*const dcf.Schema, ptr)
+}
+
+fn get_redis_crd_schema() *const dcf.Schema {
+  ptr := atomic.load_usize(&g_redis_crd_schema_ptr, atomic.Acquire)
+  if ptr != 0 { return #cast(*const dcf.Schema, ptr) }
+  next := EmbeddedSchemaCache{}
+  if !compile_builtin_crd_schema(RedisCrdSchema, &next) { return nil }
+  sync.lock(&g_op_schema_lock)
+  ptr = atomic.load_usize(&g_redis_crd_schema_ptr, atomic.Acquire)
+  if ptr == 0 {
+    ptr = #cast(usize, next.schema)
+    g_redis_crd_schema_cache = #take(&next)
+    atomic.store_usize(&g_redis_crd_schema_ptr, ptr, atomic.Release)
+  }
+  sync.unlock(&g_op_schema_lock)
+  return #cast(*const dcf.Schema, ptr)
+}
+
+fn is_blocked_metadata_host(raw_host: str) bool {
+  h := raw_host
+  if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
+    h = h[1..h.len - 1]
+  }
+  if h.len == 0 { return true }
+  if strings.starts_with(h, "169.254.") || h == "0.0.0.0" || h == "::" { return true }
+  if h.len >= 5 && strings.equal_ascii_fold(h[..5], "fe80:") { return true }
+  if strings.equal_ascii_fold(h, "fd00:ec2::254") { return true }
+  if strings.equal_ascii_fold(h, "metadata.google.internal") || strings.equal_ascii_fold(h, "metadata.goog") || strings.equal_ascii_fold(h, "metadata.azure.com") || strings.equal_ascii_fold(h, "instance-data") {
+    return true
+  }
+  return false
+}
+
+pub fn validate_operator_endpoint(endpoint: str) str in region {
+  if endpoint.len == 0 { return "operator endpoint must not be empty" }
+  for c in endpoint {
+    if c <= 0x20 || c == 0x7f { return "operator endpoint contains whitespace or control characters" }
+  }
+  if !strings.starts_with(endpoint, "http://") && !strings.starts_with(endpoint, "https://") {
+    return "operator endpoint must use http:// or https://"
+  }
+  u := http.parse_url(endpoint) catch {
+    return "operator endpoint is not a valid URL"
+  }
+  if u.host.len == 0 { return "operator endpoint is missing a host" }
+  if kit.env_or("DESK_OPERATOR_ALLOW_METADATA", "") != "1" && is_blocked_metadata_host(u.host) {
+    return strings.format("operator endpoint host '{}' is blocked (cloud metadata / link-local)", printable_name(u.host))
+  }
+  return ""
+}
+
+struct OperatorHttpResp {
+  ok: bool,
+  status: u16,
+  body: str,
+  error: str,
+}
+
+// Dedicated HTTP client for external operators: uses `native_http_do` with an explicit 30s timeout
+// and never attaches control-plane mTLS client credentials (`DESK_TLS_CERT`/`KEY`).
+fn operator_http_do(endpoint: str, method: str, path: str, body: str) OperatorHttpResp in region {
+  verr := validate_operator_endpoint(endpoint)
+  if verr.len > 0 { return .{ ok: false, error: verr } }
+  base := endpoint
+  for base.len > 0 && base[base.len - 1] == '/' {
+    base = base[..base.len - 1]
+  }
+  url := strings.format("{}{}", base, path)
+  empty_h: [0]http.Header
+  post_h: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
+  hdrs: []const http.Header = if body.len > 0 { post_h[..] } else { empty_h[..] }
+  resp := native_http_do(method, url, hdrs, body, true, 30) catch {
+    return .{ ok: false, error: strings.format("request to {} failed", url) }
+  }
+  body_text := #cast(str, resp.body)
+  if !resp.ok {
+    return .{ ok: false, status: resp.status, body: body_text, error: strings.format("HTTP {}", resp.status) }
+  }
+  return .{ ok: true, status: resp.status, body: body_text }
+}
+
+fn has_unsafe_dcf_field_chars(s: str) bool {
+  for c in s {
+    if c == '"' || c == '\\' || c < 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
+fn is_valid_image_tag_str(s: str) bool {
+  if s.len == 0 || s.len > 128 || s[0] == '-' || s[0] == '.' { return false }
+  for c in s {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
 
 pub struct OperatorReconcileResult {
   emitted_workloads: []WorkloadSpec,
@@ -22,7 +157,7 @@ pub struct OperatorReconcileResult {
 // Fetches and DCF-validates an out-of-process HTTP operator's `.schema.dcf` from `GET /schema`
 // without writing to any state store (so control-plane handlers can run this outside `cp.lock`).
 pub fn fetch_http_operator_record(kind: str, endpoint: str) OperatorRecord!io.IoErr in region {
-  resp := cp_request(endpoint, "", "GET", "/schema", "")
+  resp := operator_http_do(endpoint, "GET", "/schema", "")
   if !resp.ok || resp.body.len == 0 { fail .InvalidInput }
   problem: dcf.Problem
   _ = problem
@@ -208,6 +343,8 @@ fn apply_workload_bindings(
   cs: *ChangeSecrets,
   cluster: *const ClusterSpec,
   w: *WorkloadSpec,
+  all_secs_loaded: *bool,
+  all_secs_cache: *[]SecretMeta,
 ) in region out {
   if w.bind.len == 0 { return }
   envs: [..]KvPair
@@ -290,8 +427,14 @@ fn apply_workload_bindings(
         }
         _ => {
           // Generic / Crossplane CRD binding: attach every stored secret named `<res.name>-<key>`
+          if !all_secs_loaded.* {
+            in out {
+              all_secs_cache.* = guarded_list_secrets(store, guard)
+            }
+            all_secs_loaded.* = true
+          }
           region scratch {
-            all_secs := guarded_list_secrets(store, guard)
+            all_secs := all_secs_cache.*
             prefix := strings.format("{}-", res.name)
             for s in all_secs {
               if s.namespace != target_ns { continue }
@@ -366,9 +509,11 @@ fn expand_cluster_resources_guarded(
   if !op_res.ok { return .{ cluster: cluster.*, resources: [], ok: false, error: op_res.error } }
   merged: [..]WorkloadSpec
   #reserve(&merged, cluster.workloads.len + op_res.emitted_workloads.len)
+  all_secs_loaded := false
+  all_secs_cache: []SecretMeta
   for w in cluster.workloads {
     w_bound := w
-    apply_workload_bindings(store, guard, cs, cluster, &w_bound)
+    apply_workload_bindings(store, guard, cs, cluster, &w_bound, &all_secs_loaded, &all_secs_cache)
     #push(&merged, w_bound)
   }
   for cw in op_res.emitted_workloads {
@@ -386,8 +531,12 @@ fn expand_cluster_resources_guarded(
 }
 
 fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *ChangeSecrets, res: *const ResourceSpec, cluster_name: str, oci_network: str, dry_run: bool) OperatorReconcileResult in region {
+  if !is_valid_object_name(res.namespace) || !is_valid_object_name(res.name) {
+    return .{ ok: false, error: strings.format("postgres: invalid resource name '{}/{}'", printable_name(res.namespace), printable_name(res.name)) }
+  }
   problem: dcf.Problem
-  crd_schema := dcf.schema(PostgresCrdSchema, &problem) catch {
+  crd_schema := get_postgres_crd_schema()
+  if crd_schema == nil {
     return .{ ok: false, error: "internal postgres CRD schema error" }
   }
   raw := dcf.parse_tree(res.spec_dcf, &problem) catch {
@@ -413,6 +562,19 @@ fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *Ch
   rt_str := val_str(dcf.get(resolved, "runtime"), "oci")
   custom_cmd := decode_string_list(dcf.get(resolved, "cmd"))
 
+  if !is_valid_image_tag_str(ver) {
+    return .{ ok: false, error: strings.format("postgres/{}: invalid version tag '{}'", res.name, printable_name(ver)) }
+  }
+  if db_name.len == 0 || db_name[0] == '-' || has_unsafe_dcf_field_chars(db_name) {
+    return .{ ok: false, error: strings.format("postgres/{}: invalid database name '{}'", res.name, printable_name(db_name)) }
+  }
+  if pg_user.len == 0 || pg_user[0] == '-' || has_unsafe_dcf_field_chars(pg_user) {
+    return .{ ok: false, error: strings.format("postgres/{}: invalid user name '{}'", res.name, printable_name(pg_user)) }
+  }
+  if oci_network.len > 0 && has_unsafe_dcf_field_chars(oci_network) {
+    return .{ ok: false, error: strings.format("postgres/{}: invalid oci_network '{}'", res.name, printable_name(oci_network)) }
+  }
+
   // Auto-provision an AEAD-encrypted password secret if not already present.
   sec_name := strings.format("pg-{}-password", res.name)
   ok_pg_sec := false
@@ -426,14 +588,17 @@ fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *Ch
   }
 
   child_name := strings.format("pg-{}", res.name)
+  if !is_valid_object_name(child_name) {
+    return .{ ok: false, error: strings.format("postgres/{}: generated workload name '{}' is invalid", res.name, printable_name(child_name)) }
+  }
   wl_dcf := strings.Builder{}
-  strings.push_format(&wl_dcf, "name = \"{}\"\n", child_name)
-  strings.push_format(&wl_dcf, "namespace = \"{}\"\n", res.namespace)
+  strings.push_format(&wl_dcf, "name = {}\n", dcf_quote_str(child_name))
+  strings.push_format(&wl_dcf, "namespace = {}\n", dcf_quote_str(res.namespace))
   strings.push_format(&wl_dcf, "runtime = {}\n", rt_str)
   if rt_str == "oci" {
-    strings.push_format(&wl_dcf, "image = \"postgres:{}\"\n", ver)
+    strings.push_format(&wl_dcf, "image = {}\n", dcf_quote_str(strings.format("postgres:{}", ver)))
     if oci_network.len > 0 {
-      strings.push_format(&wl_dcf, "network = \"{}\"\n", oci_network)
+      strings.push_format(&wl_dcf, "network = {}\n", dcf_quote_str(oci_network))
     }
   } else {
     if custom_cmd.len == 0 {
@@ -445,30 +610,38 @@ fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *Ch
     strings.push(&wl_dcf, "cmd = [")
     for i in 0..custom_cmd.len {
       if i > 0 { strings.push(&wl_dcf, ", ") }
-      strings.push_format(&wl_dcf, "\"{}\"", custom_cmd[i])
+      strings.push(&wl_dcf, dcf_quote_str(custom_cmd[i]))
     }
     strings.push(&wl_dcf, "]\n")
   }
   strings.push_format(&wl_dcf, "replicas = {}\n", replicas)
   strings.push_format(&wl_dcf, "ports {{ postgres = {} }}\n", port)
-  strings.push_format(&wl_dcf, "env {{ POSTGRES_DB = \"{}\", POSTGRES_USER = \"{}\" }}\n", db_name, pg_user)
-  strings.push_format(&wl_dcf, "secrets {{ POSTGRES_PASSWORD = \"{}\" }}\n", sec_name)
+  strings.push_format(&wl_dcf, "env {{ POSTGRES_DB = {}, POSTGRES_USER = {} }}\n", dcf_quote_str(db_name), dcf_quote_str(pg_user))
+  strings.push_format(&wl_dcf, "secrets {{ POSTGRES_PASSWORD = {} }}\n", dcf_quote_str(sec_name))
   if rt_str == "oci" {
     vol_name := strings.format("pg-data-{}", res.name)
     if cluster_name.len > 0 {
       vol_name = strings.format("pg-{}-{}", cluster_name, res.name)
     }
-    strings.push_format(&wl_dcf, "volumes = [{{ kind = persistent, name = \"{}\", mount = \"/var/lib/postgresql/data\", size = {}B }}]\n", vol_name, storage)
-    strings.push_format(&wl_dcf, "health {{ kind = exec, cmd = [\"pg_isready\", \"-U\", \"{}\", \"-d\", \"{}\"], interval = 1s, timeout = 2s }}\n", pg_user, db_name)
+    strings.push_format(&wl_dcf, "volumes = [{{ kind = persistent, name = {}, mount = \"/var/lib/postgresql/data\", size = {}B }}]\n", dcf_quote_str(vol_name), storage)
+    strings.push_format(&wl_dcf, "health {{ kind = exec, cmd = [\"pg_isready\", \"-U\", {}, \"-d\", {}], interval = 1s, timeout = 2s }}\n", dcf_quote_str(pg_user), dcf_quote_str(db_name))
   }
 
   parsed_wl := parse_workload_source(strings.text(&wl_dcf))
   if !parsed_wl.ok {
     return .{ ok: false, error: strings.format("postgres/{} child workload error: {}", res.name, parsed_wl.error) }
   }
+  if parsed_wl.workload.namespace != res.namespace {
+    return .{ ok: false, error: strings.format("postgres/{}: emitted workload escaped namespace", res.name) }
+  }
 
   emitted := #alloc([]WorkloadSpec, 1)
   emitted[0] = parsed_wl.workload
+  stub := ClusterSpec{ name: "builtin", workloads: emitted }
+  name_err := validate_cluster_names(&stub)
+  if name_err.len > 0 {
+    return .{ ok: false, error: strings.format("postgres/{}: {}", res.name, name_err) }
+  }
 
   recs := #alloc([]CustomResourceRecord, 1)
   recs[0] = .{
@@ -486,8 +659,12 @@ fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *Ch
 }
 
 fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *ChangeSecrets, res: *const ResourceSpec, oci_network: str, dry_run: bool) OperatorReconcileResult in region {
+  if !is_valid_object_name(res.namespace) || !is_valid_object_name(res.name) {
+    return .{ ok: false, error: strings.format("redis: invalid resource name '{}/{}'", printable_name(res.namespace), printable_name(res.name)) }
+  }
   problem: dcf.Problem
-  crd_schema := dcf.schema(RedisCrdSchema, &problem) catch {
+  crd_schema := get_redis_crd_schema()
+  if crd_schema == nil {
     return .{ ok: false, error: "internal redis CRD schema error" }
   }
   raw := dcf.parse_tree(res.spec_dcf, &problem) catch {
@@ -511,6 +688,13 @@ fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *Chang
   rt_str := val_str(dcf.get(resolved, "runtime"), "oci")
   custom_cmd := decode_string_list(dcf.get(resolved, "cmd"))
 
+  if !is_valid_image_tag_str(ver) {
+    return .{ ok: false, error: strings.format("redis/{}: invalid version tag '{}'", res.name, printable_name(ver)) }
+  }
+  if oci_network.len > 0 && has_unsafe_dcf_field_chars(oci_network) {
+    return .{ ok: false, error: strings.format("redis/{}: invalid oci_network '{}'", res.name, printable_name(oci_network)) }
+  }
+
   sec_name := strings.format("redis-{}-password", res.name)
   ok_rd_sec := false
   existing_sec := guarded_get_stored_secret(store, guard, res.namespace, sec_name, &ok_rd_sec)
@@ -523,14 +707,17 @@ fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *Chang
   }
 
   child_name := strings.format("redis-{}", res.name)
+  if !is_valid_object_name(child_name) {
+    return .{ ok: false, error: strings.format("redis/{}: generated workload name '{}' is invalid", res.name, printable_name(child_name)) }
+  }
   wl_dcf := strings.Builder{}
-  strings.push_format(&wl_dcf, "name = \"{}\"\n", child_name)
-  strings.push_format(&wl_dcf, "namespace = \"{}\"\n", res.namespace)
+  strings.push_format(&wl_dcf, "name = {}\n", dcf_quote_str(child_name))
+  strings.push_format(&wl_dcf, "namespace = {}\n", dcf_quote_str(res.namespace))
   strings.push_format(&wl_dcf, "runtime = {}\n", rt_str)
   if rt_str == "oci" {
-    strings.push_format(&wl_dcf, "image = \"redis:{}\"\n", ver)
+    strings.push_format(&wl_dcf, "image = {}\n", dcf_quote_str(strings.format("redis:{}", ver)))
     if oci_network.len > 0 {
-      strings.push_format(&wl_dcf, "network = \"{}\"\n", oci_network)
+      strings.push_format(&wl_dcf, "network = {}\n", dcf_quote_str(oci_network))
     }
     strings.push(&wl_dcf, "cmd = [\"/bin/sh\", \"-c\", \"exec redis-server --appendonly yes --requirepass \\\"$REDIS_PASSWORD\\\"\"]\n")
   } else {
@@ -543,14 +730,14 @@ fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *Chang
     strings.push(&wl_dcf, "cmd = [")
     for i in 0..custom_cmd.len {
       if i > 0 { strings.push(&wl_dcf, ", ") }
-      strings.push_format(&wl_dcf, "\"{}\"", custom_cmd[i])
+      strings.push(&wl_dcf, dcf_quote_str(custom_cmd[i]))
     }
     strings.push(&wl_dcf, "]\n")
   }
   strings.push_format(&wl_dcf, "replicas = {}\n", replicas)
   strings.push_format(&wl_dcf, "resources {{ memory = {}B }}\n", mem_bytes)
   strings.push_format(&wl_dcf, "ports {{ redis = {} }}\n", port)
-  strings.push_format(&wl_dcf, "secrets {{ REDIS_PASSWORD = \"{}\" }}\n", sec_name)
+  strings.push_format(&wl_dcf, "secrets {{ REDIS_PASSWORD = {} }}\n", dcf_quote_str(sec_name))
   if rt_str == "oci" {
     strings.push_format(&wl_dcf, "health {{ kind = tcp, port = {}, interval = 3s, timeout = 2s }}\n", port)
   }
@@ -559,9 +746,17 @@ fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *Chang
   if !parsed_wl.ok {
     return .{ ok: false, error: strings.format("redis/{} child workload error: {}", res.name, parsed_wl.error) }
   }
+  if parsed_wl.workload.namespace != res.namespace {
+    return .{ ok: false, error: strings.format("redis/{}: emitted workload escaped namespace", res.name) }
+  }
 
   emitted := #alloc([]WorkloadSpec, 1)
   emitted[0] = parsed_wl.workload
+  stub := ClusterSpec{ name: "builtin", workloads: emitted }
+  name_err := validate_cluster_names(&stub)
+  if name_err.len > 0 {
+    return .{ ok: false, error: strings.format("redis/{}: {}", res.name, name_err) }
+  }
 
   recs := #alloc([]CustomResourceRecord, 1)
   recs[0] = .{
@@ -604,7 +799,7 @@ fn reconcile_http_operator(
   }
   resolved_dcf := dcf.format_value(resolved)
 
-  // 2. Call operator's POST /reconcile endpoint
+  // 2. Call operator's POST /reconcile endpoint via dedicated client (no control-plane mTLS creds).
   req_body := strings.format(
     "{{\"kind\":{},\"name\":{},\"namespace\":{},\"spec_dcf\":{}}}",
     json.write_string(res.kind),
@@ -612,7 +807,7 @@ fn reconcile_http_operator(
     json.write_string(res.namespace),
     json.write_string(resolved_dcf),
   )
-  resp := cp_request(op.endpoint, "", "POST", "/reconcile", req_body)
+  resp := operator_http_do(op.endpoint, "POST", "/reconcile", req_body)
   if !resp.ok {
     return .{
       ok: false,
@@ -625,7 +820,11 @@ fn reconcile_http_operator(
   err_msg := json.get<str>(parsed, "error") catch ""
   if err_msg.len > 0 { return .{ ok: false, error: err_msg } }
 
-  // Store any secrets emitted by the operator
+  // Validate operator-emitted secret names before writing: must stay in `res.namespace`, be valid
+  // object names, and be scoped under `<res.name>-` or `<res.kind>-<res.name>-`.
+  pending_secs: [..]KvPair
+  res_prefix := strings.format("{}-", res.name)
+  kind_prefix := strings.format("{}-{}-", res.kind, res.name)
   secs := json.object_get(parsed, "secrets")
   if json.is_array(secs) {
     s_item := secs.first
@@ -634,7 +833,18 @@ fn reconcile_http_operator(
         sname := json.get<str>(s_item, "name") catch ""
         sval := json.get<str>(s_item, "value") catch ""
         if sname.len > 0 {
-          operator_put_secret(store, guard, cs, res.namespace, sname, sval, true)
+          if !is_valid_object_name(sname) || (!strings.starts_with(sname, res_prefix) && !strings.starts_with(sname, kind_prefix)) {
+            return .{
+              ok: false,
+              error: strings.format(
+                "operator '{}' emitted invalid secret name '{}': must be a valid name prefixed with '{}-'",
+                op.kind,
+                printable_name(sname),
+                res.name,
+              ),
+            }
+          }
+          #push(&pending_secs, .{ key: sname, value: sval })
         }
       }
       s_item = s_item.next
@@ -656,6 +866,18 @@ fn reconcile_http_operator(
             error: strings.format("operator '{}' emitted invalid workload: {}", op.kind, pw.error),
           }
         }
+        if pw.workload.namespace != res.namespace {
+          return .{
+            ok: false,
+            error: strings.format(
+              "operator '{}' emitted workload '{}' in namespace '{}' (confined to '{}')",
+              op.kind,
+              printable_name(pw.workload.name),
+              printable_name(pw.workload.namespace),
+              res.namespace,
+            ),
+          }
+        }
         #push(&emitted, pw.workload)
         if idx > 0 { strings.push(&children_names, ", ") }
         strings.push_format(&children_names, "{}/{}", pw.workload.namespace, pw.workload.name)
@@ -663,6 +885,22 @@ fn reconcile_http_operator(
       }
       w_item = w_item.next
     }
+  }
+
+  if emitted.len > 0 {
+    stub := ClusterSpec{ name: "operator", workloads: emitted[..] }
+    name_err := validate_cluster_names(&stub)
+    if name_err.len > 0 {
+      return .{
+        ok: false,
+        error: strings.format("operator '{}' emitted invalid workload: {}", op.kind, name_err),
+      }
+    }
+  }
+
+  // Persist validated operator secrets only after all workloads & names pass validation.
+  for ps in pending_secs[..] {
+    operator_put_secret(store, guard, cs, res.namespace, ps.key, ps.value, true)
   }
 
   phase := json.get<str>(parsed, "phase") catch "Ready"

@@ -127,9 +127,17 @@ fn s3_snap_signed_request(
   url: str,
   region: str,
   body: []const u8,
+  allow_test_creds: bool,
 ) S3SnapResp in region {
-  ak := snap_env_or("AWS_ACCESS_KEY_ID", "test")
-  sk := snap_env_or("AWS_SECRET_ACCESS_KEY", "test")
+  ak := snap_env_or("AWS_ACCESS_KEY_ID", "")
+  sk := snap_env_or("AWS_SECRET_ACCESS_KEY", "")
+  if ak.len == 0 || sk.len == 0 {
+    if !allow_test_creds && snap_env_or("DESK_CSI_TEST_ENDPOINT", "").len == 0 {
+      return .{ ok: false, status: 0, body: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required for S3 snapshots" }
+    }
+    ak = "test"
+    sk = "test"
+  }
   st := snap_env_or("AWS_SESSION_TOKEN", "")
   reg := region
   if reg.len == 0 { reg = snap_env_or("AWS_REGION", "us-east-1") }
@@ -141,8 +149,16 @@ fn s3_snap_signed_request(
   host := snap_extract_host(url)
   canon_uri := snap_extract_path(url)
   payload_hash := sha256_hex(body)
-  canon_headers := strings.format("host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
-  signed_headers := "host;x-amz-content-sha256;x-amz-date"
+  canon_headers := if st.len > 0 {
+    strings.format("host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\nx-amz-security-token:{}\n", host, payload_hash, amz_date, st)
+  } else {
+    strings.format("host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
+  }
+  signed_headers := if st.len > 0 {
+    "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+  } else {
+    "host;x-amz-content-sha256;x-amz-date"
+  }
 
   canon_req := strings.format("{}\n{}\n\n{}\n{}\n{}", method, canon_uri, canon_headers, signed_headers, payload_hash)
   canon_req_hash := sha256_hex(canon_req)
@@ -197,6 +213,20 @@ fn snap_is_dir(path: str) bool in region {
   return true
 }
 
+fn snap_make_temp_dir(state_dir: str) str!io.IoErr in region {
+  base := if state_dir.len > 0 && state_dir != ":memory:" {
+    strings.format("{}/tmp", state_dir)
+  } else {
+    "/tmp"
+  }
+  try fs.make_directory_all(base)
+  rnd: [16]u8
+  random.fill(rnd[..]) catch { fail .InvalidInput }
+  dir := strings.format("{}/desk-snap-{}", base, hex_encode(rnd[..]))
+  try fs.make_directory_mode(dir, 0o700)
+  return dir
+}
+
 // Archives a local directory, file, or Podman/Docker named volume, encrypts with ChaCha20-Poly1305,
 // and uploads via AWS SigV4 to `s3://<bucket>/<key>`.
 pub fn volume_snapshot_push(
@@ -212,16 +242,23 @@ pub fn volume_snapshot_push(
   }
 
   plain: []const u8 = ""
-  tmp_tar := strings.format("/tmp/desk-snap-{}.tar.gz", time.realtime_now())
-  defer {
-    fs.remove(tmp_tar) catch {}
+  tmp_dir := snap_make_temp_dir(store.state_dir) catch {
+    return .{ ok: false, error: "failed to create private temporary directory for snapshot" }
   }
+  defer {
+    fs.remove_tree_in(tmp_dir) catch {}
+  }
+  tmp_tar := strings.format("{}/archive.tar.gz", tmp_dir)
 
   if fs.exists(source) {
     is_dir := snap_is_dir(source)
     if is_dir {
       tar_bin := process.find_executable("tar") catch ""
       if tar_bin.len == 0 { return .{ ok: false, error: "tar binary not found on PATH" } }
+      tf := fs.create_private(tmp_tar) catch {
+        return .{ ok: false, error: "cannot create private temporary snapshot file" }
+      }
+      fs.close(&tf)
       targs: [6]str = [tar_bin, "-czf", tmp_tar, "-C", source, "."]
       tcap := process.capture_text(
         tar_bin,
@@ -243,12 +280,19 @@ pub fn volume_snapshot_push(
       }
     }
   } else {
-    // Attempt named Podman volume export (`podman volume export <name> -o <tmp_tar>`)
+    if source.len == 0 || source[0] == '-' {
+      return .{ ok: false, error: strings.format("invalid volume source '{}'", source) }
+    }
+    // Attempt named Podman volume export (`podman volume export -o <tmp_tar> -- <name>`)
     cli := process.find_executable("podman") catch ""
     if cli.len == 0 {
       return .{ ok: false, error: strings.format("source '{}' not found on disk (and podman not available for named volume export)", source) }
     }
-    vargs: [6]str = [cli, "volume", "export", source, "-o", tmp_tar]
+    tf := fs.create_private(tmp_tar) catch {
+      return .{ ok: false, error: "cannot create private temporary snapshot file" }
+    }
+    fs.close(&tf)
+    vargs: [7]str = [cli, "volume", "export", "-o", tmp_tar, "--", source]
     vcap := process.capture_text(
       cli,
       vargs[..],
@@ -270,7 +314,7 @@ pub fn volume_snapshot_push(
     return .{ ok: false, error: "ChaCha20-Poly1305 snapshot encryption failed" }
   }
   url := s3_object_url(parsed.bucket, parsed.key, region, endpoint)
-  resp := s3_snap_signed_request("PUT", url, region, enc)
+  resp := s3_snap_signed_request("PUT", url, region, enc, endpoint.len > 0)
   if !resp.ok {
     return .{ ok: false, error: strings.format("S3 PUT {} failed (HTTP {}): {}", url, resp.status, #cast(str, resp.body)) }
   }
@@ -297,7 +341,7 @@ pub fn volume_snapshot_restore(
     return .{ ok: false, error: strings.format("invalid S3 URI '{}' (expected s3://<bucket>/<key>)", s3_uri) }
   }
   url := s3_object_url(parsed.bucket, parsed.key, region, endpoint)
-  resp := s3_snap_signed_request("GET", url, region, "")
+  resp := s3_snap_signed_request("GET", url, region, "", endpoint.len > 0)
   if !resp.ok {
     return .{ ok: false, error: strings.format("S3 GET {} failed (HTTP {})", url, resp.status) }
   }
@@ -311,16 +355,25 @@ pub fn volume_snapshot_restore(
     fs.make_directory_all(dest_path) catch {
       return .{ ok: false, error: strings.format("cannot create destination directory '{}'", dest_path) }
     }
-    tmp_tar := strings.format("/tmp/desk-snap-restore-{}.tar.gz", time.realtime_now())
-    defer {
-      fs.remove(tmp_tar) catch {}
+    tmp_dir := snap_make_temp_dir(store.state_dir) catch {
+      return .{ ok: false, error: "failed to create private temporary directory for restore" }
     }
-    fs.write_all(tmp_tar, plain) catch {
+    defer {
+      fs.remove_tree_in(tmp_dir) catch {}
+    }
+    tmp_tar := strings.format("{}/restore.tar.gz", tmp_dir)
+    tf := fs.create_private(tmp_tar) catch {
+      return .{ ok: false, error: "cannot create temporary archive for extraction" }
+    }
+    write_ok := true
+    io.write(fs.writer(&tf), plain) catch { write_ok = false }
+    fs.close(&tf)
+    if !write_ok {
       return .{ ok: false, error: "cannot write temporary archive for extraction" }
     }
     tar_bin := process.find_executable("tar") catch ""
     if tar_bin.len == 0 { return .{ ok: false, error: "tar binary not found on PATH" } }
-    targs: [5]str = [tar_bin, "-xzf", tmp_tar, "-C", dest_path]
+    targs: [7]str = [tar_bin, "-xzf", tmp_tar, "--no-same-owner", "--no-same-permissions", "-C", dest_path]
     tcap := process.capture_text(
       tar_bin,
       targs[..],

@@ -1,0 +1,483 @@
+// Regression unit tests for verified security, bug, and performance audit fixes across `desk/core`.
+
+use "core/crypto/ed25519"
+use "core/io"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/strings"
+use pgdb "std/db/postgres"
+use "std/fs"
+use "std/testing"
+use "std/time"
+
+// C-1: Untrusted/stored manifest parsers disable DCF `use`/`extend` file loading.
+fn test_audit_spec_use_extend_confinement() {
+  region {
+    r_etc := parse_cluster_source("name = t\nworkloads = [\n  use \"/etc/hosts\"\n]\n", "t.dcf")
+    testing.expect(!r_etc.ok, "parse_cluster_source must reject use \"/etc/hosts\"")
+
+    r_rel := parse_cluster_source("name = t\nworkloads = [\n  use \"examples/services/api_base.dcf\"\n]\n", "t.dcf")
+    testing.expect(!r_rel.ok, "parse_cluster_source must reject quoted relative use")
+
+    r_bare := parse_cluster_source("name = t\nworkloads = [\n  use examples/services/api_base.dcf\n]\n", "t.dcf")
+    testing.expect(!r_bare.ok, "parse_cluster_source must reject bare relative use")
+
+    w_use := parse_workload_source("name = api\nruntime = process\ncmd = [/bin/true]\nenv = use \"/etc/hosts\"\n")
+    testing.expect(!w_use.ok, "parse_workload_source must reject use \"...\"")
+
+    w_ext := parse_workload_source("extend \"examples/services/api_base.dcf\"\nname = api\n")
+    testing.expect(!w_ext.ok, "parse_workload_source must reject extend \"...\"")
+
+    w_ok := parse_workload_source("name = api\nruntime = process\ncmd = [/bin/true]\n")
+    testing.expect(w_ok.ok && w_ok.workload.name == "api", "plain workload source still parses")
+  }
+}
+
+// C-6: Built-in postgres & redis operators reject quote/newline DCF injection in CRD fields.
+fn test_audit_builtin_operator_dcf_injection() {
+  region {
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open_sqlite_store failed")
+      return
+    }
+    defer close_store(&store)
+
+    pg_bad_db := ResourceSpec{
+      kind: "postgres",
+      name: "main",
+      namespace: "data",
+      spec_dcf: "version = \"16\"\ndatabase = \"app\\\" }\\nruntime = process\\ncmd = [\\\"/bin/sh\\\"]\"\n",
+    }
+    r_db := reconcile_builtin_postgres(&store, nil, nil, &pg_bad_db, "c", "", true)
+    testing.expect(!r_db.ok && strings.contains(r_db.error, "invalid database name"), "postgres rejects quote/newline injection in database")
+
+    pg_bad_user := ResourceSpec{
+      kind: "postgres",
+      name: "main",
+      namespace: "data",
+      spec_dcf: "version = \"16\"\nuser = \"app\\\"\\nruntime = process\"\n",
+    }
+    r_user := reconcile_builtin_postgres(&store, nil, nil, &pg_bad_user, "c", "", true)
+    testing.expect(!r_user.ok && strings.contains(r_user.error, "invalid user name"), "postgres rejects quote/newline injection in user")
+
+    pg_bad_ver := ResourceSpec{
+      kind: "postgres",
+      name: "main",
+      namespace: "data",
+      spec_dcf: "version = \"16\\\"\\nruntime = process\\ncmd = [\\\"/bin/sh\\\"]\"\n",
+    }
+    r_pg_ver := reconcile_builtin_postgres(&store, nil, nil, &pg_bad_ver, "c", "", true)
+    testing.expect(!r_pg_ver.ok && strings.contains(r_pg_ver.error, "invalid version tag"), "postgres rejects quote/newline injection in version")
+
+    rd_bad_ver := ResourceSpec{
+      kind: "redis",
+      name: "cache",
+      namespace: "data",
+      spec_dcf: "version = \"7\\\"\\nruntime = process\\ncmd = [\\\"/bin/sh\\\"]\"\n",
+    }
+    r_rd_ver := reconcile_builtin_redis(&store, nil, nil, &rd_bad_ver, "", true)
+    testing.expect(!r_rd_ver.ok && strings.contains(r_rd_ver.error, "invalid version tag"), "redis rejects quote/newline injection in version")
+
+    // End-to-end via expand_cluster_resources: injection fails closed, valid CRD stays OCI.
+    bad_cluster_src := "name = inj\nworkloads = []\nresources = [{\n  kind = postgres\n  name = main\n  namespace = data\n  spec { version = \"16\", database = \"app\\\"\\nruntime = process\" }\n}]\n"
+    bad_loaded := parse_cluster_source(bad_cluster_src, "inj.dcf")
+    testing.expect(bad_loaded.ok, bad_loaded.error)
+    bad_exp := expand_cluster_resources(&store, &bad_loaded.cluster)
+    testing.expect(!bad_exp.ok, "expand_cluster_resources rejects injected CRD field")
+
+    ok_cluster_src := "name = okpg\nworkloads = []\nresources = [{\n  kind = postgres\n  name = main\n  namespace = data\n  spec { version = \"16\", database = \"app_db\", user = \"app_user\" }\n}]\n"
+    ok_loaded := parse_cluster_source(ok_cluster_src, "okpg.dcf")
+    testing.expect(ok_loaded.ok, ok_loaded.error)
+    ok_exp := expand_cluster_resources(&store, &ok_loaded.cluster)
+    testing.expect(ok_exp.ok && ok_exp.cluster.workloads.len == 1 && ok_exp.cluster.workloads[0].runtime == .Oci, "clean postgres CRD emits OCI workload")
+  }
+}
+
+// C-7: Image signature verification binds the signed payload (not unsigned outer JSON) to image_ref.
+fn test_audit_image_signature_payload_binding() {
+  region {
+    seed: [32]u8
+    for i in 0..32 { seed[i] = #cast(u8, i + 11) }
+    pub_raw: [32]u8
+    ed25519.public_key(pub_raw[..], seed[..]) catch {
+      testing.expect(false, "ed25519.public_key failed")
+      return
+    }
+    signed_payload := "{\"name\":\"api\",\"primary_tag\":\"ghcr.io/org/other:v1\",\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    sig_raw: [64]u8
+    ed25519.sign(sig_raw[..], signed_payload, seed[..]) catch {
+      testing.expect(false, "ed25519.sign failed")
+      return
+    }
+    pub_b64 := base64.encode_str(pub_raw[..])
+    sig_b64 := base64.encode_str(sig_raw[..])
+    pl_b64 := base64.encode_str(signed_payload)
+
+    // Outer unsigned JSON claims ghcr.io/org/api:v1, while signed payload_b64 attests ghcr.io/org/other:v1.
+    env := strings.format(
+      "{{\"algorithm\":\"ed25519\",\"primary_tag\":\"ghcr.io/org/api:v1\",\"digest\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"public_key\":{},\"signature\":{},\"payload_b64\":{}}}",
+      json.write_string(pub_b64),
+      json.write_string(sig_b64),
+      json.write_string(pl_b64),
+    )
+
+    draw_dir := new_test_dir("sigbind")
+    defer remove_test_dir(draw_dir)
+    fs.write_text(strings.format("{}/api.sig.json", draw_dir), env) catch {
+      testing.expect(false, "write .sig.json failed")
+      return
+    }
+
+    vr_tag_mismatch := verify_image_signature_in(draw_dir, "api", "ghcr.io/org/api:v1", pub_b64)
+    testing.expect(!vr_tag_mismatch.ok, "mismatched signed primary_tag must be rejected despite matching unsigned outer field")
+
+    vr_dig_mismatch := verify_image_signature_in(
+      draw_dir,
+      "api",
+      "ghcr.io/org/api@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      pub_b64,
+    )
+    testing.expect(!vr_dig_mismatch.ok, "mismatched signed digest must be rejected despite matching unsigned outer field")
+
+    vr_tag_ok := verify_image_signature_in(draw_dir, "api", "ghcr.io/org/other:v1", pub_b64)
+    testing.expect(vr_tag_ok.ok, vr_tag_ok.error)
+
+    vr_dig_ok := verify_image_signature_in(
+      draw_dir,
+      "api",
+      "ghcr.io/org/other@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      pub_b64,
+    )
+    testing.expect(vr_dig_ok.ok, vr_dig_ok.error)
+  }
+}
+
+// C-8: Policy-as-Code registry prefix `/` boundary and fail-closed intersection in merge_policies.
+fn test_audit_policy_registry_boundary_and_merge_intersection() {
+  region {
+    allow_org: [1]str = ["ghcr.io/myorg"]
+    testing.expect(image_matches_allowed_registries("ghcr.io/myorg/app:1", allow_org[..]), "exact org prefix followed by '/' is permitted")
+    testing.expect(!image_matches_allowed_registries("ghcr.io/myorg-evil/app:1", allow_org[..]), "sibling org prefix without '/' boundary is rejected")
+    testing.expect(!image_matches_allowed_registries("ghcr.io/myorg", allow_org[..]), "bare prefix without '/' separator is rejected")
+
+    // Overlapping registries narrow to the stricter intersection.
+    r_base: [2]str = ["ghcr.io/myorg", "gcr.io/corp"]
+    r_extra: [1]str = ["ghcr.io/myorg/team"]
+    p_base := PolicySpec{ enabled: true, allowed_registries: r_base[..] }
+    p_extra := PolicySpec{ enabled: true, allowed_registries: r_extra[..] }
+    m_narrow := merge_policies(&p_base, &p_extra)
+    testing.expect(!m_narrow.registries_unsatisfiable, "overlapping allowed_registries remain satisfiable")
+    testing.expect(m_narrow.allowed_registries.len == 1 && m_narrow.allowed_registries[0] == "ghcr.io/myorg/team", "intersection narrows to ghcr.io/myorg/team")
+
+    // Disjoint registries fail closed (registries_unsatisfiable = true, evaluation rejects workloads).
+    r_a: [1]str = ["ghcr.io/org-a"]
+    r_b: [1]str = ["gcr.io/org-b"]
+    p_a := PolicySpec{ enabled: true, allowed_registries: r_a[..] }
+    p_b := PolicySpec{ enabled: true, allowed_registries: r_b[..] }
+    m_disjoint := merge_policies(&p_a, &p_b)
+    testing.expect(m_disjoint.registries_unsatisfiable && m_disjoint.allowed_registries.len == 0, "disjoint allowed_registries fail closed")
+
+    c_loaded := parse_cluster_source("name = pol\nworkloads = [{ name = web, runtime = oci, image = \"ghcr.io/org-a/app:1\" }]\n", "pol.dcf")
+    testing.expect(c_loaded.ok, c_loaded.error)
+    ev := evaluate_cluster_policy(&c_loaded.cluster, &m_disjoint)
+    testing.expect(!ev.ok, "disjoint merged policy rejects OCI workloads")
+  }
+}
+
+// C-9 / H-16: NetPol nftables sanitization, IPv6 IMDS drop, ingress spoofing defense, and WireGuard injection rejection.
+fn test_audit_netpol_and_wireguard_injection_and_ipv6_imds() {
+  region {
+    src := "name = np-audit\nnamespaces = [tenant-a, tenant-b, desk-system]\nnetwork { multi_tenant = true }\nnetwork_policies = [\n  { name = allow-ingress, namespace = tenant-b, target = api, allow_from = [ingress] }\n]\nworkloads = [\n  { name = ingress, namespace = tenant-a, runtime = process, cmd = [/bin/true] }\n  { name = ingress, namespace = desk-system, runtime = process, cmd = [/bin/true] }\n  { name = api, namespace = tenant-b, runtime = process, cmd = [/bin/true] }\n]\n"
+    loaded := parse_cluster_source(src, "np.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    recs: [4]DnsRecord = [
+      .{ fqdn: "ingress.tenant-a.cluster.local", address: "10.200.0.10", port: 8080, namespace: "tenant-a", workload: "ingress" },
+      .{ fqdn: "ingress.desk-system.cluster.local", address: "10.200.0.5", port: 8080, namespace: "desk-system", workload: "ingress" },
+      .{ fqdn: "api.tenant-b.cluster.local", address: "10.200.0.20", port: 8080, namespace: "tenant-b", workload: "api" },
+      .{ fqdn: "bad.tenant-a.cluster.local", address: "10.200.0.99\n    accept\n#", port: 8080, namespace: "tenant-a", workload: "bad" },
+    ]
+    nft := render_netpol_nftables(&loaded.cluster, recs[..])
+    testing.expect(strings.contains(nft, "ip6 daddr fd00:ec2::254 counter drop"), "multi-tenant nftables drops IPv6 IMDS fd00:ec2::254")
+    testing.expect(!strings.contains(nft, "10.200.0.99"), "malformed IP with newline is omitted from nftables")
+    testing.expect(!strings.contains(nft, "ip saddr 10.200.0.10 ip daddr 10.200.0.20 tcp dport 8080 accept"), "tenant-a workload named 'ingress' cannot spoof cross-namespace ingress")
+    testing.expect(strings.contains(nft, "ip saddr 10.200.0.10 ip daddr 10.200.0.20 tcp dport 8080 counter drop"), "spoofed cross-namespace ingress is dropped")
+    testing.expect(strings.contains(nft, "ip saddr 10.200.0.5 ip daddr 10.200.0.20 tcp dport 8080 accept"), "reserved desk-system/ingress is permitted")
+
+    kp_self := generate_wg_keypair() catch {
+      testing.expect(false, "generate_wg_keypair self failed")
+      return
+    }
+    kp_good := generate_wg_keypair() catch {
+      testing.expect(false, "generate_wg_keypair good failed")
+      return
+    }
+    peers: [4]MeshPeer = [
+      .{ node_name: "node-1", endpoint_ip: "198.51.100.1", overlay_ip: "10.200.0.1", public_key: kp_self.public_key, wg_port: 51820, status: "ready" },
+      .{ node_name: "node-good", endpoint_ip: "198.51.100.2", overlay_ip: "10.200.0.2", public_key: kp_good.public_key, wg_port: 51820, status: "ready" },
+      .{ node_name: "node-bad-key", endpoint_ip: "198.51.100.3", overlay_ip: "10.200.0.3", public_key: strings.format("{}\nPostUp = id", kp_good.public_key), wg_port: 51820, status: "ready" },
+      .{ node_name: "node-bad-ep", endpoint_ip: "198.51.100.4\nPostUp = whoami", overlay_ip: "10.200.0.4", public_key: kp_good.public_key, wg_port: 51820, status: "ready" },
+    ]
+    wg_cfg := format_wireguard_config_with_key("node-1", kp_self.private_key, peers[..])
+    testing.expect(strings.contains(wg_cfg, "# Peer: node-good") && strings.contains(wg_cfg, "Endpoint = 198.51.100.2:51820"), "valid WireGuard peer is rendered")
+    testing.expect(!strings.contains(wg_cfg, "node-bad-key") && !strings.contains(wg_cfg, "node-bad-ep") && !strings.contains(wg_cfg, "PostUp"), "newline-injected WireGuard pubkey and endpoint are rejected")
+
+    bad_priv_cfg := format_wireguard_config_with_key("node-1", strings.format("{}\nPostUp = evil", kp_self.private_key), peers[..])
+    testing.expect(strings.contains(bad_priv_cfg, "invalid WireGuard private key") && !strings.contains(bad_priv_cfg, "PostUp"), "newline-injected private key is rejected")
+  }
+}
+
+// C-10 / H-8: Server credential env blocklist and dial:// query-injection rejection.
+fn test_audit_dial_injection_and_credential_env_blocklist() {
+  region {
+    testing.expect(is_server_credential_env("GCP_ACCESS_TOKEN"), "GCP_ACCESS_TOKEN blocked")
+    testing.expect(is_server_credential_env("REGISTRY_PASSWORD"), "REGISTRY_PASSWORD blocked")
+    testing.expect(is_server_credential_env("REGISTRY_TOKEN"), "REGISTRY_TOKEN blocked")
+    testing.expect(is_server_credential_env("PGPASSWORD"), "PGPASSWORD blocked")
+    testing.expect(is_server_credential_env("DATABASE_URL"), "DATABASE_URL blocked")
+    testing.expect(!is_server_credential_env("DESK_SECRET_API_KEY"), "DESK_SECRET_* remains permitted")
+    testing.expect(!is_server_credential_env("APP_FEATURE_FLAG"), "regular app env var remains permitted")
+
+    d_bad := server_secret_ref_denial("dial://dev/x&ns=prod&path=secret", "", "")
+    testing.expect(d_bad.len > 0, "server_secret_ref_denial rejects dial:// query-parameter injection")
+    testing.expect(!es_is_valid_dial_ref("dev", "x&ns=prod&path=secret"), "es_is_valid_dial_ref rejects injected query chars")
+
+    d_ok := server_secret_ref_denial("dial://dev/db-password", "", "")
+    testing.expect(d_ok.len == 0, "valid dial:// ref is accepted")
+    testing.expect(es_is_valid_dial_ref("dev", "db-password"), "es_is_valid_dial_ref accepts valid namespace/path")
+  }
+}
+
+// C-13 / C-14: HTTP/1.1 request-smuggling rejection and RFC 9112 HEAD/304 zero-body framing.
+fn test_audit_http_smuggling_and_head_304_framing() {
+  req_ok := "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n"
+  p_ok := parse_raw_http_headers(req_ok, req_ok.len)
+  testing.expect(p_ok.ok && p_ok.content_length == 5, "valid HTTP/1.1 request parses")
+
+  req_cl_te := "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+  testing.expect(!parse_raw_http_headers(req_cl_te, req_cl_te.len).ok, "CL+TE smuggling rejected")
+
+  req_dup_cl := "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n"
+  testing.expect(!parse_raw_http_headers(req_dup_cl, req_dup_cl.len).ok, "conflicting duplicate Content-Length rejected")
+
+  req_plus_cl := "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\n"
+  testing.expect(!parse_raw_http_headers(req_plus_cl, req_plus_cl.len).ok, "signed Content-Length rejected")
+
+  req_alpha_cl := "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5abc\r\n\r\n"
+  testing.expect(!parse_raw_http_headers(req_alpha_cl, req_alpha_cl.len).ok, "non-digit Content-Length rejected")
+
+  req_bare_lf_hdr := "GET /api HTTP/1.1\r\nHost: example.com\nX-Injected: 1\r\n\r\n"
+  testing.expect(!parse_raw_http_headers(req_bare_lf_hdr, req_bare_lf_hdr.len).ok, "bare LF in header rejected")
+
+  req_bare_lf_line := "GET /api HTTP/1.1\nHost: example.com\r\n\r\n"
+  testing.expect(!parse_raw_http_headers(req_bare_lf_line, req_bare_lf_line.len).ok, "bare LF in request line rejected")
+
+  resp_200 := "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+  m_head := parse_upstream_resp_meta(resp_200, "HEAD")
+  testing.expect(m_head.ok && !m_head.has_content_length && m_head.content_length == 0 && m_head.keep_alive, "HEAD response ignores Content-Length body framing")
+
+  resp_304 := "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n"
+  m_304 := parse_upstream_resp_meta(resp_304, "GET")
+  testing.expect(m_304.ok && !m_304.has_content_length && m_304.content_length == 0 && m_304.keep_alive, "304 response ignores Content-Length body framing")
+
+  m_get := parse_upstream_resp_meta(resp_200, "GET")
+  testing.expect(m_get.ok && m_get.has_content_length && m_get.content_length == 100, "GET 200 preserves Content-Length framing")
+}
+
+// H-1 / M-2: Right-parsed dsk2 tokens preserve dotted subjects such as email addresses.
+fn test_audit_dotted_dsk2_rbac_tokens() {
+  region {
+    now := now_unix_secs()
+    master := "cluster-master-secret"
+    subj := "first.last@corp.com"
+    jti := "0123456789abcdef"
+
+    tok := sign_dsk2_token(master, subj, now + 3600, jti)
+    v := verify_bearer_token(master, tok)
+    testing.expect(v.ok && !v.is_admin && v.subject == subj && v.jti == jti && v.expires_at == now + 3600, "dotted dsk2 subject verifies cleanly")
+
+    tok_exp := sign_dsk2_token(master, subj, 1000, jti)
+    v_exp := verify_bearer_token(master, tok_exp)
+    testing.expect(!v_exp.ok && v_exp.subject == subj && v_exp.expires_at == 1000, "expired dotted dsk2 token is rejected with verified metadata")
+
+    bad_tail := if strings.ends_with(tok, "0") { "1" } else { "0" }
+    tok_bad := strings.format("{}{}", tok[..tok.len - 1], bad_tail)
+    v_bad := verify_bearer_token(master, tok_bad)
+    testing.expect(!v_bad.ok && v_bad.subject.len == 0, "tampered dotted dsk2 token is rejected")
+  }
+}
+
+// H-2: OIDC JWT verification requires positive `exp` and verifies signature before trusting claims.
+fn test_audit_oidc_jwt_exp_and_audit_spoof_rejection() {
+  region {
+    now := now_unix_secs()
+    ed_seed: [32]u8
+    for i in 0..32 { ed_seed[i] = #cast(u8, i + 23) }
+    ed_pub: [32]u8
+    ed25519.public_key(ed_pub[..], ed_seed[..]) catch {
+      testing.expect(false, "ed25519.public_key failed")
+      return
+    }
+    jwks_json := strings.format(
+      "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"{}\"}}]}}",
+      base64url_encode(ed_pub[..]),
+    )
+    keys := parse_jwks_json(jwks_json)
+    testing.expect(keys.len == 1, "parsed 1 Ed25519 JWK")
+    cfg := OidcConfig{ issuer: "https://idp.example.com", audience: "desk-api", subject_claim: "sub" }
+
+    hdr_b64 := base64url_encode("{\"alg\":\"EdDSA\",\"kid\":\"k1\",\"typ\":\"JWT\"}")
+
+    // Validly signed JWT with missing `exp` must be rejected.
+    no_exp_in := strings.format("{}.{}", hdr_b64, base64url_encode("{\"iss\":\"https://idp.example.com\",\"aud\":\"desk-api\",\"sub\":\"alice\"}"))
+    sig1: [64]u8
+    ed25519.sign(sig1[..], no_exp_in, ed_seed[..]) catch {
+      testing.expect(false, "ed25519.sign failed")
+      return
+    }
+    jwt_no_exp := strings.format("{}.{}", no_exp_in, base64url_encode(sig1[..]))
+    testing.expect(!verify_jwt_with_keys(jwt_no_exp, &cfg, keys, now).ok, "signed JWT without exp must be rejected")
+
+    // Validly signed JWT with `exp: 0` must be rejected.
+    zero_exp_in := strings.format("{}.{}", hdr_b64, base64url_encode("{\"iss\":\"https://idp.example.com\",\"aud\":\"desk-api\",\"sub\":\"alice\",\"exp\":0}"))
+    sig2: [64]u8
+    ed25519.sign(sig2[..], zero_exp_in, ed_seed[..]) catch {
+      testing.expect(false, "ed25519.sign failed")
+      return
+    }
+    jwt_zero_exp := strings.format("{}.{}", zero_exp_in, base64url_encode(sig2[..]))
+    testing.expect(!verify_jwt_with_keys(jwt_zero_exp, &cfg, keys, now).ok, "signed JWT with exp=0 must be rejected")
+
+    // Unsigned / forged expired JWT must be rejected with empty subject and expires_at == 0 (no audit spoofing).
+    forged_in := strings.format("{}.{}", hdr_b64, base64url_encode("{\"iss\":\"https://idp.example.com\",\"aud\":\"desk-api\",\"sub\":\"spoofed-admin\",\"jti\":\"fake\",\"exp\":1000}"))
+    bogus_sig: [64]u8
+    for i in 0..64 { bogus_sig[i] = 0x55 }
+    jwt_forged_exp := strings.format("{}.{}", forged_in, base64url_encode(bogus_sig[..]))
+    res_forged := verify_jwt_with_keys(jwt_forged_exp, &cfg, keys, now)
+    testing.expect(!res_forged.ok && res_forged.subject.len == 0 && res_forged.expires_at == 0, "forged expired JWT must not populate subject or expires_at")
+  }
+}
+
+// H-26 / H-35 / H-39b / S-9 / H-9b: crun state JSON, memory parsing, cron Sunday/OR, probe path, and sha256 digest.
+fn test_audit_runtime_metrics_cron_probe_and_digest_fixes() {
+  // H-26: crun_state_is_running parses JSON status instead of substring-matching "created".
+  testing.expect(!crun_state_is_running("{\"status\":\"stopped\",\"created\":\"2026-01-01T00:00:00Z\"}"), "stopped container with created timestamp is not running")
+  testing.expect(crun_state_is_running("{\"status\":\"running\",\"created\":\"2026-01-01T00:00:00Z\"}"), "running container reports true")
+
+  // H-35: parse_mem_usage_mib handles bytes, fractional GiB, and rejects unknown units.
+  testing.expect(parse_mem_usage_mib("512B / 64MiB") == 1, "non-zero byte usage rounds up to 1 MiB")
+  testing.expect(parse_mem_usage_mib("0B / 64MiB") == 0, "zero byte usage returns 0 MiB")
+  gib_mib := parse_mem_usage_mib("1.9GiB / 4GiB")
+  testing.expect(gib_mib == 1945, "1.9GiB parses as 1945 MiB")
+  testing.expect(parse_mem_usage_mib("123FOO / 64MiB") == 0, "unknown unit returns 0")
+
+  // H-39b: cron_matches supports Sunday=7 in ranges and Vixie/K8s OR semantics for dom+dow.
+  sun := time.DateTime{ year: 2026, month: 1, day: 4, hour: 0, minute: 0, second: 0 }
+  thu15 := time.DateTime{ year: 2026, month: 1, day: 15, hour: 0, minute: 0, second: 0 }
+  mon5 := time.DateTime{ year: 2026, month: 1, day: 5, hour: 0, minute: 0, second: 0 }
+  testing.expect(cron_matches("0 0 * * 5-7", &sun), "Sunday (dow=0) matches 5-7")
+  testing.expect(cron_matches("0 0 * * 1-7", &sun), "Sunday (dow=0) matches 1-7")
+  testing.expect(!cron_matches("0 0 * * 5-7", &mon5), "Monday (dow=1) does not match 5-7")
+  testing.expect(cron_matches("0 0 15 * 0", &sun), "dom+dow OR matches when dow matches")
+  testing.expect(cron_matches("0 0 15 * 0", &thu15), "dom+dow OR matches when dom matches")
+  testing.expect(!cron_matches("0 0 15 * 0", &mon5), "dom+dow OR rejects when neither matches")
+
+  // S-9: is_valid_probe_path prevents authority/CRLF/space request-line injection.
+  testing.expect(is_valid_probe_path("/healthz"), "normal /healthz path accepted")
+  testing.expect(!is_valid_probe_path("@169.254.169.254/"), "authority-style @host path rejected")
+  testing.expect(!is_valid_probe_path("/a\r\nX-Injected: 1"), "CRLF header injection rejected")
+  testing.expect(!is_valid_probe_path("/a b"), "space in probe path rejected")
+
+  // H-9b: is_valid_sha256_digest requires exact lowercase 64-hex sha256:<hex>.
+  testing.expect(is_valid_sha256_digest("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), "valid 64-hex sha256 digest accepted")
+  testing.expect(!is_valid_sha256_digest("sha256:0123456789abcdef"), "short digest rejected")
+  testing.expect(!is_valid_sha256_digest("sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), "uppercase hex digest rejected")
+  testing.expect(!is_valid_sha256_digest("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), "non-hex digest rejected")
+}
+
+struct AuditMemReader {
+  data: []const u8,
+  pos: usize,
+}
+
+fn audit_mem_read(ctx: rawptr, dst: []u8) usize!io.IoErr {
+  r := #cast(*AuditMemReader, ctx)
+  if r.pos >= r.data.len { return 0 }
+  avail := r.data.len - r.pos
+  n := if dst.len < avail { dst.len } else { avail }
+  for i in 0..n { dst[i] = r.data[r.pos + i] }
+  r.pos += n
+  return n
+}
+
+struct AuditMemWriter {
+  buf: [256]u8,
+  len: usize,
+}
+
+fn audit_mem_write(ctx: rawptr, src: []const u8) usize!io.IoErr {
+  w := #cast(*AuditMemWriter, ctx)
+  for b in src {
+    if w.len < w.buf.len {
+      w.buf[w.len] = b
+      w.len += 1
+    }
+  }
+  return src.len
+}
+
+// H-12: std/db/postgres (preview 85) enforces SCRAM AuthenticationSASLFinal and 64 MiB frame cap,
+// and pg_startup_session emits application_name without NUL smuggling.
+fn test_audit_postgres_scram_and_frame_cap() {
+  region {
+    // 1. Valid trust startup emits application_name = HaApplicationName and reaches ReadyForQuery.
+    ok_wire: [15]u8 = [
+      'R', 0, 0, 0, 8, 0, 0, 0, 0,
+      'Z', 0, 0, 0, 5, 'I',
+    ]
+    r1 := AuditMemReader{ data: ok_wire[..], pos: 0 }
+    w1 := AuditMemWriter{}
+    c1 := pgdb.client(
+      io.Reader{ data: &r1, read: audit_mem_read },
+      io.Writer{ data: &w1, write: audit_mem_write },
+    )
+    ok_res := true
+    pg_startup_session(&c1, "desk", "desk_db", "pw") catch { ok_res = false }
+    testing.expect(ok_res && c1.tx_status == 'I', "pg_startup_session succeeds on valid AuthOk+ReadyForQuery")
+    expected_pkt := pg_encode_startup_with_app_name("desk", "desk_db", HaApplicationName)
+    testing.expect(w1.len == expected_pkt.len && #cast(str, w1.buf[..w1.len]) == #cast(str, expected_pkt), "pg_startup_session writes application_name startup packet")
+
+    // 2. SCRAM-SHA-256 negotiation followed by AuthOk without AuthenticationSASLFinal fails closed.
+    scram_bypass: [39]u8 = [
+      'R', 0, 0, 0, 23, 0, 0, 0, 10,
+      'S', 'C', 'R', 'A', 'M', '-', 'S', 'H', 'A', '-', '2', '5', '6', 0, 0,
+      'R', 0, 0, 0, 8, 0, 0, 0, 0,
+      'Z', 0, 0, 0, 5, 'I',
+    ]
+    r2 := AuditMemReader{ data: scram_bypass[..], pos: 0 }
+    w2 := AuditMemWriter{}
+    c2 := pgdb.client(
+      io.Reader{ data: &r2, read: audit_mem_read },
+      io.Writer{ data: &w2, write: audit_mem_write },
+    )
+    scram_denied := false
+    pg_startup_session(&c2, "desk", "desk_db", "pw") catch err {
+      scram_denied = err == .PermissionDenied
+    }
+    testing.expect(scram_denied, "SCRAM AuthOk without AuthenticationSASLFinal must fail with PermissionDenied")
+
+    // 3. Backend frame > 64 MiB (64*1024*1024 + 5 total length) fails closed with Capacity.
+    huge_frame: [5]u8 = ['R', 0x04, 0x00, 0x00, 0x05]
+    r3 := AuditMemReader{ data: huge_frame[..], pos: 0 }
+    w3 := AuditMemWriter{}
+    c3 := pgdb.client(
+      io.Reader{ data: &r3, read: audit_mem_read },
+      io.Writer{ data: &w3, write: audit_mem_write },
+    )
+    frame_capped := false
+    pg_startup_session(&c3, "desk", "desk_db", "pw") catch err {
+      frame_capped = err == .Capacity
+    }
+    testing.expect(frame_capped, "oversized >64 MiB Postgres wire frame must fail with Capacity")
+  }
+}
