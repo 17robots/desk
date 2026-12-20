@@ -57,12 +57,37 @@ pub fn save_lockfile(lock_path: str, items: []const LockedPackage) !io.IoErr in 
     strings.push(&b, "  }\n")
   }
   strings.push(&b, "}\n")
-  try fs.write_text(lock_path, strings.text(&b))
+  tmp_path := strings.format("{}.tmp.{}", lock_path, random_hex_suffix())
+  f := try fs.create_exclusive(tmp_path)
+  w_ok := true
+  io.write_str(fs.writer(&f), strings.text(&b)) catch { w_ok = false }
+  if w_ok { fs.sync(&f) catch { w_ok = false } }
+  fs.close(&f)
+  if !w_ok {
+    fs.remove(tmp_path) catch {}
+    fail .InvalidInput
+  }
+  fs.rename(tmp_path, lock_path) catch err {
+    fs.remove(tmp_path) catch {}
+    fail err
+  }
 }
+
+const PkgMaxTreeDepth: usize = 32
+const PkgMaxTreeBytes: usize = 64 * (1024 * 1024)
 
 // Copies a package tree (skipping `.git`) and records one `<relative/path>:<sha256>` line per file.
 // The digest covers relative paths, so moving or renaming a file inside a package changes it.
-fn copy_dcf_tree(src_dir: str, dst_dir: str, rel_prefix: str, lines: *[..]str) !io.IoErr in region out {
+// Caps recursion depth at 32 and cumulative package size at 64 MiB.
+fn copy_dcf_tree_bounded(
+  src_dir: str,
+  dst_dir: str,
+  rel_prefix: str,
+  lines: *[..]str,
+  depth: usize,
+  total_bytes: *usize,
+) !io.IoErr in region out {
+  if depth > PkgMaxTreeDepth { fail .InvalidInput }
   try fs.make_directory_all(dst_dir)
   entries := try fs.list(src_dir)
   for e in entries {
@@ -72,15 +97,22 @@ fn copy_dcf_tree(src_dir: str, dst_dir: str, rel_prefix: str, lines: *[..]str) !
       dp := strings.format("{}/{}", dst_dir, e.name)
       rel: str = if rel_prefix.len > 0 { strings.format("{}/{}", rel_prefix, e.name) } else { e.name }
       if e.kind == .Directory {
-        in out { try copy_dcf_tree(sp, dp, rel, lines) }
+        in out { try copy_dcf_tree_bounded(sp, dp, rel, lines, depth + 1, total_bytes) }
       } else if e.kind == .File {
         data := try fs.read_all(sp, 8 * (1024 * 1024))
+        if total_bytes.* + data.len > PkgMaxTreeBytes { fail .Capacity }
+        total_bytes.* += data.len
         try fs.write_all(dp, data)
         digest := sha256_hex(data)
         in out { #push(lines, strings.format("{}:{}\n", rel, digest)) }
       }
     }
   }
+}
+
+fn copy_dcf_tree(src_dir: str, dst_dir: str, rel_prefix: str, lines: *[..]str) !io.IoErr in region out {
+  total_bytes: usize = 0
+  try copy_dcf_tree_bounded(src_dir, dst_dir, rel_prefix, lines, 0, &total_bytes)
 }
 
 fn sort_strs(items: []str) {
@@ -96,7 +128,7 @@ fn sort_strs(items: []str) {
 }
 
 fn is_git_source(source: str) bool {
-  return strings.starts_with(source, "http://") || strings.starts_with(source, "https://") || strings.starts_with(source, "git@") || strings.starts_with(source, "file://") || strings.ends_with(source, ".git")
+  return strings.starts_with(source, "http://") || strings.starts_with(source, "https://") || strings.starts_with(source, "ssh://") || strings.starts_with(source, "git@") || strings.starts_with(source, "file://") || strings.ends_with(source, ".git")
 }
 
 // Package names become directory names under the packages root: 1-64 characters of letters,
@@ -184,7 +216,8 @@ fn fetch_git_package(fetch_dir: str, source: str, rev: str) str in region {
       if cap.exit.finished && cap.exit.code == 0 {
         // Only a commit object is accepted (`<rev>^{commit}`), never a ref of the same name.
         vcap := run_git(["-c", "protocol.ext.allow=never", "-C", fetch_dir, "rev-parse", "-q", "--verify", strings.format("{}^{{commit}}", rev)]) catch .{}
-        if !vcap.exit.finished || vcap.exit.code != 0 || !strings.starts_with(strings.trim(vcap.output), rev) {
+        vout := strings.trim(vcap.output)
+        if !vcap.exit.finished || vcap.exit.code != 0 || vout.len < rev.len || !strings.equal_ascii_fold(vout[..rev.len], rev) {
           remove_tree_quiet(fetch_dir)
           return ""
         }
@@ -200,7 +233,7 @@ fn fetch_git_package(fetch_dir: str, source: str, rev: str) str in region {
   scap := run_git(["-c", "protocol.ext.allow=never", "-C", fetch_dir, "rev-parse", "HEAD"]) catch .{}
   if !scap.exit.finished || scap.exit.code != 0 { return "" }
   full := strings.trim(scap.output)
-  if as_sha && !strings.starts_with(full, rev) { return "" }
+  if as_sha && (full.len < rev.len || !strings.equal_ascii_fold(full[..rev.len], rev)) { return "" }
   return full
 }
 

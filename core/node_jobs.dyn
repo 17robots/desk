@@ -104,7 +104,7 @@ fn decode_cmd_json(text: str) []str in region {
 
 // ---- SQLite (single server) ----
 
-const NodeJobColumns: str = "req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at"
+const NodeJobColumns: str = "req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at, finished_at"
 
 fn scan_node_job(stmt: *const sq.Statement) NodeJob in region {
   return .{
@@ -118,6 +118,7 @@ fn scan_node_job(stmt: *const sq.Statement) NodeJob in region {
     exit_code: sq.integer(stmt, 7),
     output: sq.text_str(stmt, 8),
     created_at: sq.integer(stmt, 9),
+    finished_at: sq.integer(stmt, 10),
   }
 }
 
@@ -143,7 +144,8 @@ g_nj_pg_seen: [8]usize
 g_nj_pg_seen_n: usize
 
 fn ensure_sqlite_node_jobs_finished_at(store: *const StateStore) {
-  sq.execute_str(store.db, "ALTER TABLE node_jobs ADD COLUMN finished_at INTEGER NOT NULL DEFAULT 0;") catch {}
+  // Added in `001_init.sql` and idempotently migrated in `open_sqlite_store`.
+  _ = store
 }
 
 fn ensure_pg_node_jobs_finished_at(ha: *HaPostgres) in region {
@@ -192,6 +194,7 @@ fn sqlite_cancel_job(store: *const StateStore, req_id: str, reason: str) i32 {
 }
 
 fn sqlite_list_jobs(store: *const StateStore, where: str, key: str) []NodeJob in region {
+  ensure_sqlite_node_jobs_finished_at(store)
   out: [..]NodeJob
   prep := sq.prepare_str(store.db, strings.format("SELECT {} FROM node_jobs WHERE {} ORDER BY created_at, req_id", NodeJobColumns, where)) catch { return out[..] }
   defer sq.finalize(&prep.statement)
@@ -264,6 +267,7 @@ fn pg_node_job(f: []const pgdb.Field) NodeJob in region {
     exit_code: pg_i64(f[7].value),
     output: f[8].value,
     created_at: pg_i64(f[9].value),
+    finished_at: if f.len >= 11 { pg_i64(f[10].value) } else { 0 },
   }
 }
 
@@ -288,11 +292,12 @@ fn pg_enqueue_job(ha: *HaPostgres, j: *const NodeJob) bool in region {
 // Claims every queued job of `node` in one statement; a concurrent claim through another replica
 // waits for this one and then finds nothing queued.
 fn pg_take_jobs(ha: *HaPostgres, node: str, now: i64) []NodeJob in region {
+  ensure_pg_node_jobs_finished_at(ha)
   out: [..]NodeJob
   params: [2]str = [node, strings.format("{}", now)]
   res := ha_query(
     ha,
-    "WITH j AS (UPDATE desk_node_jobs SET state = 'sent', sent_at = $2::bigint WHERE node_name = $1 AND state = 'queued' RETURNING req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at), r AS (UPDATE desk_schedule_runs SET node = $1, dispatched_at = $2::bigint WHERE id IN (SELECT cron_run FROM j WHERE cron_run > 0) AND ran_at = 0) SELECT req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at FROM j ORDER BY created_at, req_id",
+    "WITH j AS (UPDATE desk_node_jobs SET state = 'sent', sent_at = $2::bigint WHERE node_name = $1 AND state = 'queued' RETURNING req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at, finished_at), r AS (UPDATE desk_schedule_runs SET node = $1, dispatched_at = $2::bigint WHERE id IN (SELECT cron_run FROM j WHERE cron_run > 0) AND ran_at = 0) SELECT req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at, finished_at FROM j ORDER BY created_at, req_id",
     params[..],
   )
   #reserve(&out, res.rows.len)
@@ -304,7 +309,8 @@ fn pg_take_jobs(ha: *HaPostgres, node: str, now: i64) []NodeJob in region {
 }
 
 fn pg_get_job(ha: *HaPostgres, req_id: str) NodeJob in region {
-  res := ha_query(ha, "SELECT req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at FROM desk_node_jobs WHERE req_id = $1", [req_id])
+  ensure_pg_node_jobs_finished_at(ha)
+  res := ha_query(ha, "SELECT req_id, creator, node_name, instance_id, cmd_json, cron_run, state, exit_code, output, created_at, finished_at FROM desk_node_jobs WHERE req_id = $1", [req_id])
   if res.rows.len != 1 || res.rows[0].fields.len < 10 { return .{} }
   return pg_node_job(res.rows[0].fields)
 }

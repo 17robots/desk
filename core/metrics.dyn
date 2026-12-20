@@ -5,6 +5,7 @@ use "core/parse"
 use "heap/strings"
 use "std/fs"
 use "std/process"
+use "std/sync"
 use "std/time"
 
 pub struct InstanceMetrics {
@@ -88,35 +89,220 @@ fn parse_mem_usage_mib(s: str) u64 {
   return 0
 }
 
+const ProcCpuCacheCap: usize = 256
+
+struct ProcCpuSample {
+  pid: i64,
+  starttime: u64,
+  total_ticks: u64,
+  mono_ms: i64,
+  used: bool,
+}
+
+g_proc_cpu_lock: sync.Mutex
+g_proc_cpu_cache: [ProcCpuCacheCap]ProcCpuSample
+g_proc_cpu_next_evict: usize = 0
+
+fn read_proc_uptime_ticks() u64 {
+  buf: [128]u8
+  raw := read_small_file_into("/proc/uptime", buf[..])
+  if raw.len == 0 { return 0 }
+  pos: usize = 0
+  for pos < raw.len && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1 }
+  sec_start := pos
+  for pos < raw.len && raw[pos] >= '0' && raw[pos] <= '9' { pos += 1 }
+  if pos == sec_start { return 0 }
+  secs := parse.value<u64>(raw[sec_start..pos]) catch { return 0 }
+  frac: u64 = 0
+  if pos < raw.len && raw[pos] == '.' {
+    pos += 1
+    digits: usize = 0
+    for pos < raw.len && raw[pos] >= '0' && raw[pos] <= '9' && digits < 2 {
+      frac = frac * 10 + (raw[pos] - '0')
+      pos += 1
+      digits += 1
+    }
+    if digits == 1 { frac *= 10 }
+  }
+  return secs * 100 + frac
+}
+
+fn read_proc_stat_cpu(pid: i64, out_utime: *u64, out_stime: *u64, out_start: *u64) bool {
+  path_buf: [64]u8
+  stat_path := format_proc_path_into(path_buf[..], pid, "/stat")
+  buf: [1024]u8
+  raw := read_small_file_into(stat_path, buf[..])
+  if raw.len == 0 { return false }
+  rparen: usize = raw.len
+  i := raw.len
+  for i > 0 {
+    i -= 1
+    if raw[i] == ')' {
+      rparen = i
+      break
+    }
+  }
+  if rparen >= raw.len { return false }
+  pos := rparen + 1
+  field_idx: usize = 0
+  ut: u64 = 0
+  st: u64 = 0
+  start_t: u64 = 0
+  got_ut := false
+  got_st := false
+  got_start := false
+  for pos < raw.len {
+    for pos < raw.len && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\n' || raw[pos] == '\r') { pos += 1 }
+    if pos >= raw.len { break }
+    tok_start := pos
+    for pos < raw.len && raw[pos] != ' ' && raw[pos] != '\t' && raw[pos] != '\n' && raw[pos] != '\r' { pos += 1 }
+    tok := raw[tok_start..pos]
+    if field_idx == 11 {
+      ut = parse.value<u64>(tok) catch { return false }
+      got_ut = true
+    } else if field_idx == 12 {
+      st = parse.value<u64>(tok) catch { return false }
+      got_st = true
+    } else if field_idx == 19 {
+      start_t = parse.value<u64>(tok) catch { return false }
+      got_start = true
+      break
+    }
+    field_idx += 1
+  }
+  if !got_ut || !got_st || !got_start { return false }
+  out_utime.* = ut
+  out_stime.* = st
+  out_start.* = start_t
+  return true
+}
+
+fn read_proc_statm_rss_mib(pid: i64, out_mib: *u64) bool {
+  path_buf: [64]u8
+  statm_path := format_proc_path_into(path_buf[..], pid, "/statm")
+  buf: [128]u8
+  raw := read_small_file_into(statm_path, buf[..])
+  if raw.len == 0 { return false }
+  pos: usize = 0
+  // Field 0: total program size (pages), Field 1: resident set size (pages).
+  for pos < raw.len && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1 }
+  for pos < raw.len && raw[pos] != ' ' && raw[pos] != '\t' && raw[pos] != '\n' { pos += 1 }
+  for pos < raw.len && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1 }
+  rss_start := pos
+  for pos < raw.len && raw[pos] >= '0' && raw[pos] <= '9' { pos += 1 }
+  if pos == rss_start { return false }
+  pages := parse.value<u64>(raw[rss_start..pos]) catch { return false }
+  // 4 KiB pages -> MiB (256 pages per MiB).
+  mib := (pages + 128) / 256
+  if pages > 0 && mib == 0 { mib = 1 }
+  out_mib.* = mib
+  return true
+}
+
+fn proc_cpu_pct_from_sample(pid: i64, starttime: u64, total_ticks: u64) u32 {
+  now_t := time.monotonic_now()
+  now_ms := now_t.seconds * 1000 + now_t.nanoseconds / 1000000
+  have_prev := false
+  prev_ticks: u64 = 0
+  prev_ms: i64 = 0
+
+  sync.lock(&g_proc_cpu_lock)
+  free_idx: usize = ProcCpuCacheCap
+  found_idx: usize = ProcCpuCacheCap
+  for i in 0..ProcCpuCacheCap {
+    s := &g_proc_cpu_cache[i]
+    if s.used && s.pid == pid {
+      found_idx = i
+      if s.starttime == starttime && now_ms > s.mono_ms {
+        have_prev = true
+        prev_ticks = s.total_ticks
+        prev_ms = s.mono_ms
+      }
+      break
+    }
+    if !s.used && free_idx == ProcCpuCacheCap {
+      free_idx = i
+    }
+  }
+  slot_idx := found_idx
+  if slot_idx == ProcCpuCacheCap {
+    if free_idx < ProcCpuCacheCap {
+      slot_idx = free_idx
+    } else {
+      slot_idx = g_proc_cpu_next_evict
+      g_proc_cpu_next_evict = (g_proc_cpu_next_evict + 1) % ProcCpuCacheCap
+    }
+  }
+  g_proc_cpu_cache[slot_idx] = .{
+    pid: pid,
+    starttime: starttime,
+    total_ticks: total_ticks,
+    mono_ms: now_ms,
+    used: true,
+  }
+  sync.unlock(&g_proc_cpu_lock)
+
+  pct64: u64 = 0
+  if have_prev {
+    dt_ms := #cast(u64, now_ms - prev_ms)
+    if dt_ms > 0 && total_ticks > prev_ticks {
+      d_ticks := total_ticks - prev_ticks
+      // 1 tick = 10 ms at USER_HZ=100 -> cpu_pct = (d_ticks * 10 * 100) / dt_ms.
+      pct64 = (d_ticks * 1000) / dt_ms
+    }
+  } else {
+    up_ticks := read_proc_uptime_ticks()
+    if up_ticks > starttime {
+      elapsed := up_ticks - starttime
+      pct64 = (total_ticks * 100) / elapsed
+    }
+  }
+  if pct64 > 10000 { pct64 = 10000 }
+  return #cast(u32, pct64)
+}
+
 fn collect_proc_metrics(pid: i64) InstanceMetrics in region {
   if pid <= 0 { return .{ ok: false } }
   mem_mib: u64 = 0
-  path_buf: [64]u8
-  status_path := format_proc_path_into(path_buf[..], pid, "/status")
-  if fs.exists(status_path) {
-    status_buf: [4096]u8
-    raw := read_small_file_into(status_path, status_buf[..])
-    // Scan for "VmRSS:" line (in kB)
-    pos: usize = 0
-    for pos < raw.len {
-      nl := pos
-      for nl < raw.len && raw[nl] != '\n' { nl += 1 }
-      line := raw[pos..nl]
-      if strings.starts_with(line, "VmRSS:") {
-        val := strings.trim(line[6..])
-        end: usize = 0
-        for end < val.len && val[end] >= '0' && val[end] <= '9' { end += 1 }
-        if end > 0 {
-          kb := parse.value<u64>(val[..end]) catch 0
-          mem_mib = (kb + 512) / 1024
-          if kb > 0 && mem_mib == 0 { mem_mib = 1 }
+  has_mem := read_proc_statm_rss_mib(pid, &mem_mib)
+  if !has_mem {
+    path_buf: [64]u8
+    status_path := format_proc_path_into(path_buf[..], pid, "/status")
+    if fs.exists(status_path) {
+      status_buf: [4096]u8
+      raw := read_small_file_into(status_path, status_buf[..])
+      // Scan for "VmRSS:" line (in kB)
+      pos: usize = 0
+      for pos < raw.len {
+        nl := pos
+        for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+        line := raw[pos..nl]
+        if strings.starts_with(line, "VmRSS:") {
+          val := strings.trim(line[6..])
+          end: usize = 0
+          for end < val.len && val[end] >= '0' && val[end] <= '9' { end += 1 }
+          if end > 0 {
+            kb := parse.value<u64>(val[..end]) catch 0
+            mem_mib = (kb + 512) / 1024
+            if kb > 0 && mem_mib == 0 { mem_mib = 1 }
+          }
+          break
         }
-        break
+        pos = nl + 1
       }
-      pos = nl + 1
     }
   }
 
+  // On Linux, read `/proc/<pid>/stat` directly without spawning a `ps` subprocess.
+  utime: u64 = 0
+  stime: u64 = 0
+  starttime: u64 = 0
+  if read_proc_stat_cpu(pid, &utime, &stime, &starttime) {
+    cpu_pct := proc_cpu_pct_from_sample(pid, starttime, utime + stime)
+    return .{ cpu_pct: cpu_pct, mem_mib: mem_mib, ok: true }
+  }
+
+  // Fallback for non-Linux systems without `/proc/<pid>/stat`.
   cpu_pct: u32 = 0
   ps_exe := resolve_executable("ps")
   if ps_exe.len > 0 {

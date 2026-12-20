@@ -18,6 +18,7 @@ use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/time"
 use kit "../deps/kit"
 use sq "vendor/sqlite"
@@ -156,10 +157,12 @@ pub fn ebs_tag_value(body: str, key: str) str {
     at := strings.find(body[pos..], open_k) catch { return "" }
     k0 := pos + at + open_k.len
     k1 := strings.find(body[k0..], "</key>") catch { return "" }
+    after_key := body[k0 + k1 + 6..]
+    item_end := strings.find(after_key, "</item>") catch after_key.len
     if body[k0..k0 + k1] == key {
-      return csi_extract_xml_tag(body[k0 + k1..], "<value>", "</value>")
+      return csi_extract_xml_tag(after_key[..item_end], "<value>", "</value>")
     }
-    pos = k0 + k1
+    pos = k0 + k1 + 6
   }
   return ""
 }
@@ -287,7 +290,7 @@ fn csi_aws_ec2_call(region: str, query_body: str) NativeHttpResp!io.IoErr in reg
   if st.len > 0 {
     #push(&hdrs, .{ name: "x-amz-security-token", value: st })
   }
-  return try native_http_do("POST", endpoint, hdrs[..], query_body, true, 30)
+  return try native_http_do_no_redirect("POST", endpoint, hdrs[..], query_body, true, 30)
 }
 
 fn csi_region_from_zone(zone: str) str {
@@ -296,6 +299,21 @@ fn csi_region_from_zone(zone: str) str {
     if last >= 'a' && last <= 'z' { return zone[..zone.len - 1] }
   }
   return ""
+}
+
+// Checked GiB -> bytes conversion (prevents signed i64 overflow on untrusted cloud responses).
+const CsiMaxGib: i64 = 8589934591
+
+fn csi_gib_to_bytes_checked(gib: i64) i64 {
+  if gib <= 0 { return 0 }
+  if gib > CsiMaxGib { return 9223372036854775807 }
+  return gib * 1073741824
+}
+
+// Checked u64 -> i64 conversion (returns -1 when v exceeds i64 max).
+fn csi_u64_to_i64_checked(v: u64) i64 {
+  if v > 9223372036854775807 { return -1 }
+  return #cast(i64, v)
 }
 
 // Whole GiB, rounded up. Rounds with the remainder rather than adding 1 GiB - 1 first, which
@@ -351,6 +369,76 @@ fn csi_has_bad_path_chars(s: str) bool {
   return false
 }
 
+const MaxCsiTestDirs: usize = 256
+
+struct CsiTestDirEntry {
+  buf: [256]u8,
+  len: usize,
+}
+
+g_csi_test_dirs_lock: sync.Mutex
+g_csi_test_dirs: [MaxCsiTestDirs]CsiTestDirEntry
+g_csi_test_dirs_len: usize
+
+// Package-private test allowlist populated ONLY by `new_test_dir` in `helpers_test.dyn`.
+// Production binaries never call this, so `/tmp/desk-test-*` is never accepted in production.
+fn csi_allow_test_dir(dir: str) {
+  if dir.len == 0 || dir.len > 256 { return }
+  region scratch {
+    canon := canonical_secret_path(dir)
+    if canon.len == 0 || canon.len > 256 { return }
+    sync.lock(&g_csi_test_dirs_lock)
+    for i in 0..g_csi_test_dirs_len {
+      if #cast(str, g_csi_test_dirs[i].buf[..g_csi_test_dirs[i].len]) == canon {
+        sync.unlock(&g_csi_test_dirs_lock)
+        return
+      }
+    }
+    if g_csi_test_dirs_len < MaxCsiTestDirs {
+      slot := g_csi_test_dirs_len
+      for j in 0..canon.len { g_csi_test_dirs[slot].buf[j] = canon[j] }
+      g_csi_test_dirs[slot].len = canon.len
+      g_csi_test_dirs_len += 1
+    }
+    sync.unlock(&g_csi_test_dirs_lock)
+  }
+}
+
+fn csi_revoke_test_dir(dir: str) {
+  if dir.len == 0 || dir.len > 256 { return }
+  region scratch {
+    canon := canonical_secret_path(dir)
+    if canon.len == 0 { canon = dir }
+    sync.lock(&g_csi_test_dirs_lock)
+    i: usize = 0
+    for i < g_csi_test_dirs_len {
+      if #cast(str, g_csi_test_dirs[i].buf[..g_csi_test_dirs[i].len]) == canon {
+        last := g_csi_test_dirs_len - 1
+        if i != last {
+          g_csi_test_dirs[i] = g_csi_test_dirs[last]
+        }
+        g_csi_test_dirs_len -= 1
+        continue
+      }
+      i += 1
+    }
+    sync.unlock(&g_csi_test_dirs_lock)
+  }
+}
+
+fn csi_plugin_in_allowed_test_dir(resolved: str) bool {
+  if resolved.len == 0 { return false }
+  sync.lock(&g_csi_test_dirs_lock)
+  defer sync.unlock(&g_csi_test_dirs_lock)
+  for i in 0..g_csi_test_dirs_len {
+    root := #cast(str, g_csi_test_dirs[i].buf[..g_csi_test_dirs[i].len])
+    if root.len > 0 && resolved != root && es_path_within(resolved, root) {
+      return true
+    }
+  }
+  return false
+}
+
 fn csi_resolve_plugin_path(plugin: str) str!io.IoErr in region {
   if csi_has_bad_path_chars(plugin) { fail .InvalidInput }
   plugin_dir := csi_env("DESK_CSI_PLUGIN_DIR", "")
@@ -367,20 +455,9 @@ fn csi_resolve_plugin_path(plugin: str) str!io.IoErr in region {
     if !fs.exists(resolved) { fail .NotFound }
     return resolved
   }
-  // Unit tests run inside the `dyn test` harness (not the `desk` binary) with scratch scripts under `/tmp/desk-test-*`.
-  args := process.arguments() catch { fail .PermissionDenied }
-  in_test_harness := args.len > 0 && csi_last_path_segment(args[0]) != "desk"
-  if in_test_harness && strings.starts_with(plugin, "/tmp/desk-test-") {
-    // Extract the `/tmp/desk-test-<name>-<hex>` root and verify canonical path does not escape it.
-    rest := plugin[15..]
-    slash := strings.find_byte(rest, '/') catch rest.len
-    if slash > 0 && slash < rest.len {
-      test_root := canonical_secret_path(plugin[..15 + slash])
-      resolved := canonical_secret_path(plugin)
-      if resolved != test_root && es_path_within(resolved, test_root) && fs.exists(resolved) {
-        return resolved
-      }
-    }
+  resolved := canonical_secret_path(plugin)
+  if csi_plugin_in_allowed_test_dir(resolved) && fs.exists(resolved) {
+    return resolved
   }
   fail .PermissionDenied
 }
@@ -425,7 +502,10 @@ fn csi_exec_run(plugin: str, op: str, payload_json: str) CsiExecReply in region 
 // tagged (labeled) with the volume's namespace, name and key; a GCE disk of the same name that
 // already exists is adopted only when its labels say this provision made it.
 pub fn csi_provision_volume(state_dir: str, claim: *const PersistentVolumeClaimSpec, key: str) CsiOpResult in region {
-  size_i64 := #cast(i64, claim.size_bytes)
+  size_i64 := csi_u64_to_i64_checked(claim.size_bytes)
+  if size_i64 < 0 {
+    return .{ ok: false, error: strings.format("volume {}/{} size {} exceeds maximum supported size", claim.namespace, claim.name, claim.size_bytes) }
+  }
   gib := csi_bytes_to_gib(size_i64)
   if claim.driver == "local" {
     dir := strings.format("{}/volumes/{}/{}", state_dir, claim.namespace, claim.name)
@@ -507,7 +587,7 @@ pub fn csi_provision_volume(state_dir: str, claim: *const PersistentVolumeClaimS
     hdrs: [..]http.Header
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
     if tok.len > 0 { #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
-    resp := native_http_do("POST", url, hdrs[..], payload, true, 30) catch {
+    resp := native_http_do_no_redirect("POST", url, hdrs[..], payload, true, 30) catch {
       return .{ ok: false, error: "GCE Compute Disk insert call failed" }
     }
     // 409: a disk of that name exists. It is adopted only when its labels say an earlier attempt
@@ -520,7 +600,7 @@ pub fn csi_provision_volume(state_dir: str, claim: *const PersistentVolumeClaimS
       gurl := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, csi_url_encode(proj), csi_url_encode(az), csi_url_encode(disk_name))
       gh: [..]http.Header
       if tok.len > 0 { #push(&gh, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
-      gresp := native_http_do("GET", gurl, gh[..], "", true, 30) catch {
+      gresp := native_http_do_no_redirect("GET", gurl, gh[..], "", true, 30) catch {
         return .{ ok: false, error: strings.format("GCE disk {} exists and could not be read", disk_name) }
       }
       problem := gce_adopt_problem(gresp.ok, #cast(str, gresp.body), claim.namespace, claim.name, key, size_i64)
@@ -559,8 +639,9 @@ pub fn gce_adopt_problem(ok: bool, body: str, ns: str, name: str, key: str, size
   who := gce_disk_identity_problem(disk, ns, name, key)
   if who.len > 0 { return who }
   gib := parse.value<i64>(json.get<str>(disk, "sizeGb") catch "") catch 0
-  if gib > 0 && gib * 1073741824 < size {
-    return strings.format("it has {} bytes, less than the {} asked for: resize or delete it", gib * 1073741824, size)
+  disk_bytes := csi_gib_to_bytes_checked(gib)
+  if gib > 0 && disk_bytes < size {
+    return strings.format("it has {} bytes, less than the {} asked for: resize or delete it", disk_bytes, size)
   }
   return ""
 }
@@ -590,7 +671,7 @@ pub fn csi_volume_status(pv: *const PersistentVolumeRecord) CsiVolumeStatus in r
     url := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(disk_name))
     hdrs: [..]http.Header
     if tok.len > 0 { #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
-    resp := native_http_do("GET", url, hdrs[..], "", true, 30) catch { return unknown }
+    resp := native_http_do_no_redirect("GET", url, hdrs[..], "", true, 30) catch { return unknown }
     if resp.status == 404 { return .{ known: true, exists: false } }
     if !resp.ok { return unknown }
     return gce_disk_status(#cast(str, resp.body), pv)
@@ -643,7 +724,7 @@ pub fn ebs_volume_status(body: str, pv: *const PersistentVolumeRecord) CsiVolume
   if state == "deleted" { return .{ known: true, exists: false } }
   size := pv.size_bytes
   gib := parse.value<i64>(csi_extract_xml_tag(body, "<size>", "</size>")) catch 0
-  if gib > 0 { size = gib * 1073741824 }
+  if gib > 0 { size = csi_gib_to_bytes_checked(gib) }
   node := ""
   att := csi_extract_xml_tag(body, "<attachmentSet>", "</attachmentSet>")
   if strings.contains(att, "<status>attached</status>") { node = csi_extract_xml_tag(att, "<instanceId>", "</instanceId>") }
@@ -663,7 +744,7 @@ pub fn gce_disk_status(body: str, pv: *const PersistentVolumeRecord) CsiVolumeSt
   if (json.get<str>(disk, "status") catch "") != "READY" { return .{} }
   size := pv.size_bytes
   gib := parse.value<i64>(json.get<str>(disk, "sizeGb") catch "") catch 0
-  if gib > 0 { size = gib * 1073741824 }
+  if gib > 0 { size = csi_gib_to_bytes_checked(gib) }
   node := ""
   users := json.object_get(disk, "users")
   if json.is_array(users) && users.first != nil {
@@ -794,7 +875,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
     // The device name is read from the instance: attachments made before v0.27 used the volume
     // name, later ones the disk name, and only the instance knows which this one has.
     iurl := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(pv.attached_node))
-    iresp := native_http_do("GET", iurl, hdrs[..], "", true, 30) catch {
+    iresp := native_http_do_no_redirect("GET", iurl, hdrs[..], "", true, 30) catch {
       return .{ ok: false, error: strings.format("GCE instance {} could not be read", pv.attached_node) }
     }
     if iresp.status == 404 {
@@ -802,7 +883,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
       // is not gone: the disk's own list of users decides, and a fence is recorded only when
       // the disk is found and does not name the instance.
       durl := strings.format("{}/compute/v1/projects/{}/zones/{}/disks/{}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(disk_name))
-      dresp := native_http_do("GET", durl, hdrs[..], "", true, 30) catch {
+      dresp := native_http_do_no_redirect("GET", durl, hdrs[..], "", true, 30) catch {
         return .{ ok: false, error: strings.format("GCE instance {} was not found and disk {} could not be read", pv.attached_node, disk_name) }
       }
       held := if dresp.ok { gce_disk_attached_to(#cast(str, dresp.body), pv.attached_node) } else { GceAttachment{} }
@@ -823,7 +904,7 @@ pub fn csi_detach_volume(pv: *const PersistentVolumeRecord) CsiOpResult in regio
     }
     if !att.attached { return .{ ok: true, provider_id: pv.provider_id, mount_path: pv.mount_path } }
     url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/detachDisk?deviceName={}", ep, csi_url_encode(loc.project), csi_url_encode(loc.zone), csi_url_encode(pv.attached_node), csi_url_encode(att.device))
-    resp := native_http_do("POST", url, hdrs[..], "", true, 30) catch {
+    resp := native_http_do_no_redirect("POST", url, hdrs[..], "", true, 30) catch {
       return .{ ok: false, error: "GCE detachDisk HTTP call failed" }
     }
     if !resp.ok {
@@ -853,7 +934,7 @@ pub fn csi_attach_volume(pv: *const PersistentVolumeRecord, target_node: str) Cs
 
 fn csi_wait_detached(pv: *const PersistentVolumeRecord) bool in region {
   if pv.driver != "ebs" && pv.driver != "gce-pd" { return true }
-  delays: [5]i64 = [100, 200, 400, 800, 1500]
+  delays: [6]i64 = [100, 200, 400, 800, 1500, 2000]
   for i in 0..delays.len {
     done := false
     region scratch {
@@ -864,8 +945,8 @@ fn csi_wait_detached(pv: *const PersistentVolumeRecord) bool in region {
     time.sleep(delays[i] * time.Millisecond)
   }
   st := csi_volume_status(pv)
-  if st.known && st.exists && st.attached_node.len > 0 { return false }
-  return true
+  // Fail closed: require confirmed detached/deleted status before declaring RWO fence complete.
+  return st.known && (!st.exists || st.attached_node.len == 0)
 }
 
 fn csi_attach_volume_dev(pv: *const PersistentVolumeRecord, target_node: str, ebs_dev: str) CsiOpResult in region {
@@ -949,7 +1030,7 @@ fn csi_attach_only(pv: *const PersistentVolumeRecord, target_node: str, ebs_dev:
     hdrs: [..]http.Header
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
     if tok.len > 0 { #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
-    resp := native_http_do("POST", url, hdrs[..], payload, true, 30) catch {
+    resp := native_http_do_no_redirect("POST", url, hdrs[..], payload, true, 30) catch {
       return .{ ok: false, error: "GCE attachDisk HTTP call failed" }
     }
     if !resp.ok {
@@ -1004,7 +1085,7 @@ pub fn csi_expand_volume(pv: *const PersistentVolumeRecord, new_size_bytes: i64)
     hdrs: [..]http.Header
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
     if tok.len > 0 { #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", tok) }) }
-    resp := native_http_do("POST", url, hdrs[..], payload, true, 30) catch {
+    resp := native_http_do_no_redirect("POST", url, hdrs[..], payload, true, 30) catch {
       return .{ ok: false, error: "GCE disk resize HTTP call failed" }
     }
     if !resp.ok {
@@ -1397,7 +1478,8 @@ fn vol_take_over(store: *const StateStore, l: *VolumeLedger, pv: *const Persiste
 fn provision_key_for(pv: *const PersistentVolumeRecord, found: bool, claim: *const PersistentVolumeClaimSpec, generation: i64, now: i64) str in region {
   if found && pv.intent.len > 0 {
     if pv.phase == "provisioning" { return pv.intent }
-    same := pv.size_bytes == #cast(i64, claim.size_bytes) && pv.zone == claim.zone && pv.storage_class == claim.storage_class && pv.driver == claim.driver
+    claim_sz := csi_u64_to_i64_checked(claim.size_bytes)
+    same := claim_sz >= 0 && pv.size_bytes == claim_sz && pv.zone == claim.zone && pv.storage_class == claim.storage_class && pv.driver == claim.driver
     if pv.phase == "failed" && same { return pv.intent }
   }
   return volume_provision_key(claim.namespace, claim.name, generation, now)
@@ -1420,6 +1502,10 @@ pub fn reconcile_cluster_volumes(
   targets: map[str]str
   build_volume_target_index(cluster, placements, &targets)
   for claim in cluster.volumes {
+    claim_size := csi_u64_to_i64_checked(claim.size_bytes)
+    if claim_size < 0 {
+      return strings.format("volume {}/{} size {} exceeds maximum supported size", claim.namespace, claim.name, claim.size_bytes)
+    }
     pv := vol_get(store, l, claim.namespace, claim.name)
     found := pv.name.len > 0
     if found && volume_in_progress(&pv) && pv.phase != "provisioning" {
@@ -1438,7 +1524,7 @@ pub fn reconcile_cluster_volumes(
         name: claim.name,
         driver: claim.driver,
         provider_id: "",
-        size_bytes: #cast(i64, claim.size_bytes),
+        size_bytes: claim_size,
         access_mode: claim.access_mode,
         zone: claim.zone,
         storage_class: claim.storage_class,
@@ -1484,11 +1570,11 @@ pub fn reconcile_cluster_volumes(
       vol_settle(store, l, &done, next.generation)
       vol_event(store, l, claim.namespace, claim.name, "volume_provision", strings.format("provisioned {} ({}, {} bytes)", done.provider_id, done.driver, done.size_bytes))
       pv = done
-    } else if #cast(i64, claim.size_bytes) > pv.size_bytes {
-      c := volume_claim_of(&pv, "expanding", strings.format("{}", claim.size_bytes), now)
+    } else if claim_size > pv.size_bytes {
+      c := volume_claim_of(&pv, "expanding", strings.format("{}", claim_size), now)
       r := volume_claim(store, l, &c, pv.generation)
       if r != VolumeWritten { return vol_claim_error(r, claim.namespace, claim.name) }
-      er := csi_expand_volume(&pv, #cast(i64, claim.size_bytes))
+      er := csi_expand_volume(&pv, claim_size)
       done := pv
       done.generation = c.generation + 1
       done.updated_at = now_unix_secs()
@@ -1496,10 +1582,12 @@ pub fn reconcile_cluster_volumes(
         vol_settle(store, l, &done, c.generation)
         return strings.format("volume {}/{} expand failed: {}", claim.namespace, claim.name, er.error)
       }
-      done.size_bytes = #cast(i64, claim.size_bytes)
+      done.size_bytes = claim_size
       vol_settle(store, l, &done, c.generation)
       vol_event(store, l, claim.namespace, claim.name, "volume_expand", strings.format("expanded {} to {} bytes", done.provider_id, done.size_bytes))
       pv = done
+    } else if claim_size > 0 && claim_size < pv.size_bytes {
+      return strings.format("cannot shrink volume {}/{} ({} -> {} bytes)", claim.namespace, claim.name, pv.size_bytes, claim_size)
     }
 
     // The node of the first placement of the first workload that mounts it.
@@ -1754,6 +1842,7 @@ fn vol_attach_to(store: *const StateStore, l: *VolumeLedger, pv: *const Persiste
     }
   }
   c := volume_claim_of(pv, "attaching", target_node, now)
+  if pv.driver == "ebs" { c.mount_path = ebs_dev }
   r := volume_claim(store, l, &c, pv.generation)
   if r != VolumeWritten { return vol_claim_error(r, pv.namespace, pv.name) }
   ar := csi_attach_volume_dev(pv, target_node, ebs_dev)
@@ -1787,20 +1876,29 @@ fn vol_attach_to(store: *const StateStore, l: *VolumeLedger, pv: *const Persiste
 // or that another replica is changing (attached to the node, or being attached to it), is left
 // alone (see `l.outcome`); a stale change is taken over first. Returns how many were fenced.
 pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_name: str) usize in region {
+  return csi_detach_node_volumes_checked(store, l, node_name, nil)
+}
+
+fn csi_detach_node_volumes_checked(store: *const StateStore, l: *VolumeLedger, node_name: str, failed_out: *usize) usize in region {
   vol_guard_lock(l)
   vols := list_persistent_volumes(store) catch []
   vol_guard_unlock(l)
   detached: usize = 0
+  failed: usize = 0
   now := now_unix_secs()
   for v0 in vols {
     v := vol_get(store, l, v0.namespace, v0.name)
     if volume_in_progress(&v) && (v.attached_node == node_name || v.intent == node_name) {
       if now - v.updated_at < VolumeClaimStaleSecs || v.phase == "provisioning" {
         _ = vol_busy(l, &v)
+        failed += 1
         continue
       }
       v = vol_take_over(store, l, &v, now)
-      if v.name.len == 0 { continue }
+      if v.name.len == 0 {
+        failed += 1
+        continue
+      }
     }
     if v.attached_node != node_name { continue }
     if l != nil && l.defer_moves {
@@ -1808,10 +1906,19 @@ pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_
       continue
     }
     c := volume_claim_of(&v, "detaching", "", now)
-    if volume_claim(store, l, &c, v.generation) != VolumeWritten { continue }
+    if volume_claim(store, l, &c, v.generation) != VolumeWritten {
+      failed += 1
+      continue
+    }
     dr := csi_detach_volume(&v)
     detached_ok := dr.ok
-    if !detached_ok {
+    if detached_ok {
+      // Confirm backend detach actually completed before clearing attached_node (RWO fencing).
+      if !csi_wait_detached(&v) {
+        detached_ok = false
+        dr.error = "detach did not reach confirmed detached state in time"
+      }
+    } else {
       region scratch {
         st := csi_volume_status(&v)
         if st.known && (!st.exists || st.attached_node.len == 0) {
@@ -1820,11 +1927,18 @@ pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_
       }
     }
     if !detached_ok {
-      back := v
-      back.generation = c.generation + 1
-      back.updated_at = now_unix_secs()
-      vol_settle(store, l, &back, c.generation)
-      vol_event(store, l, v.namespace, v.name, "volume_detach_failed", strings.format("failed to detach {} from node '{}': {}", v.provider_id, node_name, dr.error))
+      // Keep phase = "detaching" if the detach API succeeded but wait timed out so no new node
+      // attaches the RWO disk prematurely; otherwise revert to previous bound state.
+      if dr.ok {
+        vol_event(store, l, v.namespace, v.name, "volume_detach_failed", strings.format("detach of {} from node '{}' did not settle: {}", v.provider_id, node_name, dr.error))
+      } else {
+        back := v
+        back.generation = c.generation + 1
+        back.updated_at = now_unix_secs()
+        vol_settle(store, l, &back, c.generation)
+        vol_event(store, l, v.namespace, v.name, "volume_detach_failed", strings.format("failed to detach {} from node '{}': {}", v.provider_id, node_name, dr.error))
+      }
+      failed += 1
       continue
     }
     upd := v
@@ -1836,5 +1950,6 @@ pub fn csi_detach_node_volumes(store: *const StateStore, l: *VolumeLedger, node_
     vol_event(store, l, v.namespace, v.name, "volume_detach", strings.format("detached {} from node '{}' (fenced gen={})", v.provider_id, node_name, upd.generation))
     detached += 1
   }
+  if failed_out != nil { failed_out.* = failed }
   return detached
 }

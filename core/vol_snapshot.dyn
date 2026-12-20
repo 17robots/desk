@@ -29,6 +29,41 @@ pub struct VolSnapshotResult {
   error: str,
 }
 
+fn snap_is_valid_bucket(bucket: str) bool {
+  if bucket.len == 0 || bucket.len > 63 { return false }
+  if bucket[0] == '.' || bucket[0] == '-' || bucket[bucket.len - 1] == '.' || bucket[bucket.len - 1] == '-' { return false }
+  if strings.contains(bucket, "..") { return false }
+  for c in bucket {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn snap_is_valid_key(key: str) bool {
+  if key.len == 0 || key.len > 1024 { return false }
+  for c in key {
+    if c <= 0x20 || c == 0x7f || c == '?' || c == '#' || c == '\\' { return false }
+  }
+  start: usize = 0
+  for i in 0..key.len + 1 {
+    if i == key.len || key[i] == '/' {
+      seg := key[start..i]
+      if seg == ".." || seg == "." { return false }
+      start = i + 1
+    }
+  }
+  return true
+}
+
+fn snap_is_valid_local_path(p: str) bool {
+  if p.len == 0 || p[0] == '-' { return false }
+  for c in p {
+    if c < 0x20 || c == 0x7f { return false }
+  }
+  return true
+}
+
 pub fn s3_parse_uri(uri: str) S3ParsedUri {
   if !strings.starts_with(uri, "s3://") { return .{ ok: false } }
   rest := uri[5..]
@@ -40,7 +75,10 @@ pub fn s3_parse_uri(uri: str) S3ParsedUri {
     }
   }
   if slash == 0 || slash + 1 >= rest.len { return .{ ok: false } }
-  return .{ bucket: rest[..slash], key: rest[slash + 1..], ok: true }
+  bucket := rest[..slash]
+  key := rest[slash + 1..]
+  if !snap_is_valid_bucket(bucket) || !snap_is_valid_key(key) { return .{ ok: false } }
+  return .{ bucket: bucket, key: key, ok: true }
 }
 
 pub fn encrypt_snapshot_bytes(key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr in region {
@@ -191,7 +229,7 @@ fn s3_snap_signed_request(
     #push(&hdrs, .{ name: "Content-Type", value: "application/octet-stream" })
   }
 
-  resp := native_http_do(method, url, hdrs[..], body, true, 120) catch {
+  resp := native_http_do_no_redirect(method, url, hdrs[..], body, true, 120) catch {
     return .{ ok: false, status: 0, body: "native S3 HTTP request failed" }
   }
   return .{ ok: resp.ok, status: resp.status, body: resp.body }
@@ -239,6 +277,9 @@ pub fn volume_snapshot_push(
   parsed := s3_parse_uri(s3_uri)
   if !parsed.ok {
     return .{ ok: false, error: strings.format("invalid S3 URI '{}' (expected s3://<bucket>/<key>)", s3_uri) }
+  }
+  if !snap_is_valid_local_path(source) {
+    return .{ ok: false, error: strings.format("invalid snapshot source path '{}'", source) }
   }
 
   plain: []const u8 = ""
@@ -340,6 +381,9 @@ pub fn volume_snapshot_restore(
   if !parsed.ok {
     return .{ ok: false, error: strings.format("invalid S3 URI '{}' (expected s3://<bucket>/<key>)", s3_uri) }
   }
+  if !snap_is_valid_local_path(dest_path) {
+    return .{ ok: false, error: strings.format("invalid snapshot restore destination '{}'", dest_path) }
+  }
   url := s3_object_url(parsed.bucket, parsed.key, region, endpoint)
   resp := s3_snap_signed_request("GET", url, region, "", endpoint.len > 0)
   if !resp.ok {
@@ -351,7 +395,8 @@ pub fn volume_snapshot_restore(
   digest := sha256_hex(plain)
 
   is_gzip := plain.len >= 2 && plain[0] == 0x1F && plain[1] == 0x8B
-  if is_gzip {
+  is_tar := !is_gzip && plain.len >= 262 && plain[257] == 'u' && plain[258] == 's' && plain[259] == 't' && plain[260] == 'a' && plain[261] == 'r'
+  if is_gzip || is_tar {
     fs.make_directory_all(dest_path) catch {
       return .{ ok: false, error: strings.format("cannot create destination directory '{}'", dest_path) }
     }
@@ -361,7 +406,7 @@ pub fn volume_snapshot_restore(
     defer {
       fs.remove_tree_in(tmp_dir) catch {}
     }
-    tmp_tar := strings.format("{}/restore.tar.gz", tmp_dir)
+    tmp_tar := if is_gzip { strings.format("{}/restore.tar.gz", tmp_dir) } else { strings.format("{}/restore.tar", tmp_dir) }
     tf := fs.create_private(tmp_tar) catch {
       return .{ ok: false, error: "cannot create temporary archive for extraction" }
     }
@@ -373,7 +418,8 @@ pub fn volume_snapshot_restore(
     }
     tar_bin := process.find_executable("tar") catch ""
     if tar_bin.len == 0 { return .{ ok: false, error: "tar binary not found on PATH" } }
-    targs: [7]str = [tar_bin, "-xzf", tmp_tar, "--no-same-owner", "--no-same-permissions", "-C", dest_path]
+    tar_flag := if is_gzip { "-xzf" } else { "-xf" }
+    targs: [7]str = [tar_bin, tar_flag, tmp_tar, "--no-same-owner", "--no-same-permissions", "-C", dest_path]
     tcap := process.capture_text(
       tar_bin,
       targs[..],

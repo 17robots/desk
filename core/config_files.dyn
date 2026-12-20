@@ -8,7 +8,9 @@
 
 use "core/io"
 use "core/unicode/utf8"
+use cabi "heap/c"
 use "heap/strings"
+use "std/dynlib"
 use "std/fs"
 use "std/sync"
 use dcf "../deps/dcf"
@@ -956,7 +958,8 @@ pub fn config_files_root(state_dir: str) str in region {
     sync.lock(&g_mem_files_root_lock)
     if g_mem_files_root_len == 0 {
       sync.unlock(&g_mem_files_root_lock)
-      suffix := kit.random_hex(12) catch "000000000000000000000000"
+      suffix := kit.random_hex(12) catch ""
+      if suffix.len == 0 { return "" }
       cand := strings.format("/tmp/desk-files-{}", suffix)
       sync.lock(&g_mem_files_root_lock)
       if g_mem_files_root_len == 0 && cand.len <= g_mem_files_root_buf.len {
@@ -968,6 +971,7 @@ pub fn config_files_root(state_dir: str) str in region {
     tmp: [128]u8
     for i in 0..n { tmp[i] = g_mem_files_root_buf[i] }
     sync.unlock(&g_mem_files_root_lock)
+    if n == 0 { return "" }
     out := #alloc([]u8, n)
     for i in 0..n { out[i] = tmp[i] }
     return #cast(str, out)
@@ -998,14 +1002,72 @@ fn parent_path(p: str) str {
   return "."
 }
 
+g_uid_check_lock: sync.Mutex
+g_uid_check_init: bool
+g_geteuid_fn: fn() u32 = nil
+g_statx_fn: fn(i32, *const u8, i32, u32, rawptr) i32 = nil
+g_lstat_fn: fn(*const u8, rawptr) i32 = nil
+
+fn init_uid_check_locked() {
+  if g_uid_check_init { return }
+  g_uid_check_init = true
+  nil_h: dynlib.Handle = nil
+  nil_p: rawptr = nil
+  h := dynlib.open("libc.so.6", dynlib.Lazy) catch nil_h
+  if h != nil {
+    eu := dynlib.symbol(h, "geteuid") catch nil_p
+    if eu != nil { g_geteuid_fn = #cast(fn() u32, eu) }
+    sx := dynlib.symbol(h, "statx") catch nil_p
+    if sx != nil { g_statx_fn = #cast(fn(i32, *const u8, i32, u32, rawptr) i32, sx) }
+    return
+  }
+  hd := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
+  if hd != nil {
+    eu := dynlib.symbol(hd, "geteuid") catch nil_p
+    if eu != nil { g_geteuid_fn = #cast(fn() u32, eu) }
+    ls := dynlib.symbol(hd, "lstat$INODE64") catch nil_p
+    if ls == nil { ls = dynlib.symbol(hd, "lstat") catch nil_p }
+    if ls != nil { g_lstat_fn = #cast(fn(*const u8, rawptr) i32, ls) }
+  }
+}
+
+fn dir_owned_by_euid(dir: str) bool {
+  sync.lock(&g_uid_check_lock)
+  init_uid_check_locked()
+  eu_fn := g_geteuid_fn
+  sx_fn := g_statx_fn
+  ls_fn := g_lstat_fn
+  sync.unlock(&g_uid_check_lock)
+  if eu_fn == nil { return false }
+  if dir.len == 0 || dir.len >= 4096 { return false }
+  pbuf: [4096]u8
+  cpath := cabi.string_into(pbuf[..], #cast([]const u8, dir)) catch { return false }
+  my_uid := eu_fn()
+  if sx_fn != nil {
+    raw: [64]u32
+    // AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, STATX_UID = 0x8
+    if sx_fn(-100, cpath, 0x100, 0x8, &raw[0]) != 0 { return false }
+    if (raw[0] & 0x8) == 0 { return false }
+    return raw[5] == my_uid
+  }
+  if ls_fn != nil {
+    // macOS struct stat64: st_uid at byte offset 16 (u32 index 4).
+    raw: [48]u32
+    if ls_fn(cpath, &raw[0]) != 0 { return false }
+    return raw[4] == my_uid
+  }
+  return false
+}
+
 fn verify_private_dir(dir: str) !io.IoErr {
   md := try fs.link_metadata(dir)
   if fs.is_symbolic_link(md) || !fs.is_directory(md) { fail .PermissionDenied }
   if (md.mode & 0o077) != 0 { fail .PermissionDenied }
+  if !dir_owned_by_euid(dir) { fail .PermissionDenied }
 }
 
 // Creates `dir` owner-only (0700) when it does not exist yet, and verifies an existing directory
-// is not a symlink and has no group/other permissions (it holds secret files).
+// is not a symlink, is owned by the current effective UID, and has no group/other permissions.
 fn ensure_private_dir(dir: str) !io.IoErr {
   exists := true
   _ = fs.link_metadata(dir) catch {
@@ -1017,7 +1079,7 @@ fn ensure_private_dir(dir: str) !io.IoErr {
     return
   }
   try fs.make_directory_all(parent_path(dir))
-  fs.make_directory_mode(dir, 0o700) catch err {
+  fs.make_directory_exclusive(dir, 0o700) catch err {
     if err != .AlreadyExists { fail err }
   }
   try verify_private_dir(dir)
@@ -1027,7 +1089,7 @@ fn ensure_private_dir(dir: str) !io.IoErr {
 // `mode` and (when uid >= 0) the owner set before any byte is written. A running replica keeps
 // the file it mounted; the next one mounts the new file.
 fn write_config_file(dest: str, content: str, mode: u32, uid: i64, gid: i64) !io.IoErr in region {
-  suffix := kit.random_hex(8) catch "0000000000000000"
+  suffix := try kit.random_hex(8)
   tmp := strings.format("{}.tmp.{}", dest, suffix)
   tx := try fs.atomic_begin(dest, tmp)
   defer fs.atomic_abort(&tx)
@@ -1055,6 +1117,7 @@ pub fn write_config_files(
 ) []FileMount!io.IoErr in region {
   if !is_valid_object_name(ns) || !is_valid_object_name(name) { fail .InvalidInput }
   if files.len == 0 { return [] }
+  if root.len == 0 { fail .InvalidInput }
   if rev.len == 0 || strings.contains(rev, "/") || strings.contains(rev, "\\") || rev == "." || rev == ".." || path_has_control(rev) { fail .InvalidInput }
   // The host path is part of a `-v source:target:ro` argument.
   if strings.contains(root, ":") || strings.contains(root, ",") { fail .InvalidInput }

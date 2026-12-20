@@ -2,6 +2,7 @@
 // tests, Prometheus metrics, and the autoscaler pass that reads those metrics.
 
 use "core/io"
+use "core/parse"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
@@ -61,11 +62,19 @@ fn cp_events(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
       try send_json(res, 403, json_err("RBAC denied: read permission required"))
       return
     }
-    evs := locked_list_events(cp, 50)
+    evs := if nsf.all {
+      locked_list_events(cp, 50)
+    } else {
+      locked_list_events_in_namespaces(cp, nsf.namespaces, 50)
+    }
     if cp.ha.enabled { cp_copy_now(cp) }
     if cp.ha.enabled {
       // Every replica's events, this one's latest included; this replica's own when Postgres fails.
-      shared := ha_list_events(&cp.ha, 50)
+      shared := if nsf.all {
+        ha_list_events(&cp.ha, 50)
+      } else {
+        ha_list_events_in_namespaces(&cp.ha, nsf.namespaces, 50)
+      }
       if shared.ok { evs = shared.events }
     }
     b := strings.Builder{}
@@ -104,12 +113,20 @@ fn cp_audit(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       try send_json(res, 403, json_err("RBAC denied: cluster-wide admin permission required"))
       return
     }
-    recs := locked_list_audit_records(cp, 100)
+    lim: i64 = 100
+    lim_s := parse_query_param(req.target, "limit")
+    if lim_s.len > 0 {
+      parsed_lim := parse.value<i64>(lim_s) catch 100
+      if parsed_lim < 1 { parsed_lim = 1 }
+      if parsed_lim > 1000 { parsed_lim = 1000 }
+      lim = parsed_lim
+    }
+    recs := locked_list_audit_records(cp, lim)
     if cp.ha.enabled { cp_copy_now(cp) }
     if cp.ha.enabled {
       // The shared chain of every replica, this one's latest included; this replica's own when
       // Postgres fails.
-      shared := ha_list_audit(&cp.ha, 100)
+      shared := ha_list_audit(&cp.ha, lim)
       if shared.ok { recs = shared.records }
     }
     b := strings.Builder{}
@@ -207,8 +224,9 @@ fn cp_test_alert(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       try send_json(res, 400, json_err("no alert webhook configured (start desk server with --alert-webhook URL or DESK_ALERT_WEBHOOK)"))
       return
     }
-    dispatch_alert_webhook(url, "info", "Test alert from desk Web Console", strings.format("Triggered by '{}'", auth.subject))
-    ev_msg := strings.format("test alert dispatched by '{}'", auth.subject)
+    actor := audit_actor(&auth, req)
+    dispatch_alert_webhook(url, "info", "Test alert from desk Web Console", strings.format("Triggered by '{}'", actor))
+    ev_msg := strings.format("test alert dispatched by '{}'", actor)
     sq.checkout(&cp.lock)
     record_event(cp.store, "system", "alerts", "alert_test", ev_msg) catch {}
     sq.checkin(&cp.lock)
@@ -217,13 +235,13 @@ fn cp_test_alert(res: *http.Response, req: *const http.Request, cp: *ControlPlan
 }
 
 struct LiveMetricSnapBuf {
-  instance_id: [128]u8,
+  instance_id: [256]u8,
   instance_id_len: usize,
-  node_name: [64]u8,
+  node_name: [256]u8,
   node_name_len: usize,
-  namespace: [64]u8,
+  namespace: [128]u8,
   namespace_len: usize,
-  workload: [64]u8,
+  workload: [128]u8,
   workload_len: usize,
   cpu_pct: u32,
   mem_mib: u64,
@@ -371,9 +389,16 @@ fn cp_metrics(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
         strings.push_format(&b, "desk_instance_memory_mib{{namespace=\"{}\",workload=\"{}\",instance=\"{}\",node=\"{}\"}} {}\n", ns_s, wl_s, iid_s, node_s, m.mem_mib)
       }
     }
+    hdrs: [3]http.Header = [
+      .{ name: "Cache-Control", value: "no-store" },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+    ]
+    n_hdrs: usize = if cp.tls_enabled { 3 } else { 2 }
     try http.respond_str(res, strings.text(&b), .{
       status: 200,
       content_type: "text/plain; version=0.0.4",
+      headers: hdrs[..n_hdrs],
     })
   }
 }
@@ -415,8 +440,10 @@ fn autoscale_set_last_at_locked(cp: *ControlPlane, wl_key: str, now: i64) {
 // `cp_commit_change`). Tracks cooldown per workload, rotates start index so later workloads are
 // never starved, and enforces merged `max_replicas_per_workload` policy limits.
 fn cp_autoscale_once(cp: *ControlPlane) usize in region {
+  plan_ver := ha_current_placements_ver(&cp.ha)
   rev := locked_latest_revision(cp)
   if rev.id == 0 || rev.canonical_dcf.len == 0 { return 0 }
+  plan_rev_id := rev.id
   loaded := parse_stored_cluster_source(rev.canonical_dcf, "cp_autoscale.dcf")
   if !loaded.ok || loaded.cluster.workloads.len == 0 { return 0 }
   now := now_unix_secs()
@@ -450,9 +477,9 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     last_at := autoscale_get_last_at_locked(cp, wl_key)
     sq.checkin(&cp.lock)
     if last_at > 0 && (now - last_at) < cd { continue }
-    total_cpu: u32 = 0
+    total_cpu: u64 = 0
     total_mem: u64 = 0
-    cnt: u32 = 0
+    cnt: u64 = 0
     sync.lock(&cp.metrics_lock)
     for m in cp.metrics_cache.items[..] {
       if (now - m.updated_at) > 15 { continue }
@@ -465,23 +492,26 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     sync.unlock(&cp.metrics_lock)
     if cnt == 0 { continue }
     avg_cpu := total_cpu / cnt
-    avg_mem := #cast(u32, total_mem / cnt)
-    target := #cast(u32, w.scale.target_cpu)
+    avg_mem := total_mem / cnt
+    target: u64 = w.scale.target_cpu
     if target == 0 { target = 70 }
-    mem_t := w.scale.target_memory_mib
+    mem_t: u64 = w.scale.target_memory_mib
     max_cap := w.scale.max
     if base_eff_pol.max_replicas_per_workload > 0 && (max_cap == 0 || base_eff_pol.max_replicas_per_workload < max_cap) {
       max_cap = base_eff_pol.max_replicas_per_workload
     }
+    min_cap := w.scale.min
+    if max_cap > 0 && min_cap > max_cap { min_cap = max_cap }
     scale_up := avg_cpu > target || (mem_t > 0 && avg_mem > mem_t)
     scale_down := avg_cpu < target / 2 && (mem_t == 0 || avg_mem < mem_t / 2)
-    desired := if scale_up && w.replicas < max_cap {
-      w.replicas + 1
-    } else if scale_down && w.replicas > w.scale.min {
-      w.replicas - 1
-    } else {
-      w.replicas
+    desired := w.replicas
+    if scale_up && (max_cap == 0 || desired < max_cap) {
+      desired = w.replicas + 1
+    } else if scale_down && desired > min_cap {
+      desired = w.replicas - 1
     }
+    if desired < min_cap { desired = min_cap }
+    if max_cap > 0 && desired > max_cap { desired = max_cap }
     if desired == w.replicas { continue }
     if base_eff_pol.max_replicas_per_workload > 0 && desired > base_eff_pol.max_replicas_per_workload { continue }
     cand_dcf := set_workload_replicas_dcf(rev.canonical_dcf, w.namespace, w.name, desired)
@@ -551,6 +581,11 @@ fn cp_autoscale_once(cp: *ControlPlane) usize in region {
     operator_secrets: chosen.operator[..],
     events: evs[..],
     audits: audits[..],
+    clear_pending_rollout: true,
+    expected_placements_ver: plan_ver,
+    has_expected_placements_ver: true,
+    expected_rev_id: plan_rev_id,
+    has_expected_rev_id: true,
   }
   if cp_commit_change(cp, &plan, nil) != ChangeKept { return 0 }
   sq.checkout(&cp.lock)

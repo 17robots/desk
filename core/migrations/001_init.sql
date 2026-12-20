@@ -125,7 +125,8 @@ CREATE TABLE IF NOT EXISTS node_jobs (
   exit_code INTEGER NOT NULL DEFAULT -1,
   output TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
-  sent_at INTEGER NOT NULL DEFAULT 0
+  sent_at INTEGER NOT NULL DEFAULT 0,
+  finished_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS node_jobs_by_node ON node_jobs (node_name, state);
 

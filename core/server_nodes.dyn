@@ -31,6 +31,17 @@ struct LiveMetricUpdate {
   log_tail: str,
 }
 
+const MaxHeartbeatLogTailBytes: usize = 16384
+
+fn clamp_log_tail(s: str) str {
+  if s.len <= MaxHeartbeatLogTailBytes { return s }
+  start := s.len - MaxHeartbeatLogTailBytes
+  for start < s.len && (s[start] & 0xc0) == 0x80 {
+    start += 1
+  }
+  return s[start..]
+}
+
 // Parses the `statuses` array of node `node_name`'s heartbeat OUTSIDE `cp.lock` so JSON walking,
 // map construction, and dynamic array pushes never contend on `cp.lock`.
 fn collect_node_statuses(
@@ -55,7 +66,7 @@ fn collect_node_statuses(
       hl := json.get<bool>(item, "healthy") catch false
       cpu_m := json.get<u32>(item, "cpu_pct") catch 0
       mem_m := json.get<u64>(item, "mem_mib") catch 0
-      log_t := json.get<str>(item, "log_tail") catch ""
+      log_t := clamp_log_tail(json.get<str>(item, "log_tail") catch "")
       idx := own_map[iid] catch own_assigned.len
       if iid.len > 0 && idx < own_assigned.len {
         owner := &own_assigned[idx]
@@ -314,7 +325,8 @@ fn plan_waiting_placements_cached(
   return ready[..ready_n]
 }
 
-fn live_metric_set_log(m: *LiveMetric, log_tail: str) in region {
+fn live_metric_set_log(m: *LiveMetric, raw_log_tail: str) in region {
+  log_tail := clamp_log_tail(raw_log_tail)
   if log_tail.len == 0 {
     m.log_tail = ""
     return
@@ -322,14 +334,15 @@ fn live_metric_set_log(m: *LiveMetric, log_tail: str) in region {
   if log_tail.len > m.log_buf.len {
     cap := log_tail.len
     if cap < 4096 { cap = 4096 }
-    if cap < 16384 && log_tail.len > 4096 { cap = 16384 }
+    if cap > MaxHeartbeatLogTailBytes { cap = MaxHeartbeatLogTailBytes }
     m.log_buf = #alloc([]u8, cap)
   }
   _ = slice_ops.copy(m.log_buf[..log_tail.len], log_tail)
   m.log_tail = #cast(str, m.log_buf[..log_tail.len])
 }
 
-fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, log_tail: str, now: i64) {
+fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, cpu: u32, mem_m: u64, raw_log_tail: str, now: i64) {
+  log_tail := clamp_log_tail(raw_log_tail)
   push_delta: str = ""
   push_reset := false
   push_offset: u64 = 0
@@ -368,7 +381,9 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
       old := CpMetricsCache{}
       region scratch {
         snap_gen: u64 = 0
-        snap := snapshot_metrics_cache(cp, &snap_gen)
+        snap_ok := false
+        snap := snapshot_metrics_cache_checked(cp, &snap_gen, &snap_ok)
+        if !snap_ok { continue }
         next := CpMetricsCache{ gen: snap_gen + 1 }
         found := false
         cand_delta: str = ""
@@ -468,13 +483,17 @@ fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       return
     }
     nodes := locked_list_nodes(cp)
+    sq.checkout(&cp.lock)
+    ttl := cp.cloud_cfg.node_ttl_secs
+    sq.checkin(&cp.lock)
+    if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
     now := now_unix_secs()
     b := strings.Builder{}
     strings.push(&b, "{\"nodes\":[")
     for i in 0..nodes.len {
       if i > 0 { strings.push(&b, ",") }
       n := &nodes[i]
-      eff_status := if (now - n.last_heartbeat) > DefaultHeartbeatTtlSecs { "stale" } else { n.status }
+      eff_status := if n.status == "ready" && (now - n.last_heartbeat) > ttl { "stale" } else { n.status }
       strings.push_format(
         &b,
         "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"cpu_total\":{},\"mem_total\":{},\"cpu_used\":{},\"mem_used\":{},\"gpu_total\":{},\"gpu_used\":{},\"gpu_model\":{},\"status\":{},\"last_heartbeat\":{}}}",
@@ -609,41 +628,58 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     overlay_ip := assign_overlay_ip(existing_nodes, name)
     // Re-registration (e.g. an agent restart) must not un-cordon a node: like heartbeats, it keeps
     // `cordoned`; only `desk uncordon` makes the node schedulable again.
-    // On node self-re-registration (`auth.node.len > 0`), preserve server-side `labels_dcf` so a
-    // worker cannot overwrite its own labels to attract privileged workloads/secrets.
+    // On node self-re-registration (`auth.node.len > 0`), preserve server-side `labels_dcf`,
+    // `address`, `cpu_total`, `mem_total`, `gpu_total`, and `gpu_model` so a worker cannot spoof
+    // its network address or capacity/GPU/labels to attract privileged workloads or hijack traffic.
     reg_status: str = "ready"
+    eff_address := address
     eff_labels := labels_dcf
+    eff_cpu := cpu_total
+    eff_mem := mem_total
+    eff_gpu := gpu_total
+    eff_gpu_model := gpu_model
+    eff_joined := now
     for en in existing_nodes {
       if en.name == name {
         if en.status == "cordoned" { reg_status = "cordoned" }
-        if auth.node.len > 0 { eff_labels = en.labels_dcf }
+        eff_joined = en.joined_at
+        if auth.node.len > 0 {
+          eff_address = en.address
+          eff_labels = en.labels_dcf
+          eff_cpu = en.cpu_total
+          eff_mem = en.mem_total
+          eff_gpu = en.gpu_total
+          eff_gpu_model = en.gpu_model
+        }
         break
       }
     }
     node := NodeRecord{
       name: name,
-      address: address,
+      address: eff_address,
       labels_dcf: eff_labels,
-      cpu_total: cpu_total,
-      mem_total: mem_total,
+      cpu_total: eff_cpu,
+      mem_total: eff_mem,
       cpu_used: 0,
       mem_used: 0,
-      gpu_total: gpu_total,
+      gpu_total: eff_gpu,
       gpu_used: 0,
-      gpu_model: gpu_model,
+      gpu_model: eff_gpu_model,
       status: reg_status,
       last_heartbeat: now,
-      joined_at: now,
+      joined_at: eff_joined,
       wg_pubkey: wg_pubkey,
       overlay_ip: overlay_ip,
     }
-    join_msg := strings.format("node {} ({}, overlay {}) joined", name, address, overlay_ip)
+    actor := audit_actor(&auth, req)
+    join_msg := strings.format("node {} ({}, overlay {}) joined", name, eff_address, overlay_ip)
     upserted := true
     sq.checkout(&cp.lock)
     upsert_node(cp.store, &node) catch { upserted = false }
     if upserted {
       cp_bump_version_locked(cp)
       record_event(cp.store, "system", name, "node_join", join_msg) catch {}
+      record_audit(cp.store, actor, "node_register", name, "ok", join_msg) catch {}
     }
     sq.checkin(&cp.lock)
     if !upserted {
@@ -653,7 +689,7 @@ fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlP
     if cp.ha.enabled {
       ha_upsert_node(&cp.ha, &node)
     }
-    console.println("desk server: node '{}' ({}, overlay {}) joined ({}m CPU, {} bytes RAM)", name, address, overlay_ip, cpu_total, mem_total)
+    console.println("desk server: node '{}' ({}, overlay {}) joined ({}m CPU, {} bytes RAM)", name, eff_address, overlay_ip, eff_cpu, eff_mem)
     try send_json(
       res,
       200,
@@ -799,14 +835,6 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       return
     }
 
-    // Jobs are claimed in the shared store, so a node gets them through whichever replica it asks.
-    pending_execs_json := cp_take_pending_execs(cp, node_name)
-
-    // A job is for a replica the replica that queued it had already placed, which this one may not
-    // have pulled yet (a cron run due the minute of an apply): the node is sent the assignments with
-    // it, so they are caught up first, or it would refuse the job as one for a replica it does not hold.
-    if pending_execs_json.len > 2 { cp_catch_up(cp) }
-
     // Fetch this node's assignments and parse reported statuses OUTSIDE cp.lock.
     now_hb := now_unix_secs()
     own_assigned := locked_list_node_assignments(cp, node_name)
@@ -816,6 +844,13 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
     ignored_n := collect_node_statuses(json.object_get(parsed, "statuses"), own_assigned, &all_status_updates, &status_changes, &metric_updates)
 
     sq.checkout(&cp.lock)
+    wg_changed := false
+    if wg_pubkey.len > 0 {
+      prev_info := get_node_sync_info(cp.store, node_name)
+      if prev_info.found && #cast(str, prev_info.wg_pubkey[..prev_info.wg_pubkey_len]) != wg_pubkey {
+        wg_changed = true
+      }
+    }
     if !store_begin(cp.store) {
       sq.checkin(&cp.lock)
       try send_json(res, 503, json_err(change_error(ChangeNotStarted)))
@@ -830,6 +865,9 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
       try send_json(res, 500, json_err("the heartbeat could not be saved to this server's state store"))
       return
     }
+    if wg_changed {
+      cp_bump_version_locked(cp)
+    }
     if ignored_n > 0 {
       cp.ignored_status_count += ignored_n
       if !cp.ignored_status_logged {
@@ -837,6 +875,20 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
         console.eprintln("desk server: ignored {} heartbeat status(es) from node '{}' for instances not assigned to it (logged once; see desk_ignored_heartbeat_statuses_total)", ignored_n, node_name)
       }
     }
+    sq.checkin(&cp.lock)
+
+    // Claim pending exec/cron jobs AFTER SQLite commit succeeds so a failed heartbeat never drops jobs.
+    pending_execs_json := cp_take_pending_execs(cp, node_name)
+    // A job is for a replica the replica that queued it had already placed, which this one may not
+    // have pulled yet (a cron run due the minute of an apply): catch up first so the node receives
+    // the matching assignments alongside the job.
+    if pending_execs_json.len > 2 {
+      if cp_pull_shared(cp) {
+        own_assigned = locked_list_node_assignments(cp, node_name)
+      }
+    }
+
+    sq.checkout(&cp.lock)
     pv_cnt := count_persistent_volumes(cp.store)
     base_ver := cp.assignments_version
     state_dir := cp.store.state_dir
@@ -1092,11 +1144,19 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
       try send_json(res, 400, json_err("missing node name"))
       return
     }
+    cp_catch_up(cp)
+    actor := audit_actor(&auth, req)
     cordon_msg := strings.format("cordoned node '{}'", node_name)
     sq.checkout(&cp.lock)
+    exists := get_node_sync_info(cp.store, node_name).found
+    if !exists {
+      sq.checkin(&cp.lock)
+      try send_json(res, 404, json_err(strings.format("node '{}' not found", node_name)))
+      return
+    }
     set_node_status(cp.store, node_name, "cordoned") catch {}
     record_event(cp.store, "system", node_name, "node_cordon", cordon_msg) catch {}
-    record_audit(cp.store, auth.subject, "cordon", node_name, "ok", "status=cordoned") catch {}
+    record_audit(cp.store, actor, "cordon", node_name, "ok", "status=cordoned") catch {}
     sq.checkin(&cp.lock)
     ha_set_node_status(&cp.ha, node_name, "cordoned")
     console.println("desk server: cordoned node '{}'", node_name)
@@ -1120,11 +1180,19 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 400, json_err("missing node name"))
       return
     }
+    cp_catch_up(cp)
+    actor := audit_actor(&auth, req)
     uncordon_msg := strings.format("uncordoned node '{}'", node_name)
     sq.checkout(&cp.lock)
+    exists := get_node_sync_info(cp.store, node_name).found
+    if !exists {
+      sq.checkin(&cp.lock)
+      try send_json(res, 404, json_err(strings.format("node '{}' not found", node_name)))
+      return
+    }
     set_node_status(cp.store, node_name, "ready") catch {}
     record_event(cp.store, "system", node_name, "node_uncordon", uncordon_msg) catch {}
-    record_audit(cp.store, auth.subject, "uncordon", node_name, "ok", "status=ready") catch {}
+    record_audit(cp.store, actor, "uncordon", node_name, "ok", "status=ready") catch {}
     sq.checkin(&cp.lock)
     ha_set_node_status(&cp.ha, node_name, "ready")
     console.println("desk server: uncordoned node '{}'", node_name)
@@ -1148,7 +1216,9 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       try send_json(res, 400, json_err("missing node name"))
       return
     }
-    force_drain := strings.contains(req.target, "force=1") || strings.contains(req.target, "force=true")
+    actor := audit_actor(&auth, req)
+    force_param := parse_query_param(req.target, "force")
+    force_drain := force_param == "1" || force_param == "true"
     if !force_drain && req.body.len > 0 {
       bp := json.parse_borrowed_bytes(req.body) catch nil
       if bp != nil { force_drain = json.get<bool>(bp, "force") catch false }
@@ -1163,13 +1233,22 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     for attempt in 0..2 {
       region attempt_mem {
         cp_catch_up(cp)
+        sq.checkout(&cp.lock)
+        node_exists := get_node_sync_info(cp.store, node_name).found
+        sq.checkin(&cp.lock)
+        if !node_exists {
+          try send_json(res, 404, json_err(strings.format("node '{}' not found", node_name)))
+          return
+        }
+        plan_ver := ha_current_placements_ver(&cp.ha)
         rev := locked_latest_revision(cp)
+        plan_rev_id := rev.id
         if rev.id == 0 || rev.canonical_dcf.len == 0 {
           drain_ev := strings.format("drained node '{}' (no active revision)", node_name)
           sq.checkout(&cp.lock)
           set_node_status(cp.store, node_name, "cordoned") catch {}
           record_event(cp.store, "system", node_name, "node_drain", drain_ev) catch {}
-          record_audit(cp.store, auth.subject, "drain", node_name, "ok", "moved=0") catch {}
+          record_audit(cp.store, actor, "drain", node_name, "ok", "moved=0") catch {}
           sq.checkin(&cp.lock)
           ha_set_node_status(&cp.ha, node_name, "cordoned")
           try send_json(res, 200, strings.format("{{\"node\":{},\"status\":\"cordoned\",\"moved\":0}}", json.write_string(node_name)))
@@ -1197,7 +1276,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           if pdb_err.len > 0 {
             sq.checkout(&cp.lock)
             cp_keep_operator_secrets_locked(cp, cs.operator[..])
-            record_audit(cp.store, auth.subject, "drain", node_name, "denied_pdb", pdb_err) catch {}
+            record_audit(cp.store, actor, "drain", node_name, "denied_pdb", pdb_err) catch {}
             sq.checkin(&cp.lock)
             try send_json(res, 409, json_err(pdb_err))
             return
@@ -1274,7 +1353,16 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           try send_json(res, volume_claim_status(vl.outcome), json_err(msg))
           return
         }
-        if vol_err.len > 0 { console.eprintln("desk server: drain of '{}': {}", node_name, vol_err) }
+        if vol_err.len > 0 {
+          console.eprintln("desk server: drain of '{}': {}", node_name, vol_err)
+          if cs.operator.len > 0 {
+            sq.checkout(&cp.lock)
+            cp_keep_operator_secrets_locked(cp, cs.operator[..])
+            sq.checkin(&cp.lock)
+          }
+          try send_json(res, 500, json_err(strings.format("cannot drain '{}': {}", node_name, vol_err)))
+          return
+        }
 
         assigns := assignments_from_placements(sched.placements, now)
         dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
@@ -1285,7 +1373,7 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           message: strings.format("drained node '{}' -> rescheduled {} placement(s)", node_name, sched.placements.len),
         }]
         audits: [1]ChangeAudit = [.{
-          subject: auth.subject,
+          subject: actor,
           action: "drain",
           target: node_name,
           outcome: "ok",
@@ -1301,6 +1389,10 @@ fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           operator_secrets: cs.operator[..],
           events: evs[..],
           audits: audits[..],
+          expected_placements_ver: plan_ver,
+          has_expected_placements_ver: true,
+          expected_rev_id: plan_rev_id,
+          has_expected_rev_id: true,
         }
         change := cp_commit_change(cp, &plan, nil)
         if change != ChangeKept {

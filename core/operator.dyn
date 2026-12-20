@@ -6,13 +6,15 @@ use "core/io"
 use "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
+use netdns "std/net/dns"
 use "std/net/http"
 use "std/sync"
+use "std/time"
 use dcf "../deps/dcf"
 use kit "../deps/kit"
 use sq "vendor/sqlite"
 
-pub const PostgresCrdSchema: str = "version: string = \"16\" min 1\nreplicas: u32 = 1 min 1 max 9\nstorage: size = 10GB min 100MiB\nport: u16 = 5432 min 1\ndatabase: string = app min 1\nuser: string = app min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\nbackups?: { retention: duration = 7d min 1h }\n"
+pub const PostgresCrdSchema: str = "version: string = \"16\" min 1\nreplicas: u32 = 1 min 1 max 1\nstorage: size = 10GB min 100MiB\nport: u16 = 5432 min 1\ndatabase: string = app min 1\nuser: string = app min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\nbackups?: { retention: duration = 7d min 1h }\n"
 
 pub const RedisCrdSchema: str = "version: string = \"7-alpine\" min 1\nreplicas: u32 = 1 min 1 max 9\nmemory: size = 256MiB min 16MiB\nport: u16 = 6379 min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\n"
 
@@ -68,19 +70,134 @@ fn get_redis_crd_schema() *const dcf.Schema {
   return #cast(*const dcf.Schema, ptr)
 }
 
+fn is_noncanonical_ipv4_literal(h: str) bool {
+  if h.len == 0 || strings.contains(h, ":") { return false }
+  parts: usize = 0
+  all_numeric := true
+  suspicious := false
+  pos: usize = 0
+  for pos <= h.len {
+    dot := pos
+    for dot < h.len && h[dot] != '.' { dot += 1 }
+    seg := h[pos..dot]
+    parts += 1
+    if seg.len == 0 {
+      all_numeric = false
+      break
+    }
+    if seg.len >= 2 && seg[0] == '0' && (seg[1] == 'x' || seg[1] == 'X') {
+      if seg.len == 2 {
+        all_numeric = false
+        break
+      }
+      for k in 2..seg.len {
+        c := seg[k]
+        hex_ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex_ok {
+          all_numeric = false
+          break
+        }
+      }
+      if !all_numeric { break }
+      suspicious = true
+    } else {
+      for c in seg {
+        if c < '0' || c > '9' {
+          all_numeric = false
+          break
+        }
+      }
+      if !all_numeric { break }
+      if seg.len > 1 && seg[0] == '0' { suspicious = true }
+    }
+    if dot >= h.len { break }
+    pos = dot + 1
+  }
+  if !all_numeric { return false }
+  return suspicious || parts != 4
+}
+
+fn is_blocked_ipv6_metadata(v6: *const [16]u8) bool {
+  all_zero := true
+  for i in 0..16 {
+    if v6.*[i] != 0 {
+      all_zero = false
+      break
+    }
+  }
+  if all_zero { return true }
+  // fe80::/10 (fe80..febf) link-local
+  if v6.*[0] == 0xfe && (v6.*[1] & 0xc0) == 0x80 { return true }
+  // fd00:ec2::254 (AWS IPv6 IMDS)
+  if v6.*[0] == 0xfd && v6.*[1] == 0x00 && v6.*[2] == 0x0e && v6.*[3] == 0xc2 && v6.*[14] == 0x02 && v6.*[15] == 0x54 {
+    mid_zero := true
+    for i in 4..14 {
+      if v6.*[i] != 0 { mid_zero = false }
+    }
+    if mid_zero { return true }
+  }
+  // ::ffff:0:0/96 IPv4-mapped IPv6
+  mapped := v6.*[10] == 0xff && v6.*[11] == 0xff
+  for i in 0..10 {
+    if v6.*[i] != 0 { mapped = false }
+  }
+  if mapped { return true }
+  return false
+}
+
 fn is_blocked_metadata_host(raw_host: str) bool {
   h := raw_host
   if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
     h = h[1..h.len - 1]
   }
   if h.len == 0 { return true }
+  // Reject trailing-dot FQDNs (e.g. `metadata.google.internal.`) to prevent allowlist/blocklist bypasses.
+  if h[h.len - 1] == '.' { return true }
+  if is_noncanonical_ipv4_literal(h) { return true }
   if strings.starts_with(h, "169.254.") || h == "0.0.0.0" || h == "::" { return true }
-  if h.len >= 5 && strings.equal_ascii_fold(h[..5], "fe80:") { return true }
-  if strings.equal_ascii_fold(h, "fd00:ec2::254") { return true }
-  if strings.equal_ascii_fold(h, "metadata.google.internal") || strings.equal_ascii_fold(h, "metadata.goog") || strings.equal_ascii_fold(h, "metadata.azure.com") || strings.equal_ascii_fold(h, "instance-data") {
+  if h.len >= 7 && strings.equal_ascii_fold(h[..7], "::ffff:") { return true }
+  v6: [16]u8
+  if parse_ipv6_bytes(h, &v6) {
+    if is_blocked_ipv6_metadata(&v6) { return true }
+  }
+  if strings.equal_ascii_fold(h, "metadata.google.internal") || strings.equal_ascii_fold(h, "metadata.goog") || strings.equal_ascii_fold(h, "metadata.azure.com") || strings.equal_ascii_fold(h, "instance-data") || strings.equal_ascii_fold(h, "metadata") {
     return true
   }
   return false
+}
+
+fn operator_host_resolves_to_metadata(host: str) bool {
+  h := host
+  if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' { h = h[1..h.len - 1] }
+  if h == "localhost" || h == "127.0.0.1" || h == "::1" { return false }
+  oct: [4]u8
+  if parse_ipv4_octets(h, &oct) {
+    return (oct[0] == 169 && oct[1] == 254) || (oct[0] == 0 && oct[1] == 0 && oct[2] == 0 && oct[3] == 0)
+  }
+  v6: [16]u8
+  if parse_ipv6_bytes(h, &v6) {
+    return is_blocked_ipv6_metadata(&v6)
+  }
+  blocked := false
+  region scratch {
+    v4s := netdns.lookup_ipv4(h, 2 * time.Second) catch []
+    for ip in v4s {
+      if (ip.a == 169 && ip.b == 254) || (ip.a == 0 && ip.b == 0 && ip.c == 0 && ip.d == 0) {
+        blocked = true
+        break
+      }
+    }
+    if !blocked {
+      v6s := netdns.lookup_ipv6(h, 2 * time.Second) catch []
+      for ip6 in v6s {
+        if is_blocked_ipv6_metadata(&ip6.bytes) {
+          blocked = true
+          break
+        }
+      }
+    }
+  }
+  return blocked
 }
 
 pub fn validate_operator_endpoint(endpoint: str) str in region {
@@ -95,8 +212,10 @@ pub fn validate_operator_endpoint(endpoint: str) str in region {
     return "operator endpoint is not a valid URL"
   }
   if u.host.len == 0 { return "operator endpoint is missing a host" }
-  if kit.env_or("DESK_OPERATOR_ALLOW_METADATA", "") != "1" && is_blocked_metadata_host(u.host) {
-    return strings.format("operator endpoint host '{}' is blocked (cloud metadata / link-local)", printable_name(u.host))
+  if kit.env_or("DESK_OPERATOR_ALLOW_METADATA", "") != "1" {
+    if is_blocked_metadata_host(u.host) || operator_host_resolves_to_metadata(u.host) {
+      return strings.format("operator endpoint host '{}' is blocked (cloud metadata / link-local)", printable_name(u.host))
+    }
   }
   return ""
 }
@@ -108,7 +227,7 @@ struct OperatorHttpResp {
   error: str,
 }
 
-// Dedicated HTTP client for external operators: uses `native_http_do` with an explicit 30s timeout
+// Dedicated HTTP client for external operators: uses `native_http_do_no_redirect` with an explicit 30s timeout
 // and never attaches control-plane mTLS client credentials (`DESK_TLS_CERT`/`KEY`).
 fn operator_http_do(endpoint: str, method: str, path: str, body: str) OperatorHttpResp in region {
   verr := validate_operator_endpoint(endpoint)
@@ -121,7 +240,7 @@ fn operator_http_do(endpoint: str, method: str, path: str, body: str) OperatorHt
   empty_h: [0]http.Header
   post_h: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   hdrs: []const http.Header = if body.len > 0 { post_h[..] } else { empty_h[..] }
-  resp := native_http_do(method, url, hdrs, body, true, 30) catch {
+  resp := native_http_do_no_redirect(method, url, hdrs, body, true, 30) catch {
     return .{ ok: false, error: strings.format("request to {} failed", url) }
   }
   body_text := #cast(str, resp.body)
@@ -247,11 +366,17 @@ fn reconcile_custom_resources_guarded(
 
   for res in cluster.resources {
     if res.kind == "postgres" {
-      pg := reconcile_builtin_postgres(store, guard, cs, &res, cluster.name, cluster.oci_network, dry_run)
-      if !pg.ok { return pg }
-      for w in pg.emitted_workloads { #push(&emitted, w) }
-      for r in pg.resources { #push(&records, r) }
-      continue
+      has_custom_pg := false
+      region scratch {
+        has_custom_pg = guarded_get_operator(store, guard, "postgres").kind.len > 0
+      }
+      if !has_custom_pg {
+        pg := reconcile_builtin_postgres(store, guard, cs, &res, cluster.name, cluster.oci_network, dry_run)
+        if !pg.ok { return pg }
+        for w in pg.emitted_workloads { #push(&emitted, w) }
+        for r in pg.resources { #push(&records, r) }
+        continue
+      }
     }
     if res.kind == "redis" {
       has_custom_redis := false
@@ -517,6 +642,16 @@ fn expand_cluster_resources_guarded(
     #push(&merged, w_bound)
   }
   for cw in op_res.emitted_workloads {
+    for prev in merged[..] {
+      if prev.namespace == cw.namespace && prev.name == cw.name {
+        return .{
+          cluster: cluster.*,
+          resources: [],
+          ok: false,
+          error: strings.format("operator emitted duplicate workload '{}/{}' (collides with an existing workload)", cw.namespace, cw.name),
+        }
+      }
+    }
     w_copy := cw
     if w_copy.network.len == 0 && cluster.oci_network.len > 0 {
       w_copy.network = cluster.oci_network
@@ -555,6 +690,9 @@ fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *Ch
 
   ver := val_str(dcf.get(resolved, "version"), "16")
   replicas := val_u32(dcf.get(resolved, "replicas"), 1)
+  if replicas > 1 {
+    return .{ ok: false, error: strings.format("postgres/{}: built-in single-PV postgres operator only supports replicas = 1 (register a custom HA postgres operator for replicas > 1)", res.name) }
+  }
   storage := val_u64(dcf.get(resolved, "storage"), 10000000000)
   port := val_u16(dcf.get(resolved, "port"), 5432)
   db_name := val_str(dcf.get(resolved, "database"), "app")
@@ -719,7 +857,7 @@ fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *Chang
     if oci_network.len > 0 {
       strings.push_format(&wl_dcf, "network = {}\n", dcf_quote_str(oci_network))
     }
-    strings.push(&wl_dcf, "cmd = [\"/bin/sh\", \"-c\", \"exec redis-server --appendonly yes --requirepass \\\"$REDIS_PASSWORD\\\"\"]\n")
+    strings.push(&wl_dcf, "cmd = [\"/bin/sh\", \"-c\", \"printf 'requirepass %s\\\\n' \\\"$REDIS_PASSWORD\\\" | exec redis-server - --appendonly yes\"]\n")
   } else {
     if custom_cmd.len == 0 {
       return .{
@@ -876,6 +1014,19 @@ fn reconcile_http_operator(
               printable_name(pw.workload.namespace),
               res.namespace,
             ),
+          }
+        }
+        for prev in emitted[..] {
+          if prev.namespace == pw.workload.namespace && prev.name == pw.workload.name {
+            return .{
+              ok: false,
+              error: strings.format(
+                "operator '{}' emitted duplicate workload '{}/{}'",
+                op.kind,
+                printable_name(pw.workload.namespace),
+                printable_name(pw.workload.name),
+              ),
+            }
           }
         }
         #push(&emitted, pw.workload)

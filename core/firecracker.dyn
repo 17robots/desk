@@ -5,8 +5,32 @@
 use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use "std/process"
+use "std/sync"
+
+g_fc_dir_lock: sync.Mutex
+g_fc_dir_buf: [1024]u8
+g_fc_dir_len: usize
+
+fn fc_record_root_dir(dir: str) {
+  if dir.len == 0 || dir.len > 1024 { return }
+  sync.lock(&g_fc_dir_lock)
+  for i in 0..dir.len { g_fc_dir_buf[i] = dir[i] }
+  g_fc_dir_len = dir.len
+  sync.unlock(&g_fc_dir_lock)
+}
+
+fn fc_recorded_root_dir() str in region {
+  tmp: [1024]u8
+  sync.lock(&g_fc_dir_lock)
+  n := g_fc_dir_len
+  for i in 0..n { tmp[i] = g_fc_dir_buf[i] }
+  sync.unlock(&g_fc_dir_lock)
+  if n == 0 { return "" }
+  return #clone(#cast(str, tmp[..n]))
+}
 
 // Renders a Firecracker microVM JSON configuration (`--config-file`) from a StartRequest.
 pub fn render_firecracker_config(req: *const StartRequest) str in region {
@@ -35,13 +59,14 @@ fn firecracker_validate_image_path(path: str) str!io.IoErr in region {
   if path.len == 0 || path[0] != '/' { fail .InvalidInput }
   if !oci_is_safe_path(path) { fail .InvalidInput }
   resolved := canonical_secret_path(path)
-  if es_path_within(resolved, "/proc") || es_path_within(resolved, "/sys") || es_path_within(resolved, "/etc") {
+  if resolved.len == 0 { fail .InvalidInput }
+  if es_path_within(resolved, "/dev") || es_path_within(resolved, "/proc") || es_path_within(resolved, "/sys") || es_path_within(resolved, "/etc") || es_path_within(resolved, "/boot") || es_path_within(resolved, "/root") || strings.contains(resolved, "/.desk/") || strings.ends_with(resolved, "/.desk") {
     fail .PermissionDenied
   }
   allow_dir := strings.trim(process.environment("DESK_FC_IMAGE_DIR") catch "")
   if allow_dir.len > 0 {
     base := canonical_secret_path(allow_dir)
-    if resolved == base || !es_path_within(resolved, base) { fail .PermissionDenied }
+    if base.len == 0 || resolved == base || !es_path_within(resolved, base) { fail .PermissionDenied }
   }
   return resolved
 }
@@ -52,6 +77,12 @@ pub fn firecracker_start(req: *const StartRequest) StartResult!io.IoErr in regio
   if fc_bin.len == 0 { fail .NotFound }
   if !oci_is_safe_token(req.instance_id) || strings.contains(req.instance_id, "/") || oci_has_dotdot(req.instance_id) {
     fail .InvalidInput
+  }
+  if req.memory_bytes > 0 && req.memory_bytes / (1024 * 1024) < 64 {
+    console.eprintln("desk: warning: firecracker microVM {}/{} memory {} MiB < 64 MiB; bumped to 128 MiB", req.namespace, req.workload, req.memory_bytes / (1024 * 1024))
+  }
+  if req.env.len > 0 || req.cmd.len > 0 || req.ports.len > 0 || req.volumes.len > 0 {
+    console.eprintln("desk: warning: firecracker microVM {}/{} ignores unsupported fields (env/cmd/ports/volumes)", req.namespace, req.workload)
   }
   kernel := req.security.kernel
   if kernel.len == 0 { kernel = "/var/lib/desk/vmlinux" }
@@ -64,17 +95,23 @@ pub fn firecracker_start(req: *const StartRequest) StartResult!io.IoErr in regio
   sanitized.security.kernel = safe_kernel
   sanitized.security.rootfs = safe_rootfs
 
-  try fs.make_directory_all(".desk")
-  if !fs.exists(".desk/fc") {
-    try fs.make_directory_mode(".desk/fc", 0o700)
+  desk_dir := absolute_path(".desk")
+  fc_dir := strings.format("{}/fc", desk_dir)
+  try fs.make_directory_all(desk_dir)
+  if !fs.exists(fc_dir) {
+    try fs.make_directory_mode(fc_dir, 0o700)
   }
-  cfg_path := strings.format(".desk/fc/{}.json", req.instance_id)
-  sock_path := strings.format(".desk/fc/{}.sock", req.instance_id)
+  fc_record_root_dir(fc_dir)
+  cfg_path := strings.format("{}/{}.json", fc_dir, req.instance_id)
+  sock_path := strings.format("{}/{}.sock", fc_dir, req.instance_id)
   fs.remove(sock_path) catch {}
   cfg_json := render_firecracker_config(&sanitized)
   cf := try fs.create_private(cfg_path)
   write_err := false
-  io.write_str(fs.writer(&cf), cfg_json) catch { write_err = true }
+  fs.set_permissions(&cf, 0o600) catch { write_err = true }
+  if !write_err {
+    io.write_str(fs.writer(&cf), cfg_json) catch { write_err = true }
+  }
   fs.close(&cf)
   if write_err {
     fs.remove(cfg_path) catch {}
@@ -132,7 +169,15 @@ pub fn firecracker_stop(inst: *const InstanceRecord, drain_timeout_ns: u64) in r
     fc_id = inst.container_id[3..]
   }
   if oci_is_safe_token(fc_id) && !strings.contains(fc_id, "/") && !oci_has_dotdot(fc_id) {
-    fs.remove(strings.format(".desk/fc/{}.sock", fc_id)) catch {}
-    fs.remove(strings.format(".desk/fc/{}.json", fc_id)) catch {}
+    rec_dir := fc_recorded_root_dir()
+    if rec_dir.len > 0 {
+      fs.remove(strings.format("{}/{}.sock", rec_dir, fc_id)) catch {}
+      fs.remove(strings.format("{}/{}.json", rec_dir, fc_id)) catch {}
+    }
+    cur_dir := absolute_path(".desk/fc")
+    if cur_dir.len > 0 && cur_dir != rec_dir {
+      fs.remove(strings.format("{}/{}.sock", cur_dir, fc_id)) catch {}
+      fs.remove(strings.format("{}/{}.json", cur_dir, fc_id)) catch {}
+    }
   }
 }

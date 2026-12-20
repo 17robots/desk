@@ -7,8 +7,10 @@ use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
+use netdns "std/net/dns"
 use "std/net/http"
 use "std/process"
+use "std/time"
 
 pub struct ImageVerifyResult {
   ok: bool,
@@ -42,12 +44,25 @@ fn verify_payload_matches_image_ref(pp: *const json.Value, image_ref: str) bool 
   return false
 }
 
+const VerifyMaxKeyFileBytes: usize = 16 * 1024
+
+fn verify_read_key_file_bounded(path: str) str in region {
+  if path.len == 0 { return "" }
+  f := fs.open(path) catch { return "" }
+  defer fs.close(&f)
+  md := fs.file_metadata(&f) catch { return "" }
+  if !fs.is_file(md) { return "" }
+  raw := fs.read_contents(&f, VerifyMaxKeyFileBytes) catch { return "" }
+  return #cast(str, raw)
+}
+
 fn verify_load_ed25519_pubkey(pub_key_arg: str) []u8 in region {
   trimmed := strings.trim(pub_key_arg)
   if trimmed.len == 0 { return [] }
   if strings.starts_with(trimmed, "file://") {
     p := trimmed[7..]
-    pk_raw := fs.read_text(p) catch { return [] }
+    pk_raw := verify_read_key_file_bounded(p)
+    if pk_raw.len == 0 { return [] }
     b := base64.decode_str(strings.trim(pk_raw)) catch { return [] }
     if b.len == 32 && ed25519.valid_public_key(b) { return b }
     return []
@@ -57,8 +72,9 @@ fn verify_load_ed25519_pubkey(pub_key_arg: str) []u8 in region {
   if direct.len == 32 && ed25519.valid_public_key(direct) {
     return direct
   }
-  // Fallback: read key file directly without separate exists() check or leaking path in errors.
-  pk_raw := fs.read_text(trimmed) catch { return [] }
+  // Fallback: read regular key file directly (bounded to 16 KiB to prevent /dev/zero OOM).
+  pk_raw := verify_read_key_file_bounded(trimmed)
+  if pk_raw.len == 0 { return [] }
   b := base64.decode_str(strings.trim(pk_raw)) catch { return [] }
   if b.len == 32 && ed25519.valid_public_key(b) { return b }
   return []
@@ -107,10 +123,32 @@ pub fn verify_draw_envelope_bytes(raw: []const u8, pub_key_arg: str) ImageVerify
   return verify_draw_envelope_for_image(raw, pub_key_arg, "")
 }
 
-fn load_docker_basic_auth(registry: str) str in region {
-  user := process.environment("REGISTRY_USER") catch ""
-  pass := process.environment("REGISTRY_PASSWORD") catch ""
-  if user.len > 0 && pass.len > 0 { return base64.encode_str(strings.format("{}:{}", user, pass)) }
+fn oci_env_creds_allowed_for_registry(scheme: str, registry: str, reg_host: str, reg_loopback: bool) bool in region {
+  if scheme != "https" && !reg_loopback { return false }
+  if reg_loopback { return true }
+  allowed := strings.trim(process.environment("DESK_REGISTRY_HOST") catch "")
+  if allowed.len == 0 {
+    allowed = strings.trim(process.environment("REGISTRY_HOST") catch "")
+  }
+  if allowed.len == 0 { return false }
+  if strings.starts_with(allowed, "https://") {
+    allowed = allowed[8..]
+  } else if strings.starts_with(allowed, "http://") {
+    allowed = allowed[7..]
+  }
+  allowed = strings.strip_suffix(allowed, "/")
+  return strings.equal_ascii_fold(allowed, registry) || strings.equal_ascii_fold(allowed, reg_host)
+}
+
+fn load_docker_basic_auth(scheme: str, registry: str) str in region {
+  reg_host := oci_authority_host(registry)
+  reg_loopback := oci_is_exact_loopback_host(reg_host)
+  if scheme != "https" && !reg_loopback { return "" }
+  if oci_env_creds_allowed_for_registry(scheme, registry, reg_host, reg_loopback) {
+    user := process.environment("REGISTRY_USER") catch ""
+    pass := process.environment("REGISTRY_PASSWORD") catch ""
+    if user.len > 0 && pass.len > 0 { return base64.encode_str(strings.format("{}:{}", user, pass)) }
+  }
   paths: [..]str
   xdg := process.environment("XDG_RUNTIME_DIR") catch ""
   if xdg.len > 0 { #push(&paths, strings.format("{}/containers/auth.json", xdg)) }
@@ -143,14 +181,32 @@ fn load_docker_basic_auth(registry: str) str in region {
   return ""
 }
 
-pub fn oci_extract_challenge_param(hdr: str, key: str) str in region {
-  needle := strings.format("{}=\"", key)
-  pos := strings.find(hdr, needle) catch { return "" }
-  start := pos + needle.len
-  end := start
-  for end < hdr.len && hdr[end] != '"' { end += 1 }
-  if end <= start { return "" }
-  return hdr[start..end]
+pub fn oci_extract_challenge_param(hdr: str, key: str) str {
+  if key.len == 0 || hdr.len < key.len + 2 { return "" }
+  pos: usize = 0
+  in_quotes := false
+  for pos + key.len + 2 <= hdr.len {
+    c := hdr[pos]
+    if c == '"' {
+      in_quotes = !in_quotes
+      pos += 1
+      continue
+    }
+    if in_quotes {
+      pos += 1
+      continue
+    }
+    boundary_ok := pos == 0 || hdr[pos - 1] == ' ' || hdr[pos - 1] == '\t' || hdr[pos - 1] == ','
+    if boundary_ok && strings.equal_ascii_fold(hdr[pos..pos + key.len], key) && hdr[pos + key.len] == '=' && hdr[pos + key.len + 1] == '"' {
+      start := pos + key.len + 2
+      end := start
+      for end < hdr.len && hdr[end] != '"' { end += 1 }
+      if end <= start { return "" }
+      return hdr[start..end]
+    }
+    pos += 1
+  }
+  return ""
 }
 
 fn oci_authority_host(authority: str) str {
@@ -254,7 +310,65 @@ fn oci_realm_allows_basic_auth(reg_host: str, realm_host: str, realm_tls: bool, 
   return false
 }
 
-fn oci_realm_url_safe(realm: str, reg_loopback: bool) bool {
+fn oci_ipv6_bytes_private_or_metadata(v6: *const [16]u8) bool {
+  all_zero := true
+  for i in 0..16 {
+    if v6.*[i] != 0 {
+      all_zero = false
+      break
+    }
+  }
+  if all_zero { return true }
+  // ::1 loopback
+  is_loop := v6.*[15] == 1
+  for i in 0..15 {
+    if v6.*[i] != 0 { is_loop = false }
+  }
+  if is_loop { return true }
+  // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+  if (v6.*[0] & 0xfe) == 0xfc { return true }
+  if v6.*[0] == 0xfe && (v6.*[1] & 0xc0) == 0x80 { return true }
+  if v6.*[0] == 0xff { return true }
+  // ::ffff:0:0/96 IPv4-mapped IPv6
+  mapped := v6.*[10] == 0xff && v6.*[11] == 0xff
+  for i in 0..10 {
+    if v6.*[i] != 0 { mapped = false }
+  }
+  if mapped {
+    a := v6.*[12]
+    b := v6.*[13]
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+  }
+  return false
+}
+
+fn oci_host_resolves_private_or_metadata(host: str) bool in region {
+  if oci_is_private_or_metadata_host(host) { return true }
+  oct4: [4]u8
+  if parse_ipv4_octets(host, &oct4) { return false }
+  v6: [16]u8
+  if parse_ipv6_bytes(host, &v6) { return false }
+  v4s := netdns.lookup_ipv4(host, 3 * time.Second) catch []
+  for ip in v4s {
+    if ip.a == 0 || ip.a == 10 || ip.a == 127 { return true }
+    if ip.a == 169 && ip.b == 254 { return true }
+    if ip.a == 172 && ip.b >= 16 && ip.b <= 31 { return true }
+    if ip.a == 192 && ip.b == 168 { return true }
+    if ip.a == 100 && ip.b >= 64 && ip.b <= 127 { return true }
+  }
+  v6s := netdns.lookup_ipv6(host, 3 * time.Second) catch []
+  for ip6 in v6s {
+    b := ip6.bytes
+    if oci_ipv6_bytes_private_or_metadata(&b) { return true }
+  }
+  return false
+}
+
+fn oci_realm_url_safe(realm: str, reg_loopback: bool) bool in region {
   if realm.len == 0 { return false }
   for c in realm {
     if c <= 0x20 || c >= 0x7f { return false }
@@ -267,21 +381,23 @@ fn oci_realm_url_safe(realm: str, reg_loopback: bool) bool {
     return true
   }
   if reg_loopback && oci_is_exact_loopback_host(ep.host) { return true }
-  if oci_is_private_or_metadata_host(ep.host) { return false }
+  if oci_host_resolves_private_or_metadata(ep.host) { return false }
   return true
 }
 
 fn oci_resolve_registry_auth(scheme: str, registry: str, repo: str, actions: str) str in region {
-  direct_tok := process.environment("REGISTRY_TOKEN") catch ""
-  if direct_tok.len > 0 { return strings.format("Bearer {}", direct_tok) }
-
-  basic_b64 := load_docker_basic_auth(registry)
   reg_host := oci_authority_host(registry)
   reg_loopback := oci_is_exact_loopback_host(reg_host)
+  if oci_env_creds_allowed_for_registry(scheme, registry, reg_host, reg_loopback) {
+    direct_tok := process.environment("REGISTRY_TOKEN") catch ""
+    if direct_tok.len > 0 { return strings.format("Bearer {}", direct_tok) }
+  }
+
+  basic_b64 := load_docker_basic_auth(scheme, registry)
 
   probe_url := strings.format("{}://{}/v2/", scheme, registry)
   empty_hdrs: [0]http.Header
-  presp := native_http_do("GET", probe_url, empty_hdrs[..], "", true, 10) catch {
+  presp := native_http_do_no_redirect("GET", probe_url, empty_hdrs[..], "", true, 10) catch {
     if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
     return ""
   }
@@ -294,12 +410,12 @@ fn oci_resolve_registry_auth(scheme: str, registry: str, repo: str, actions: str
     line := strings.trim(#cast(str, out[pos..nl]))
     pos = nl + 1
     if line.len == 0 { break }
-    if strings.starts_with(line, "WWW-Authenticate:") || strings.starts_with(line, "www-authenticate:") {
+    if line.len >= 17 && strings.equal_ascii_fold(line[..17], "www-authenticate:") {
       challenge = strings.trim(line[17..])
       break
     }
   }
-  if strings.starts_with(challenge, "Bearer ") || strings.starts_with(challenge, "bearer ") {
+  if challenge.len >= 7 && strings.equal_ascii_fold(challenge[..7], "bearer ") {
     realm := oci_extract_challenge_param(challenge, "realm")
     service := oci_extract_challenge_param(challenge, "service")
     if realm.len > 0 && oci_realm_url_safe(realm, reg_loopback) {
@@ -316,7 +432,7 @@ fn oci_resolve_registry_auth(scheme: str, registry: str, repo: str, actions: str
       if basic_b64.len > 0 && oci_realm_allows_basic_auth(reg_host, realm_ep.host, realm_ep.tls, reg_loopback) {
         #push(&thdrs, .{ name: "Authorization", value: strings.format("Basic {}", basic_b64) })
       }
-      tresp := native_http_do("GET", tok_url, thdrs[..], "", true, 15) catch {
+      tresp := native_http_do_no_redirect("GET", tok_url, thdrs[..], "", true, 15) catch {
         if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
         return ""
       }
@@ -334,11 +450,23 @@ fn oci_resolve_registry_auth(scheme: str, registry: str, repo: str, actions: str
   return ""
 }
 
-fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
+struct RemoteSigFetch {
+  envelope: []const u8,
+  scheme: str,
+  registry: str,
+  repo: str,
+  tag: str,
+  is_digest_ref: bool,
+  auth_hdr: str,
+}
+
+fn fetch_remote_sig_envelope_full(image_ref: str) RemoteSigFetch in region {
   s := strings.trim(image_ref)
   scheme: str = "https"
+  explicit_http := false
   if strings.starts_with(s, "http://") {
     scheme = "http"
+    explicit_http = true
     s = s[7..]
   } else if strings.starts_with(s, "https://") {
     s = s[8..]
@@ -350,21 +478,69 @@ fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
       break
     }
   }
-  if slash == 0 || slash + 1 >= s.len { return "" }
-  registry := s[..slash]
-  if oci_is_exact_loopback_host(oci_authority_host(registry)) {
-    scheme = "http"
+  if slash == 0 || slash + 1 >= s.len { return .{} }
+  first_seg := s[..slash]
+  registry: str = ""
+  rest: str = ""
+  if strings.contains(first_seg, ".") || strings.contains(first_seg, ":") || first_seg == "localhost" {
+    registry = if first_seg == "docker.io" { "registry-1.docker.io" } else { first_seg }
+    rest = s[slash + 1..]
+  } else {
+    // Docker Hub 2-segment shorthand (`org/app:v1`).
+    registry = "registry-1.docker.io"
+    rest = s
   }
-  rest := s[slash + 1..]
+  reg_host := oci_authority_host(registry)
+  reg_loopback := oci_is_exact_loopback_host(reg_host)
+  if explicit_http && !reg_loopback { return .{} }
+  if reg_loopback {
+    scheme = "http"
+  } else if oci_host_resolves_private_or_metadata(reg_host) {
+    return .{}
+  }
+
+  // Split @sha256:... before :tag so `ghcr.io/org/app:v1@sha256:abc` extracts digest cleanly.
   repo := rest
   tag: str = "latest"
-  for i in 0..rest.len {
-    if rest[i] == '@' || rest[i] == ':' {
-      repo = rest[..i]
-      tag = rest[i + 1..]
-      break
+  is_digest_ref := false
+  at_pos := strings.find_byte(rest, '@') catch rest.len
+  if at_pos < rest.len {
+    is_digest_ref = true
+    before_at := rest[..at_pos]
+    last_sl := before_at.len
+    for i in 0..before_at.len {
+      if before_at[i] == '/' { last_sl = i }
+    }
+    scan_start: usize = if last_sl < before_at.len { last_sl + 1 } else { 0 }
+    col_pos := before_at.len
+    for i in scan_start..before_at.len {
+      if before_at[i] == ':' {
+        col_pos = i
+        break
+      }
+    }
+    repo = before_at[..col_pos]
+    tag = rest[at_pos + 1..]
+  } else {
+    last_sl := rest.len
+    for i in 0..rest.len {
+      if rest[i] == '/' { last_sl = i }
+    }
+    scan_start: usize = if last_sl < rest.len { last_sl + 1 } else { 0 }
+    col_pos := rest.len
+    for i in scan_start..rest.len {
+      if rest[i] == ':' {
+        col_pos = i
+        break
+      }
+    }
+    if col_pos < rest.len {
+      repo = rest[..col_pos]
+      tag = rest[col_pos + 1..]
     }
   }
+  if repo.len == 0 || tag.len == 0 { return .{} }
+
   sb := strings.Builder{}
   for c in tag {
     if c == ':' {
@@ -385,22 +561,72 @@ fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
   if auth_hdr.len > 0 {
     #push(&mhdrs, .{ name: "Authorization", value: auth_hdr })
   }
-  mresp := native_http_do("GET", man_url, mhdrs[..], "", true, 15) catch { return "" }
-  if !mresp.ok { return "" }
-  mp := json.parse_borrowed_bytes(mresp.body) catch { return "" }
+  mresp := native_http_do("GET", man_url, mhdrs[..], "", true, 15) catch { return .{} }
+  if !mresp.ok { return .{} }
+  mp := json.parse_borrowed_bytes(mresp.body) catch { return .{} }
   layers := json.object_get(mp, "layers")
-  if !json.is_array(layers) || json.count(layers) == 0 { return "" }
+  if !json.is_array(layers) || json.count(layers) == 0 { return .{} }
   dig := json.get<str>(json.at(layers, 0), "digest") catch ""
-  if !strings.starts_with(dig, "sha256:") || dig.len != 71 || !verify_is_hex64(dig[7..]) { return "" }
+  if !strings.starts_with(dig, "sha256:") || dig.len != 71 || !verify_is_hex64(dig[7..]) { return .{} }
   blob_url := strings.format("{}/blobs/{}", base, dig)
   bhdrs: [..]http.Header
   if auth_hdr.len > 0 {
     #push(&bhdrs, .{ name: "Authorization", value: auth_hdr })
   }
-  bresp := native_http_do("GET", blob_url, bhdrs[..], "", true, 15) catch { return "" }
-  if !bresp.ok { return "" }
-  if sha256_hex(bresp.body) != dig[7..] { return "" }
-  return bresp.body
+  bresp := native_http_do("GET", blob_url, bhdrs[..], "", true, 15) catch { return .{} }
+  if !bresp.ok { return .{} }
+  if sha256_hex(bresp.body) != dig[7..] { return .{} }
+  return .{
+    envelope: bresp.body,
+    scheme: scheme,
+    registry: registry,
+    repo: repo,
+    tag: tag,
+    is_digest_ref: is_digest_ref,
+    auth_hdr: auth_hdr,
+  }
+}
+
+fn fetch_remote_sig_envelope(image_ref: str) []const u8 in region {
+  return fetch_remote_sig_envelope_full(image_ref).envelope
+}
+
+fn extract_signed_payload_digest(raw: []const u8) str in region {
+  parsed := json.parse_borrowed_bytes(raw) catch { return "" }
+  payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
+  if payload_b64.len == 0 { return "" }
+  pb := base64.decode_str(payload_b64) catch { return "" }
+  pp := json.parse_borrowed_bytes(pb) catch { return "" }
+  pdig := json.get<str>(pp, "digest") catch ""
+  if strings.starts_with(pdig, "sha256:") && pdig.len == 71 && verify_is_hex64(pdig[7..]) {
+    return #clone(pdig)
+  }
+  if verify_is_hex64(pdig) {
+    return strings.format("sha256:{}", pdig)
+  }
+  return ""
+}
+
+fn verify_remote_mutable_tag_digest(rf: *const RemoteSigFetch, want_digest: str) bool in region {
+  if want_digest.len == 0 { return true }
+  accept := "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+  url := strings.format("{}://{}/v2/{}/manifests/{}", rf.scheme, rf.registry, rf.repo, rf.tag)
+  hdrs: [..]http.Header
+  #push(&hdrs, .{ name: "Accept", value: accept })
+  if rf.auth_hdr.len > 0 {
+    #push(&hdrs, .{ name: "Authorization", value: rf.auth_hdr })
+  }
+  r1 := native_http_do("HEAD", url, hdrs[..], "", true, 15) catch { return false }
+  if r1.ok {
+    dig := strings.trim(http.header(r1.raw, "Docker-Content-Digest") catch "")
+    if dig.len > 0 { return dig == want_digest }
+  }
+  r2 := native_http_do("GET", url, hdrs[..], "", true, 15) catch { return false }
+  if !r2.ok { return false }
+  dig2 := strings.trim(http.header(r2.raw, "Docker-Content-Digest") catch "")
+  if dig2.len > 0 { return dig2 == want_digest }
+  if r2.body.len == 0 { return false }
+  return strings.format("sha256:{}", sha256_hex(r2.body)) == want_digest
 }
 
 fn envelope_matches_image_ref(raw: []const u8, image_ref: str) bool in region {
@@ -423,6 +649,8 @@ pub fn verify_image_signature(workload_name: str, image_ref: str, verify_key: st
 // `verify_image_signature` with the local attestations in `draw_dir` instead of `./.draw`.
 fn verify_image_signature_in(draw_dir: str, workload_name: str, image_ref: str, verify_key: str) ImageVerifyResult in region {
   if verify_key.len == 0 { return .{ ok: true, source: "unverified" } }
+  last_err := ImageVerifyResult{}
+  has_err := false
   local_sig := strings.format("{}/{}.sig.json", draw_dir, workload_name)
   if fs.exists(local_sig) {
     empty_b: []u8
@@ -430,7 +658,8 @@ fn verify_image_signature_in(draw_dir: str, workload_name: str, image_ref: str, 
     if raw.len > 0 {
       vr := verify_draw_envelope_for_image(raw, verify_key, image_ref)
       if vr.ok { return .{ ok: true, source: local_sig } }
-      return vr
+      last_err = vr
+      has_err = true
     }
   }
   if fs.exists(draw_dir) {
@@ -438,21 +667,35 @@ fn verify_image_signature_in(draw_dir: str, workload_name: str, image_ref: str, 
     for ent in entries {
       if !strings.ends_with(ent.name, ".sig.json") { continue }
       cand := strings.format("{}/{}", draw_dir, ent.name)
+      if cand == local_sig { continue }
       empty_b: []u8
       raw := fs.read_all(cand, 2 * (1024 * 1024)) catch empty_b
       if raw.len > 0 && envelope_matches_image_ref(raw, image_ref) {
         vr := verify_draw_envelope_for_image(raw, verify_key, image_ref)
         if vr.ok { return .{ ok: true, source: cand } }
-        return vr
+        last_err = vr
+        has_err = true
       }
     }
   }
-  remote_raw := fetch_remote_sig_envelope(image_ref)
-  if remote_raw.len > 0 {
-    vr := verify_draw_envelope_for_image(remote_raw, verify_key, image_ref)
-    if vr.ok { return .{ ok: true, source: strings.format("{}.sig", image_ref) } }
+  rf := fetch_remote_sig_envelope_full(image_ref)
+  if rf.envelope.len > 0 {
+    vr := verify_draw_envelope_for_image(rf.envelope, verify_key, image_ref)
+    if vr.ok {
+      if !rf.is_digest_ref {
+        want_dig := extract_signed_payload_digest(rf.envelope)
+        if want_dig.len > 0 && !verify_remote_mutable_tag_digest(&rf, want_dig) {
+          return .{
+            ok: false,
+            error: strings.format("remote mutable tag '{}' manifest digest does not match signed attestation digest '{}'", image_ref, want_dig),
+          }
+        }
+      }
+      return .{ ok: true, source: strings.format("{}.sig", image_ref) }
+    }
     return vr
   }
+  if has_err { return last_err }
   return .{
     ok: false,
     error: strings.format("no signed draw attestation found locally ({} or {}/*.sig.json matching {}) or in OCI registry ({}.sig)", local_sig, draw_dir, image_ref, image_ref),

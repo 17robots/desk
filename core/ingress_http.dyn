@@ -25,8 +25,9 @@ fn write_all_conn(conn: *net.Connection, data: []const u8) !io.IoErr {
   try net.connection_write(conn, data)
 }
 
-fn write_http_response_ka(conn: *net.Connection, status: u16, reason: str, ctype: str, body: str, keep_alive: bool) in region {
+fn write_http_response_ka_method(conn: *net.Connection, method: str, status: u16, reason: str, ctype: str, body: str, keep_alive: bool) in region {
   conn_hdr := if keep_alive { "keep-alive" } else { "close" }
+  out_body := if method == "HEAD" { "" } else { body }
   resp := strings.format(
     "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
     status,
@@ -34,9 +35,13 @@ fn write_http_response_ka(conn: *net.Connection, status: u16, reason: str, ctype
     ctype,
     body.len,
     conn_hdr,
-    body,
+    out_body,
   )
   io.write_str(net.connection_writer(conn), resp) catch {}
+}
+
+fn write_http_response_ka(conn: *net.Connection, status: u16, reason: str, ctype: str, body: str, keep_alive: bool) in region {
+  write_http_response_ka_method(conn, "", status, reason, ctype, body, keep_alive)
 }
 
 fn write_http_response(conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) in region {
@@ -52,6 +57,8 @@ fn write_503_capacity_and_close(client: *net.Connection) {
 const IngressRecvBufSize: usize = 65536
 const IngressWorkerArenaInitSize: usize = 128 * 1024
 const IngressMaxKeepAliveReqs: usize = 1000
+const MaxIngressHeaderDurationNs: i64 = 15 * time.Second
+const MaxIngressBodyBytes: usize = 64 * 1024 * 1024
 
 // Reusable per-worker 64 KiB receive buffer pool so ingress worker
 // threads avoid per-connection receive buffer allocations.
@@ -217,14 +224,171 @@ fn is_valid_single_chunked_te(val: str) bool {
   return count == 1
 }
 
-fn find_header_end(buf: []const u8) usize {
+fn find_header_end_from(buf: []const u8, start: usize) usize {
   if buf.len < 4 { return 0 }
-  for i in 0..(buf.len - 3) {
+  i := start
+  if i > buf.len - 3 { return 0 }
+  for i < buf.len - 3 {
     if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
       return i + 4
     }
+    i += 1
   }
   return 0
+}
+
+fn find_header_end(buf: []const u8) usize {
+  return find_header_end_from(buf, 0)
+}
+
+fn decode_path_pct_dot_or_slash(s: str, pos: usize) u8 {
+  if pos + 2 >= s.len || s[pos] != '%' { return 0 }
+  a := s[pos + 1]
+  b := s[pos + 2]
+  if a == '2' && (b == 'e' || b == 'E') { return '.' }
+  if a == '2' && (b == 'f' || b == 'F') { return '/' }
+  return 0
+}
+
+// Normalizes an HTTP request path for route prefix matching into `dst` (no heap allocation):
+// strips `?query` and `#fragment`, decodes `%2e`/`%2f`, collapses `//`, resolves `/./` and `/../`.
+fn normalize_http_path_into(raw_path: str, dst: []u8) str {
+  if dst.len == 0 { return "/" }
+  end := raw_path.len
+  for i in 0..raw_path.len {
+    if raw_path[i] == '?' || raw_path[i] == '#' {
+      end = i
+      break
+    }
+  }
+  s := raw_path[..end]
+  if s.len == 0 {
+    dst[0] = '/'
+    return #cast(str, dst[..1])
+  }
+
+  // Track segment start positions in `dst` so `/../` can pop cleanly.
+  seg_starts: [256]usize
+  seg_count: usize = 0
+  out_len: usize = 0
+  trailing_slash := false
+
+  i: usize = 0
+  for i < s.len {
+    // Skip any leading or repeated '/' (including %2f/%2F).
+    for i < s.len {
+      if s[i] == '/' {
+        i += 1
+        trailing_slash = true
+      } else if decode_path_pct_dot_or_slash(s, i) == '/' {
+        i += 3
+        trailing_slash = true
+      } else {
+        break
+      }
+    }
+    if i >= s.len { break }
+    trailing_slash = false
+
+    // Read one segment until next '/' or %2f/%2F, decoding %2e/%2E into a temp buffer.
+    seg_buf: [512]u8
+    seg_len: usize = 0
+    seg_overflow := false
+    seg_start_i := i
+    for i < s.len {
+      if s[i] == '/' {
+        trailing_slash = true
+        break
+      }
+      dec := decode_path_pct_dot_or_slash(s, i)
+      if dec == '/' {
+        trailing_slash = true
+        break
+      }
+      if dec == '.' {
+        if seg_len < seg_buf.len {
+          seg_buf[seg_len] = '.'
+          seg_len += 1
+        } else {
+          seg_overflow = true
+        }
+        i += 3
+      } else {
+        if seg_len < seg_buf.len {
+          seg_buf[seg_len] = s[i]
+          seg_len += 1
+        } else {
+          seg_overflow = true
+        }
+        i += 1
+      }
+    }
+
+    if !seg_overflow && seg_len == 1 && seg_buf[0] == '.' {
+      continue
+    }
+    if !seg_overflow && seg_len == 2 && seg_buf[0] == '.' && seg_buf[1] == '.' {
+      if seg_count > 0 {
+        seg_count -= 1
+        out_len = seg_starts[seg_count]
+      }
+      continue
+    }
+
+    // Append '/' + segment to `dst`.
+    if seg_count < seg_starts.len {
+      seg_starts[seg_count] = out_len
+      seg_count += 1
+    }
+    if out_len < dst.len {
+      dst[out_len] = '/'
+      out_len += 1
+    }
+    if !seg_overflow {
+      for k in 0..seg_len {
+        if out_len < dst.len {
+          dst[out_len] = seg_buf[k]
+          out_len += 1
+        }
+      }
+    } else {
+      // Very long segment (>512 bytes): stream directly from raw input.
+      j := seg_start_i
+      for j < i {
+        dec := decode_path_pct_dot_or_slash(s, j)
+        if dec == '.' {
+          if out_len < dst.len {
+            dst[out_len] = '.'
+            out_len += 1
+          }
+          j += 3
+        } else {
+          if out_len < dst.len {
+            dst[out_len] = s[j]
+            out_len += 1
+          }
+          j += 1
+        }
+      }
+    }
+  }
+
+  if out_len == 0 {
+    dst[0] = '/'
+    return #cast(str, dst[..1])
+  }
+  if trailing_slash && out_len < dst.len {
+    dst[out_len] = '/'
+    out_len += 1
+  }
+  return #cast(str, dst[..out_len])
+}
+
+pub fn normalize_http_path(raw_path: str) str in region {
+  cap := raw_path.len + 2
+  if cap < 16 { cap = 16 }
+  buf := #alloc([]u8, cap)
+  return normalize_http_path_into(raw_path, buf)
 }
 
 fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
@@ -268,7 +432,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
 
   path := target
   for i in 0..target.len {
-    if target[i] == '?' {
+    if target[i] == '?' || target[i] == '#' {
       path = target[..i]
       break
     }
@@ -281,7 +445,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   has_te := false
   has_cl := false
   content_len: usize = 0
-  conn_close := is_http10
+  conn_close := false
   conn_ka := false
 
   pos := line_end + 2
@@ -337,6 +501,10 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     }
   }
 
+  // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header.
+  if is_http11 && (!has_host || host.len == 0) { return .{ ok: false } }
+  if !is_http11 && host.len == 0 { host = "localhost" }
+
   // RFC 9112 §6.3: reject messages containing both Transfer-Encoding and Content-Length.
   if has_te && has_cl { return .{ ok: false } }
 
@@ -349,7 +517,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     host: host,
     is_upgrade: is_upgrade,
     is_chunked: has_te,
-    keep_alive: !is_upgrade && (!conn_close || (is_http10 && conn_ka)),
+    keep_alive: !is_upgrade && !conn_close && (!is_http10 || conn_ka),
     content_length: content_len,
     hdr_end: hdr_end,
   }
@@ -377,7 +545,109 @@ fn token_in_list_icase(list: []const str, name: str) bool {
   return false
 }
 
-fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 in region {
+// Headers that MUST NEVER be stripped via client-supplied `Connection:` hop-by-hop nomination
+// (prevents CL.0 / TE.0 request smuggling and end-to-end header stripping).
+fn is_protected_end_to_end_header(name: str) bool {
+  return strings.equal_ascii_fold(name, "Content-Length") ||
+    strings.equal_ascii_fold(name, "Transfer-Encoding") ||
+    strings.equal_ascii_fold(name, "Host") ||
+    strings.equal_ascii_fold(name, "Content-Type") ||
+    strings.equal_ascii_fold(name, "Authorization") ||
+    strings.equal_ascii_fold(name, "Cookie") ||
+    strings.equal_ascii_fold(name, "Expect") ||
+    strings.equal_ascii_fold(name, "Range") ||
+    strings.equal_ascii_fold(name, "Upgrade") ||
+    strings.equal_ascii_fold(name, "Sec-WebSocket-Key") ||
+    strings.equal_ascii_fold(name, "Sec-WebSocket-Version") ||
+    strings.equal_ascii_fold(name, "Sec-WebSocket-Protocol") ||
+    strings.equal_ascii_fold(name, "Sec-WebSocket-Extensions")
+}
+
+fn peer_ip_text(fd: isize) str in region {
+  addr := socket.Address{}
+  socket.peer_address(fd, &addr) catch { return "" }
+  ip := socket.address_ip(&addr)
+  if ip.length == 4 {
+    return strings.format("{}.{}.{}.{}", ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3])
+  }
+  if ip.length == 16 {
+    mapped := true
+    for i in 0..10 {
+      if ip.bytes[i] != 0 {
+        mapped = false
+        break
+      }
+    }
+    if mapped && ip.bytes[10] == 0xff && ip.bytes[11] == 0xff {
+      return strings.format("{}.{}.{}.{}", ip.bytes[12], ip.bytes[13], ip.bytes[14], ip.bytes[15])
+    }
+    hex := "0123456789abcdef"
+    b := strings.Builder{}
+    for g in 0..8 {
+      if g > 0 { strings.push_byte(&b, ':') }
+      hi := ip.bytes[g * 2]
+      lo := ip.bytes[g * 2 + 1]
+      strings.push_byte(&b, hex[hi >> 4])
+      strings.push_byte(&b, hex[hi & 0x0f])
+      strings.push_byte(&b, hex[lo >> 4])
+      strings.push_byte(&b, hex[lo & 0x0f])
+    }
+    return strings.text(&b)
+  }
+  return ""
+}
+
+// Rewrites an upstream HTTP response header block (`hdrs` ending with `\r\n\r\n`) so any
+// `Connection:` header is replaced with `Connection: close`.
+fn rewrite_resp_headers_close(hdrs: []const u8) []const u8 in region {
+  if hdrs.len < 4 { return hdrs }
+  inner := hdrs[..hdrs.len - 2]
+  b := strings.Builder{}
+  line_end: usize = 0
+  for line_end + 1 < inner.len {
+    if inner[line_end] == '\r' && inner[line_end + 1] == '\n' { break }
+    line_end += 1
+  }
+  strings.push_bytes(&b, inner[..line_end])
+  strings.push(&b, "\r\n")
+  pos := line_end + 2
+  for pos < inner.len {
+    le := pos
+    for le + 1 < inner.len {
+      if inner[le] == '\r' && inner[le + 1] == '\n' { break }
+      le += 1
+    }
+    line := inner[pos..le]
+    pos = le + 2
+    if line.len == 0 { continue }
+    colon: usize = line.len
+    for i in 0..line.len {
+      if line[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < line.len {
+      name := trim_http_ows(#cast(str, line[..colon]))
+      if strings.equal_ascii_fold(name, "Connection") || strings.equal_ascii_fold(name, "Keep-Alive") {
+        continue
+      }
+    }
+    strings.push_bytes(&b, line)
+    strings.push(&b, "\r\n")
+  }
+  strings.push(&b, "Connection: close\r\n\r\n")
+  return strings.bytes(&b)
+}
+
+fn build_forwarded_headers_full(
+  raw: []const u8,
+  parsed: *const ParsedRawHttpReq,
+  proto: str,
+  keep_alive: bool,
+  peer_ip: str,
+  trust_proxy: bool,
+) []const u8 in region {
   hdrs := raw[..parsed.hdr_end - 2]
   b := strings.Builder{}
   line_end: usize = 0
@@ -388,7 +658,8 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
   strings.push_bytes(&b, hdrs[..line_end])
   strings.push(&b, "\r\n")
 
-  // First pass: collect hop-by-hop header names nominated in any Connection header.
+  // First pass: collect hop-by-hop header names nominated in any Connection header,
+  // refusing to strip framing or protected end-to-end headers.
   conn_tokens: [..]str
   scan := line_end + 2
   for scan < hdrs.len {
@@ -416,7 +687,7 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
           te := tp
           for te < val.len && val[te] != ',' { te += 1 }
           tok := trim_http_ows(val[tp..te])
-          if tok.len > 0 && !strings.equal_ascii_fold(tok, "close") && !strings.equal_ascii_fold(tok, "keep-alive") {
+          if tok.len > 0 && !strings.equal_ascii_fold(tok, "close") && !strings.equal_ascii_fold(tok, "keep-alive") && !is_protected_end_to_end_header(tok) {
             if !parsed.is_upgrade || !strings.equal_ascii_fold(tok, "upgrade") {
               #push(&conn_tokens, tok)
             }
@@ -426,6 +697,10 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
       }
     }
   }
+
+  xff_accum := strings.Builder{}
+  has_xff := false
+  has_xri := false
 
   pos := line_end + 2
   for pos < hdrs.len {
@@ -448,7 +723,22 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
       name := trim_http_ows(#cast(str, line[..colon]))
       if is_standard_hop_by_hop(name, parsed.is_upgrade) { continue }
       if strings.equal_ascii_fold(name, "X-Forwarded-Proto") || strings.equal_ascii_fold(name, "X-Forwarded-Host") { continue }
-      if token_in_list_icase(conn_tokens[..], name) { continue }
+      if strings.equal_ascii_fold(name, "X-Forwarded-For") {
+        if trust_proxy {
+          val := trim_http_ows(#cast(str, line[colon + 1..]))
+          if val.len > 0 {
+            if has_xff { strings.push(&xff_accum, ", ") }
+            strings.push(&xff_accum, val)
+            has_xff = true
+          }
+        }
+        continue
+      }
+      if strings.equal_ascii_fold(name, "X-Real-IP") {
+        if !trust_proxy { continue }
+        has_xri = true
+      }
+      if !is_protected_end_to_end_header(name) && token_in_list_icase(conn_tokens[..], name) { continue }
     }
     strings.push_bytes(&b, line)
     strings.push(&b, "\r\n")
@@ -460,7 +750,28 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
       strings.push(&b, "Connection: close\r\n")
     }
   }
+  if trust_proxy {
+    if has_xff || peer_ip.len > 0 {
+      if has_xff && peer_ip.len > 0 {
+        strings.push_format(&b, "X-Forwarded-For: {}, {}\r\n", strings.text(&xff_accum), peer_ip)
+      } else if has_xff {
+        strings.push_format(&b, "X-Forwarded-For: {}\r\n", strings.text(&xff_accum))
+      } else {
+        strings.push_format(&b, "X-Forwarded-For: {}\r\n", peer_ip)
+      }
+    }
+    if !has_xri && peer_ip.len > 0 {
+      strings.push_format(&b, "X-Real-IP: {}\r\n", peer_ip)
+    }
+  } else if peer_ip.len > 0 {
+    strings.push_format(&b, "X-Forwarded-For: {}\r\n", peer_ip)
+    strings.push_format(&b, "X-Real-IP: {}\r\n", peer_ip)
+  }
   strings.push_format(&b, "X-Forwarded-Proto: {}\r\n", proto)
   strings.push_format(&b, "X-Forwarded-Host: {}\r\n\r\n", parsed.host)
   return strings.bytes(&b)
+}
+
+fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 in region {
+  return build_forwarded_headers_full(raw, parsed, proto, keep_alive, "", false)
 }

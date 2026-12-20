@@ -157,9 +157,27 @@ fn compute_workload_template_hash(w: *const WorkloadSpec) str in region {
   sha256.update(&st, format_u64_into(nb[..], w.health.port))
   sha256.update(&st, ":")
   sha256.update(&st, w.health.path)
+  if w.health.kind != .None {
+    sha256.update(&st, ":")
+    sha256.update(&st, format_u64_into(nb[..], w.health.interval_ns))
+    sha256.update(&st, ":")
+    sha256.update(&st, format_u64_into(nb[..], w.health.timeout_ns))
+    sha256.update(&st, ":")
+    sha256.update(&st, format_u64_into(nb[..], w.health.unhealthy_after))
+  }
   for arg in w.health.cmd {
     sha256.update(&st, "\npcmd=")
     sha256.update(&st, arg)
+  }
+  if w.verify_key.len > 0 {
+    sha256.update(&st, "\nvkey=")
+    sha256.update(&st, w.verify_key)
+  }
+  for lbl in w.labels {
+    sha256.update(&st, "\nlabel:")
+    sha256.update(&st, lbl.key)
+    sha256.update(&st, "=")
+    sha256.update(&st, lbl.value)
   }
   if w.ingress.enabled {
     sha256.update(&st, "\ningress:")
@@ -197,6 +215,15 @@ fn clone_shallow_val(src: *const dcf.Value) *dcf.Value in region {
   return clone_dcf_node_shallow(src)
 }
 
+fn table_has_key(tbl: *const dcf.Value, key: str) bool {
+  it := tbl.first
+  for it != nil {
+    if it.key == key { return true }
+    it = it.next
+  }
+  return false
+}
+
 fn build_cr_spec_dcf(item: *const dcf.Value) str in region {
   explicit := dcf.get(item, "spec")
   has_flat := false
@@ -219,16 +246,18 @@ fn build_cr_spec_dcf(item: *const dcf.Value) str in region {
   if dcf.kind(explicit) == .Table {
     m := explicit.first
     for m != nil {
-      copy := clone_shallow_val(m)
-      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
-      tbl.last = copy
-      tbl.count += 1
+      if m.key.len == 0 || !table_has_key(tbl, m.key) {
+        copy := clone_shallow_val(m)
+        if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+        tbl.last = copy
+        tbl.count += 1
+      }
       m = m.next
     }
   }
   c = item.first
   for c != nil {
-    if c.key.len > 0 && !is_reserved_cr_key(c.key) {
+    if c.key.len > 0 && !is_reserved_cr_key(c.key) && !table_has_key(tbl, c.key) {
       copy := clone_shallow_val(c)
       if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
       tbl.last = copy
@@ -329,6 +358,10 @@ fn decode_workload_item(item: *const dcf.Value, default_name: str, default_ns: s
   wvols := decode_volumes(dcf.get(item, "volumes"), &vol_problem)
   files_problem: str = ""
   wfiles := decode_config_files(dcf.get(item, "files"), &files_problem)
+  probe_problem: str = ""
+  whealth := decode_probe(dcf.get(item, "health"), primary_port, &probe_problem)
+  ingress_problem: str = ""
+  wingress := decode_ingress(dcf.get(item, "ingress"), primary_port, &ingress_problem)
 
   w := WorkloadSpec{
     name: wname,
@@ -357,32 +390,17 @@ fn decode_workload_item(item: *const dcf.Value, default_name: str, default_ns: s
     security: sec_spec,
     volumes: wvols,
     files: wfiles,
-    health: decode_probe(dcf.get(item, "health"), primary_port),
+    health: whealth,
     scale: sc,
     min_available: val_u32(dcf.get(item, "min_available"), 0),
     rollout: decode_rollout(dcf.get(item, "rollout")),
     schedules: decode_schedules(dcf.get(item, "schedules")),
-    ingress: decode_ingress(dcf.get(item, "ingress"), primary_port),
+    ingress: wingress,
     canary: can_spec,
     verify_key: vkey,
     allow_from: decode_string_list(dcf.get(item, "allow_from")),
     labels: decode_kv_map(dcf.get(item, "labels")),
     canonical_dcf: dcf.format_value(item),
-  }
-
-  // Ensure canonical_dcf is always self-contained (including inferred `name` & `namespace` from keyed `workloads { ... }`!)
-  has_name_field := dcf.kind(dcf.get(item, "name")) == .String
-  has_ns_field := dcf.kind(dcf.get(item, "namespace")) == .String
-  if !has_name_field || (!has_ns_field && w.namespace != "default") {
-    cb := strings.Builder{}
-    if !has_name_field {
-      strings.push_format(&cb, "name = {}\n", dcf_quote_str(w.name))
-    }
-    if !has_ns_field && w.namespace != "default" {
-      strings.push_format(&cb, "namespace = {}\n", dcf_quote_str(w.namespace))
-    }
-    strings.push(&cb, w.canonical_dcf)
-    w.canonical_dcf = strings.text(&cb)
   }
 
   // Zero-duplication handoff: derive OCI `image` from draw-emitted `env` (`IMAGE_DIGEST` when pushed, else `IMAGE`)
@@ -412,6 +430,34 @@ fn decode_workload_item(item: *const dcf.Value, default_name: str, default_ns: s
     }
   }
 
+  // Ensure canonical_dcf is always self-contained (including inferred `name`, `namespace`,
+  // inherited `verify_key`, and inherited `network` from cluster-level settings!).
+  has_name_field := dcf.kind(dcf.get(item, "name")) == .String
+  has_ns_field := dcf.kind(dcf.get(item, "namespace")) == .String
+  has_vkey_field := dcf.kind(dcf.get(item, "verify_key")) == .String
+  has_net_field := dcf.kind(dcf.get(item, "network")) == .String
+  need_name := !has_name_field
+  need_ns := !has_ns_field && w.namespace != "default"
+  need_vkey := !has_vkey_field && w.verify_key.len > 0
+  need_net := !has_net_field && w.network.len > 0
+  if need_name || need_ns || need_vkey || need_net {
+    cb := strings.Builder{}
+    if need_name {
+      strings.push_format(&cb, "name = {}\n", dcf_quote_str(w.name))
+    }
+    if need_ns {
+      strings.push_format(&cb, "namespace = {}\n", dcf_quote_str(w.namespace))
+    }
+    if need_vkey {
+      strings.push_format(&cb, "verify_key = {}\n", dcf_quote_str(w.verify_key))
+    }
+    if need_net {
+      strings.push_format(&cb, "network = {}\n", dcf_quote_str(w.network))
+    }
+    strings.push(&cb, w.canonical_dcf)
+    w.canonical_dcf = strings.text(&cb)
+  }
+
   // Semantic checks beyond structural DCF schema:
   if w.memory_bytes > MaxSizeBytes {
     return strings.format("workload '{}/{}': resources.memory is too large (at most {} bytes)", w.namespace, w.name, MaxSizeBytes)
@@ -421,6 +467,15 @@ fn decode_workload_item(item: *const dcf.Value, default_name: str, default_ns: s
   }
   if files_problem.len > 0 {
     return strings.format("workload '{}/{}': {}", w.namespace, w.name, files_problem)
+  }
+  if probe_problem.len > 0 {
+    return strings.format("workload '{}/{}': {}", w.namespace, w.name, probe_problem)
+  }
+  if ingress_problem.len > 0 {
+    return strings.format("workload '{}/{}': {}", w.namespace, w.name, ingress_problem)
+  }
+  if w.scale.enabled && w.scale.min > w.scale.max {
+    return strings.format("workload '{}/{}': scale.min ({}) must not exceed scale.max ({})", w.namespace, w.name, w.scale.min, w.scale.max)
   }
   files_err := config_files_workload_problem(w.files, w.runtime, w.security.sandbox, w.volumes)
   if files_err.len > 0 {
@@ -447,16 +502,34 @@ fn decode_workload_item(item: *const dcf.Value, default_name: str, default_ns: s
   if w.init_cmd.len > 0 && w.init_cmd[0].len == 0 {
     return strings.format("workload '{}/{}': the first 'init_cmd' element (the program) must not be empty", w.namespace, w.name)
   }
-  for p in w.ports {
+  for pi in 0..w.ports.len {
+    p := &w.ports[pi]
     if p.bind.len > 0 && !is_valid_bind_address(p.bind) {
       return strings.format("workload '{}/{}': port '{}' has an invalid bind address '{}' (use an IPv4 address such as 0.0.0.0 or 10.0.0.5)", w.namespace, w.name, p.name, p.bind)
     }
     if p.protocol.len > 0 && p.protocol != PortProtocolTcp && p.protocol != PortProtocolUdp {
       return strings.format("workload '{}/{}': port '{}' has an unknown protocol '{}' (use \"tcp\" or \"udp\")", w.namespace, w.name, p.name, p.protocol)
     }
+    for pj in 0..pi {
+      if w.ports[pj].name == p.name {
+        return strings.format("workload '{}/{}': duplicate port name '{}'", w.namespace, w.name, p.name)
+      }
+      if w.ports[pj].port == p.port && port_is_udp(&w.ports[pj]) == port_is_udp(p) {
+        proto := if port_is_udp(p) { "udp" } else { "tcp" }
+        return strings.format("workload '{}/{}': duplicate {} port {}", w.namespace, w.name, proto, p.port)
+      }
+    }
   }
   if w.health.kind == .Http && !is_valid_probe_path(w.health.path) {
     return strings.format("workload '{}/{}': HTTP health probe path '{}' must start with '/' and contain no whitespace, '#' or control characters", w.namespace, w.name, printable_name(w.health.path))
+  }
+  if w.health.kind == .Exec && (w.health.cmd.len == 0 || w.health.cmd[0].len == 0) {
+    return strings.format("workload '{}/{}': exec health probe 'cmd' must have a non-empty program", w.namespace, w.name)
+  }
+  for sched in w.schedules {
+    if sched.cmd.len == 0 || sched.cmd[0].len == 0 {
+      return strings.format("workload '{}/{}': schedule '{}' 'cmd' must have a non-empty program", w.namespace, w.name, printable_name(sched.name))
+    }
   }
   if w.health.kind == .Http || w.health.kind == .Tcp {
     probe_kind := if w.health.kind == .Http { "http" } else { "tcp" }
@@ -468,6 +541,9 @@ fn decode_workload_item(item: *const dcf.Value, default_name: str, default_ns: s
     }
   }
   if w.ingress.enabled {
+    if w.ingress.path.len == 0 || w.ingress.path[0] != '/' {
+      return strings.format("workload '{}/{}': ingress.path '{}' must start with '/'", w.namespace, w.name, printable_name(w.ingress.path))
+    }
     if w.ingress.port == 0 && w.ports.len > 0 && primary_tcp_port(w.ports) == 0 {
       return strings.format("workload '{}/{}': HTTP ingress needs a TCP port, but every port in 'ports' is UDP; add a TCP port or remove 'ingress'", w.namespace, w.name)
     }
@@ -523,12 +599,15 @@ fn decode_resource_item(item: *const dcf.Value, map_key: str, default_ns: str, r
   key_kind: str = ""
   key_name: str = map_key
   if map_key.len > 0 {
+    last_dot := map_key.len
     for i in 0..map_key.len {
-      if map_key[i] == '.' && i > 0 && i + 1 < map_key.len {
-        key_kind = map_key[..i]
-        key_name = map_key[i + 1..]
-        break
+      if map_key[i] == '.' {
+        last_dot = i
       }
+    }
+    if last_dot > 0 && last_dot + 1 < map_key.len {
+      key_kind = map_key[..last_dot]
+      key_name = map_key[last_dot + 1..]
     }
   }
   rkind := val_str(dcf.get(item, "kind"), key_kind)
@@ -721,13 +800,15 @@ fn decode_cluster_value(root: *const dcf.Value, standalone: bool) LoadResult in 
   for w in workloads_list[..] {
     if w.namespace != "default" { push_unique_ns(&ns_list, w.namespace) }
   }
-  // Apply namespace quota `max_pids` ceiling to workloads in that namespace automatically.
+  // Apply namespace quota `max_pids` ceiling to workloads in that namespace automatically,
+  // and emit it into `canonical_dcf` so remote worker agents enforce the ceiling too.
   for i in 0..workloads_list.len {
     w := &workloads_list[i]
     for q in cluster.quotas {
       if q.namespace == w.namespace && q.max_pids > 0 {
         if w.security.pids_limit == 0 || w.security.pids_limit > q.max_pids {
           w.security.pids_limit = q.max_pids
+          w.canonical_dcf = set_workload_security_pids_limit_dcf(w.canonical_dcf, q.max_pids)
           w.spec_hash = compute_workload_template_hash(w)
         }
       }
@@ -831,10 +912,66 @@ pub fn check_namespace_quotas(cluster: *const ClusterSpec) str in region {
       return strings.format("quota exceeded in namespace '{}': total memory is too large to count > max_memory={} MiB", q.namespace, q.max_memory_bytes / (1024 * 1024))
     }
     if q.max_memory_bytes > 0 && total_mem > q.max_memory_bytes {
-      return strings.format("quota exceeded in namespace '{}': {} MiB memory > max_memory={} MiB", q.namespace, total_mem / (1024 * 1024), q.max_memory_bytes / (1024 * 1024))
+      const MiB: u64 = 1024 * 1024
+      total_mib := total_mem / MiB + (if total_mem % MiB != 0 { 1 } else { 0 })
+      max_mib := q.max_memory_bytes / MiB
+      if total_mib <= max_mib {
+        return strings.format("quota exceeded in namespace '{}': {} bytes memory > max_memory={} bytes", q.namespace, total_mem, q.max_memory_bytes)
+      }
+      return strings.format("quota exceeded in namespace '{}': {} MiB memory > max_memory={} MiB", q.namespace, total_mib, max_mib)
     }
   }
   return ""
+}
+
+fn set_workload_security_pids_limit_dcf(src: str, pids_limit: u32) str in region {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(src, &problem) catch { return src }
+  if dcf.kind(root) != .Table { return src }
+
+  pv := #alloc(dcf.Value)
+  pv.* = .{
+    kind: .Integer,
+    key: "pids_limit",
+    magnitude: pids_limit,
+    text: strings.format("{}", pids_limit),
+  }
+
+  new_root := clone_dcf_container_empty(root)
+  has_sec := false
+  c := root.first
+  for c != nil {
+    if c.key == "security" && dcf.kind(c) == .Table {
+      has_sec = true
+      new_sec := clone_dcf_container_empty(c)
+      replaced := false
+      sc := c.first
+      for sc != nil {
+        if sc.key == "pids_limit" {
+          if !replaced {
+            append_child(new_sec, pv)
+            replaced = true
+          }
+        } else {
+          append_child(new_sec, clone_dcf_node_shallow(sc))
+        }
+        sc = sc.next
+      }
+      if !replaced { append_child(new_sec, pv) }
+      append_child(new_root, new_sec)
+    } else {
+      append_child(new_root, clone_dcf_node_shallow(c))
+    }
+    c = c.next
+  }
+  if !has_sec {
+    sec_tbl := #alloc(dcf.Value)
+    sec_tbl.* = .{ kind: .Table, key: "security" }
+    append_child(sec_tbl, pv)
+    append_child(new_root, sec_tbl)
+  }
+  return dcf.format_value(new_root)
 }
 
 pub struct WorkloadLoadResult {
@@ -846,8 +983,30 @@ pub struct WorkloadLoadResult {
 // Parses a standalone workload DCF document (used by worker agents receiving assignments).
 // Assignments are stored (or operator-generated) workloads, so names are not re-validated here.
 pub fn parse_workload_source(source: str) WorkloadLoadResult in region {
+  // First verify `source` is a self-contained balanced DCF table so it cannot break out
+  // of the synthetic `workloads = [{ ... }]` wrapper to inject extra workloads or cluster keys.
+  problem: dcf.Problem
+  direct := dcf.parse_tree(source, &problem) catch {
+    return .{ ok: false, error: dcf.describe(&problem) }
+  }
+  if dcf.kind(direct) != .Table {
+    return .{ ok: false, error: "workload source must be a DCF table" }
+  }
   wrapped := strings.format("name = agent\nworkloads = [\n{{\n{}\n}}\n]\n", source)
   loaded := parse_stored_source(wrapped, "assignment.dcf", true)
   if !loaded.ok || loaded.cluster.workloads.len == 0 { return .{ ok: false, error: loaded.error } }
+  if loaded.cluster.workloads.len != 1 ||
+    loaded.cluster.name != "agent" ||
+    loaded.cluster.resources.len != 0 ||
+    loaded.cluster.volumes.len != 0 ||
+    loaded.cluster.network_policies.len != 0 ||
+    loaded.cluster.quotas.len != 0 ||
+    loaded.cluster.policies.enabled ||
+    loaded.cluster.gitops.enabled ||
+    loaded.cluster.verify_key.len != 0 ||
+    loaded.cluster.oci_network.len != 0 ||
+    loaded.cluster.networks.len != 0 {
+    return .{ ok: false, error: "workload source must contain exactly one workload table and no cluster-level keys" }
+  }
   return .{ workload: loaded.cluster.workloads[0], ok: true }
 }

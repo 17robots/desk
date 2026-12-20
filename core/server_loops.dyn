@@ -11,6 +11,7 @@ use sq "vendor/sqlite"
 // `cp_commit_change`. Inspects stored assignment `workload_dcf` directly so external operators are
 // never re-invoked on background ticks.
 fn cp_check_dial_secret_rotations(cp: *ControlPlane) usize in region out {
+  plan_ver := ha_current_placements_ver(&cp.ha)
   assigns := locked_list_assignments(cp)
   if assigns.len == 0 { return 0 }
   workloads := workloads_of_assignments(assigns)
@@ -70,6 +71,8 @@ fn cp_check_dial_secret_rotations(cp: *ControlPlane) usize in region out {
     fp_updates: fp_updates[..],
     events: events[..],
     audits: audits[..],
+    expected_placements_ver: plan_ver,
+    has_expected_placements_ver: true,
   }
   if cp_commit_change(cp, &plan, nil) != ChangeKept { return 0 }
   return rolled
@@ -311,6 +314,7 @@ fn cp_health_loop(cp: *ControlPlane) {
           if ha_apply_sync_batch_locked(&cp.ha, cp.store, &sync_batch) {
             cp_bump_version_locked(cp)
           }
+          if sync_batch.ok && sync_batch.has_revoked { cp_note_revoked_sync(cp, now_unix_secs()) }
           cp_refresh_revoked_locked(cp, false)
           sq.checkin(&cp.lock)
         }
@@ -336,6 +340,9 @@ fn cp_health_loop(cp: *ControlPlane) {
         prune_events(cp.store, EventKeepCount, keep_after)
         sq.checkin(&cp.lock)
       }
+      if tick % 5 == 0 {
+        cp_sweep_log_streams(cp)
+      }
       if is_leader {
         cp_check_rollout(cp)
         // Rescheduling fences and attaches the volumes the new placements need before it writes
@@ -344,7 +351,6 @@ fn cp_health_loop(cp: *ControlPlane) {
         sq.checkout(&cp.lock)
         node_ttl := cp.cloud_cfg.node_ttl_secs
         was_reheal := cp.reheal_pending
-        otlp_ep := cp.otlp_endpoint
         sq.checkin(&cp.lock)
         healed := heal_failed_nodes_once_ha(cp.store, &cp.ha, &vl, node_ttl)
         changed := healed > 0
@@ -372,7 +378,26 @@ fn cp_health_loop(cp: *ControlPlane) {
             console.println("desk server: dial:// secret rotation triggered rolling restart on {} workload(s)", rolled)
           }
         }
-        if otlp_ep.len > 0 && (tick == 2 || tick % 15 == 0) {
+      }
+    }
+  }
+}
+
+// Runs slow external observability network I/O (federation cell probing and OTLP metric push) on
+// its own background thread so slow/unreachable external endpoints never block HA leader renewal,
+// Postgres revocation sync, or node failover in `cp_health_loop`.
+fn cp_obs_loop(cp: *ControlPlane) {
+  tick: u64 = 0
+  for {
+    time.sleep(1 * time.Second)
+    tick += 1
+    region obs_mem {
+      if cp.has_federation && (tick == 1 || tick % 5 == 0) {
+        _ = cp_refresh_federation_cache(cp)
+      }
+      if cp.otlp_endpoint.len > 0 && (tick == 2 || tick % 15 == 0) {
+        leader := !cp.ha.enabled || ha_is_leader(&cp.ha)
+        if leader {
           nodes := locked_list_nodes(cp)
           ready_n: usize = 0
           for n in nodes {
@@ -384,11 +409,8 @@ fn cp_health_loop(cp: *ControlPlane) {
             if a.healthy { healthy_a += 1 }
           }
           rev := locked_latest_revision(cp)
-          _ = push_otlp_metrics(otlp_ep, rev.cluster_name, nodes.len, ready_n, assigns.len, healthy_a, rev.id)
+          _ = push_otlp_metrics(cp.otlp_endpoint, rev.cluster_name, nodes.len, ready_n, assigns.len, healthy_a, rev.id)
         }
-      }
-      if cp.has_federation && (tick == 1 || tick % 5 == 0) {
-        _ = cp_refresh_federation_cache(cp)
       }
     }
   }

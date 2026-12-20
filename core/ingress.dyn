@@ -126,15 +126,21 @@ fn path_prefix_matches(req_path: str, route_path: str) bool {
   return req_path[route_path.len] == '/'
 }
 
-// Matches incoming Host + request target path using longest-prefix matching.
+// Matches incoming Host + request target path using exact-host precedence then longest-prefix matching.
 pub fn match_ingress_route(routes: []const IngressRoute, req_host: str, req_path: str) *const IngressRoute {
+  norm_buf: [4096]u8
+  norm_path := if req_path.len <= norm_buf.len { normalize_http_path_into(req_path, norm_buf[..]) } else { req_path }
   best: *const IngressRoute = nil
+  best_exact := false
   best_len: usize = 0
   for i in 0..routes.len {
     r := &routes[i]
     if !host_matches_route(r.host, req_host) { continue }
-    if path_prefix_matches(req_path, r.path) && r.path.len >= best_len {
+    if !path_prefix_matches(norm_path, r.path) { continue }
+    is_exact := r.host != "*"
+    if best == nil || (is_exact && !best_exact) || (is_exact == best_exact && r.path.len >= best_len) {
       best = r
+      best_exact = is_exact
       best_len = r.path.len
     }
   }
@@ -186,6 +192,25 @@ fn proxy_stream_to_endpoints_ka(
   pool: *UpstreamConnPool,
   client_wants_ka: bool,
 ) ProxyStreamResult in region {
+  return proxy_stream_to_endpoints_ka_trust(client, raw_req, parsed, endpoints, wl_ns, wl_name, pool, client_wants_ka, false)
+}
+
+fn proxy_stream_to_endpoints_ka_trust(
+  client: *net.Connection,
+  raw_req: []const u8,
+  parsed: *const ParsedRawHttpReq,
+  endpoints: []const RemoteEndpoint,
+  wl_ns: str,
+  wl_name: str,
+  pool: *UpstreamConnPool,
+  client_wants_ka: bool,
+  trust_proxy: bool,
+) ProxyStreamResult in region {
+  if !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length > MaxIngressBodyBytes {
+    write_http_response_ka_method(client, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+    return .{ status: 413, req_consumed: raw_req.len, client_keep_alive: false }
+  }
+
   extra := raw_req[parsed.hdr_end..]
   body_already := extra
   req_consumed := raw_req.len
@@ -198,7 +223,7 @@ fn proxy_stream_to_endpoints_ka(
     chunk_in_buf: usize = 0
     req_chunk_done = chunk_tail_feed_at(&req_chunk_matcher, extra, &chunk_in_buf)
     if req_chunk_matcher.failed {
-      write_http_response(client, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n")
+      write_http_response_ka_method(client, parsed.method, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n", false)
       return .{ status: 400, req_consumed: raw_req.len, client_keep_alive: false }
     }
     body_already = extra[..chunk_in_buf]
@@ -213,8 +238,9 @@ fn proxy_stream_to_endpoints_ka(
 
   if endpoints.len == 0 {
     ka_err := client_wants_ka && body_complete_in_buf
-    write_http_response_ka(
+    write_http_response_ka_method(
       client,
+      parsed.method,
       503,
       "Service Unavailable",
       "text/plain",
@@ -225,8 +251,10 @@ fn proxy_stream_to_endpoints_ka(
   }
 
   use_pool := pool != nil && !parsed.is_upgrade
-  can_retry := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
-  fwd_hdrs := build_forwarded_headers_proto_ka(raw_req, parsed, "http", use_pool)
+  is_idempotent := parsed.method == "GET" || parsed.method == "HEAD" || parsed.method == "OPTIONS"
+  can_retry := is_idempotent && !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
+  peer_ip := peer_ip_text(client.descriptor)
+  fwd_hdrs := build_forwarded_headers_full(raw_req, parsed, "http", use_pool, peer_ip, trust_proxy)
 
   chosen_host: str = ""
   chosen_port: u16 = 0
@@ -259,8 +287,9 @@ fn proxy_stream_to_endpoints_ka(
     }
     if !connected {
       ka_err := client_wants_ka && body_complete_in_buf
-      write_http_response_ka(
+      write_http_response_ka_method(
         client,
+        parsed.method,
         502,
         "Bad Gateway",
         "text/plain",
@@ -279,7 +308,7 @@ fn proxy_stream_to_endpoints_ka(
       net.connection_close(&upstream)
       if from_pool && can_retry && attempt == 0 { continue }
       ka_err := client_wants_ka && body_complete_in_buf
-      write_http_response_ka(client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", ka_err)
+      write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", ka_err)
       return .{ status: 502, req_consumed: req_consumed, client_keep_alive: ka_err }
     }
 
@@ -289,23 +318,84 @@ fn proxy_stream_to_endpoints_ka(
       up_total: usize = 0
       up_hdr_end: usize = 0
       for up_total < resp_buf.len {
+        prev_up := up_total
         n := net.connection_read(&upstream, resp_buf[up_total..]) catch 0
         if n == 0 { break }
         up_total += n
-        up_hdr_end = find_header_end(resp_buf[..up_total])
+        scan_from: usize = if prev_up >= 3 { prev_up - 3 } else { 0 }
+        up_hdr_end = find_header_end_from(resp_buf[..up_total], scan_from)
         if up_hdr_end > 0 { break }
       }
-      if up_total == 0 {
-        write_http_response(client, 502, "Bad Gateway", "text/plain", "desk ingress: upstream closed during upgrade\n")
+      if up_total == 0 || up_hdr_end == 0 {
+        write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream closed during upgrade\n", false)
         return .{ status: 502, req_consumed: raw_req.len, client_keep_alive: false }
       }
-      up_meta := if up_hdr_end > 0 { parse_upstream_resp_meta(resp_buf[..up_hdr_end], parsed.method) } else { UpstreamRespMeta{ ok: false } }
-      up_status: u16 = if up_meta.ok { up_meta.status } else { 0 }
-      write_all_conn(client, resp_buf[..up_total]) catch {
-        return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+      up_meta := parse_upstream_resp_meta(resp_buf[..up_hdr_end], parsed.method)
+      if !up_meta.ok {
+        write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: malformed upstream upgrade response\n", false)
+        return .{ status: 502, req_consumed: raw_req.len, client_keep_alive: false }
       }
-      if !up_meta.ok || up_meta.status != 101 {
-        // Upstream refused upgrade: stream the remaining HTTP response and close.
+      up_status := up_meta.status
+      if up_status != 101 {
+        // Upstream refused upgrade: rewrite Connection: close and stream exact framed body without hanging for EOF.
+        w_ok := true
+        region scratch {
+          close_hdrs := rewrite_resp_headers_close(resp_buf[..up_hdr_end])
+          write_all_conn(client, close_hdrs) catch { w_ok = false }
+        }
+        if !w_ok {
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        }
+        up_body_in := resp_buf[up_hdr_end..up_total]
+        up_no_body := up_status == 204 || up_status == 304 || (up_status >= 100 && up_status < 200) || parsed.method == "HEAD"
+        if up_no_body {
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        } else if up_meta.is_chunked {
+          cm := ChunkTailMatcher{}
+          used: usize = 0
+          done := chunk_tail_feed_at(&cm, up_body_in, &used)
+          if used > 0 {
+            write_all_conn(client, up_body_in[..used]) catch {
+              return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+            }
+          }
+          if !cm.failed {
+            tbuf: [16384]u8
+            for !done {
+              n := net.connection_read(&upstream, tbuf[..]) catch 0
+              if n == 0 { break }
+              u2: usize = 0
+              done = chunk_tail_feed_at(&cm, tbuf[..n], &u2)
+              if u2 > 0 { write_all_conn(client, tbuf[..u2]) catch { break } }
+              if cm.failed { break }
+            }
+          }
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        } else if up_meta.has_content_length {
+          take := up_body_in.len
+          if take > up_meta.content_length { take = up_meta.content_length }
+          if take > 0 {
+            write_all_conn(client, up_body_in[..take]) catch {
+              return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+            }
+          }
+          rem := up_meta.content_length - take
+          tbuf: [16384]u8
+          for rem > 0 {
+            want := rem
+            if want > tbuf.len { want = tbuf.len }
+            n := net.connection_read(&upstream, tbuf[..want]) catch 0
+            if n == 0 { break }
+            write_all_conn(client, tbuf[..n]) catch { break }
+            rem -= n
+          }
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        }
+        if up_body_in.len > 0 {
+          write_all_conn(client, up_body_in) catch {
+            return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+          }
+        }
         tbuf: [16384]u8
         for {
           n := net.connection_read(&upstream, tbuf[..]) catch 0
@@ -314,12 +404,20 @@ fn proxy_stream_to_endpoints_ka(
         }
         return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
       }
-      // Confirmed 101 Switching Protocols: flush any pipelined post-upgrade client frames and tunnel.
+      // Confirmed 101 Switching Protocols: forward raw 101 headers + any initial upstream frames.
+      write_all_conn(client, resp_buf[..up_total]) catch {
+        return .{ status: 101, req_consumed: raw_req.len, client_keep_alive: false }
+      }
       if extra.len > 0 {
         write_all_conn(&upstream, extra) catch {
           return .{ status: 101, req_consumed: raw_req.len, client_keep_alive: false }
         }
       }
+      // Set finite idle/send timeouts on both sockets so tunnels never hang forever or drop at 30s.
+      socket.receive_timeout(client.descriptor, PfIdleTimeoutNs) catch {}
+      socket.send_timeout(client.descriptor, PfSendTimeoutNs) catch {}
+      socket.receive_timeout(upstream.descriptor, PfIdleTimeoutNs) catch {}
+      socket.send_timeout(upstream.descriptor, PfSendTimeoutNs) catch {}
       region scratch {
         p_c2u := #alloc(PfPipe)
         p_c2u.* = .{ src: client, dst: &upstream }
@@ -328,6 +426,8 @@ fn proxy_stream_to_endpoints_ka(
         th := posix.spawn<PfPipe>(pf_copy_loop, p_c2u, .{ stack_size: 256 * 1024 }) catch no_t
         if th != nil {
           pf_copy_loop(&p_u2c)
+          socket.shutdown(client.descriptor, socket.ShutdownBoth) catch {}
+          socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
           posix.join(th) catch {}
         }
       }
@@ -336,6 +436,12 @@ fn proxy_stream_to_endpoints_ka(
 
     // Forward remaining HTTP/1.1 request body (chunked or fixed Content-Length).
     if parsed.is_chunked {
+      streamed_body := body_already.len
+      if streamed_body > MaxIngressBodyBytes {
+        net.connection_close(&upstream)
+        write_http_response_ka_method(client, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+        return .{ status: 413, req_consumed: req_consumed, client_keep_alive: false }
+      }
       done := req_chunk_done
       tmp: [16384]u8
       for !done {
@@ -348,11 +454,18 @@ fn proxy_stream_to_endpoints_ka(
         done = chunk_tail_feed_at(&req_chunk_matcher, tmp[..n], &used)
         if req_chunk_matcher.failed {
           net.connection_close(&upstream)
-          write_http_response(client, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n")
+          write_http_response_ka_method(client, parsed.method, 400, "Bad Request", "text/plain", "desk ingress: malformed chunked request body\n", false)
           return .{ status: 400, req_consumed: req_consumed, client_keep_alive: false }
         }
+        if streamed_body + used > MaxIngressBodyBytes {
+          net.connection_close(&upstream)
+          write_http_response_ka_method(client, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
+          return .{ status: 413, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        streamed_body += used
         write_all_conn(&upstream, tmp[..used]) catch {
           net.connection_close(&upstream)
+          write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", false)
           return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
         }
         if done && used < n {
@@ -372,6 +485,7 @@ fn proxy_stream_to_endpoints_ka(
         }
         write_all_conn(&upstream, tmp[..n]) catch {
           net.connection_close(&upstream)
+          write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream write failed\n", false)
           return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
         }
         rem -= n
@@ -382,10 +496,12 @@ fn proxy_stream_to_endpoints_ka(
     resp_total = 0
     resp_hdr_end = 0
     for resp_total < resp_buf.len {
+      prev_r := resp_total
       n := net.connection_read(&upstream, resp_buf[resp_total..]) catch 0
       if n == 0 { break }
       resp_total += n
-      resp_hdr_end = find_header_end(resp_buf[..resp_total])
+      scan_from: usize = if prev_r >= 3 { prev_r - 3 } else { 0 }
+      resp_hdr_end = find_header_end_from(resp_buf[..resp_total], scan_from)
       if resp_hdr_end > 0 { break }
     }
     if resp_total == 0 && from_pool && can_retry && attempt == 0 {
@@ -395,79 +511,141 @@ fn proxy_stream_to_endpoints_ka(
     break
   }
 
-  if resp_total == 0 {
+  if resp_total == 0 || resp_hdr_end == 0 {
     net.connection_close(&upstream)
+    write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: empty or incomplete upstream response\n", false)
     return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
   }
 
-  meta := UpstreamRespMeta{ ok: false }
-  status: u16 = 0
-  if resp_hdr_end > 0 {
+  // Forward any 1xx interim responses (100 Continue, 103 Early Hints, etc.) and read the final response;
+  // never return an upstream socket that emitted 1xx back into the connection pool.
+  saw_1xx := false
+  meta := parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
+  interim_count: usize = 0
+  for meta.ok && meta.status >= 100 && meta.status < 200 && meta.status != 101 && interim_count < 8 {
+    saw_1xx = true
+    interim_count += 1
+    write_all_conn(client, resp_buf[..resp_hdr_end]) catch {
+      net.connection_close(&upstream)
+      return .{ status: meta.status, req_consumed: req_consumed, client_keep_alive: false }
+    }
+    rem_len := resp_total - resp_hdr_end
+    for k in 0..rem_len { resp_buf[k] = resp_buf[resp_hdr_end + k] }
+    resp_total = rem_len
+    resp_hdr_end = find_header_end_from(resp_buf[..resp_total], 0)
+    for resp_hdr_end == 0 && resp_total < resp_buf.len {
+      prev_r := resp_total
+      n := net.connection_read(&upstream, resp_buf[resp_total..]) catch 0
+      if n == 0 { break }
+      resp_total += n
+      scan_from: usize = if prev_r >= 3 { prev_r - 3 } else { 0 }
+      resp_hdr_end = find_header_end_from(resp_buf[..resp_total], scan_from)
+    }
+    if resp_hdr_end == 0 {
+      net.connection_close(&upstream)
+      return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
+    }
     meta = parse_upstream_resp_meta(resp_buf[..resp_hdr_end], parsed.method)
-    if meta.ok { status = meta.status }
   }
 
-  // Forward initial response bytes to client.
-  write_all_conn(client, resp_buf[..resp_total]) catch {
+  if !meta.ok || (meta.status >= 100 && meta.status < 200) {
     net.connection_close(&upstream)
-    return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+    if !saw_1xx {
+      write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: malformed upstream response\n", false)
+    }
+    return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
   }
+  status := meta.status
 
-  if meta.ok && meta.keep_alive {
+  if meta.keep_alive {
     body_sent := resp_total - resp_hdr_end
-    pool_ok := true
+    pool_ok := !saw_1xx
+    init_body_len := body_sent
+    cm := ChunkTailMatcher{}
+    chunk_done := false
     if meta.is_chunked {
-      cm := ChunkTailMatcher{}
       init_used: usize = 0
-      done := chunk_tail_feed_at(&cm, resp_buf[resp_hdr_end..resp_total], &init_used)
-      if cm.failed || (done && init_used < body_sent) {
-        pool_ok = false
-        done = true
+      chunk_done = chunk_tail_feed_at(&cm, resp_buf[resp_hdr_end..resp_total], &init_used)
+      if cm.failed {
+        net.connection_close(&upstream)
+        if !saw_1xx {
+          write_http_response_ka_method(client, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: malformed upstream chunked response\n", false)
+        }
+        return .{ status: 502, req_consumed: req_consumed, client_keep_alive: false }
       }
+      init_body_len = init_used
+      if chunk_done && init_used < body_sent {
+        pool_ok = false
+      }
+    } else if meta.has_content_length {
+      if body_sent > meta.content_length {
+        pool_ok = false
+        init_body_len = meta.content_length
+      }
+    } else {
+      // No-body response (204, 304, HEAD): never forward excess bytes after headers.
+      if body_sent > 0 {
+        pool_ok = false
+      }
+      init_body_len = 0
+    }
+
+    want_client_ka := client_wants_ka && pool_ok && !pipelined_after_stream
+    hdr_to_send := if want_client_ka { resp_buf[..resp_hdr_end] } else { rewrite_resp_headers_close(resp_buf[..resp_hdr_end]) }
+    write_all_conn(client, hdr_to_send) catch {
+      net.connection_close(&upstream)
+      return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+    }
+    if init_body_len > 0 {
+      write_all_conn(client, resp_buf[resp_hdr_end..resp_hdr_end + init_body_len]) catch {
+        net.connection_close(&upstream)
+        return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+      }
+    }
+
+    if meta.is_chunked {
       buf: [16384]u8
-      for !done {
+      for !chunk_done {
         n := net.connection_read(&upstream, buf[..]) catch 0
         if n == 0 {
           net.connection_close(&upstream)
           return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
         }
         used: usize = 0
-        done = chunk_tail_feed_at(&cm, buf[..n], &used)
+        chunk_done = chunk_tail_feed_at(&cm, buf[..n], &used)
         if cm.failed {
           net.connection_close(&upstream)
           return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
         }
-        write_all_conn(client, buf[..used]) catch {
-          net.connection_close(&upstream)
-          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+        if used > 0 {
+          write_all_conn(client, buf[..used]) catch {
+            net.connection_close(&upstream)
+            return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+          }
         }
-        if done && used < n {
+        if chunk_done && used < n {
           pool_ok = false
         }
       }
-    } else if meta.has_content_length {
-      if body_sent > meta.content_length {
-        pool_ok = false
-      } else if meta.content_length > body_sent {
-        rem := meta.content_length - body_sent
-        buf: [16384]u8
-        for rem > 0 {
-          want := rem
-          if want > buf.len { want = buf.len }
-          n := net.connection_read(&upstream, buf[..want]) catch 0
-          if n == 0 {
-            net.connection_close(&upstream)
-            return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
-          }
-          write_all_conn(client, buf[..n]) catch {
-            net.connection_close(&upstream)
-            return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
-          }
-          rem -= n
+    } else if meta.has_content_length && meta.content_length > init_body_len {
+      rem := meta.content_length - init_body_len
+      buf: [16384]u8
+      for rem > 0 {
+        want := rem
+        if want > buf.len { want = buf.len }
+        n := net.connection_read(&upstream, buf[..want]) catch 0
+        if n == 0 {
+          net.connection_close(&upstream)
+          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
         }
+        write_all_conn(client, buf[..n]) catch {
+          net.connection_close(&upstream)
+          return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+        }
+        rem -= n
       }
     }
-    if use_pool && pool_ok {
+    if use_pool && pool_ok && !saw_1xx {
       upstream_pool_release(pool, chosen_host, chosen_port, upstream)
     } else {
       net.connection_close(&upstream)
@@ -475,12 +653,24 @@ fn proxy_stream_to_endpoints_ka(
     return .{
       status: status,
       req_consumed: req_consumed,
-      client_keep_alive: client_wants_ka && pool_ok && !pipelined_after_stream,
+      client_keep_alive: want_client_ka && pool_ok,
     }
   }
 
   // Non-keep-alive or SSE: stream until upstream EOF and close.
   defer net.connection_close(&upstream)
+  if meta.is_sse {
+    socket.receive_timeout(upstream.descriptor, PfIdleTimeoutNs) catch {}
+  }
+  close_hdrs := rewrite_resp_headers_close(resp_buf[..resp_hdr_end])
+  write_all_conn(client, close_hdrs) catch {
+    return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+  }
+  if resp_total > resp_hdr_end {
+    write_all_conn(client, resp_buf[resp_hdr_end..resp_total]) catch {
+      return .{ status: status, req_consumed: req_consumed, client_keep_alive: false }
+    }
+  }
   buf: [16384]u8
   for {
     n := net.connection_read(&upstream, buf[..]) catch 0
@@ -540,13 +730,20 @@ fn collect_local_endpoints(proxy: *IngressProxy, route: *const IngressRoute) []R
       }
     }
     sync.unlock(&proxy.lock)
-    #reserve(&eps, local_n)
+    healthy_cnt: usize = 0
     for i in 0..local_n {
-      #push(&eps, .{
-        address: "127.0.0.1",
-        port: local_ports[i],
-        healthy: local_healthy[i],
-      })
+      if local_healthy[i] { healthy_cnt += 1 }
+    }
+    use_all := healthy_cnt == 0
+    #reserve(&eps, if use_all { local_n } else { healthy_cnt })
+    for i in 0..local_n {
+      if use_all || local_healthy[i] {
+        #push(&eps, .{
+          address: "127.0.0.1",
+          port: local_ports[i],
+          healthy: local_healthy[i],
+        })
+      }
     }
   }
   if eps.len == 0 {
@@ -586,24 +783,60 @@ fn local_stream_serve_conn(
   for {
     region req_mem {
       if req_count == 0 {
-        socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
+        socket.receive_timeout(client.descriptor, MaxIngressHeaderDurationNs) catch {}
       } else {
         socket.receive_timeout(client.descriptor, 10 * time.Second) catch {}
       }
       total := buffered
-      hdr_end := find_header_end(buf[..total])
+      hdr_end := find_header_end_from(buf[..total], 0)
+      hdr_started_ns: i64 = if req_count == 0 || total > 0 { time.monotonic_ns() } else { 0 }
+      hdr_timed_out := false
       for hdr_end == 0 && total < buf.len {
+        if hdr_started_ns > 0 {
+          elapsed := time.monotonic_ns() - hdr_started_ns
+          if elapsed >= MaxIngressHeaderDurationNs {
+            hdr_timed_out = true
+            break
+          }
+          rem_ns := MaxIngressHeaderDurationNs - elapsed
+          if rem_ns < 100 * time.Millisecond { rem_ns = 100 * time.Millisecond }
+          socket.receive_timeout(client.descriptor, rem_ns) catch {}
+        }
+        prev_total := total
         n := net.connection_read(client, buf[total..]) catch 0
-        if n == 0 { break }
+        if n == 0 {
+          if hdr_started_ns > 0 && (time.monotonic_ns() - hdr_started_ns) >= MaxIngressHeaderDurationNs {
+            hdr_timed_out = true
+          }
+          break
+        }
+        if hdr_started_ns == 0 { hdr_started_ns = time.monotonic_ns() }
         total += n
-        hdr_end = find_header_end(buf[..total])
+        scan_from: usize = if prev_total >= 3 { prev_total - 3 } else { 0 }
+        hdr_end = find_header_end_from(buf[..total], scan_from)
+        if hdr_end == 0 && (time.monotonic_ns() - hdr_started_ns) >= MaxIngressHeaderDurationNs {
+          hdr_timed_out = true
+          break
+        }
       }
-      if hdr_end == 0 { break }
+      if hdr_end == 0 {
+        if hdr_timed_out {
+          write_http_response(client, 408, "Request Timeout", "text/plain", "desk ingress: request header timeout\n")
+        } else if total >= buf.len {
+          write_http_response(client, 431, "Request Header Fields Too Large", "text/plain", "desk ingress: request headers too large\n")
+        }
+        break
+      }
+      socket.receive_timeout(client.descriptor, 30 * time.Second) catch {}
       req_count += 1
 
       parsed := parse_raw_http_headers(buf[..total], hdr_end)
       if !parsed.ok {
         write_http_response(client, 400, "Bad Request", "text/plain", "desk ingress: malformed HTTP request\n")
+        break
+      }
+      if !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length > MaxIngressBodyBytes {
+        write_http_response_ka_method(client, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
         break
       }
 
@@ -613,7 +846,9 @@ fn local_stream_serve_conn(
         if cur_w * 4 >= max_workers * 3 { allow_ka = false }
       }
 
-      if parsed.path == "/_desk/health" {
+      norm_path := normalize_http_path(parsed.path)
+
+      if norm_path == "/_desk/health" {
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
         keep_conn := allow_ka && body_complete
@@ -625,8 +860,9 @@ fn local_stream_serve_conn(
         for k in 0..cn_len { cn_buf[k] = proxy.cluster_name[k] }
         sync.unlock(&proxy.lock)
         cn := #cast(str, cn_buf[..cn_len])
-        write_http_response_ka(
+        write_http_response_ka_method(
           client,
+          parsed.method,
           200,
           "OK",
           "application/json",
@@ -655,7 +891,7 @@ fn local_stream_serve_conn(
       path_len: usize = 0
       route_port: u16 = 0
       sync.lock(&proxy.lock)
-      matched := match_ingress_route(proxy.routes_cache.routes, parsed.host, parsed.path)
+      matched := match_ingress_route(proxy.routes_cache.routes, parsed.host, norm_path)
       has_route := matched != nil
       if matched != nil {
         ns_len = if matched.namespace.len <= ns_buf.len { matched.namespace.len } else { ns_buf.len }
@@ -680,12 +916,13 @@ fn local_stream_serve_conn(
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
         keep_conn := allow_ka && body_complete
-        write_http_response_ka(
+        write_http_response_ka_method(
           client,
+          parsed.method,
           404,
           "Not Found",
           "text/plain",
-          strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, parsed.path),
+          strings.format("desk ingress: no route for host '{}' path '{}'\n", parsed.host, norm_path),
           keep_conn,
         )
         if !keep_conn { break }
@@ -701,11 +938,11 @@ fn local_stream_serve_conn(
       }
 
       if parsed.is_upgrade {
-        // Clear short receive timeout for long-lived WebSocket tunnels.
-        socket.receive_timeout(client.descriptor, 0) catch {}
+        // Set a finite idle timeout (300s) for long-lived WebSocket tunnels.
+        socket.receive_timeout(client.descriptor, PfIdleTimeoutNs) catch {}
       }
       eps := collect_local_endpoints(proxy, &route_copy)
-      res := proxy_stream_to_endpoints_ka(
+      res := proxy_stream_to_endpoints_ka_trust(
         client,
         buf[..total],
         &parsed,
@@ -714,6 +951,7 @@ fn local_stream_serve_conn(
         route_copy.workload,
         &proxy.upstream_pool,
         allow_ka,
+        false,
       )
       if !res.client_keep_alive { break }
       if res.req_consumed < total {

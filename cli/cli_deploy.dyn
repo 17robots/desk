@@ -46,7 +46,7 @@ fn cmd_resolve(args: []str) i32 in region {
 fn cmd_diff(args: []str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: desk diff <cluster.dcf> [--set-image WL=IMAGE]... [--state PATH]")
+    console.eprintln("usage: desk diff <cluster.dcf> [--set-image WL=IMAGE]... [--exit-code] [--server URL --token TOK | --state PATH]")
     return 2
   }
   img_ok := true
@@ -57,9 +57,72 @@ fn cmd_diff(args: []str) i32 in region {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  state_path := resolve_local_target_state(args, loaded.cluster.state_path)
-  store := core.open_sqlite_store(state_path) catch {
-    console.eprintln("error: cannot open state store '{}'", state_path)
+
+  tgt := resolve_target(args, loaded.cluster.state_path)
+  if tgt.server.len > 0 {
+    as_subj := find_flag(args, "--as", "")
+    body := strings.format("{{\"manifest_dcf\":{}}}", json.write_string(loaded.cluster.canonical_dcf))
+    resp := core.cp_request_as(tgt.server, tgt.token, as_subj, "POST", "/api/v1/diff", body)
+    if !resp.ok {
+      console.eprintln("remote diff failed: {}", resp.error)
+      return 1
+    }
+    parsed := json.parse_borrowed(resp.body) catch {
+      console.println("{}", sanitize_cli_str(resp.body))
+      return 0
+    }
+    cname := sanitize_cli_line(json.get<str>(parsed, "cluster") catch loaded.cluster.name)
+    cur_rev := json.get<i64>(parsed, "current_revision") catch 0
+    cur_hash := sanitize_cli_line(json.get<str>(parsed, "current_hash") catch "")
+    prop_hash := sanitize_cli_line(json.get<str>(parsed, "proposed_hash") catch loaded.cluster.cluster_hash)
+    changed := json.get<bool>(parsed, "changed") catch true
+    wl_n := json.get<i64>(parsed, "workloads") catch 0
+    rep_n := json.get<i64>(parsed, "total_replicas") catch 0
+    quota_err := sanitize_cli_line(json.get<str>(parsed, "quota_error") catch "")
+    pol_en := json.get<bool>(parsed, "policy_enabled") catch false
+    pol_ok := json.get<bool>(parsed, "policy_ok") catch true
+    checked_wls := json.get<i64>(parsed, "checked_workloads") catch 0
+
+    console.println("Plan for cluster '{}' (remote {}): {} workload(s), {} replica(s)", cname, tgt.server, wl_n, rep_n)
+    if !changed {
+      console.println("  no changes (matches active rev {}, hash {})", cur_rev, cur_hash)
+    } else if cur_rev == 0 {
+      console.println("  + initial revision (proposed hash {})", prop_hash)
+    } else {
+      console.println("  ~ changes detected: rev {} ({}) -> proposed ({})", cur_rev, cur_hash, prop_hash)
+    }
+    if quota_err.len > 0 {
+      console.eprintln("  [QUOTA] {}", quota_err)
+    }
+    if pol_en {
+      if pol_ok {
+        console.println("  policy: PASSED ({} workload(s) checked)", checked_wls)
+      } else {
+        console.eprintln("  policy: DENIED")
+        viols := json.object_get(parsed, "policy_violations")
+        if json.is_array(viols) {
+          vi := viols.first
+          for vi != nil {
+            if json.is_object(vi) {
+              region scratch {
+                vrule := sanitize_cli_line(json.get<str>(vi, "rule") catch "")
+                vns := sanitize_cli_line(json.get<str>(vi, "namespace") catch "")
+                vwl := sanitize_cli_line(json.get<str>(vi, "workload") catch "")
+                vmsg := sanitize_cli_line(json.get<str>(vi, "message") catch "")
+                console.eprintln("    [DENY] {} ({}/{}): {}", vrule, vns, vwl, vmsg)
+              }
+            }
+            vi = vi.next
+          }
+        }
+      }
+    }
+    if has_flag(args, "--exit-code") && changed { return 2 }
+    return 0
+  }
+
+  store := core.open_sqlite_store(tgt.state_path) catch {
+    console.eprintln("error: cannot open state store '{}'", tgt.state_path)
     return 1
   }
   defer core.close_store(&store)
@@ -77,12 +140,12 @@ fn cmd_diff(args: []str) i32 in region {
 }
 
 fn cmd_policy(args: []str) i32 in region {
-  if args.len == 0 || args[0] != "check" {
+  sub := nth_positional(args, 0)
+  if sub != "check" {
     console.eprintln("usage: desk policy check <cluster.dcf> [--policy file.dcf] [--json]")
     return 2
   }
-  rest := args[1..]
-  path := first_positional(rest)
+  path := nth_positional(args, 1)
   if path.len == 0 {
     console.eprintln("usage: desk policy check <cluster.dcf> [--policy file.dcf] [--json]")
     return 2
@@ -92,7 +155,7 @@ fn cmd_policy(args: []str) i32 in region {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  pol_file := find_flag(rest, "--policy", "")
+  pol_file := find_flag(args, "--policy", "")
   extra_pol := core.PolicySpec{}
   if pol_file.len > 0 {
     pl := core.load_policy_file(pol_file)
@@ -104,7 +167,7 @@ fn cmd_policy(args: []str) i32 in region {
   }
   eff := core.merge_policies(&loaded.cluster.policies, &extra_pol)
   rep := core.evaluate_cluster_policy(&loaded.cluster, &eff)
-  if has_flag(rest, "--json") {
+  if has_flag(args, "--json") {
     console.print("{}", core.format_policy_report_json(&rep))
   } else if rep.ok {
     console.println("policy check PASSED ({} workload(s), 0 violations)", rep.checked_workloads)
@@ -140,10 +203,28 @@ fn cmd_apply(args: []str) i32 in region {
 
   if has_flag(args, "--locked") {
     lock_path := find_flag(args, "--lock-file", "desk.images.lock")
-    lchk := core.check_cluster_image_lock(&loaded.cluster, lock_path)
+    lchk := core.apply_cluster_image_lock(&loaded.cluster, lock_path)
     if !lchk.ok {
       console.eprintln("apply aborted (--locked): {}", lchk.error)
       return 3
+    }
+    // Re-load with pinned digest overrides so canonical_dcf, spec_hash, and remote applies
+    // all deploy the exact immutable @sha256:... image references from the lockfile.
+    pinned_overrides: [..]core.ImageOverride
+    #reserve(&pinned_overrides, img_overrides.len + loaded.cluster.workloads.len)
+    for ov in img_overrides { #push(&pinned_overrides, ov) }
+    for w in loaded.cluster.workloads {
+      if w.image.len > 0 && strings.contains(w.image, "@sha256:") {
+        #push(&pinned_overrides, .{ target: strings.format("{}/{}", w.namespace, w.name), image: w.image })
+      }
+    }
+    if pinned_overrides.len > 0 {
+      reloaded := core.load_cluster_file_with_images(path, pinned_overrides[..])
+      if !reloaded.ok {
+        console.eprintln("apply aborted (--locked): {}", reloaded.error)
+        return 3
+      }
+      loaded = reloaded
     }
   }
 
@@ -183,25 +264,39 @@ fn cmd_apply(args: []str) i32 in region {
       return 1
     }
     parsed := json.parse_borrowed(resp.body) catch {
-      console.println("{}", resp.body)
+      console.println("{}", sanitize_cli_str(resp.body))
+      return 0
+    }
+    provisioning := json.get<bool>(parsed, "provisioning") catch false
+    if resp.status == 202 && provisioning {
+      p_node := sanitize_cli_line(json.get<str>(parsed, "node") catch "")
+      p_msg := sanitize_cli_line(json.get<str>(parsed, "message") catch "provisioning cloud node; re-apply once ready")
+      if p_node.len > 0 {
+        console.println("provisioning node '{}': {}", p_node, p_msg)
+      } else {
+        console.println("provisioning: {}", p_msg)
+      }
       return 0
     }
     rev := json.get<i64>(parsed, "revision") catch 0
-    cname := json.get<str>(parsed, "cluster") catch loaded.cluster.name
-    chash := json.get<str>(parsed, "hash") catch loaded.cluster.cluster_hash
+    cname := sanitize_cli_line(json.get<str>(parsed, "cluster") catch loaded.cluster.name)
+    chash := sanitize_cli_line(json.get<str>(parsed, "hash") catch loaded.cluster.cluster_hash)
     console.println("scheduled '{}' rev {} (hash {}) across cluster:", cname, rev, chash)
     pls := json.object_get(parsed, "placements")
     if json.is_array(pls) {
       item := pls.first
       for item != nil {
-        ns := json.get<str>(item, "namespace") catch "default"
-        wl := json.get<str>(item, "workload") catch ""
-        node := json.get<str>(item, "node") catch ""
-        ridx := json.get<i64>(item, "replica_index") catch 0
-        console.println("  + {}/{} [replica {}] -> node {}", ns, wl, ridx, node)
+        region scratch {
+          ns := sanitize_cli_line(json.get<str>(item, "namespace") catch "default")
+          wl := sanitize_cli_line(json.get<str>(item, "workload") catch "")
+          node := sanitize_cli_line(json.get<str>(item, "node") catch "")
+          ridx := json.get<i64>(item, "replica_index") catch 0
+          console.println("  + {}/{} [replica {}] -> node {}", ns, wl, ridx, node)
+        }
         item = item.next
       }
     }
+    warn_not_yet_shared(&resp)
     return 0
   }
 
@@ -237,10 +332,10 @@ fn cmd_status(args: []str) i32 in region {
       return 1
     }
     parsed := json.parse_borrowed(resp.body) catch {
-      console.println("{}", resp.body)
+      console.println("{}", sanitize_cli_str(resp.body))
       return 0
     }
-    cname := json.get<str>(parsed, "cluster") catch "(none)"
+    cname := sanitize_cli_line(json.get<str>(parsed, "cluster") catch "(none)")
     rev := json.get<i64>(parsed, "revision") catch 0
     nodes_n := json.get<i64>(parsed, "nodes") catch 0
     dns_n := json.get<i64>(parsed, "dns_count") catch 0
@@ -253,16 +348,18 @@ fn cmd_status(args: []str) i32 in region {
     console.println("")
     item := arr.first
     for item != nil {
-      ns := json.get<str>(item, "namespace") catch "default"
-      wl := json.get<str>(item, "workload") catch ""
-      node := json.get<str>(item, "node") catch ""
-      st := json.get<str>(item, "status") catch "scheduled"
-      why := json.get<str>(item, "reason") catch ""
-      hl := json.get<bool>(item, "healthy") catch false
-      port := json.get<i64>(item, "port") catch 0
-      hl_s := if hl { "yes" } else { "no" }
-      if why.len > 0 { st = strings.format("{} ({})", st, why) }
-      console.println("{}/{}  node={}  {}  healthy={}  port={}", ns, wl, node, st, hl_s, port)
+      region scratch {
+        ns := sanitize_cli_line(json.get<str>(item, "namespace") catch "default")
+        wl := sanitize_cli_line(json.get<str>(item, "workload") catch "")
+        node := sanitize_cli_line(json.get<str>(item, "node") catch "")
+        st := sanitize_cli_line(json.get<str>(item, "status") catch "scheduled")
+        why := sanitize_cli_line(json.get<str>(item, "reason") catch "")
+        hl := json.get<bool>(item, "healthy") catch false
+        port := json.get<i64>(item, "port") catch 0
+        hl_s := if hl { "yes" } else { "no" }
+        if why.len > 0 { st = strings.format("{} ({})", st, why) }
+        console.println("{}/{}  node={}  {}  healthy={}  port={}", ns, wl, node, st, hl_s, port)
+      }
       item = item.next
     }
     return 0
@@ -334,7 +431,7 @@ fn cmd_history(args: []str) i32 in region {
       return 1
     }
     parsed := json.parse_borrowed(resp.body) catch {
-      console.println("{}", resp.body)
+      console.println("{}", sanitize_cli_str(resp.body))
       return 0
     }
     arr := json.object_get(parsed, "revisions")
@@ -344,12 +441,14 @@ fn cmd_history(args: []str) i32 in region {
     }
     item := arr.first
     for item != nil {
-      id := json.get<i64>(item, "id") catch 0
-      cname := json.get<str>(item, "cluster") catch ""
-      chash := json.get<str>(item, "hash") catch ""
-      at := json.get<i64>(item, "created_at") catch 0
-      note := json.get<str>(item, "note") catch ""
-      console.println("rev {}  cluster={}  hash={}  at={}  note={}", id, cname, chash, at, note)
+      region scratch {
+        id := json.get<i64>(item, "id") catch 0
+        cname := sanitize_cli_line(json.get<str>(item, "cluster") catch "")
+        chash := sanitize_cli_line(json.get<str>(item, "hash") catch "")
+        at := json.get<i64>(item, "created_at") catch 0
+        note := sanitize_cli_line(json.get<str>(item, "note") catch "")
+        console.println("rev {}  cluster={}  hash={}  at={}  note={}", id, cname, chash, at, note)
+      }
       item = item.next
     }
     return 0
@@ -366,7 +465,9 @@ fn cmd_history(args: []str) i32 in region {
     return 0
   }
   for r in revs {
-    console.println("rev {}  cluster={}  hash={}  at={}  note={}", r.id, r.cluster_name, r.cluster_hash, r.created_at, r.note)
+    region scratch {
+      console.println("rev {}  cluster={}  hash={}  at={}  note={}", r.id, sanitize_cli_line(r.cluster_name), sanitize_cli_line(r.cluster_hash), r.created_at, sanitize_cli_line(r.note))
+    }
   }
   return 0
 }
@@ -476,6 +577,10 @@ fn cmd_rollback(args: []str) i32 in region {
       console.eprintln("error: invalid revision number '{}'", rev_str)
       return 2
     }
+    if target_rev < 0 {
+      console.eprintln("error: invalid revision number '{}' (must be >= 0)", rev_str)
+      return 2
+    }
   }
   if tgt.server.len > 0 {
     as_subj := find_flag(args, "--as", "")
@@ -513,6 +618,10 @@ fn cmd_rollback(args: []str) i32 in region {
 fn cmd_down(args: []str) i32 in region {
   tgt := resolve_target(args, "")
   if tgt.server.len > 0 {
+    if has_flag(args, "--volumes") || has_flag(args, "-v") {
+      console.eprintln("error: --volumes is only supported for local clusters (use `desk volumes` for remote CSI volumes)")
+      return 2
+    }
     resp := core.cp_request(tgt.server, tgt.token, "POST", "/api/v1/down", "{}")
     if !resp.ok {
       console.eprintln("remote down failed: {}", resp.error)

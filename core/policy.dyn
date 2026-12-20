@@ -22,6 +22,7 @@ pub struct PolicySpec {
   forbid_host_network: bool,
   forbid_host_volumes: bool,
   forbid_host_devices: bool,
+  forbid_process_runtime: bool,
   trusted_verify_key: str,
   sandboxes_unsatisfiable: bool,
   registries_unsatisfiable: bool,
@@ -54,7 +55,10 @@ fn pol_bool_field(tbl: *const dcf.Value, key: str) bool {
 
 fn pol_u32_field(tbl: *const dcf.Value, key: str) u32 {
   v := dcf.get(tbl, key)
-  if !dcf.is_missing(v) && dcf.kind(v) == .Integer && !v.negative { return #cast(u32, v.magnitude) }
+  if !dcf.is_missing(v) && dcf.kind(v) == .Integer && !v.negative {
+    if v.magnitude > 0xFFFFFFFF { return 0xFFFFFFFF }
+    return #cast(u32, v.magnitude)
+  }
   return 0
 }
 
@@ -106,9 +110,10 @@ pub fn parse_policy_spec_node(node: *const dcf.Value) PolicySpec in region {
     forbid_host_network: pol_bool_field(tbl, "forbid_host_network"),
     forbid_host_volumes: pol_bool_field(tbl, "forbid_host_volumes"),
     forbid_host_devices: pol_bool_field(tbl, "forbid_host_devices"),
+    forbid_process_runtime: pol_bool_field(tbl, "forbid_process_runtime"),
     trusted_verify_key: pol_str_field(tbl, "trusted_verify_key"),
   }
-  p.enabled = p.require_read_only_rootfs || p.require_non_root || p.require_no_new_privileges || p.require_sandbox || p.allowed_sandboxes.len > 0 || p.require_signed_images || p.require_slsa_provenance || p.allowed_registries.len > 0 || p.required_labels.len > 0 || p.max_replicas_per_workload > 0 || p.forbid_host_network || p.forbid_host_volumes || p.forbid_host_devices || p.trusted_verify_key.len > 0
+  p.enabled = p.require_read_only_rootfs || p.require_non_root || p.require_no_new_privileges || p.require_sandbox || p.allowed_sandboxes.len > 0 || p.require_signed_images || p.require_slsa_provenance || p.allowed_registries.len > 0 || p.required_labels.len > 0 || p.max_replicas_per_workload > 0 || p.forbid_host_network || p.forbid_host_volumes || p.forbid_host_devices || p.forbid_process_runtime || p.trusted_verify_key.len > 0
   return p
 }
 
@@ -237,6 +242,7 @@ pub fn merge_policies(base: *const PolicySpec, extra: *const PolicySpec) PolicyS
     forbid_host_network: base.forbid_host_network || extra.forbid_host_network,
     forbid_host_volumes: base.forbid_host_volumes || extra.forbid_host_volumes,
     forbid_host_devices: base.forbid_host_devices || extra.forbid_host_devices,
+    forbid_process_runtime: base.forbid_process_runtime || extra.forbid_process_runtime,
     trusted_verify_key: tkey,
     sandboxes_unsatisfiable: sb_unsat,
     registries_unsatisfiable: reg_unsat,
@@ -259,8 +265,32 @@ fn str_in_slice_pol(list: []const str, needle: str) bool {
   return false
 }
 
+fn image_has_traversal_segment(image: str) bool {
+  for c in image {
+    if c == '\\' || c <= 0x20 || c == 0x7f { return true }
+  }
+  s := image
+  at := strings.find_byte(s, '@') catch s.len
+  s = s[..at]
+  start: usize = 0
+  for i in 0..s.len + 1 {
+    if i == s.len || s[i] == '/' {
+      seg := s[start..i]
+      if seg == ".." || seg == "." { return true }
+      col := strings.find_byte(seg, ':') catch seg.len
+      if col < seg.len {
+        base := seg[..col]
+        if base == ".." || base == "." { return true }
+      }
+      start = i + 1
+    }
+  }
+  return false
+}
+
 fn image_matches_allowed_registries(image: str, allowed: []const str) bool {
   if allowed.len == 0 { return true }
+  if image_has_traversal_segment(image) { return false }
   for pref in allowed {
     if pref.len == 0 { continue }
     if !strings.starts_with(image, pref) { continue }
@@ -327,6 +357,7 @@ pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySp
       })
     }
 
+    eff_sb := if sb.len == 0 { "none" } else { sb }
     if pol.sandboxes_unsatisfiable {
       #push(&vlist, .{
         rule: "allowed_sandboxes",
@@ -334,13 +365,13 @@ pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySp
         workload: w.name,
         message: strings.format("workload '{}/{}' cannot satisfy conflicting allowed_sandboxes policies (empty intersection)", ns, w.name),
       })
-    } else if pol.allowed_sandboxes.len > 0 && sb.len > 0 && sb != "none" {
-      if !str_in_slice_pol(pol.allowed_sandboxes, sb) {
+    } else if pol.allowed_sandboxes.len > 0 {
+      if !str_in_slice_pol(pol.allowed_sandboxes, eff_sb) {
         #push(&vlist, .{
           rule: "allowed_sandboxes",
           namespace: ns,
           workload: w.name,
-          message: strings.format("workload '{}/{}' sandbox '{}' is not in allowed_sandboxes", ns, w.name, sb),
+          message: strings.format("workload '{}/{}' sandbox '{}' is not in allowed_sandboxes", ns, w.name, eff_sb),
         })
       }
     }
@@ -386,22 +417,20 @@ pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySp
       })
     }
 
+    if pol.forbid_process_runtime && !is_container_runtime(w.runtime) {
+      #push(&vlist, .{
+        rule: "forbid_process_runtime",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format("workload '{}/{}' cannot use non-container process runtime", ns, w.name),
+      })
+    }
+
     if is_container_runtime(w.runtime) {
       eff_key := if w.verify_key.len > 0 { w.verify_key } else { cluster.verify_key }
       trusted_key := if pol.trusted_verify_key.len > 0 { pol.trusted_verify_key } else { cluster.verify_key }
-      key_valid := eff_key.len > 0
-      key_override_bad := false
-      if trusted_key.len > 0 {
-        if pol.trusted_verify_key.len > 0 {
-          if eff_key != pol.trusted_verify_key {
-            key_valid = false
-            key_override_bad = eff_key.len > 0
-          }
-        } else if w.verify_key.len > 0 && w.verify_key != cluster.verify_key {
-          key_valid = false
-          key_override_bad = true
-        }
-      }
+      key_valid := trusted_key.len > 0 && eff_key.len > 0 && eff_key == trusted_key
+      key_override_bad := eff_key.len > 0 && !key_valid
       has_digest := pol_has_valid_sha256_digest(w.image)
       if pol.require_signed_images && !key_valid {
         msg := if key_override_bad {

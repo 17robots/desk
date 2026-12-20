@@ -117,19 +117,25 @@ fn cp_expand_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, volume_claim_status(claimed), json_err(vol_claim_error(claimed, ns, name)))
       return
     }
+    actor := audit_actor(&auth, req)
     er := csi_expand_volume(&pv, new_size)
     next := pv
     next.generation = c.generation + 1
     next.updated_at = now_unix_secs()
     if !er.ok {
       vol_settle(cp.store, &vl, &next, c.generation)
-      try send_json(res, 400, json_err(er.error))
+      try send_json(res, 500, json_err(er.error))
       return
     }
     next.size_bytes = new_size
     vol_settle(cp.store, &vl, &next, c.generation)
+    settled := locked_get_persistent_volume(cp, ns, name)
+    if settled.generation != next.generation || settled.size_bytes != new_size {
+      try send_json(res, 500, json_err(strings.format("volume {}/{} expanded on backend but settling its state record failed (concurrent takeover or store error)", ns, name)))
+      return
+    }
     sq.checkout(&cp.lock)
-    record_audit(cp.store, auth.subject, "volume_expand", audit_target, "ok", audit_detail) catch {}
+    record_audit(cp.store, actor, "volume_expand", audit_target, "ok", audit_detail) catch {}
     sq.checkin(&cp.lock)
     try send_json(res, 200, strings.format("{{\"ok\":true,\"namespace\":{},\"name\":{},\"size_bytes\":{}}}", json.write_string(ns), json.write_string(name), new_size))
   }
@@ -156,11 +162,37 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 403, json_err(strings.format("RBAC denied: apply permission required in namespace '{}'", ns)))
       return
     }
+    actor := audit_actor(&auth, req)
+    force_p := parse_query_param(req.target, "force")
+    force_detach := force_p == "1" || force_p == "true"
+    if !force_detach {
+      force_detach = json.get<bool>(parsed, "force") catch false
+    }
     cp_catch_up(cp)
     pv := locked_get_persistent_volume(cp, ns, name)
     if pv.name.len == 0 {
       try send_json(res, 404, json_err(strings.format("volume {}/{} not found", ns, name)))
       return
+    }
+    if !force_detach && pv.attached_node.len > 0 {
+      assigns := locked_list_assignments(cp)
+      for a in assigns {
+        if a.namespace != ns || a.node_name != pv.attached_node { continue }
+        in_use := false
+        region scratch {
+          vnames := extract_persistent_vol_names(a.workload_dcf)
+          for vn in vnames {
+            if vn == name {
+              in_use = true
+              break
+            }
+          }
+        }
+        if in_use {
+          try send_json(res, 409, json_err(strings.format("volume {}/{} is attached to active placement '{}' on node '{}' (pass ?force=1 to override)", ns, name, a.instance_id, pv.attached_node)))
+          return
+        }
+      }
     }
     vl := cp_volume_ledger_releasing(cp)
     busy := cp_volume_busy_locked(cp, &vl, &pv)
@@ -188,8 +220,13 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
     next.attached_node = ""
     next.phase = "available"
     vol_settle(cp.store, &vl, &next, c.generation)
+    settled := locked_get_persistent_volume(cp, ns, name)
+    if settled.generation != next.generation || settled.attached_node.len > 0 {
+      try send_json(res, 500, json_err(strings.format("volume {}/{} detached on backend but settling its state record failed (concurrent takeover or store error)", ns, name)))
+      return
+    }
     sq.checkout(&cp.lock)
-    record_audit(cp.store, auth.subject, "volume_detach", audit_target, "ok", audit_detail) catch {}
+    record_audit(cp.store, actor, "volume_detach", audit_target, "ok", audit_detail) catch {}
     sq.checkin(&cp.lock)
     try send_json(res, 200, strings.format("{{\"ok\":true,\"namespace\":{},\"name\":{},\"generation\":{}}}", json.write_string(ns), json.write_string(name), next.generation))
   }
@@ -276,7 +313,7 @@ struct CpRouteSnap {
 fn cp_snapshot_routes(cp: *ControlPlane) []CpRouteSnap in region {
   margin_cnt: usize = 4
   margin_b: usize = 256
-  for attempt in 0..4 {
+  for _attempt in 0..8 {
     cnt: usize = 0
     byte_need: usize = 0
     sync.lock(&cp.spec_lock)
@@ -305,7 +342,7 @@ fn cp_snapshot_routes(cp: *ControlPlane) []CpRouteSnap in region {
         need := w.namespace.len + w.name.len + w.ingress.host.len + w.ingress.path.len
         if w.canary.enabled { need += w.canary.target.len }
         if n >= snaps.len || pos + need > buf.len {
-          if attempt < 3 { fit = false }
+          fit = false
           break
         }
         c := w.canary
@@ -498,7 +535,7 @@ fn cp_snapshot_netpol_cluster(cp: *ControlPlane, out_has: *bool) ClusterSpec in 
   margin_cnt: usize = 4
   margin_sub: usize = 16
   margin_b: usize = 256
-  for attempt in 0..4 {
+  for _attempt in 0..8 {
     has := false
     mt := false
     np_cnt: usize = 0
@@ -558,7 +595,7 @@ fn cp_snapshot_netpol_cluster(cp: *ControlPlane, out_has: *bool) ClusterSpec in 
         need := p.name.len + p.namespace.len + p.target.len
         for a in p.allow_from { need += a.len }
         if np_n >= nps.len || af_pos + p.allow_from.len > afs.len || port_pos + p.ports.len > ports.len || b_pos + need > buf.len {
-          if attempt < 3 { fit = false }
+          fit = false
           break
         }
         af_start := af_pos
@@ -586,7 +623,7 @@ fn cp_snapshot_netpol_cluster(cp: *ControlPlane, out_has: *bool) ClusterSpec in 
           need := w.name.len + w.namespace.len
           for a in w.allow_from { need += a.len }
           if wl_n >= wls.len || af_pos + w.allow_from.len > afs.len || b_pos + need > buf.len {
-            if attempt < 3 { fit = false }
+            fit = false
             break
           }
           af_start := af_pos

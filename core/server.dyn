@@ -103,6 +103,18 @@ nocopy struct CpOriginCache {
   candidates: [..]str,
 }
 
+const MaxActiveLogStreams: usize = 256
+
+struct ActiveLogStream {
+  peer: evented.Peer,
+  jti: [96]u8,
+  jti_len: usize,
+  expires_at: i64,
+  active: bool,
+}
+
+g_cp_tls_active: bool = false
+
 nocopy struct ControlPlane {
   store: *StateStore,
   // Master cluster token ("" on an OIDC-only server).
@@ -120,8 +132,11 @@ nocopy struct ControlPlane {
   server_policy: PolicySpec,
   otlp_endpoint: str,
   enable_ui: bool,
+  tls_enabled: bool,
   workers: []evented.Worker,
   log_streams_opened: bool,
+  active_streams: [MaxActiveLogStreams]ActiveLogStream,
+  active_stream_count: usize,
   stream_lock: sync.Mutex,
   has_federation: bool,
   federation: FederationSpec,
@@ -195,6 +210,11 @@ nocopy struct ControlPlane {
   revoked_cache: CpRevokedCache,
   // `assignments_version`, mirrored for readers that do not hold cp.lock (`cp_bump_version_locked`).
   auth_version: u64,
+  // Last unix timestamp when HA revoked-token sync from Postgres succeeded (under `auth_lock`).
+  last_revoked_sync_at: i64,
+  // Per-second rate limiter for denied/expired/revoked auth audit writes (under `auth_lock`).
+  deny_audit_sec: i64,
+  deny_audit_cnt: u32,
   // HA: this replica's operator registrations were uploaded to Postgres (see core/ha_operators.dyn);
   // nothing is pulled before.
   operators_seeded: bool,
@@ -254,14 +274,18 @@ server_routes: [46]http.Route<ControlPlane> = [
 ]
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
-  hdrs: [2]http.Header = [
+  hdrs: [5]http.Header = [
     .{ name: "Cache-Control", value: "no-store" },
     .{ name: "X-Content-Type-Options", value: "nosniff" },
+    .{ name: "X-Frame-Options", value: "DENY" },
+    .{ name: "Referrer-Policy", value: "no-referrer" },
+    .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
   ]
+  n_hdrs: usize = if g_cp_tls_active { 5 } else { 4 }
   try http.respond_str(res, body, .{
     status: status,
     content_type: "application/json",
-    headers: hdrs[..],
+    headers: hdrs[..n_hdrs],
   })
 }
 
@@ -284,34 +308,38 @@ fn cp_web_ui(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     return
   }
   if http.accepts_encoding(req, "gzip") {
-    hdrs: [6]http.Header = [
+    hdrs: [7]http.Header = [
       .{ name: "X-Content-Type-Options", value: "nosniff" },
       .{ name: "X-Frame-Options", value: "DENY" },
       .{ name: "Referrer-Policy", value: "no-referrer" },
-      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'" },
       .{ name: "Content-Encoding", value: "gzip" },
       .{ name: "Vary", value: "Accept-Encoding" },
+      .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
     ]
+    n_hdrs: usize = if cp.tls_enabled { 7 } else { 6 }
     try http.respond(res, EnterpriseWebUiHtmlGzip, .{
       status: 200,
       content_type: "text/html; charset=utf-8",
-      headers: hdrs[..],
+      headers: hdrs[..n_hdrs],
     })
     return
   }
   region ui_mem {
     html := enterprise_web_ui_html()
-    hdrs: [5]http.Header = [
+    hdrs: [6]http.Header = [
       .{ name: "X-Content-Type-Options", value: "nosniff" },
       .{ name: "X-Frame-Options", value: "DENY" },
       .{ name: "Referrer-Policy", value: "no-referrer" },
-      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'" },
       .{ name: "Vary", value: "Accept-Encoding" },
+      .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
     ]
+    n_hdrs: usize = if cp.tls_enabled { 6 } else { 5 }
     try http.respond(res, html, .{
       status: 200,
       content_type: "text/html; charset=utf-8",
-      headers: hdrs[..],
+      headers: hdrs[..n_hdrs],
     })
   }
 }
@@ -324,13 +352,15 @@ fn cp_web_ui_css(res: *http.Response, _req: *const http.Request, cp: *ControlPla
     })
     return
   }
-  hdrs: [1]http.Header = [
+  hdrs: [2]http.Header = [
     .{ name: "X-Content-Type-Options", value: "nosniff" },
+    .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
   ]
+  n_hdrs: usize = if cp.tls_enabled { 2 } else { 1 }
   try http.respond(res, kit.console_css(), .{
     status: 200,
     content_type: "text/css; charset=utf-8",
-    headers: hdrs[..],
+    headers: hdrs[..n_hdrs],
   })
 }
 
@@ -342,13 +372,15 @@ fn cp_web_ui_js(res: *http.Response, _req: *const http.Request, cp: *ControlPlan
     })
     return
   }
-  hdrs: [1]http.Header = [
+  hdrs: [2]http.Header = [
     .{ name: "X-Content-Type-Options", value: "nosniff" },
+    .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
   ]
+  n_hdrs: usize = if cp.tls_enabled { 2 } else { 1 }
   try http.respond(res, kit.console_js(), .{
     status: 200,
     content_type: "application/javascript; charset=utf-8",
-    headers: hdrs[..],
+    headers: hdrs[..n_hdrs],
   })
 }
 
@@ -384,9 +416,9 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
 }
 
 // Snapshots all live metrics into a caller-owned region without allocating while holding
-// `cp.metrics_lock`. Also returns the cache generation for optimistic CAS swaps.
-// Uses a bounded retry loop instead of unbounded recursion.
-fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in region {
+// `cp.metrics_lock`. Sets `out_ok.* = true` only when the full cache fit without truncation.
+fn snapshot_metrics_cache_checked(cp: *ControlPlane, out_gen: *u64, out_ok: *bool) []LiveMetric in region {
+  out_ok.* = false
   n: usize = 0
   byte_need: usize = 0
   margin_n: usize = 4
@@ -404,9 +436,10 @@ fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in regi
       sync.unlock(&cp.metrics_lock)
       if n == 0 {
         out_gen.* = gen
+        out_ok.* = true
         return []
       }
-    } else if attempt <= 4 {
+    } else {
       margin_n *= 2
       margin_b *= 2
     }
@@ -420,17 +453,14 @@ fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in regi
     sync.lock(&cp.metrics_lock)
     out_gen.* = cp.metrics_cache.gen
     cur_n := cp.metrics_cache.items.len
-    if cur_n > items.len && attempt < 7 {
+    if cur_n > items.len {
       fit = false
     } else {
-      take_n := if cur_n < items.len { cur_n } else { items.len }
-      for i in 0..take_n {
+      for i in 0..cur_n {
         m := &cp.metrics_cache.items[i]
         need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
         if pos + need > buf.len {
-          if attempt < 7 {
-            fit = false
-          }
+          fit = false
           break
         }
         items[i] = .{
@@ -457,12 +487,23 @@ fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in regi
       }
     }
     sync.unlock(&cp.metrics_lock)
-    if fit { return items[..copied_n] }
+    if fit {
+      out_ok.* = true
+      return items[..copied_n]
+    }
     n = next_n
     byte_need = next_bytes
-    if n == 0 { return [] }
+    if n == 0 {
+      out_ok.* = true
+      return []
+    }
   }
   return []
+}
+
+fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in region {
+  ok := false
+  return snapshot_metrics_cache_checked(cp, out_gen, &ok)
 }
 
 fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in region {
@@ -495,7 +536,9 @@ fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
     old := CpMetricsCache{}
     region scratch {
       snap_gen: u64 = 0
-      snap := snapshot_metrics_cache(cp, &snap_gen)
+      snap_ok := false
+      snap := snapshot_metrics_cache_checked(cp, &snap_gen, &snap_ok)
+      if !snap_ok { continue }
       next := CpMetricsCache{ gen: snap_gen + 1 }
       in next.mem {
         #reserve(&next.items, snap.len)
@@ -533,6 +576,19 @@ fn cp_auth_version(cp: *ControlPlane) u64 {
   v := cp.auth_version
   sync.unlock(&cp.auth_lock)
   return v
+}
+
+fn cp_note_revoked_sync(cp: *ControlPlane, now: i64) {
+  sync.lock(&cp.auth_lock)
+  if now > cp.last_revoked_sync_at { cp.last_revoked_sync_at = now }
+  sync.unlock(&cp.auth_lock)
+}
+
+fn cp_last_revoked_sync_at(cp: *ControlPlane) i64 {
+  sync.lock(&cp.auth_lock)
+  ts := cp.last_revoked_sync_at
+  sync.unlock(&cp.auth_lock)
+  return ts
 }
 
 // Builds a new snapshot of the revoked token ids from the state store and swaps it in, when `force`
@@ -754,6 +810,15 @@ pub fn serve_control_plane_opts(
       console.println("desk server: Enterprise Web Console enabled at /ui")
     }
 
+    if cloud_cfg.tls_client_ca.len > 0 {
+      store.extra_protected_file = cloud_cfg.tls_client_ca
+    }
+    defer { store.extra_protected_file = "" }
+
+    tls_on := tls_cert.len > 0 && tls_key.len > 0
+    g_cp_tls_active = tls_on
+    defer { g_cp_tls_active = false }
+
     cp := ControlPlane{
       store: store,
       token: token,
@@ -773,6 +838,7 @@ pub fn serve_control_plane_opts(
       server_policy: srv_pol,
       otlp_endpoint: otlp_ep,
       enable_ui: ui_on,
+      tls_enabled: tls_on,
       stream_lock: sync.mutex(),
       has_federation: has_fed,
       federation: fed_spec,
@@ -813,6 +879,7 @@ pub fn serve_control_plane_opts(
     no_t: *posix.Thread = nil
     _ = posix.spawn<ControlPlane>(cp_health_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
     _ = posix.spawn<ControlPlane>(cp_cron_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
+    _ = posix.spawn<ControlPlane>(cp_obs_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
 
     if cloud_cfg.dev_mode {
       scheme := if tls_cert.len > 0 && tls_key.len > 0 { "https" } else { "http" }

@@ -163,7 +163,7 @@ kit_verify_release() {
   else
     echo "note: $release predates signed releases ($min); checking SHA-256 only" >&2
   fi
-  want="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$dir/SHA256SUMS.txt")"
+  want="$(tr -d '\r' < "$dir/SHA256SUMS.txt" | awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }')"
   if [ -z "$want" ]; then
     echo "$asset is missing from SHA256SUMS.txt" >&2
     return 1
@@ -193,7 +193,7 @@ main() {
   esac
 
   if [ "$VERSION" = "latest" ]; then
-    TAG="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    TAG="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')"
   else
     TAG="v${VERSION#v}"
   fi
@@ -233,6 +233,16 @@ main() {
         ;;
     esac
   done <<< "$TAR_LIST"
+  TAR_VERB="$(tar -tvzf "$TMP/$ASSET")" || { echo "failed to inspect archive entries $ASSET" >&2; exit 1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      l*|h*)
+        echo "refusing archive with symlink or hardlink entry: $line" >&2
+        exit 1
+        ;;
+    esac
+  done <<< "$TAR_VERB"
   TAR_EXTRA=""
   if tar --help 2>&1 | grep -q -- '--no-same-owner'; then
     TAR_EXTRA="--no-same-owner"

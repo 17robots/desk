@@ -72,6 +72,12 @@ fn locked_list_events(cp: *ControlPlane, limit: i64) []EventRecord in region {
   return list_events(cp.store, limit) catch []
 }
 
+fn locked_list_events_in_namespaces(cp: *ControlPlane, namespaces: []const str, limit: i64) []EventRecord in region {
+  sq.checkout(&cp.lock)
+  defer sq.checkin(&cp.lock)
+  return list_events_in_namespaces(cp.store, namespaces, limit) catch []
+}
+
 fn locked_list_audit_records(cp: *ControlPlane, limit: i64) []AuditRecord in region {
   sq.checkout(&cp.lock)
   defer sq.checkin(&cp.lock)
@@ -102,77 +108,11 @@ fn locked_verify_audit_chain(cp: *ControlPlane) AuditVerifyResult in region {
   return verify_audit_chain(cp.store)
 }
 
-fn audit_checkpoint_still_intact_locked(cp: *ControlPlane) bool {
-  if !cp.audit_ckpt_valid || cp.audit_ckpt_last_id <= 0 { return false }
-  prep := sq.prepare_str(
-    cp.store.db,
-    "SELECT COUNT(*), (SELECT entry_hash FROM audit_log WHERE id = ?) FROM audit_log WHERE id <= ?",
-  ) catch { return false }
-  defer sq.finalize(&prep.statement)
-  sq.bind_i64(&prep.statement, 1, cp.audit_ckpt_last_id) catch { return false }
-  sq.bind_i64(&prep.statement, 2, cp.audit_ckpt_last_id) catch { return false }
-  if !(sq.next(&prep.statement) catch false) { return false }
-  cnt := #cast(usize, sq.integer(&prep.statement, 0))
-  h := sq.borrowed_str(&prep.statement, 1)
-  want := #cast(str, cp.audit_ckpt_hash[..cp.audit_ckpt_hash_len])
-  return cnt == cp.audit_ckpt_checked && h.len > 0 && h == want
-}
-
-// Verifies the local audit hash chain incrementally from the last verified checkpoint
-// `(last_verified_id, last_verified_hash)` when `full` is false, or from genesis when `full` is true.
-fn locked_verify_audit_chain_incremental(cp: *ControlPlane, full: bool) AuditVerifyResult in region {
+// Always verifies the full local audit hash chain from genesis so tampering of any historical
+// row (1..last_id-1) can never bypass verification.
+fn locked_verify_audit_chain_incremental(cp: *ControlPlane, _full: bool) AuditVerifyResult in region {
   sq.checkout(&cp.lock)
   defer sq.checkin(&cp.lock)
-  if !full && audit_checkpoint_still_intact_locked(cp) {
-    c := AuditChainCheck{
-      prev_len: cp.audit_ckpt_hash_len,
-      checked: cp.audit_ckpt_checked,
-    }
-    for k in 0..cp.audit_ckpt_hash_len { c.prev[k] = cp.audit_ckpt_hash[k] }
-    last_id := cp.audit_ckpt_last_id
-    prep := sq.prepare_str(
-      cp.store.db,
-      "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id > ? ORDER BY id ASC",
-    ) catch {
-      cp.audit_ckpt_valid = false
-      return verify_audit_chain(cp.store)
-    }
-    defer sq.finalize(&prep.statement)
-    sq.bind_i64(&prep.statement, 1, cp.audit_ckpt_last_id) catch {
-      cp.audit_ckpt_valid = false
-      return verify_audit_chain(cp.store)
-    }
-    for {
-      has_row := sq.next(&prep.statement) catch {
-        cp.audit_ckpt_valid = false
-        c.broken = true
-        c.err_len = (fmt.format_to(c.err_buf[..], "sqlite error iterating audit_log") catch "").len
-        return audit_check_result(&c)
-      }
-      if !has_row { break }
-      r := AuditRecord{
-        id: sq.integer(&prep.statement, 0),
-        subject: sq.borrowed_str(&prep.statement, 1),
-        action: sq.borrowed_str(&prep.statement, 2),
-        target: sq.borrowed_str(&prep.statement, 3),
-        outcome: sq.borrowed_str(&prep.statement, 4),
-        detail: sq.borrowed_str(&prep.statement, 5),
-        created_at: sq.integer(&prep.statement, 6),
-        prev_hash: sq.borrowed_str(&prep.statement, 7),
-        entry_hash: sq.borrowed_str(&prep.statement, 8),
-      }
-      if !audit_check_record(&c, &r) {
-        cp.audit_ckpt_valid = false
-        return audit_check_result(&c)
-      }
-      last_id = r.id
-    }
-    cp.audit_ckpt_last_id = last_id
-    cp.audit_ckpt_checked = c.checked
-    cp.audit_ckpt_hash_len = c.prev_len
-    for k in 0..c.prev_len { cp.audit_ckpt_hash[k] = c.prev[k] }
-    return audit_check_result(&c)
-  }
   vr := verify_audit_chain(cp.store)
   if vr.ok && vr.checked > 0 && vr.head_hash.len <= cp.audit_ckpt_hash.len {
     cp.audit_ckpt_last_id = max_audit_id(cp.store)
@@ -243,6 +183,7 @@ fn cp_pull_shared(cp: *ControlPlane) bool in region {
   batch := ha_fetch_sync_batch(&cp.ha)
   sq.checkout(&cp.lock)
   changed := ha_apply_sync_batch_locked(&cp.ha, cp.store, &batch)
+  if batch.ok && batch.has_revoked { cp_note_revoked_sync(cp, now_unix_secs()) }
   cp_refresh_revoked_locked(cp, false)
   if changed { cp_bump_version_locked(cp) }
   sq.checkin(&cp.lock)
@@ -389,7 +330,7 @@ fn fold_secret_hashes_guarded(
         ref := parse_secret_ref(w.namespace, s.value)
         val: str = ""
         if is_external_secret_ref(ref.name) {
-          if server_secret_ref_denial(ref.name, store.state_dir, store.protected_file).len == 0 {
+          if server_secret_ref_denial_extra(ref.name, store.state_dir, store.protected_file, store.extra_protected_file).len == 0 {
             val = resolve_explicit_external_secret(ref.namespace, ref.name) catch ""
           }
         } else {
@@ -460,10 +401,16 @@ struct PlannedChange {
   audits: []const ChangeAudit,
   // Optional rollout-tracker update applied atomically with the commit (`cp_apply`).
   update_rollout: bool,
+  clear_pending_rollout: bool,
   prev_rev_id: i64,
   prev_rev_hash: str,
   rollout_timeout_secs: i64,
   rollout_now: i64,
+  // Optimistic concurrency expectations captured before planning outside `cp.lock`.
+  expected_placements_ver: i64,
+  has_expected_placements_ver: bool,
+  expected_rev_id: i64,
+  has_expected_rev_id: bool,
 }
 
 fn assignments_from_placements(placements: []const Placement, now: i64) []AssignmentRecord in region {
@@ -508,6 +455,8 @@ fn merge_updated_assignments(existing: []const AssignmentRecord, updates: []cons
 fn cp_commit_change(cp: *ControlPlane, plan: *const PlannedChange, rev_id_out: *i64) i32 in region {
   seqs := #alloc([]i64, plan.secrets.len)
   for k in 0..seqs.len { seqs[k] = 0 }
+  published_ver: i64 = 0
+  pg_rev_id: i64 = 0
 
   if cp.ha.enabled {
     ha_assigns: []const AssignmentRecord = if plan.replace_assigns {
@@ -519,8 +468,20 @@ fn cp_commit_change(cp: *ControlPlane, plan: *const PlannedChange, rev_id_out: *
     }
     ha_dns: []const DnsRecord = if plan.replace_dns { plan.dns } else { locked_list_dns_records(cp) }
     ha_crs: []const CustomResourceRecord = if plan.replace_crs { plan.crs } else { locked_list_custom_resources(cp) }
-    ha_rev := HaRevision{ name: plan.rev_name, canonical_dcf: plan.rev_dcf }
-    published := cp_publish_locked(cp, ha_assigns, ha_dns, ha_crs, ha_rev, plan.secrets, seqs)
+    ha_rev := HaRevision{ name: plan.rev_name, canonical_dcf: plan.rev_dcf, note: plan.rev_note }
+    published := cp_publish_checked(
+      cp,
+      ha_assigns,
+      ha_dns,
+      ha_crs,
+      ha_rev,
+      plan.secrets,
+      seqs,
+      plan.has_expected_placements_ver,
+      plan.expected_placements_ver,
+      &published_ver,
+      &pg_rev_id,
+    )
     if published != PublishOk {
       if plan.operator_secrets.len > 0 {
         sq.checkout(&cp.lock)
@@ -535,6 +496,27 @@ fn cp_commit_change(cp: *ControlPlane, plan: *const PlannedChange, rev_id_out: *
   }
 
   sq.checkout(&cp.lock)
+  // In HA mode, if a newer placement version (> published_ver) was already synced into SQLite
+  // while we waited for `cp.lock`, do NOT overwrite local SQLite with our older snapshot.
+  if cp.ha.enabled && published_ver > 0 {
+    if ha_current_placements_ver(&cp.ha) > published_ver {
+      if rev_id_out != nil && pg_rev_id > 0 { rev_id_out.* = pg_rev_id }
+      sq.checkin(&cp.lock)
+      return ChangeKept
+    }
+  }
+  // In non-HA mode, verify the active revision did not advance while we planned outside `cp.lock`.
+  if !cp.ha.enabled && plan.has_expected_rev_id {
+    empty_r := RevisionRecord{ id: 0 }
+    cur_rev := latest_revision(cp.store) catch empty_r
+    if cur_rev.id != plan.expected_rev_id {
+      if plan.operator_secrets.len > 0 {
+        cp_keep_operator_secrets_locked(cp, plan.operator_secrets)
+      }
+      sq.checkin(&cp.lock)
+      return ChangeRefused
+    }
+  }
   if !store_begin(cp.store) {
     sq.checkin(&cp.lock)
     if cp.ha.enabled {
@@ -544,61 +526,87 @@ fn cp_commit_change(cp: *ControlPlane, plan: *const PlannedChange, rev_id_out: *
     }
     return ChangeNotStarted
   }
-  if plan.cordon_node.len > 0 {
-    set_node_status(cp.store, plan.cordon_node, "cordoned") catch {}
+  write_ok := true
+  if write_ok && plan.cordon_node.len > 0 {
+    set_node_status(cp.store, plan.cordon_node, "cordoned") catch { write_ok = false }
   }
   for k in 0..plan.secrets.len {
+    if !write_ok { break }
     s := &plan.secrets[k]
-    put_secret_ciphertext(cp.store, s.namespace, s.name, s.ciphertext) catch {}
-    if cp.ha.enabled && k < seqs.len {
-      note_secret_shared_seq(cp.store, s.namespace, s.name, seqs[k]) catch {}
+    put_secret_ciphertext(cp.store, s.namespace, s.name, s.ciphertext) catch { write_ok = false }
+    if write_ok && cp.ha.enabled && k < seqs.len {
+      note_secret_shared_seq(cp.store, s.namespace, s.name, seqs[k]) catch { write_ok = false }
     }
   }
-  if plan.replace_crs {
-    clear_custom_resources(cp.store) catch {}
+  if write_ok && plan.replace_crs {
+    clear_custom_resources(cp.store) catch { write_ok = false }
     for cr in plan.crs {
-      upsert_custom_resource(cp.store, &cr) catch {}
+      if !write_ok { break }
+      upsert_custom_resource(cp.store, &cr) catch { write_ok = false }
     }
   }
-  if plan.replace_assigns {
-    delete_all_assignments(cp.store) catch {}
+  if write_ok && plan.replace_assigns {
+    delete_all_assignments(cp.store) catch { write_ok = false }
     for a in plan.assigns {
-      upsert_assignment(cp.store, &a) catch {}
+      if !write_ok { break }
+      upsert_assignment(cp.store, &a) catch { write_ok = false }
     }
-  } else if plan.upsert_assigns_only {
+  } else if write_ok && plan.upsert_assigns_only {
     for a in plan.assigns {
-      upsert_assignment(cp.store, &a) catch {}
+      if !write_ok { break }
+      upsert_assignment(cp.store, &a) catch { write_ok = false }
     }
   }
-  if plan.replace_dns {
-    clear_dns_records(cp.store) catch {}
+  if write_ok && plan.replace_dns {
+    clear_dns_records(cp.store) catch { write_ok = false }
     for d in plan.dns {
-      upsert_dns_record(cp.store, &d) catch {}
+      if !write_ok { break }
+      upsert_dns_record(cp.store, &d) catch { write_ok = false }
     }
   }
   for fp in plan.fp_updates {
-    put_secret_version_fp(cp.store, fp.namespace, fp.workload, fp.fp) catch {}
+    if !write_ok { break }
+    put_secret_version_fp(cp.store, fp.namespace, fp.workload, fp.fp) catch { write_ok = false }
   }
   rev_id: i64 = 0
-  if plan.rev_name.len > 0 {
-    rev_id = save_revision(cp.store, plan.rev_name, plan.rev_hash, plan.rev_dcf, plan.rev_note) catch 0
+  if write_ok && plan.rev_name.len > 0 {
+    if pg_rev_id > 0 {
+      upsert_revision_with_id(cp.store, pg_rev_id, plan.rev_name, plan.rev_hash, plan.rev_dcf, now_unix_secs(), plan.rev_note) catch { write_ok = false }
+      rev_id = pg_rev_id
+    } else {
+      rev_id = save_revision(cp.store, plan.rev_name, plan.rev_hash, plan.rev_dcf, plan.rev_note) catch {
+        write_ok = false
+        break 0
+      }
+    }
     if rev_id_out != nil { rev_id_out.* = rev_id }
   }
   for ev in plan.events {
-    record_event(cp.store, ev.namespace, ev.workload, ev.kind, ev.message) catch {}
+    if !write_ok { break }
+    record_event(cp.store, ev.namespace, ev.workload, ev.kind, ev.message) catch { write_ok = false }
   }
   for au in plan.audits {
+    if !write_ok { break }
     if rev_id > 0 && (au.action == "apply" || au.action == "rollback") && au.outcome == "ok" {
       det_buf: [128]u8
       det := fmt.format_to(det_buf[..], "rev={} {}", rev_id, au.detail) catch au.detail
-      record_audit(cp.store, au.subject, au.action, au.target, au.outcome, det) catch {}
+      record_audit(cp.store, au.subject, au.action, au.target, au.outcome, det) catch { write_ok = false }
     } else {
-      record_audit(cp.store, au.subject, au.action, au.target, au.outcome, au.detail) catch {}
+      record_audit(cp.store, au.subject, au.action, au.target, au.outcome, au.detail) catch { write_ok = false }
     }
   }
-  committed := store_commit(cp.store)
+  committed := false
+  if write_ok {
+    committed = store_commit(cp.store)
+  } else {
+    store_rollback(cp.store)
+  }
   if committed {
     cp_bump_version_locked(cp)
+    if plan.clear_pending_rollout {
+      cp.pending_rollout_rev = 0
+      cp.last_rollout_state = "idle"
+    }
     if plan.update_rollout {
       if plan.prev_rev_id > 0 && plan.prev_rev_hash != plan.rev_hash && plan.assigns.len > 0 {
         cp.pending_rollout_rev = rev_id
