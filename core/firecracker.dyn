@@ -31,24 +31,69 @@ pub fn render_firecracker_config(req: *const StartRequest) str in region {
   )
 }
 
+fn firecracker_validate_image_path(path: str) str!io.IoErr in region {
+  if path.len == 0 || path[0] != '/' { fail .InvalidInput }
+  if !oci_is_safe_path(path) { fail .InvalidInput }
+  resolved := canonical_secret_path(path)
+  if es_path_within(resolved, "/proc") || es_path_within(resolved, "/sys") || es_path_within(resolved, "/etc") {
+    fail .PermissionDenied
+  }
+  allow_dir := strings.trim(process.environment("DESK_FC_IMAGE_DIR") catch "")
+  if allow_dir.len > 0 {
+    base := canonical_secret_path(allow_dir)
+    if resolved == base || !es_path_within(resolved, base) { fail .PermissionDenied }
+  }
+  return resolved
+}
+
 // Launches a Firecracker microVM process for `req` using `--api-sock` and `--config-file`.
 pub fn firecracker_start(req: *const StartRequest) StartResult!io.IoErr in region {
   fc_bin := process.find_executable("firecracker") catch ""
   if fc_bin.len == 0 { fail .NotFound }
-  fs.make_directory_all(".desk/fc") catch {}
+  if !oci_is_safe_token(req.instance_id) || strings.contains(req.instance_id, "/") || oci_has_dotdot(req.instance_id) {
+    fail .InvalidInput
+  }
+  kernel := req.security.kernel
+  if kernel.len == 0 { kernel = "/var/lib/desk/vmlinux" }
+  rootfs := req.security.rootfs
+  if rootfs.len == 0 { rootfs = req.image }
+  safe_kernel := try firecracker_validate_image_path(kernel)
+  safe_rootfs := try firecracker_validate_image_path(rootfs)
+
+  sanitized := req.*
+  sanitized.security.kernel = safe_kernel
+  sanitized.security.rootfs = safe_rootfs
+
+  try fs.make_directory_all(".desk")
+  if !fs.exists(".desk/fc") {
+    try fs.make_directory_mode(".desk/fc", 0o700)
+  }
   cfg_path := strings.format(".desk/fc/{}.json", req.instance_id)
   sock_path := strings.format(".desk/fc/{}.sock", req.instance_id)
   fs.remove(sock_path) catch {}
-  cfg_json := render_firecracker_config(req)
-  try fs.write_text(cfg_path, cfg_json)
+  cfg_json := render_firecracker_config(&sanitized)
+  cf := try fs.create_private(cfg_path)
+  write_err := false
+  io.write_str(fs.writer(&cf), cfg_json) catch { write_err = true }
+  fs.close(&cf)
+  if write_err {
+    fs.remove(cfg_path) catch {}
+    fail .InvalidInput
+  }
+
+  log_dir := parent_dir_of(req.log_path)
+  if log_dir.len > 0 && log_dir != "." && log_dir != ":memory:" {
+    try fs.make_directory_all(log_dir)
+  }
 
   argv: [5]str = [fc_bin, "--api-sock", sock_path, "--config-file", cfg_path]
-  env_pairs := build_child_env(req.env)
+  // Never leak workload secrets into the host Firecracker VMM process environment.
+  env_pairs := inherit_base_env()
   log_file := try fs.create(req.log_path)
   defer fs.close(&log_file)
   dev_null := try fs.open("/dev/null")
   defer fs.close(&dev_null)
-  child := try process.spawn(
+  child := process.spawn(
     fc_bin,
     argv[..],
     .{
@@ -58,11 +103,36 @@ pub fn firecracker_start(req: *const StartRequest) StartResult!io.IoErr in regio
       environment: env_pairs,
       group: true,
     },
-  )
+  ) catch err {
+    fs.remove(cfg_path) catch {}
+    fs.remove(sock_path) catch {}
+    fail err
+  }
   pid := #cast(i64, child.handle)
-  if pid <= 0 { fail .InvalidInput }
+  if pid <= 0 {
+    fs.remove(cfg_path) catch {}
+    fs.remove(sock_path) catch {}
+    fail .InvalidInput
+  }
   return .{
     runtime_id: strings.format("fc:{}", req.instance_id),
     pid: pid,
+    pid_start: process_start_identity(pid, true),
+  }
+}
+
+pub fn firecracker_inspect(inst: *const InstanceRecord) InspectResult {
+  return process_inspect_instance(inst)
+}
+
+pub fn firecracker_stop(inst: *const InstanceRecord, drain_timeout_ns: u64) in region {
+  process_stop(inst.pid, inst.pid_start, drain_timeout_ns)
+  fc_id := inst.id
+  if strings.starts_with(inst.container_id, "fc:") && inst.container_id.len > 3 {
+    fc_id = inst.container_id[3..]
+  }
+  if oci_is_safe_token(fc_id) && !strings.contains(fc_id, "/") && !oci_has_dotdot(fc_id) {
+    fs.remove(strings.format(".desk/fc/{}.sock", fc_id)) catch {}
+    fs.remove(strings.format(".desk/fc/{}.json", fc_id)) catch {}
   }
 }

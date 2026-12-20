@@ -6,6 +6,7 @@ use "std/console"
 use "std/fs"
 use "std/process"
 use "std/sync"
+use "core/sync/atomic"
 use "std/time"
 
 struct DevSupervisorCtx {
@@ -14,6 +15,7 @@ struct DevSupervisorCtx {
   state_path: str,
   interval_ms: i64,
   proxy: *IngressProxy,
+  stop: atomic.AtomicU32,
 }
 
 fn skip_draw_watch_entry(name: str, manifest_base: str) bool {
@@ -73,11 +75,7 @@ fn hash_draw_dir(dir_path: str, prefix: str, manifest_base: str, b: *strings.Bui
     if fs.is_directory(meta) {
       hash_draw_dir(full, rel, "", b, depth + 1)
     } else if fs.is_file(meta) {
-      data := fs.read_all(full, 4 * (1024 * 1024)) catch { continue }
-      strings.push(b, rel)
-      strings.push(b, ":")
-      strings.push(b, short_hash(data))
-      strings.push(b, "\n")
+      strings.push_format(b, "{}:{}:{}.{}\n", rel, meta.size, meta.modified_seconds, meta.modified_nanoseconds)
     }
   }
 }
@@ -255,6 +253,62 @@ pub fn build_cluster_draw_recipes(cluster: *const ClusterSpec, manifest_path: st
   return true
 }
 
+fn hash_dcf_stat_dir(dir_path: str, prefix: str, b: *strings.Builder, depth: usize) in region {
+  if depth > 4 { return }
+  entries := fs.list(dir_path) catch { return }
+  names: [..]str
+  #reserve(&names, entries.len)
+  for e in entries {
+    if e.name == ".git" || e.name == ".desk" || e.name == ".draw" || e.name == ".dam" || e.name == "build" || e.name == "node_modules" {
+      continue
+    }
+    #push(&names, e.name)
+  }
+  for i in 1..names.len {
+    key := names[i]
+    j := i
+    for j > 0 {
+      prev := names[j - 1]
+      n := key.len
+      if prev.len < n { n = prev.len }
+      less := key.len < prev.len
+      for k in 0..n {
+        if key[k] != prev[k] {
+          less = key[k] < prev[k]
+          break
+        }
+      }
+      if !less { break }
+      names[j] = prev
+      j -= 1
+    }
+    names[j] = key
+  }
+  for name in names[..] {
+    full := strings.format("{}/{}", dir_path, name)
+    rel := if prefix.len > 0 { strings.format("{}/{}", prefix, name) } else { name }
+    meta := fs.link_metadata(full) catch { continue }
+    if fs.is_directory(meta) {
+      hash_dcf_stat_dir(full, rel, b, depth + 1)
+    } else if fs.is_file(meta) && strings.ends_with(name, ".dcf") {
+      strings.push_format(b, "{}:{}:{}.{}\n", rel, meta.size, meta.modified_seconds, meta.modified_nanoseconds)
+    }
+  }
+}
+
+fn fingerprint_manifest_stat(manifest_path: str) str in region {
+  if manifest_path.len == 0 { return "" }
+  b := strings.Builder{}
+  empty_meta := fs.Metadata{}
+  m := fs.metadata(manifest_path) catch empty_meta
+  strings.push_format(&b, "M:{}:{}:{}.{}\n", manifest_path, m.size, m.modified_seconds, m.modified_nanoseconds)
+  base_dir := dir_of(manifest_path)
+  if base_dir.len > 0 {
+    hash_dcf_stat_dir(base_dir, "", &b, 0)
+  }
+  return short_hash(strings.bytes(&b))
+}
+
 nocopy struct DevActiveState {
   mem: region,
   cluster: ClusterSpec,
@@ -279,6 +333,10 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
     in draw_state.mem {
       draw_state.fp = fingerprint_draw_recipes(&active.cluster, ctx.manifest_path)
     }
+    manifest_state := DevDrawFpState{}
+    in manifest_state.mem {
+      manifest_state.fp = fingerprint_manifest_stat(ctx.manifest_path)
+    }
 
     sleep_ms := ctx.interval_ms
     if sleep_ms < 100 { sleep_ms = 100 }
@@ -287,7 +345,9 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
     cron_since := now_unix_secs()
 
     for {
+      if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
       time.sleep(sleep_ms * time.Millisecond)
+      if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
       tick_count += 1
       region tick_mem {
         // 0. Auto-rebuild `draw` image recipes when saved or when context files change on disk.
@@ -295,56 +355,65 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
           cur_draw_fp := fingerprint_draw_recipes(&active.cluster, ctx.manifest_path)
           if cur_draw_fp != draw_state.fp {
             console.println("desk dev: image recipe/context changed — rebuilding via draw...")
-            _ = build_cluster_draw_recipes(&active.cluster, ctx.manifest_path)
-            next_fp := DevDrawFpState{}
-            in next_fp.mem {
-              next_fp.fp = #clone(cur_draw_fp)
+            if build_cluster_draw_recipes(&active.cluster, ctx.manifest_path) {
+              next_fp := DevDrawFpState{}
+              in next_fp.mem {
+                next_fp.fp = #clone(cur_draw_fp)
+              }
+              draw_state = #take(&next_fp)
             }
-            draw_state = #take(&next_fp)
           }
         }
 
-        // 1. Hot-reload manifest (and `use`-imported files) when changed on disk.
+        // 1. Hot-reload manifest (and `use`-imported files) when stat metadata changed on disk.
         reloaded := false
         if ctx.manifest_path.len > 0 {
-          loaded := load_cluster_file(ctx.manifest_path)
-          if loaded.ok && loaded.cluster.cluster_hash != active.hash {
-            res := reconcile_cluster_opts(&store, &loaded.cluster, strings.format("dev hot-reload {}", ctx.manifest_path), true)
-            if res.ok {
-              console.println("desk dev: hot-reloaded '{}' -> rev {} (started {}, stopped {})", ctx.manifest_path, res.revision_id, res.started, res.stopped)
-              // Swap active cluster & routes cleanly into persistent regions.
-              next_active := DevActiveState{}
-              reparsed_ok := false
-              in next_active.mem {
-                reparsed := load_cluster_file(ctx.manifest_path)
-                if reparsed.ok {
-                  next_active.cluster = reparsed.cluster
-                  next_active.hash = reparsed.cluster.cluster_hash
-                  reparsed_ok = true
-                }
+          cur_mstat := fingerprint_manifest_stat(ctx.manifest_path)
+          if cur_mstat != manifest_state.fp {
+            next_active := DevActiveState{}
+            loaded_ok := false
+            in next_active.mem {
+              loaded := load_cluster_file(ctx.manifest_path)
+              if loaded.ok {
+                next_active.cluster = loaded.cluster
+                next_active.hash = loaded.cluster.cluster_hash
+                loaded_ok = true
               }
-              if reparsed_ok {
-                active = #take(&next_active)
-
-                next_fp := DevDrawFpState{}
-                in next_fp.mem {
-                  next_fp.fp = fingerprint_draw_recipes(&active.cluster, ctx.manifest_path)
-                }
-                draw_state = #take(&next_fp)
-
-                next_routes := LocalRoutesCache{}
-                in next_routes.mem {
-                  next_routes.routes = extract_ingress_routes(&active.cluster)
-                }
-                sync.lock(&ctx.proxy.lock)
-                old_routes := #take(&ctx.proxy.routes_cache)
-                ctx.proxy.routes_cache = #take(&next_routes)
-                sync.unlock(&ctx.proxy.lock)
-                _ = &old_routes
+            }
+            if loaded_ok {
+              next_mstat := DevDrawFpState{}
+              in next_mstat.mem {
+                next_mstat.fp = #clone(cur_mstat)
               }
-              reloaded = true
-            } else {
-              console.eprintln("desk dev: hot-reload failed: {}", res.error)
+              if next_active.hash != active.hash {
+                res := reconcile_cluster_opts(&store, &next_active.cluster, strings.format("dev hot-reload {}", ctx.manifest_path), true)
+                if res.ok {
+                  console.println("desk dev: hot-reloaded '{}' -> rev {} (started {}, stopped {})", ctx.manifest_path, res.revision_id, res.started, res.stopped)
+                  active = #take(&next_active)
+                  manifest_state = #take(&next_mstat)
+
+                  next_fp := DevDrawFpState{}
+                  in next_fp.mem {
+                    next_fp.fp = fingerprint_draw_recipes(&active.cluster, ctx.manifest_path)
+                  }
+                  draw_state = #take(&next_fp)
+
+                  next_routes := LocalRoutesCache{}
+                  in next_routes.mem {
+                    next_routes.routes = extract_ingress_routes(&active.cluster)
+                  }
+                  sync.lock(&ctx.proxy.lock)
+                  old_routes := #take(&ctx.proxy.routes_cache)
+                  ctx.proxy.routes_cache = #take(&next_routes)
+                  sync.unlock(&ctx.proxy.lock)
+                  _ = &old_routes
+                  reloaded = true
+                } else {
+                  console.eprintln("desk dev: hot-reload failed: {}", res.error)
+                }
+              } else {
+                manifest_state = #take(&next_mstat)
+              }
             }
           }
         }

@@ -6,14 +6,11 @@
 //   or `gcp.compute_instance`) with generated `desk agent` cloud-init parameters!
 
 use "core/io"
-use "core/parse"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
-use "std/net"
 use "std/net/http"
-use "std/net/socket"
-use "std/time"
+use kitpg "../deps/kit/pg"
 use sq "vendor/sqlite"
 
 pub struct CloudNodeConfig {
@@ -53,31 +50,23 @@ pub struct ProvisionResult {
   error: str,
 }
 
-fn parse_provider_host_port(url: str) [2]str {
-  rest := url
-  if strings.starts_with(rest, "http://") { rest = rest[7..] }
-  for i in 0..rest.len {
-    if rest[i] == '/' {
-      rest = rest[..i]
-      break
-    }
-  }
-  for i in 0..rest.len {
-    if rest[i] == ':' { return [rest[..i], rest[i + 1..]] }
-  }
-  return [rest, "80"]
-}
-
 fn call_node_provider(url: str, verb: str, body: str) str!io.IoErr in region {
-  hp := parse_provider_host_port(url)
-  port := parse.value<u16>(hp[1]) catch { fail .InvalidInput }
-  addr_str := strings.format("{}:{}", hp[0], port)
-  sock := try socket.parse_ipv4(addr_str)
-  conn := try net.connect_tcp_ipv4(&sock)
-  defer net.connection_close(&conn)
-  resp := try http.client_do_connection(&conn, "POST", verb, addr_str, body)
-  if resp.status < 200 || resp.status >= 300 { fail .InvalidInput }
-  return http.response_body_str(&resp)
+  if url.len == 0 { fail .InvalidInput }
+  for c in url {
+    if c <= 0x20 || c == 0x7f { fail .InvalidInput }
+  }
+  u := http.parse_url(url) catch { fail .InvalidInput }
+  if u.host.len == 0 { fail .InvalidInput }
+  if !u.secure && !kitpg.loopback_host(u.host) { fail .PermissionDenied }
+  base := url
+  for base.len > 0 && base[base.len - 1] == '/' {
+    base = base[..base.len - 1]
+  }
+  full_url := strings.format("{}{}", base, verb)
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
+  resp := try native_http_do("POST", full_url, hdrs[..], body, true, 30)
+  if !resp.ok { fail .InvalidInput }
+  return #cast(str, resp.body)
 }
 
 // Requests a new worker VM from the configured `dam` cloud provider with `desk agent` auto-join params.
@@ -136,6 +125,12 @@ pub fn provision_cloud_worker(
 // nodes, fencing the dead nodes' volumes first (claimed in `l`'s shared ledger; nil: none).
 // Caller must NOT hold `l.release`: it is acquired only around short allocation-free SQLite ops.
 pub fn heal_failed_nodes_once(store: *const StateStore, l: *VolumeLedger, ttl_secs: i64) usize in region {
+  return heal_failed_nodes_once_ha(store, nil, l, ttl_secs)
+}
+
+// Like `heal_failed_nodes_once`, and when `ha != nil && ha.enabled`, also marks the dead nodes
+// `not_ready` in shared PostgreSQL `desk_nodes` so standby replicas see them offline immediately.
+pub fn heal_failed_nodes_once_ha(store: *const StateStore, ha: *HaPostgres, l: *VolumeLedger, ttl_secs: i64) usize in region {
   ttl := ttl_secs
   if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
   guard: *sq.Gate = if l != nil { l.release } else { nil }
@@ -167,6 +162,9 @@ pub fn heal_failed_nodes_once(store: *const StateStore, l: *VolumeLedger, ttl_se
   if guard != nil { sq.checkin(guard) }
   if !committed { return 0 }
   for dn in dead_nodes[..] {
+    if ha != nil && ha.enabled {
+      ha_mark_node_not_ready(ha, dn.name, dn.last_heartbeat)
+    }
     console.println("desk server: node '{}' lost (no heartbeat for >{}s) — rescheduling workloads", dn.name, ttl)
   }
 
@@ -180,85 +178,109 @@ pub fn heal_failed_nodes_once(store: *const StateStore, l: *VolumeLedger, ttl_se
 }
 
 // Places the active revision again on the nodes that are ready (keeping the instance ids of
-// replicas that stay where they are), rewriting the assignments and DNS records. Returns false
-// when there is nothing to place or no placement fits.
+// replicas that stay where they are), rewriting the assignments, DNS records, and custom resources.
+// Returns false when there is nothing to place or no placement fits.
 //
 // The volumes the new placements mount are fenced and attached before the placements are written,
 // so no node is handed a replica before its volume is there (and off the node it was on). With a
 // guarded ledger (`l.release != nil`), all parsing, expansion, scheduling, and volume calls run
 // outside `l.release`, which is acquired only around short allocation-free SQLite ops.
+// Resource expansion runs once before the volume-retry loop so external HTTP operators are never
+// double-invoked.
 pub fn reschedule_active_revision(store: *const StateStore, l: *VolumeLedger, ttl: i64) bool {
   guard: *sq.Gate = if l != nil { l.release } else { nil }
-  for attempt in 0..2 {
-    region attempt_mem {
-      now := now_unix_secs()
-      rev := guarded_latest_revision(store, guard)
-      if rev.id == 0 || rev.canonical_dcf.len == 0 { return false }
+  region resched_mem {
+    rev := guarded_latest_revision(store, guard)
+    if rev.id == 0 || rev.canonical_dcf.len == 0 { return false }
 
-      loaded := parse_stored_cluster_source(rev.canonical_dcf, "reschedule.dcf")
-      if !loaded.ok { return false }
-      expanded := expand_cluster_resources_guarded(store, guard, nil, &loaded.cluster, false)
-      if !expanded.ok { return false }
-      // Same spec hashes as apply (secret values folded in), so replicas on surviving nodes keep their
-      // instance ids and are not restarted.
-      fold_secret_hashes_guarded(store, guard, &expanded.cluster, [])
+    loaded := parse_stored_cluster_source(rev.canonical_dcf, "reschedule.dcf")
+    if !loaded.ok { return false }
+    expanded := expand_cluster_resources_guarded(store, guard, nil, &loaded.cluster, false)
+    if !expanded.ok { return false }
+    // Same spec hashes as apply (secret values folded in), so replicas on surviving nodes keep
+    // their instance ids and are not restarted.
+    fold_secret_hashes_guarded(store, guard, &expanded.cluster, [])
 
-      fresh_nodes := guarded_list_nodes(store, guard)
-      sched := schedule_cluster(&expanded.cluster, fresh_nodes, now, ttl)
-      if !sched.ok {
-        if guard != nil { sq.checkout(guard) }
-        record_event(store, "system", "scheduler", "reschedule_failed", sched.error) catch {}
-        if guard != nil { sq.checkin(guard) }
-        console.eprintln("desk server: auto-reschedule failed: {}", sched.error)
-        return false
-      }
-
-      if expanded.cluster.volumes.len > 0 {
-        vol_err := reconcile_cluster_volumes(store, l, &expanded.cluster, sched.placements)
-        if attempt == 0 && guard != nil {
-          if vol_err.len > 0 { console.eprintln("desk server: failover volume re-attach warning: {}", vol_err) }
-          // Planned again on what the volumes became after backend reconciliation.
-          continue
-        }
-        if vol_err.len > 0 {
+    for attempt in 0..2 {
+      region attempt_mem {
+        now := now_unix_secs()
+        fresh_nodes := guarded_list_nodes(store, guard)
+        sched := schedule_cluster(&expanded.cluster, fresh_nodes, now, ttl)
+        if !sched.ok {
           if guard != nil { sq.checkout(guard) }
-          record_event(store, "system", "scheduler", "reschedule_volume_failed", vol_err) catch {}
+          record_event(store, "system", "scheduler", "reschedule_failed", sched.error) catch {}
           if guard != nil { sq.checkin(guard) }
-          console.eprintln("desk server: failover volume re-attach warning: {}", vol_err)
+          console.eprintln("desk server: auto-reschedule failed: {}", sched.error)
+          return false
         }
-      }
 
-      assigns := assignments_from_placements(sched.placements, now)
-      dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
-      ev_msg := strings.format("rescued {} placement(s) onto surviving nodes", sched.placements.len)
+        if expanded.cluster.volumes.len > 0 {
+          vol_err := reconcile_cluster_volumes(store, l, &expanded.cluster, sched.placements)
+          if attempt == 0 && guard != nil {
+            if vol_err.len > 0 { console.eprintln("desk server: failover volume re-attach warning: {}", vol_err) }
+            // Planned again on what the volumes became after backend reconciliation.
+            continue
+          }
+          if vol_err.len > 0 {
+            if guard != nil { sq.checkout(guard) }
+            record_event(store, "system", "scheduler", "reschedule_volume_failed", vol_err) catch {}
+            if guard != nil { sq.checkin(guard) }
+            console.eprintln("desk server: failover volume re-attach warning: {}", vol_err)
+          }
+        }
 
-      began := false
-      committed := false
-      if guard != nil { sq.checkout(guard) }
-      began = store_begin(store)
-      if began {
-        delete_all_assignments(store) catch {}
-        for a in assigns {
-          upsert_assignment(store, &a) catch {}
+        assigns := assignments_from_placements(sched.placements, now)
+        // Preserve instance_id/status/healthy for placements that stay on the same surviving node
+        // with the same spec_hash (e.g., after an in-place secret rotation that kept the original
+        // instance_id), avoiding unnecessary restarts and traffic drops during failover.
+        if guard != nil { sq.checkout(guard) }
+        prev_assigns := list_assignments(store) catch []
+        if guard != nil { sq.checkin(guard) }
+        for i in 0..assigns.len {
+          for pa in prev_assigns {
+            if pa.namespace == assigns[i].namespace && pa.workload == assigns[i].workload && pa.replica_index == assigns[i].replica_index && pa.node_name == assigns[i].node_name && pa.spec_hash == assigns[i].spec_hash {
+              assigns[i].instance_id = pa.instance_id
+              assigns[i].status = pa.status
+              assigns[i].healthy = pa.healthy
+              break
+            }
+          }
         }
-        clear_dns_records(store) catch {}
-        for d in dns_recs {
-          upsert_dns_record(store, &d) catch {}
+        dns_recs := build_dns_records(loaded.cluster.dns_domain, sched.placements, now)
+        ev_msg := strings.format("rescued {} placement(s) onto surviving nodes", sched.placements.len)
+
+        began := false
+        committed := false
+        if guard != nil { sq.checkout(guard) }
+        began = store_begin(store)
+        if began {
+          clear_custom_resources(store) catch {}
+          for cr in expanded.resources {
+            upsert_custom_resource(store, &cr) catch {}
+          }
+          delete_all_assignments(store) catch {}
+          for a in assigns {
+            upsert_assignment(store, &a) catch {}
+          }
+          clear_dns_records(store) catch {}
+          for d in dns_recs {
+            upsert_dns_record(store, &d) catch {}
+          }
+          record_event(store, "system", "scheduler", "rescheduled", ev_msg) catch {}
+          committed = store_commit(store)
         }
-        record_event(store, "system", "scheduler", "rescheduled", ev_msg) catch {}
-        committed = store_commit(store)
+        if guard != nil { sq.checkin(guard) }
+        if !began {
+          console.eprintln("desk server: auto-reschedule failed: could not open a state transaction")
+          return false
+        }
+        if !committed {
+          console.eprintln("desk server: auto-reschedule failed: could not commit the new placements")
+          return false
+        }
+        console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", sched.placements.len)
+        return true
       }
-      if guard != nil { sq.checkin(guard) }
-      if !began {
-        console.eprintln("desk server: auto-reschedule failed: could not open a state transaction")
-        return false
-      }
-      if !committed {
-        console.eprintln("desk server: auto-reschedule failed: could not commit the new placements")
-        return false
-      }
-      console.println("desk server: auto-rescheduled {} placement(s) onto surviving nodes", sched.placements.len)
-      return true
     }
   }
   return false

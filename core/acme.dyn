@@ -1,10 +1,13 @@
 // Pure-Dyn RFC 8555 ACME v2 HTTP-01 client for automatic Let's Encrypt HTTPS in `desk ingress`.
 // Uses core/crypto/p256 (ES256), core/crypto/sha256, std/crypto/random, and std/net/tls13.
 
+use xder "core/crypto/der"
 use "core/crypto/p256"
 use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
+use "core/sync/atomic"
+use xpem "heap/crypto/pem"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -221,6 +224,162 @@ pub fn p256_jwk_thumbprint(pub65: []const u8) str in region {
   return base64url_encode(digest[..])
 }
 
+fn random_hex_suffix() str in region {
+  rnd: [8]u8
+  random.fill(rnd[..]) catch {
+    t := #bitcast(u64, time.monotonic_ns())
+    for i in 0..8 { rnd[i] = (t >> (i * 8)) & 0xff }
+  }
+  hex := "0123456789abcdef"
+  out := #alloc([]u8, 16)
+  for i in 0..8 {
+    out[i * 2] = hex[(rnd[i] >> 4) & 0x0f]
+    out[i * 2 + 1] = hex[rnd[i] & 0x0f]
+  }
+  return #cast(str, out)
+}
+
+fn write_file_private_atomic(path: str, data: []const u8) bool {
+  if path.len == 0 { return false }
+  region scratch {
+    tmp := strings.format("{}.tmp.{}", path, random_hex_suffix())
+    f := fs.create_private(tmp) catch { return false }
+    w_ok := true
+    fs.write(&f, data) catch { w_ok = false }
+    if w_ok { fs.sync(&f) catch {} }
+    fs.close(&f)
+    if !w_ok {
+      fs.remove(tmp) catch {}
+      return false
+    }
+    fs.rename(tmp, path) catch {
+      fs.remove(tmp) catch {}
+      return false
+    }
+    return true
+  }
+}
+
+fn write_file_atomic(path: str, data: []const u8) bool {
+  if path.len == 0 { return false }
+  region scratch {
+    tmp := strings.format("{}.tmp.{}", path, random_hex_suffix())
+    f := fs.create_exclusive(tmp) catch { return false }
+    w_ok := true
+    fs.write(&f, data) catch { w_ok = false }
+    if w_ok { fs.sync(&f) catch {} }
+    fs.close(&f)
+    if !w_ok {
+      fs.remove(tmp) catch {}
+      return false
+    }
+    fs.rename(tmp, path) catch {
+      fs.remove(tmp) catch {}
+      return false
+    }
+    return true
+  }
+}
+
+fn x509_decimal(src: []const u8) i64 {
+  val: i64 = 0
+  for b in src {
+    if b < '0' || b > '9' { return -1 }
+    val = val * 10 + (b - '0')
+  }
+  return val
+}
+
+fn x509_time_to_unix(el: xder.Element) i64 {
+  src := el.content
+  year: i64 = 0
+  at: usize = 0
+  if el.tag == 23 && src.len == 13 {
+    year = x509_decimal(src[..2])
+    if year < 0 { return 0 }
+    if year >= 50 { year += 1900 } else { year += 2000 }
+    at = 2
+  } else if el.tag == 24 && src.len == 15 {
+    year = x509_decimal(src[..4])
+    if year < 1970 { return 0 }
+    at = 4
+  } else {
+    return 0
+  }
+  month := x509_decimal(src[at..at + 2])
+  day := x509_decimal(src[at + 2..at + 4])
+  hour := x509_decimal(src[at + 4..at + 6])
+  minute := x509_decimal(src[at + 6..at + 8])
+  second := x509_decimal(src[at + 8..at + 10])
+  if month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || src[at + 10] != 'Z' {
+    return 0
+  }
+  if month <= 2 { year -= 1 }
+  era := year / 400
+  yoe := year - era * 400
+  adj := if month <= 2 { month + 9 } else { month - 3 }
+  doy := (153 * adj + 2) / 5 + day - 1
+  days := era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+  return days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+// Extracts the X.509 NotAfter Unix timestamp from the first PEM certificate block, or 0 on parse failure.
+fn x509_pem_not_after_unix(pem_bytes: []const u8) i64 {
+  region scratch {
+    blk := xpem.decode(pem_bytes) catch { return 0 }
+    c0 := xder.cursor(blk.data)
+    cert_seq := xder.next(&c0) catch { return 0 }
+    if c0.ended || cert_seq.tag != 48 { return 0 }
+    c1 := xder.enter(cert_seq)
+    tbs := xder.next(&c1) catch { return 0 }
+    if c1.ended || tbs.tag != 48 { return 0 }
+    ct := xder.enter(tbs)
+    el := xder.next(&ct) catch { return 0 }
+    if ct.ended { return 0 }
+    // Optional explicit [0] version tag (0xA0 == 160)
+    if el.tag == 160 {
+      el = xder.next(&ct) catch { return 0 }
+      if ct.ended { return 0 }
+    }
+    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE)
+    if el.tag != 2 { return 0 }
+    sig_alg := xder.next(&ct) catch { return 0 }
+    if ct.ended || sig_alg.tag != 48 { return 0 }
+    issuer := xder.next(&ct) catch { return 0 }
+    if ct.ended || issuer.tag != 48 { return 0 }
+    validity := xder.next(&ct) catch { return 0 }
+    if ct.ended || validity.tag != 48 { return 0 }
+    cv := xder.enter(validity)
+    _ = xder.next(&cv) catch { return 0 } // notBefore
+    if cv.ended { return 0 }
+    not_after := xder.next(&cv) catch { return 0 }
+    if cv.ended { return 0 }
+    return x509_time_to_unix(not_after)
+  }
+}
+
+fn acme_cert_needs_renewal(cert_path: str) bool {
+  region scratch {
+    empty: []u8
+    raw := fs.read_all(cert_path, 512 * 1024) catch empty
+    if raw.len == 0 { return true }
+    not_after := x509_pem_not_after_unix(raw)
+    if not_after <= 0 { return true }
+    return not_after <= now_unix_secs() + (30 * 86400)
+  }
+}
+
+fn is_valid_acme_token(tok: str) bool {
+  if tok.len == 0 || tok.len > 128 { return false }
+  for b in tok {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+      continue
+    }
+    return false
+  }
+  return true
+}
+
 // --- Minimal HTTP/HTTPS client with Replay-Nonce & Location headers ---
 
 struct AcmeHttpResp {
@@ -253,64 +412,197 @@ fn acme_parse_url(url: str, is_https: *bool, host: *str, port: *u16, path: *str)
     }
   }
   hp := rest[..slash]
+  if hp.len == 0 { return false }
+  // Reject userinfo, query, fragment, whitespace, or control chars in authority.
+  for b in hp {
+    if b == '@' || b == '?' || b == '#' || b <= 0x20 || b == 0x7f { return false }
+  }
   if slash < rest.len {
     path.* = rest[slash..]
   } else {
     path.* = "/"
   }
-  colon := hp.len
-  for i in 0..hp.len {
-    if hp[i] == ':' {
-      colon = i
-      break
+  if hp[0] == '[' {
+    rb := hp.len
+    for i in 1..hp.len {
+      if hp[i] == ']' {
+        rb = i
+        break
+      }
     }
-  }
-  if colon < hp.len {
-    host.* = hp[..colon]
-    port.* = parse.value<u16>(hp[colon + 1..]) catch port.*
+    if rb >= hp.len || rb == 1 { return false }
+    host.* = hp[1..rb]
+    if rb + 1 < hp.len {
+      if hp[rb + 1] != ':' || rb + 2 >= hp.len { return false }
+      p := parse.value<u16>(hp[rb + 2..]) catch { return false }
+      if p == 0 { return false }
+      port.* = p
+    }
   } else {
-    host.* = hp
+    colon := hp.len
+    for i in 0..hp.len {
+      if hp[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < hp.len {
+      host.* = hp[..colon]
+      if colon + 1 >= hp.len { return false }
+      p := parse.value<u16>(hp[colon + 1..]) catch { return false }
+      if p == 0 { return false }
+      port.* = p
+    } else {
+      host.* = hp
+    }
   }
   return host.*.len > 0
 }
 
+fn acme_is_https_same_origin(dir_url: str, target_url: str) bool {
+  d_https := false
+  d_host: str = ""
+  d_port: u16 = 443
+  d_path: str = "/"
+  if !acme_parse_url(dir_url, &d_https, &d_host, &d_port, &d_path) || !d_https { return false }
+  t_https := false
+  t_host: str = ""
+  t_port: u16 = 443
+  t_path: str = "/"
+  if !acme_parse_url(target_url, &t_https, &t_host, &t_port, &t_path) || !t_https { return false }
+  return d_port == t_port && strings.equal_ascii_fold(d_host, t_host)
+}
+
+const DnsCacheCap: usize = 64
+const DnsCacheTtlSecs: i64 = 60
+
+struct DnsCacheEntry {
+  occupied: bool,
+  host_buf: [256]u8,
+  host_len: usize,
+  ip: [4]u8,
+  expires_at: i64,
+}
+
+g_dns_cache_lock: sync.Mutex
+g_dns_cache: [DnsCacheCap]DnsCacheEntry
+g_dns_cache_next: usize = 0
+
+fn dns_cache_lookup(host: str, out: *[4]u8) bool {
+  if host.len == 0 || host.len > 256 { return false }
+  now := now_unix_secs()
+  sync.lock(&g_dns_cache_lock)
+  defer sync.unlock(&g_dns_cache_lock)
+  for i in 0..DnsCacheCap {
+    e := &g_dns_cache[i]
+    if !e.occupied { continue }
+    if now >= e.expires_at {
+      e.occupied = false
+      continue
+    }
+    if e.host_len == host.len && strings.equal_ascii_fold(#cast(str, e.host_buf[..e.host_len]), host) {
+      out.* = e.ip
+      return true
+    }
+  }
+  return false
+}
+
+fn dns_cache_store(host: str, ip: [4]u8) {
+  if host.len == 0 || host.len > 256 { return }
+  exp := now_unix_secs() + DnsCacheTtlSecs
+  sync.lock(&g_dns_cache_lock)
+  defer sync.unlock(&g_dns_cache_lock)
+  slot := DnsCacheCap
+  for i in 0..DnsCacheCap {
+    e := &g_dns_cache[i]
+    if e.occupied && e.host_len == host.len && strings.equal_ascii_fold(#cast(str, e.host_buf[..e.host_len]), host) {
+      slot = i
+      break
+    }
+    if !e.occupied && slot == DnsCacheCap { slot = i }
+  }
+  if slot == DnsCacheCap {
+    slot = g_dns_cache_next % DnsCacheCap
+    g_dns_cache_next += 1
+  }
+  e := &g_dns_cache[slot]
+  e.occupied = true
+  for k in 0..host.len { e.host_buf[k] = host[k] }
+  e.host_len = host.len
+  e.ip = ip
+  e.expires_at = exp
+}
+
+fn connect_tcp_with_timeout(family: usize, addr: []const u8, connect_timeout_ns: i64, io_timeout_ns: i64) net.Connection!io.IoErr {
+  fd := try socket.open(family, socket.SocketStream, 0)
+  errdefer socket.close(fd)
+  try socket.nonblocking(fd, true)
+  connected := true
+  socket.connect(fd, addr) catch err {
+    if socket.would_block(err) {
+      connected = false
+    } else {
+      fail err
+    }
+  }
+  if !connected {
+    ev := try socket.wait(fd, socket.PollWritable, connect_timeout_ns)
+    if ev == 0 { fail .WouldBlock }
+    try socket.pending_error(fd)
+  }
+  try socket.nonblocking(fd, false)
+  socket.receive_timeout(fd, io_timeout_ns) catch {}
+  socket.send_timeout(fd, io_timeout_ns) catch {}
+  return net.connection_from_descriptor(fd)
+}
+
 fn connect_tcp_host_ipv4(host: str, port: u16) net.Connection!io.IoErr {
+  connect_to := 10 * time.Second
+  io_to := 30 * time.Second
   if host == "localhost" {
     sa := socket.ipv4(127, 0, 0, 1, port)
-    return try net.connect_tcp_ipv4(&sa)
+    return try connect_tcp_with_timeout(socket.AddressFamilyIpv4, sa.bytes[..], connect_to, io_to)
   }
   v6: [16]u8
   if parse_ipv6_bytes(host, &v6) {
     sa6 := socket.ipv6(v6, port, 0)
-    return try net.connect_tcp_ipv6(&sa6)
+    return try connect_tcp_with_timeout(socket.AddressFamilyIpv6, sa6.bytes[..], connect_to, io_to)
+  }
+  oct: [4]u8
+  if parse_ipv4_octets(host, &oct) {
+    sa4 := socket.ipv4(oct[0], oct[1], oct[2], oct[3], port)
+    return try connect_tcp_with_timeout(socket.AddressFamilyIpv4, sa4.bytes[..], connect_to, io_to)
+  }
+  if dns_cache_lookup(host, &oct) {
+    sa4 := socket.ipv4(oct[0], oct[1], oct[2], oct[3], port)
+    return try connect_tcp_with_timeout(socket.AddressFamilyIpv4, sa4.bytes[..], connect_to, io_to)
   }
   resolved := socket.ipv4(0, 0, 0, 0, port)
   found := false
   region scratch {
-    addr_str := strings.format("{}:{}", host, port)
-    parsed_ok := true
-    sa := socket.parse_ipv4(addr_str) catch {
-      parsed_ok = false
-      break socket.ipv4(0, 0, 0, 0, port)
+    // Prefer OS resolver (/etc/hosts + /etc/resolv.conf) before any public DNS fallback.
+    addrs := netdns.lookup_ipv4(host, 5 * time.Second) catch []
+    if addrs.len == 0 {
+      sys_ns := netdns.system_nameservers()
+      if sys_ns.len == 0 {
+        dns1 := socket.ipv4(1, 1, 1, 1, 53)
+        addrs = netdns.resolve_ipv4(host, &dns1, 5 * time.Second) catch []
+        if addrs.len == 0 {
+          dns2 := socket.ipv4(8, 8, 8, 8, 53)
+          addrs = netdns.resolve_ipv4(host, &dns2, 5 * time.Second) catch []
+        }
+      }
     }
-    if parsed_ok {
-      resolved = sa
+    if addrs.len > 0 {
+      ip4: [4]u8 = [addrs[0].a, addrs[0].b, addrs[0].c, addrs[0].d]
+      dns_cache_store(host, ip4)
+      resolved = socket.ipv4(ip4[0], ip4[1], ip4[2], ip4[3], port)
       found = true
-    } else {
-      dns1 := socket.ipv4(1, 1, 1, 1, 53)
-      addrs := netdns.resolve_ipv4(host, &dns1, 5 * time.Second) catch []
-      if addrs.len == 0 {
-        dns2 := socket.ipv4(8, 8, 8, 8, 53)
-        addrs = netdns.resolve_ipv4(host, &dns2, 5 * time.Second) catch []
-      }
-      if addrs.len > 0 {
-        resolved = socket.ipv4(addrs[0].a, addrs[0].b, addrs[0].c, addrs[0].d, port)
-        found = true
-      }
     }
   }
   if !found { fail .NotFound }
-  return try net.connect_tcp_ipv4(&resolved)
+  return try connect_tcp_with_timeout(socket.AddressFamilyIpv4, resolved.bytes[..], connect_to, io_to)
 }
 
 fn acme_http_do(method: str, url: str, body: str, content_type: str) AcmeHttpResp in region {
@@ -332,7 +624,8 @@ fn acme_http_do(method: str, url: str, body: str, content_type: str) AcmeHttpRes
   }
   #push(&hdrs, .{ name: "User-Agent", value: "desk-acme/0.2" })
 
-  host_hdr := if (is_https && port != 443) || (!is_https && port != 80) { strings.format("{}:{}", host, port) } else { host }
+  host_fmt := if is_ipv6_literal(host) && !strings.starts_with(host, "[") { strings.format("[{}]", host) } else { host }
+  host_hdr := if (is_https && port != 443) || (!is_https && port != 80) { strings.format("{}:{}", host_fmt, port) } else { host_fmt }
   req := http.ClientRequest{
     method: method,
     target: path,
@@ -344,11 +637,14 @@ fn acme_http_do(method: str, url: str, body: str, content_type: str) AcmeHttpRes
   resp := http.ClientResponse{}
   if is_https {
     roots := tls13.load_system_roots() catch []
+    if roots.len == 0 {
+      return .{ ok: false, error: "no system TLS root certificates available for ACME HTTPS" }
+    }
     tls_cfg := tls13.ClientConfig{
       hostname: host,
       anchors: roots,
       now_unix: now_unix_secs(),
-      insecure_skip_verify: roots.len == 0,
+      insecure_skip_verify: false,
     }
     sess := tls13.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
       return .{ ok: false, error: strings.format("TLS handshake failed with {}", host) }
@@ -427,8 +723,7 @@ struct Http01ChallengeCtx {
   port: u16,
   token: str,
   key_auth: str,
-  stop_flag: bool,
-  lock: sync.Mutex,
+  stop_flag: atomic.AtomicU32,
 }
 
 fn http01_server_entry(ctx: *Http01ChallengeCtx) {
@@ -436,20 +731,30 @@ fn http01_server_entry(ctx: *Http01ChallengeCtx) {
   ln := net.listen_tcp_ipv4(&bind_addr, 16) catch { return }
   defer net.listener_close(&ln)
   region {
-    expected_path := strings.format("/.well-known/acme-challenge/{}", ctx.token)
-    for {
-      sync.lock(&ctx.lock)
-      stopped := ctx.stop_flag
-      sync.unlock(&ctx.lock)
-      if stopped { break }
-
-      conn := net.listener_accept(&ln) catch { break }
+    expected_prefix := strings.format("GET /.well-known/acme-challenge/{} HTTP/1.", ctx.token)
+    for atomic.load_u32(&ctx.stop_flag, atomic.Acquire) == 0 {
+      conn := net.listener_accept(&ln) catch {
+        if atomic.load_u32(&ctx.stop_flag, atomic.Acquire) != 0 { break }
+        time.sleep(10 * time.Millisecond)
+        continue
+      }
+      if atomic.load_u32(&ctx.stop_flag, atomic.Acquire) != 0 {
+        net.connection_close(&conn)
+        break
+      }
+      socket.receive_timeout(conn.descriptor, 5 * time.Second) catch {}
+      socket.send_timeout(conn.descriptor, 5 * time.Second) catch {}
       region req {
         buf: [2048]u8
         n := net.connection_read(&conn, buf[..]) catch 0
         if n > 0 {
           req_txt := #cast(str, buf[..n])
-          if strings.contains(req_txt, expected_path) {
+          matched := strings.starts_with(req_txt, expected_prefix) &&
+            req_txt.len >= expected_prefix.len + 3 &&
+            (req_txt[expected_prefix.len] == '0' || req_txt[expected_prefix.len] == '1') &&
+            req_txt[expected_prefix.len + 1] == '\r' &&
+            req_txt[expected_prefix.len + 2] == '\n'
+          if matched {
             resp := strings.format(
               "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
               ctx.key_auth.len,
@@ -466,21 +771,80 @@ fn http01_server_entry(ctx: *Http01ChallengeCtx) {
   }
 }
 
+fn acme_load_or_create_account_key(dir_path: str, priv32: []u8, pub65: []u8) bool {
+  region scratch {
+    acct_key_path := strings.format("{}/account.key", dir_path)
+    if fs.exists(acct_key_path) {
+      raw := fs.read_text(acct_key_path) catch ""
+      trimmed := strings.trim(raw)
+      decoded := base64.decode_str(trimmed) catch []
+      if decoded.len == 32 {
+        for i in 0..32 { priv32[i] = decoded[i] }
+        pub_ok := true
+        p256.public_key(pub65, priv32) catch { pub_ok = false }
+        if pub_ok { return true }
+      }
+    }
+    if !generate_p256_keypair(priv32, pub65) { return false }
+    encoded := strings.format("{}\n", base64.encode_str(priv32))
+    return write_file_private_atomic(acct_key_path, encoded)
+  }
+}
+
+fn acme_load_account_kid(dir_path: str, dir_url: str) str in region {
+  kid_path := strings.format("{}/account.kid", dir_path)
+  if !fs.exists(kid_path) { return "" }
+  raw := fs.read_text(kid_path) catch ""
+  nl := strings.find_byte(raw, '\n') catch raw.len
+  if nl >= raw.len { return "" }
+  saved_dir := strings.trim(raw[..nl])
+  saved_kid := strings.trim(raw[nl + 1..])
+  if saved_dir != dir_url || !acme_is_https_same_origin(dir_url, saved_kid) { return "" }
+  return #clone(saved_kid)
+}
+
+fn acme_save_account_kid(dir_path: str, dir_url: str, kid: str) {
+  region scratch {
+    kid_path := strings.format("{}/account.kid", dir_path)
+    _ = write_file_private_atomic(kid_path, strings.format("{}\n{}\n", dir_url, kid))
+  }
+}
+
+fn stop_http01_challenge_server(hctx: *Http01ChallengeCtx, http01_port: u16, hth: *posix.Thread, stopped: *bool) {
+  if stopped.* { return }
+  atomic.store_u32(&hctx.stop_flag, 1, atomic.SeqCst)
+  region {
+    wake_addr := socket.ipv4(127, 0, 0, 1, http01_port)
+    wconn := connect_tcp_with_timeout(socket.AddressFamilyIpv4, wake_addr.bytes[..], 1 * time.Second, 1 * time.Second) catch net.Connection{}
+    net.connection_close(&wconn)
+  }
+  if hth != nil {
+    posix.join(hth) catch {}
+  }
+  stopped.* = true
+}
+
 // Obtains (or reuses cached) TLS certificate & P-256 key via ACME v2 HTTP-01.
 pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region out {
   if cfg.domain.len == 0 { return .{ ok: false, error: "ACME domain is required" } }
+  if !is_acme_eligible_host(cfg.domain) {
+    return .{ ok: false, error: strings.format("ACME domain '{}' is not a valid public FQDN", cfg.domain) }
+  }
   dir_path := cfg.storage_dir
   if dir_path.len == 0 { dir_path = ".desk/acme" }
   fs.make_directory_all(dir_path) catch {}
 
   cert_path := strings.format("{}/{}.crt.pem", dir_path, cfg.domain)
   key_path := strings.format("{}/{}.key.pem", dir_path, cfg.domain)
-  if !cfg.force_renew && fs.exists(cert_path) && fs.exists(key_path) {
+  if !cfg.force_renew && fs.exists(cert_path) && fs.exists(key_path) && !acme_cert_needs_renewal(cert_path) {
     return .{ ok: true, cert_path: cert_path, key_path: key_path, reused: true }
   }
 
   dir_url := cfg.directory_url
   if dir_url.len == 0 { dir_url = AcmeLetsEncryptProd }
+  if !strings.starts_with(dir_url, "https://") {
+    return .{ ok: false, error: "ACME directory URL must use https://" }
+  }
 
   // 1. Fetch ACME directory
   dir_resp := acme_http_do("GET", dir_url, "", "")
@@ -496,6 +860,11 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   if new_nonce_url.len == 0 || new_acct_url.len == 0 || new_order_url.len == 0 {
     return .{ ok: false, error: "ACME directory missing required endpoints" }
   }
+  if !acme_is_https_same_origin(dir_url, new_nonce_url) ||
+    !acme_is_https_same_origin(dir_url, new_acct_url) ||
+    !acme_is_https_same_origin(dir_url, new_order_url) {
+    return .{ ok: false, error: "ACME directory returned endpoint with mismatched origin or non-HTTPS scheme" }
+  }
 
   // 2. Fetch initial Replay-Nonce
   nonce_resp := acme_http_do("HEAD", new_nonce_url, "", "")
@@ -506,18 +875,29 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   }
   if nonce.len == 0 { return .{ ok: false, error: "ACME server did not return a Replay-Nonce" } }
 
-  // 3. Generate account key & register account
+  // 3. Load or create persistent 0600 account key & reuse/register account kid
   acct_priv: [32]u8
   acct_pub: [65]u8
-  if !generate_p256_keypair(acct_priv[..], acct_pub[..]) {
-    return .{ ok: false, error: "failed to generate ACME account keypair" }
+  if !acme_load_or_create_account_key(dir_path, acct_priv[..], acct_pub[..]) {
+    return .{ ok: false, error: "failed to load or persist ACME account keypair" }
   }
-  acct_payload := if cfg.email.len > 0 { strings.format("{{\"termsOfServiceAgreed\":true,\"contact\":[\"mailto:{}\"]}}", cfg.email) } else { "{\"termsOfServiceAgreed\":true}" }
-  acct_resp := acme_jws_post(new_acct_url, acct_payload, &nonce, "", acct_priv[..], acct_pub[..])
-  if !acct_resp.ok || acct_resp.location.len == 0 {
-    return .{ ok: false, error: strings.format("ACME account registration failed: {}", acct_resp.error) }
+  kid := acme_load_account_kid(dir_path, dir_url)
+  if kid.len == 0 {
+    acct_payload := if cfg.email.len > 0 {
+      strings.format("{{\"termsOfServiceAgreed\":true,\"contact\":[{}]}}", json.write_string(strings.format("mailto:{}", cfg.email)))
+    } else {
+      "{\"termsOfServiceAgreed\":true}"
+    }
+    acct_resp := acme_jws_post(new_acct_url, acct_payload, &nonce, "", acct_priv[..], acct_pub[..])
+    if !acct_resp.ok || acct_resp.location.len == 0 {
+      return .{ ok: false, error: strings.format("ACME account registration failed: {}", acct_resp.error) }
+    }
+    if !acme_is_https_same_origin(dir_url, acct_resp.location) {
+      return .{ ok: false, error: "ACME account Location URL has invalid origin" }
+    }
+    kid = acct_resp.location
+    acme_save_account_kid(dir_path, dir_url, kid)
   }
-  kid := acct_resp.location
 
   // 4. Create new order for domain
   order_payload := strings.format("{{\"identifiers\":[{{\"type\":\"dns\",\"value\":{}}}]}}", json.write_string(cfg.domain))
@@ -526,6 +906,9 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
     return .{ ok: false, error: strings.format("ACME newOrder failed: {}", order_resp.error) }
   }
   order_url := order_resp.location
+  if order_url.len > 0 && !acme_is_https_same_origin(dir_url, order_url) {
+    return .{ ok: false, error: "ACME order Location URL has invalid origin" }
+  }
   order_json := json.parse_borrowed(order_resp.body) catch {
     return .{ ok: false, error: "invalid JSON in ACME order response" }
   }
@@ -534,6 +917,9 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   authz_url: str = if json.is_array(authzs) && authzs.first != nil && json.is_string(authzs.first) { authzs.first.text } else { "" }
   if finalize_url.len == 0 || authz_url.len == 0 {
     return .{ ok: false, error: "ACME order missing finalize or authorization URL" }
+  }
+  if !acme_is_https_same_origin(dir_url, finalize_url) || !acme_is_https_same_origin(dir_url, authz_url) {
+    return .{ ok: false, error: "ACME order returned URL with invalid origin" }
   }
 
   // 5. Fetch HTTP-01 challenge token
@@ -561,11 +947,14 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
       it = it.next
     }
   }
-  if ch_url.len == 0 || ch_token.len == 0 {
-    return .{ ok: false, error: "ACME authorization did not offer an http-01 challenge" }
+  if ch_url.len == 0 || !is_valid_acme_token(ch_token) {
+    return .{ ok: false, error: "ACME authorization did not offer a valid http-01 challenge token" }
+  }
+  if !acme_is_https_same_origin(dir_url, ch_url) {
+    return .{ ok: false, error: "ACME challenge URL has invalid origin" }
   }
 
-  // 6. Start HTTP-01 responder and trigger challenge validation
+  // 6. Start HTTP-01 responder and guarantee clean stop + wake + join via defer.
   thumb := p256_jwk_thumbprint(acct_pub[..])
   key_auth := strings.format("{}.{}", ch_token, thumb)
   http01_port := cfg.http01_port
@@ -574,17 +963,15 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
     port: http01_port,
     token: ch_token,
     key_auth: key_auth,
-    stop_flag: false,
   }
   no_t: *posix.Thread = nil
   hth := posix.spawn<Http01ChallengeCtx>(http01_server_entry, &hctx, .{ stack_size: 256 * 1024 }) catch no_t
+  http01_stopped := false
+  defer stop_http01_challenge_server(&hctx, http01_port, hth, &http01_stopped)
   time.sleep(100 * time.Millisecond)
 
   trig_resp := acme_jws_post(ch_url, "{}", &nonce, kid, acct_priv[..], acct_pub[..])
   if !trig_resp.ok {
-    sync.lock(&hctx.lock)
-    hctx.stop_flag = true
-    sync.unlock(&hctx.lock)
     return .{ ok: false, error: strings.format("ACME challenge trigger failed: {}", trig_resp.error) }
   }
 
@@ -615,22 +1002,15 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
     time.sleep(1 * time.Second)
   }
 
-  // Stop HTTP-01 responder cleanly
-  sync.lock(&hctx.lock)
-  hctx.stop_flag = true
-  sync.unlock(&hctx.lock)
-  // Poke local listener so accept() returns immediately
+  // Stop HTTP-01 responder cleanly now (defer still protects all early returns).
+  atomic.store_u32(&hctx.stop_flag, 1, atomic.SeqCst)
   wake_addr := socket.ipv4(127, 0, 0, 1, http01_port)
-  wconn := net.connect_tcp_ipv4(&wake_addr) catch {
-    if hth != nil {
-      posix.join(hth) catch {}
-    }
-    break .{}
-  }
+  wconn := connect_tcp_with_timeout(socket.AddressFamilyIpv4, wake_addr.bytes[..], 1 * time.Second, 1 * time.Second) catch net.Connection{}
   net.connection_close(&wconn)
   if hth != nil {
     posix.join(hth) catch {}
   }
+  http01_stopped = true
 
   if !authz_valid {
     return .{ ok: false, error: strings.format("ACME HTTP-01 authorization failed for '{}'", cfg.domain) }
@@ -673,17 +1053,20 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   if cert_url.len == 0 {
     return .{ ok: false, error: "ACME order finalized without certificate URL" }
   }
+  if !acme_is_https_same_origin(dir_url, cert_url) {
+    return .{ ok: false, error: "ACME certificate download URL has invalid origin" }
+  }
 
-  // 9. Download issued PEM certificate chain & write cert + key files
+  // 9. Download issued PEM certificate chain & write cert + private key atomically (0600 key)
   cert_resp := acme_jws_post(cert_url, "", &nonce, kid, acct_priv[..], acct_pub[..])
   if !cert_resp.ok || cert_resp.body.len == 0 {
     return .{ ok: false, error: strings.format("failed to download ACME certificate: {}", cert_resp.error) }
   }
   key_pem := encode_p256_sec1_pem(dom_priv[..], dom_pub[..])
-  fs.write_text(key_path, key_pem) catch {
-    return .{ ok: false, error: strings.format("failed to write '{}'", key_path) }
+  if !write_file_private_atomic(key_path, key_pem) {
+    return .{ ok: false, error: strings.format("failed to write private key '{}'", key_path) }
   }
-  fs.write_text(cert_path, cert_resp.body) catch {
+  if !write_file_atomic(cert_path, cert_resp.body) {
     return .{ ok: false, error: strings.format("failed to write '{}'", cert_path) }
   }
   console.println("desk acme: issued certificate for '{}' -> {} (key {})", cfg.domain, cert_path, key_path)

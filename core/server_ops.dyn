@@ -55,6 +55,15 @@ fn cp_unloaded_secret_seq(cp: *ControlPlane, ns: str, name: str) i64 in region {
   return ha_read_secret_seq(&cp.ha, ns, name)
 }
 
+fn is_valid_secret_name(name: str) bool {
+  if name.len == 0 || name.len > 128 { return false }
+  if name == "." || name == ".." { return false }
+  for c in name {
+    if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' { return false }
+  }
+  return true
+}
+
 fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
     auth := auth_subject(req, cp)
@@ -69,8 +78,12 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
     ns := json.get<str>(parsed, "namespace") catch "default"
     name := json.get<str>(parsed, "name") catch ""
     val := json.get<str>(parsed, "value") catch ""
-    if name.len == 0 {
-      try send_json(res, 400, json_err("missing secret name"))
+    if !is_valid_object_name(ns) {
+      try send_json(res, 400, json_err(strings.format("invalid namespace \"{}\"", printable_name(ns))))
+      return
+    }
+    if !is_valid_secret_name(name) {
+      try send_json(res, 400, json_err("invalid secret name: must be 1-128 printable ASCII chars without '/', '\\\\', or whitespace"))
       return
     }
     if !rbac_permits(cp, &auth, req, ns, "apply") {
@@ -114,22 +127,45 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
       try send_json(res, 409, json_err(superseded_secret_error("stored", ns, name)))
       return
     }
-    // Automatically roll any active assignments referencing the rotated secret (planned outside cp.lock)!
+    // Automatically roll any active assignments referencing the rotated secret (planned outside cp.lock
+    // using dry-run expansion + stored assignment workload_dcf so external operators are never re-invoked)!
     rotated: usize = 0
     roll_change := ChangeKept
     rev := locked_latest_revision(cp)
     if rev.id > 0 && rev.canonical_dcf.len > 0 {
       loaded := parse_stored_cluster_source(rev.canonical_dcf, "secret_rotate.dcf")
       if loaded.ok {
-        cs := cp_change_secrets()
-        expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, cs, &loaded.cluster, false)
+        expanded := expand_cluster_resources_guarded(cp.store, &cp.lock, nil, &loaded.cluster, true)
         updates: [..]AssignmentRecord
         if expanded.ok {
-          fold_secret_hashes_guarded(cp.store, &cp.lock, &expanded.cluster, cs.written[..])
           cur_asgn := locked_list_assignments(cp)
+          // Include any out-of-process operator-emitted workloads from stored assignments without calling operators.
+          merged_wls: [..]WorkloadSpec
+          #reserve(&merged_wls, expanded.cluster.workloads.len)
+          for w in expanded.cluster.workloads { #push(&merged_wls, w) }
+          for a in cur_asgn {
+            if a.workload_dcf.len == 0 { continue }
+            known := false
+            for w in merged_wls[..] {
+              if w.namespace == a.namespace && w.name == a.workload {
+                known = true
+                break
+              }
+            }
+            if known { continue }
+            pw := parse_workload_source(a.workload_dcf)
+            if !pw.ok { continue }
+            w := pw.workload
+            w.namespace = a.namespace
+            w.name = a.workload
+            #push(&merged_wls, w)
+          }
+          rot_cluster := expanded.cluster
+          rot_cluster.workloads = merged_wls[..]
+          fold_secret_hashes_guarded(cp.store, &cp.lock, &rot_cluster, [])
           now := now_unix_secs()
           for a in cur_asgn {
-            for w in expanded.cluster.workloads {
+            for w in rot_cluster.workloads {
               if w.namespace == a.namespace && w.name == a.workload && w.spec_hash != a.spec_hash {
                 updated := a
                 updated.spec_hash = w.spec_hash
@@ -153,16 +189,7 @@ fn cp_put_secret(res: *http.Response, req: *const http.Request, cp: *ControlPlan
           plan := PlannedChange{
             upsert_assigns_only: true,
             assigns: updates[..],
-            secrets: cs.written[..],
-            operator_secrets: cs.operator[..],
             events: evs[..],
-          }
-          roll_change = cp_commit_change(cp, &plan, nil)
-        } else if cs.written.len > 0 {
-          // Nothing to restart, but the expansion stored secrets: shared as a change of their own.
-          plan := PlannedChange{
-            secrets: cs.written[..],
-            operator_secrets: cs.operator[..],
           }
           roll_change = cp_commit_change(cp, &plan, nil)
         }
@@ -198,8 +225,12 @@ fn cp_delete_secret(res: *http.Response, req: *const http.Request, cp: *ControlP
     }
     ns := http.param(req, "ns") catch "default"
     name := http.param(req, "name") catch ""
-    if name.len == 0 {
-      try send_json(res, 400, json_err("missing secret name"))
+    if !is_valid_object_name(ns) {
+      try send_json(res, 400, json_err(strings.format("invalid namespace \"{}\"", printable_name(ns))))
+      return
+    }
+    if !is_valid_secret_name(name) {
+      try send_json(res, 400, json_err("invalid secret name: must be 1-128 printable ASCII chars without '/', '\\\\', or whitespace"))
       return
     }
     if !rbac_permits(cp, &auth, req, ns, "apply") {
@@ -380,37 +411,51 @@ fn copy_str_append(buf: []u8, pos: *usize, s: str) str {
 }
 
 // Snapshots live log tails for `(ns, wl)` without allocating while holding `cp.metrics_lock`.
+// Retries with a larger buffer if concurrent log updates outgrow the snapshot buffer.
 fn snapshot_workload_logs(cp: *ControlPlane, ns: str, wl: str) []LogSnapshotItem in region {
-  match_cnt: usize = 0
-  total_bytes: usize = 0
-  sync.lock(&cp.metrics_lock)
-  for m in cp.metrics_cache.items[..] {
-    if m.namespace == ns && m.workload == wl {
-      match_cnt += 1
-      total_bytes += m.instance_id.len + m.node_name.len + m.log_tail.len
+  margin_cnt: usize = 4
+  margin_b: usize = 4096
+  for attempt in 0..4 {
+    match_cnt: usize = 0
+    total_bytes: usize = 0
+    sync.lock(&cp.metrics_lock)
+    for m in cp.metrics_cache.items[..] {
+      if m.namespace == ns && m.workload == wl {
+        match_cnt += 1
+        total_bytes += m.instance_id.len + m.node_name.len + m.log_tail.len
+      }
     }
-  }
-  sync.unlock(&cp.metrics_lock)
-  if match_cnt == 0 { return [] }
-  cap_cnt := match_cnt + 4
-  items := #alloc([]LogSnapshotItem, cap_cnt)
-  buf := #alloc([]u8, total_bytes + 4096)
-  written: usize = 0
-  pos: usize = 0
-  sync.lock(&cp.metrics_lock)
-  for m in cp.metrics_cache.items[..] {
-    if m.namespace != ns || m.workload != wl { continue }
-    if written >= items.len { break }
-    items[written] = .{
-      instance_id: copy_str_append(buf, &pos, m.instance_id),
-      node: copy_str_append(buf, &pos, m.node_name),
-      text: copy_str_append(buf, &pos, m.log_tail),
-      offset: m.log_offset,
+    sync.unlock(&cp.metrics_lock)
+    if match_cnt == 0 { return [] }
+    items := #alloc([]LogSnapshotItem, match_cnt + margin_cnt)
+    buf := #alloc([]u8, total_bytes + margin_b)
+    margin_cnt *= 2
+    margin_b *= 2
+    written: usize = 0
+    pos: usize = 0
+    fit := true
+    sync.lock(&cp.metrics_lock)
+    for m in cp.metrics_cache.items[..] {
+      if m.namespace != ns || m.workload != wl { continue }
+      need := m.instance_id.len + m.node_name.len + m.log_tail.len
+      if written >= items.len || pos + need > buf.len {
+        if attempt < 3 {
+          fit = false
+        }
+        break
+      }
+      items[written] = .{
+        instance_id: copy_str_append(buf, &pos, m.instance_id),
+        node: copy_str_append(buf, &pos, m.node_name),
+        text: copy_str_append(buf, &pos, m.log_tail),
+        offset: m.log_offset,
+      }
+      written += 1
     }
-    written += 1
+    sync.unlock(&cp.metrics_lock)
+    if fit { return items[..written] }
   }
-  sync.unlock(&cp.metrics_lock)
-  return items[..written]
+  return []
 }
 
 fn cp_logs(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -557,6 +602,16 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 400, json_err("missing non-empty 'cmd' array"))
       return
     }
+    cmd_list: [..]str
+    ci := cmd_arr.first
+    for ci != nil {
+      if json.is_string(ci) && ci.text.len > 0 { #push(&cmd_list, ci.text) }
+      ci = ci.next
+    }
+    if cmd_list.len == 0 {
+      try send_json(res, 400, json_err("missing non-empty string entries in 'cmd' array"))
+      return
+    }
 
     // Pick a running assignment for (ns, wl)
     asgns := locked_list_assignments(cp)
@@ -576,12 +631,6 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
       return
     }
 
-    cmd_list: [..]str
-    ci := cmd_arr.first
-    for ci != nil {
-      if json.is_string(ci) { #push(&cmd_list, ci.text) }
-      ci = ci.next
-    }
     req_id_out := new_exec_req_id()
     job := NodeJob{
       req_id: req_id_out,
@@ -596,6 +645,13 @@ fn cp_exec_workload(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 503, json_err("cannot queue the exec job in the state store"))
       return
     }
+    exec_actor := effective_rbac_subject(&auth, req)
+    if exec_actor.len == 0 { exec_actor = auth.subject }
+    exec_target := strings.format("{}/{}", ns, wl)
+    exec_detail := strings.format("req_id={} node={} instance={} cmd={}", req_id_out, target_node, target_iid, cmd_list[0])
+    sq.checkout(&cp.lock)
+    record_audit(cp.store, exec_actor, "exec", exec_target, "ok", exec_detail) catch {}
+    sq.checkin(&cp.lock)
 
     // Return immediately so evented server workers never block! Clients poll GET /api/v1/exec/result/:id.
     try send_json(
@@ -748,8 +804,9 @@ fn cp_register_operator(res: *http.Response, req: *const http.Request, cp: *Cont
       try send_json(res, 400, json_err(strings.format("invalid operator kind \"{}\": use letters, digits, '.', '-' or '_'", printable_name(kind))))
       return
     }
-    if !strings.starts_with(endpoint, "http://") && !strings.starts_with(endpoint, "https://") {
-      try send_json(res, 400, json_err("the operator endpoint must start with http:// or https://"))
+    ep_err := validate_operator_endpoint(endpoint)
+    if ep_err.len > 0 {
+      try send_json(res, 400, json_err(ep_err))
       return
     }
     // Its schema is fetched and checked without cp.lock.

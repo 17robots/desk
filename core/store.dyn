@@ -151,6 +151,10 @@ pub fn open_sqlite_store(db_path: str) StateStore!io.IoErr in region {
   sq.execute_str(db, "ALTER TABLE ha_outbox ADD COLUMN base INTEGER NOT NULL DEFAULT 0;") catch {}
   sq.execute_str(db, "CREATE TABLE IF NOT EXISTS ha_secret_seqs (namespace TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (namespace, name));") catch {}
   sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_assignments_node ON assignments(node_name);") catch {}
+  sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_instances_ns_wl ON instances(namespace, workload);") catch {}
+  sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_ha_outbox_secret ON ha_outbox(kind, a, b, base);") catch {}
+  sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_schedule_runs_open ON schedule_runs(ran_at, due_at);") catch {}
+  sq.execute_str(db, "CREATE INDEX IF NOT EXISTS idx_schedule_runs_due ON schedule_runs(due_at);") catch {}
   key := try ensure_master_key(state_dir)
   stmts := #alloc(sq.Cache)
   stmts.* = sq.cache(db)
@@ -290,7 +294,10 @@ pub fn list_revisions(store: *const StateStore, limit: i64) []RevisionRecord!io.
   )
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_i64(stmt, 1, limit)
+  lim := limit
+  if lim <= 0 { lim = 50 }
+  if lim > 10000 { lim = 10000 }
+  try sq.bind_i64(stmt, 1, lim)
   rows: [..]RevisionRecord
   for try sq.next(stmt) {
     #push(&rows, scan_revision(stmt))
@@ -689,12 +696,13 @@ pub fn list_events(store: *const StateStore, limit: i64) []EventRecord!io.IoErr 
   )
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_i64(stmt, 1, limit)
+  lim := limit
+  if lim <= 0 { lim = 50 }
+  if lim > 10000 { lim = 10000 }
+  try sq.bind_i64(stmt, 1, lim)
   rows: [..]EventRecord
-  if limit > 0 {
-    init_cap: usize = if limit > 64 { 64 } else { #cast(usize, limit) }
-    #reserve(&rows, init_cap)
-  }
+  init_cap: usize = if lim > 64 { 64 } else { #cast(usize, lim) }
+  #reserve(&rows, init_cap)
   for try sq.next(stmt) {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -716,13 +724,14 @@ pub fn list_events_after(store: *const StateStore, after_id: i64, limit: i64) []
   stmt := sq.cached_str(store.stmts, "SELECT id, namespace, workload, kind, message, created_at FROM events WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
   sq.done(stmt)
   defer sq.done(stmt)
+  lim := limit
+  if lim <= 0 { lim = 500 }
+  if lim > 10000 { lim = 10000 }
   sq.bind_i64(stmt, 1, after_id) catch { return [] }
-  sq.bind_i64(stmt, 2, limit) catch { return [] }
+  sq.bind_i64(stmt, 2, lim) catch { return [] }
   rows: [..]EventRecord
-  if limit > 0 {
-    init_cap: usize = if limit > 256 { 256 } else { #cast(usize, limit) }
-    #reserve(&rows, init_cap)
-  }
+  init_cap: usize = if lim > 256 { 256 } else { #cast(usize, lim) }
+  #reserve(&rows, init_cap)
   for sq.next(stmt) catch false {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -842,8 +851,23 @@ pub fn compute_audit_hash(
 }
 
 pub fn record_audit(store: *const StateStore, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
+  subj := subject
+  if subj.len == 0 { subj = "admin" }
+  ts := now_unix_secs()
   prev_buf: [64]u8
   prev_hash: str = "genesis"
+  hash_buf: [64]u8
+  entry_hash: str = ""
+
+  // Wrap SELECT prev_hash + INSERT in a SAVEPOINT so concurrent writers cannot fork the hash
+  // chain (and so callers already inside `store_begin` nest cleanly).
+  try sq.execute_str(store.db, "SAVEPOINT desk_audit_sp;")
+  sp_released := false
+  defer if !sp_released {
+    sq.execute_str(store.db, "ROLLBACK TO SAVEPOINT desk_audit_sp;") catch {}
+    sq.execute_str(store.db, "RELEASE SAVEPOINT desk_audit_sp;") catch {}
+  }
+
   {
     q := try sq.cached_str(store.stmts, "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
     sq.done(q)
@@ -858,27 +882,28 @@ pub fn record_audit(store: *const StateStore, subject: str, action: str, target:
     sq.done(q)
   }
 
-  subj := subject
-  if subj.len == 0 { subj = "admin" }
-  ts := now_unix_secs()
-  hash_buf: [64]u8
-  entry_hash := compute_audit_hash_into(hash_buf[..], prev_hash, subj, action, target, outcome, detail, ts)
+  entry_hash = compute_audit_hash_into(hash_buf[..], prev_hash, subj, action, target, outcome, detail, ts)
 
-  stmt := try sq.cached_str(
-    store.stmts,
-    "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  )
-  sq.done(stmt)
-  defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, subj)
-  try sq.bind_str(stmt, 2, action)
-  try sq.bind_str(stmt, 3, target)
-  try sq.bind_str(stmt, 4, outcome)
-  try sq.bind_str(stmt, 5, detail)
-  try sq.bind_i64(stmt, 6, ts)
-  try sq.bind_str(stmt, 7, prev_hash)
-  try sq.bind_str(stmt, 8, entry_hash)
-  _ = try sq.step(stmt)
+  {
+    stmt := try sq.cached_str(
+      store.stmts,
+      "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    sq.done(stmt)
+    defer sq.done(stmt)
+    try sq.bind_str(stmt, 1, subj)
+    try sq.bind_str(stmt, 2, action)
+    try sq.bind_str(stmt, 3, target)
+    try sq.bind_str(stmt, 4, outcome)
+    try sq.bind_str(stmt, 5, detail)
+    try sq.bind_i64(stmt, 6, ts)
+    try sq.bind_str(stmt, 7, prev_hash)
+    try sq.bind_str(stmt, 8, entry_hash)
+    _ = try sq.step(stmt)
+  }
+
+  try sq.execute_str(store.db, "RELEASE SAVEPOINT desk_audit_sp;")
+  sp_released = true
 
   if store.audit_webhook_url.len > 0 {
     dispatch_audit_webhook(store.audit_webhook_url, subj, action, target, outcome, detail, ts, prev_hash, entry_hash)
@@ -894,6 +919,7 @@ pub fn list_audit_records(store: *const StateStore, limit: i64) []AuditRecord!io
   defer sq.done(stmt)
   lim := limit
   if lim <= 0 { lim = 50 }
+  if lim > 10000 { lim = 10000 }
   try sq.bind_i64(stmt, 1, lim)
   rows: [..]AuditRecord
   init_cap: usize = if lim > 64 { 64 } else { #cast(usize, lim) }
@@ -919,13 +945,14 @@ pub fn list_audit_after(store: *const StateStore, after_id: i64, limit: i64) []A
   stmt := sq.cached_str(store.stmts, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id > ? ORDER BY id LIMIT ?") catch { return [] }
   sq.done(stmt)
   defer sq.done(stmt)
+  lim := limit
+  if lim <= 0 { lim = 500 }
+  if lim > 10000 { lim = 10000 }
   sq.bind_i64(stmt, 1, after_id) catch { return [] }
-  sq.bind_i64(stmt, 2, limit) catch { return [] }
+  sq.bind_i64(stmt, 2, lim) catch { return [] }
   rows: [..]AuditRecord
-  if limit > 0 {
-    init_cap: usize = if limit > 256 { 256 } else { #cast(usize, limit) }
-    #reserve(&rows, init_cap)
-  }
+  init_cap: usize = if lim > 256 { 256 } else { #cast(usize, lim) }
+  #reserve(&rows, init_cap)
   for sq.next(stmt) catch false {
     #push(&rows, .{
       id: sq.integer(stmt, 0),
@@ -1196,16 +1223,53 @@ pub struct ClosedScheduleRun {
   schedule_name: str,
 }
 
-// Ends the open run `id` with `exit_code` and `output`, only if it is still open and, when `node`
-// is set, was handed to that node (a node's result), or, with `undelivered_only`, no node has
-// received it (a run given up before delivery, which a node can then never receive).
+// Ends the open run `id` with `exit_code` and `output`, atomically in one conditional UPDATE,
+// only if it is still open and, when `node` is set, was handed to that node (a node's result),
+// or, with `undelivered_only`, no node has received it (a run given up before delivery).
 pub fn close_schedule_run(store: *const StateStore, id: i64, node: str, undelivered_only: bool, exit_code: i64, output: str) ClosedScheduleRun in region {
-  r := get_open_schedule_run(store, id)
-  if r.id == 0 { return .{} }
-  if node.len > 0 && (r.node != node || r.dispatched_at == 0) { return .{} }
-  if undelivered_only && r.dispatched_at > 0 { return .{} }
-  finish_schedule_run(store, id, exit_code, output) catch { return .{} }
-  return .{ ok: true, namespace: r.namespace, workload: r.workload, schedule_name: r.schedule_name }
+  out := output
+  if out.len > ScheduleRunOutputMax { out = out[..ScheduleRunOutputMax] }
+  now := now_unix_secs()
+  undel: i64 = if undelivered_only { 1 } else { 0 }
+  {
+    upd := sq.cached_str(
+      store.stmts,
+      "UPDATE schedule_runs SET exit_code = ?, output = ?, ran_at = ? WHERE id = ? AND ran_at = 0 AND (? = '' OR (node = ? AND dispatched_at > 0)) AND (? = 0 OR dispatched_at = 0)",
+    ) catch { return .{} }
+    sq.done(upd)
+    defer sq.done(upd)
+    sq.bind_i64(upd, 1, exit_code) catch { return .{} }
+    sq.bind_str(upd, 2, out) catch { return .{} }
+    sq.bind_i64(upd, 3, now) catch { return .{} }
+    sq.bind_i64(upd, 4, id) catch { return .{} }
+    sq.bind_str(upd, 5, node) catch { return .{} }
+    sq.bind_str(upd, 6, node) catch { return .{} }
+    sq.bind_i64(upd, 7, undel) catch { return .{} }
+    _ = sq.step(upd) catch { return .{} }
+  }
+  if sq.changes(store.db) != 1 { return .{} }
+  res := ClosedScheduleRun{}
+  {
+    q := sq.cached_str(store.stmts, "SELECT namespace, workload, schedule_name FROM schedule_runs WHERE id = ?") catch { return .{} }
+    sq.done(q)
+    defer sq.done(q)
+    sq.bind_i64(q, 1, id) catch { return .{} }
+    if !(sq.next(q) catch false) { return .{} }
+    res = .{
+      ok: true,
+      namespace: sq.text_str(q, 0),
+      workload: sq.text_str(q, 1),
+      schedule_name: sq.text_str(q, 2),
+    }
+  }
+  {
+    prune := sq.cached_str(store.stmts, "DELETE FROM schedule_runs WHERE due_at < ?") catch { return res }
+    sq.done(prune)
+    defer sq.done(prune)
+    sq.bind_i64(prune, 1, now - ScheduleRunRetentionSecs) catch { return res }
+    _ = sq.step(prune) catch { return res }
+  }
+  return res
 }
 
 // Notes the node a run is sent to (`dispatched` false) or that the node has received it.

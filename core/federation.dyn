@@ -13,6 +13,7 @@ use "std/net/http"
 use "std/process"
 use "std/time"
 use dcf "../deps/dcf"
+use kit "../deps/kit"
 
 pub struct FederationRegion {
   name: str,
@@ -78,13 +79,55 @@ fn fed_bool_field(tbl: *const dcf.Value, key: str, fallback: bool) bool {
   return fallback
 }
 
-fn fed_resolve_region_token(r: *const FederationRegion) str in region {
+fn fed_resolve_explicit_region_token(r: *const FederationRegion) str in region {
   if r.token.len > 0 { return r.token }
   if r.token_env.len > 0 {
     v := strings.trim(process.environment(r.token_env) catch "")
     if v.len > 0 { return v }
   }
+  return ""
+}
+
+fn fed_resolve_region_token(r: *const FederationRegion) str in region {
+  explicit := fed_resolve_explicit_region_token(r)
+  if explicit.len > 0 { return explicit }
   return strings.trim(process.environment("DESK_TOKEN") catch "")
+}
+
+fn fed_validate_server_url(server: str) str {
+  if server.len == 0 { return "federation region server URL is empty" }
+  for b in server {
+    if b == '?' || b == '#' || b == '@' || b <= 0x20 || b == 0x7f {
+      return "federation server URL must not contain userinfo, query, fragment, or control characters"
+    }
+  }
+  ep := parse_server_url(server)
+  if !ep.ok || ep.host.len == 0 {
+    return "federation server URL is invalid (expected https://host[:port])"
+  }
+  is_loop := ep.host == "127.0.0.1" || ep.host == "localhost" || ep.host == "::1"
+  if !is_loop && !ep.tls {
+    return "remote federation server URL must use https://"
+  }
+  return ""
+}
+
+fn fed_confine_manifest_path(base_dir: str, rel: str, allow_abs: bool) str in region {
+  if rel.len == 0 { return "" }
+  for b in rel {
+    if b == 0 { return "" }
+  }
+  if !allow_abs && rel[0] == '/' { return "" }
+  // Reject any `..` path segment to prevent escaping spec.base_dir.
+  pos: usize = 0
+  for pos < rel.len {
+    end := pos
+    for end < rel.len && rel[end] != '/' { end += 1 }
+    seg := rel[pos..end]
+    if seg == ".." { return "" }
+    pos = if end < rel.len { end + 1 } else { rel.len }
+  }
+  return join_path(base_dir, rel)
 }
 
 pub fn parse_federation_source(src: str, path: str) FederationLoadResult in region {
@@ -117,6 +160,10 @@ pub fn parse_federation_source(src: str, path: str) FederationLoadResult in regi
       srv := fed_str_field(it, "server", "")
       if srv.len == 0 {
         return .{ ok: false, error: strings.format("federation region '{}' is missing 'server'", it.key) }
+      }
+      srv_err := fed_validate_server_url(srv)
+      if srv_err.len > 0 {
+        return .{ ok: false, error: strings.format("federation region '{}' server '{}': {}", it.key, srv, srv_err) }
       }
       #push(&list, .{
         name: it.key,
@@ -166,6 +213,15 @@ pub fn load_federation_file(path: str) FederationLoadResult in region {
 }
 
 pub fn check_region_health(r: *const FederationRegion) RegionHealthStatus in region {
+  srv_err := fed_validate_server_url(r.server)
+  if srv_err.len > 0 {
+    return .{
+      name: r.name,
+      server: r.server,
+      healthy: false,
+      error: srv_err,
+    }
+  }
   tok := fed_resolve_region_token(r)
   hresp := cp_request(r.server, tok, "GET", "/api/v1/health", "")
   if !hresp.ok {
@@ -321,6 +377,8 @@ fn fed_count_workloads(assigns_arr: *const json.Value) usize in region {
 // Probes every peer cell in a configured federation with a short timeout (2s)
 // and formats the `/api/v1/federation` JSON payload for the Web UI and API.
 pub fn probe_federation_json(spec: *const FederationSpec, fallback_token: str) str in region {
+  // Never fall back to local control plane token for remote federation peers.
+  _ = fallback_token
   b := strings.Builder{}
   ar_s := if spec.auto_rollback { "true" } else { "false" }
   strings.push(
@@ -353,52 +411,60 @@ pub fn probe_federation_json(spec: *const FederationSpec, fallback_token: str) s
     version_str: str = ""
     err_str: str = ""
 
-    empty_resp := NativeHttpResp{ ok: false }
-    hresp := native_http_do("GET", health_url, empty_hdrs[..], "", verify_tls, 2) catch empty_resp
-    if !hresp.ok {
-      if hresp.status > 0 {
-        err_str = strings.format("HTTP {}", hresp.status)
-      } else {
-        err_str = "unreachable (timeout or connection refused)"
-      }
+    srv_err := fed_validate_server_url(base)
+    if srv_err.len > 0 {
+      err_str = srv_err
     } else {
-      status_str = "healthy"
-      hparsed := json.parse_borrowed_bytes(hresp.body) catch nil
-      if hparsed != nil {
-        cl := json.get<str>(hparsed, "cluster") catch ""
-        if cl.len > 0 { cell_name = cl }
-        revision = json.get<i64>(hparsed, "revision") catch 0
-        nodes_i := json.get<i64>(hparsed, "nodes") catch 0
-        if nodes_i > 0 { nodes_n = #cast(usize, nodes_i) }
-        ha_role = json.get<str>(hparsed, "ha_role") catch ""
-        version_str = json.get<str>(hparsed, "version") catch ""
-      }
+      cli := kit.http_client_make(verify_tls, 2)
+      defer kit.http_client_release(&cli)
 
-      tok := fed_resolve_region_token(r)
-      if tok.len == 0 { tok = fallback_token }
-      if tok.len > 0 {
-        status_url := strings.format("{}/api/v1/status", base)
-        sresp := native_http_do("GET", status_url, [.{ name: "Authorization", value: strings.format("Bearer {}", tok) }], "", verify_tls, 2) catch empty_resp
-        if sresp.ok {
-          sparsed := json.parse_borrowed_bytes(sresp.body) catch nil
-          if sparsed != nil {
-            srev := json.get<i64>(sparsed, "revision") catch 0
-            if srev > 0 { revision = srev }
-            scl := json.get<str>(sparsed, "cluster") catch ""
-            if scl.len > 0 { cell_name = scl }
-            assigns_arr := json.object_get(sparsed, "assignments")
-            if json.is_array(assigns_arr) {
-              workloads_n = fed_count_workloads(assigns_arr)
-              a := assigns_arr.first
-              for a != nil {
-                inst_total += 1
-                hl := json.get<bool>(a, "healthy") catch false
-                if hl { inst_healthy += 1 }
-                a = a.next
+      empty_resp := kit.HttpResp{ ok: false }
+      hresp := kit.http_client_do_no_redirect(&cli, "GET", health_url, empty_hdrs[..], "") catch empty_resp
+      if !hresp.ok {
+        if hresp.status > 0 {
+          err_str = strings.format("HTTP {}", hresp.status)
+        } else {
+          err_str = "unreachable (timeout or connection refused)"
+        }
+      } else {
+        status_str = "healthy"
+        hparsed := json.parse_borrowed_bytes(hresp.body) catch nil
+        if hparsed != nil {
+          cl := json.get<str>(hparsed, "cluster") catch ""
+          if cl.len > 0 { cell_name = cl }
+          revision = json.get<i64>(hparsed, "revision") catch 0
+          nodes_i := json.get<i64>(hparsed, "nodes") catch 0
+          if nodes_i > 0 { nodes_n = #cast(usize, nodes_i) }
+          ha_role = json.get<str>(hparsed, "ha_role") catch ""
+          version_str = json.get<str>(hparsed, "version") catch ""
+        }
+
+        // Require explicit per-region token (r.token or r.token_env); never leak local cp.token.
+        tok := fed_resolve_explicit_region_token(r)
+        if tok.len > 0 {
+          status_url := strings.format("{}/api/v1/status", base)
+          sresp := kit.http_client_do_no_redirect(&cli, "GET", status_url, [.{ name: "Authorization", value: strings.format("Bearer {}", tok) }], "") catch empty_resp
+          if sresp.ok {
+            sparsed := json.parse_borrowed_bytes(sresp.body) catch nil
+            if sparsed != nil {
+              srev := json.get<i64>(sparsed, "revision") catch 0
+              if srev > 0 { revision = srev }
+              scl := json.get<str>(sparsed, "cluster") catch ""
+              if scl.len > 0 { cell_name = scl }
+              assigns_arr := json.object_get(sparsed, "assignments")
+              if json.is_array(assigns_arr) {
+                workloads_n = fed_count_workloads(assigns_arr)
+                a := assigns_arr.first
+                for a != nil {
+                  inst_total += 1
+                  hl := json.get<bool>(a, "healthy") catch false
+                  if hl { inst_healthy += 1 }
+                  a = a.next
+                }
               }
-            }
-            if inst_total > 0 && inst_healthy < inst_total {
-              status_str = "degraded"
+              if inst_total > 0 && inst_healthy < inst_total {
+                status_str = "degraded"
+              }
             }
           }
         }
@@ -445,7 +511,7 @@ pub fn federation_rollout_with_images(
   spec: *const FederationSpec,
   manifest_override: str,
   image_overrides: []const ImageOverride,
-) FederationRolloutResult in region {
+) FederationRolloutResult in region out {
   applied: [..]str
   applied_indices: [..]usize
   rolled_back: [..]str
@@ -455,6 +521,16 @@ pub fn federation_rollout_with_images(
 
   for i in 0..spec.regions.len {
     r := &spec.regions[i]
+    srv_err := fed_validate_server_url(r.server)
+    if srv_err.len > 0 {
+      return .{
+        ok: false,
+        applied_regions: applied[..],
+        failed_region: r.name,
+        error: strings.format("region '{}' invalid server URL: {}", r.name, srv_err),
+      }
+    }
+    from_override := manifest_override.len > 0
     mpath := manifest_override
     if mpath.len == 0 { mpath = r.manifest }
     if mpath.len == 0 { mpath = spec.manifest }
@@ -466,8 +542,15 @@ pub fn federation_rollout_with_images(
         error: strings.format("no manifest specified for region '{}'", r.name),
       }
     }
-    full_mpath := join_path(spec.base_dir, mpath)
-    if !fs.exists(full_mpath) && fs.exists(mpath) { full_mpath = mpath }
+    full_mpath := fed_confine_manifest_path(spec.base_dir, mpath, from_override)
+    if full_mpath.len == 0 {
+      return .{
+        ok: false,
+        applied_regions: applied[..],
+        failed_region: r.name,
+        error: strings.format("region '{}' manifest path '{}' escapes federation base directory", r.name, mpath),
+      }
+    }
     loaded := load_cluster_file_with_images(full_mpath, image_overrides)
     if !loaded.ok {
       return .{
@@ -488,20 +571,32 @@ pub fn federation_rollout_with_images(
     resp := cp_request(r.server, tok, "POST", "/api/v1/apply", body)
     if !resp.ok {
       err_msg := strings.format("region '{}' apply failed: {}", r.name, resp.error)
+      rb_errs: [..]str
       if spec.auto_rollback {
         for ai in applied_indices[..] {
           prev := &spec.regions[ai]
           rb_ok := false
+          rb_err: str = ""
           region scratch {
             ptok := fed_resolve_region_token(prev)
             rb := cp_request(prev.server, ptok, "POST", "/api/v1/rollback", "{}")
             rb_ok = rb.ok
+            if !rb.ok {
+              in out { rb_err = #clone(rb.error) }
+            }
           }
           if rb_ok {
             #push(&rolled_back, prev.name)
             console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
+          } else {
+            msg := strings.format("{}: {}", prev.name, rb_err)
+            #push(&rb_errs, msg)
+            console.eprintln("federation '{}': auto-rollback FAILED for region '{}': {}", spec.name, prev.name, rb_err)
           }
         }
+      }
+      if rb_errs.len > 0 {
+        err_msg = strings.format("{} (rollback errors: {})", err_msg, strings.join(rb_errs[..], "; "))
       }
       return .{
         ok: false,
@@ -512,25 +607,45 @@ pub fn federation_rollout_with_images(
       }
     }
 
-    // Verify region health before proceeding to the next geographic wave
-    st := check_region_health(r)
+    // Poll region health up to spec.health_timeout_secs before proceeding to the next wave.
+    timeout_s := if spec.health_timeout_secs > 0 { spec.health_timeout_secs } else { 30 }
+    deadline := now_unix_secs() + timeout_s
+    st := RegionHealthStatus{}
+    for {
+      st = check_region_health(r)
+      if st.healthy { break }
+      if now_unix_secs() >= deadline { break }
+      time.sleep(2 * time.Second)
+    }
     if !st.healthy {
-      err_msg := strings.format("region '{}' failed post-deploy health gate ({})", r.name, st.error)
+      err_msg := strings.format("region '{}' failed post-deploy health gate after {}s ({})", r.name, timeout_s, st.error)
+      rb_errs: [..]str
       #push(&applied_indices, i)
       if spec.auto_rollback {
         for ai in applied_indices[..] {
           prev := &spec.regions[ai]
           rb_ok := false
+          rb_err: str = ""
           region scratch {
             ptok := fed_resolve_region_token(prev)
             rb := cp_request(prev.server, ptok, "POST", "/api/v1/rollback", "{}")
             rb_ok = rb.ok
+            if !rb.ok {
+              in out { rb_err = #clone(rb.error) }
+            }
           }
           if rb_ok {
             #push(&rolled_back, prev.name)
             console.eprintln("federation '{}': auto-rolled back region '{}'", spec.name, prev.name)
+          } else {
+            msg := strings.format("{}: {}", prev.name, rb_err)
+            #push(&rb_errs, msg)
+            console.eprintln("federation '{}': auto-rollback FAILED for region '{}': {}", spec.name, prev.name, rb_err)
           }
         }
+      }
+      if rb_errs.len > 0 {
+        err_msg = strings.format("{} (rollback errors: {})", err_msg, strings.join(rb_errs[..], "; "))
       }
       return .{
         ok: false,
@@ -600,6 +715,9 @@ pub fn run_rolling_upgrade(
 
   upgraded: usize = 0
   for node in targets[..] {
+    if !is_valid_dotted_name(node) || strings.contains(node, "..") {
+      return .{ ok: false, upgraded_nodes: upgraded, skipped_nodes: skipped, error: strings.format("invalid node name '{}'", node) }
+    }
     if dry_run {
       console.println("[dry-run] would cordon -> drain -> settle ({}s) -> uncordon node '{}'", settle_secs, node)
       upgraded += 1

@@ -42,7 +42,9 @@ pub fn run_rollout_hook(cmd: []const str, env: []KvPair, workdir: str) HookResul
 }
 
 // Evaluates whether a standard 5-field cron expression ("min hour dom month dow")
-// matches the given UTC DateTime. Supports *, */step, N, a-b, a-b/step, and comma lists.
+// matches the given UTC DateTime. Supports *, */step, N, a-b, a-b/step, comma lists,
+// Sunday as 0 or 7 (including ranges/steps like 5-7, 1-7, 5-7/2), and standard Vixie/K8s
+// OR semantics when both `dom` and `dow` are non-wildcard.
 pub fn cron_matches(expr: str, dt: *const time.DateTime) bool {
   fields: [5]str
   count: usize = 0
@@ -59,31 +61,49 @@ pub fn cron_matches(expr: str, dt: *const time.DateTime) bool {
   for i < expr.len && (expr[i] == ' ' || expr[i] == '\t') { i += 1 }
   if count != 5 || i < expr.len { return false }
 
+  // std/time Weekday: Sunday=0..Saturday=6
   dow := #cast(u32, time.weekday(dt))
-  // std/time Weekday: Sunday=0..Saturday=6 (or Monday=0 depending on enum — normalize safely)
-  if !cron_field_matches(fields[0], dt.minute, 0, 59) { return false }
-  if !cron_field_matches(fields[1], dt.hour, 0, 23) { return false }
-  if !cron_field_matches(fields[2], dt.day, 1, 31) { return false }
-  if !cron_field_matches(fields[3], dt.month, 1, 12) { return false }
-  if !cron_field_matches(fields[4], dow, 0, 7) { return false }
-  return true
+  min_r := cron_field_eval(fields[0], dt.minute, 0, 59, false)
+  hour_r := cron_field_eval(fields[1], dt.hour, 0, 23, false)
+  dom_r := cron_field_eval(fields[2], dt.day, 1, 31, false)
+  mon_r := cron_field_eval(fields[3], dt.month, 1, 12, false)
+  dow_r := cron_field_eval(fields[4], dow, 0, 7, true)
+
+  if !min_r.valid || !hour_r.valid || !dom_r.valid || !mon_r.valid || !dow_r.valid { return false }
+  if !min_r.matched || !hour_r.matched || !mon_r.matched { return false }
+
+  dom_wild := fields[2] == "*"
+  dow_wild := fields[4] == "*"
+  if dom_wild && dow_wild { return true }
+  if dom_wild { return dow_r.matched }
+  if dow_wild { return dom_r.matched }
+  // Standard Vixie/K8s semantics: when both dom and dow are restricted, match if EITHER matches.
+  return dom_r.matched || dow_r.matched
 }
 
-fn cron_field_matches(field: str, value: u32, min_v: u32, max_v: u32) bool {
-  if field.len == 0 { return false }
+struct CronFieldResult {
+  valid: bool,
+  matched: bool,
+}
+
+fn cron_field_eval(field: str, value: u32, min_v: u32, max_v: u32, is_dow: bool) CronFieldResult {
+  if field.len == 0 { return .{} }
+  matched := false
   start: usize = 0
   for i in 0..field.len + 1 {
     if i == field.len || field[i] == ',' {
       part := field[start..i]
-      if cron_part_matches(part, value, min_v, max_v) { return true }
+      pr := cron_part_eval(part, value, min_v, max_v, is_dow)
+      if !pr.valid { return .{} }
+      if pr.matched { matched = true }
       start = i + 1
     }
   }
-  return false
+  return .{ valid: true, matched: matched }
 }
 
-fn cron_part_matches(part: str, value: u32, min_v: u32, max_v: u32) bool {
-  if part.len == 0 { return false }
+fn cron_part_eval(part: str, value: u32, min_v: u32, max_v: u32, is_dow: bool) CronFieldResult {
+  if part.len == 0 { return .{} }
   slash: usize = part.len
   for i in 0..part.len {
     if part[i] == '/' {
@@ -94,12 +114,12 @@ fn cron_part_matches(part: str, value: u32, min_v: u32, max_v: u32) bool {
   range_str := part[..slash]
   step: u32 = 1
   if slash < part.len {
-    step = parse.value<u32>(part[slash + 1..]) catch { return false }
-    if step == 0 { return false }
+    step = parse.value<u32>(part[slash + 1..]) catch { return .{} }
+    if step == 0 { return .{} }
   }
 
   lo := min_v
-  hi := max_v
+  hi: u32 = if is_dow { 6 } else { max_v }
   if range_str != "*" {
     dash: usize = range_str.len
     for i in 0..range_str.len {
@@ -109,24 +129,26 @@ fn cron_part_matches(part: str, value: u32, min_v: u32, max_v: u32) bool {
       }
     }
     if dash < range_str.len {
-      lo = parse.value<u32>(range_str[..dash]) catch { return false }
-      hi = parse.value<u32>(range_str[dash + 1..]) catch { return false }
+      lo = parse.value<u32>(range_str[..dash]) catch { return .{} }
+      hi = parse.value<u32>(range_str[dash + 1..]) catch { return .{} }
     } else {
-      lo = parse.value<u32>(range_str) catch { return false }
+      lo = parse.value<u32>(range_str) catch { return .{} }
       if slash < part.len {
-        hi = max_v
+        hi = if is_dow && lo <= 6 { 6 } else { max_v }
       } else {
         hi = lo
       }
     }
   }
 
-  if lo < min_v || hi > max_v || lo > hi { return false }
-  // Support 7 == 0 (Sunday) in dow field.
-  v := value
-  if max_v == 7 && v == 0 && lo == 7 && hi == 7 {
-    v = 7
+  if lo < min_v || hi > max_v || lo > hi { return .{} }
+  // Direct match for value in [lo, hi] with step.
+  if value >= lo && value <= hi && ((value - lo) % step) == 0 {
+    return .{ valid: true, matched: true }
   }
-  if v < lo || v > hi { return false }
-  return ((v - lo) % step) == 0
+  // Support 7 == 0 (Sunday) in dow ranges, steps, and single values (e.g. 7, 5-7, 1-7, 5-7/2).
+  if is_dow && value == 0 && 7 >= lo && 7 <= hi && ((7 - lo) % step) == 0 {
+    return .{ valid: true, matched: true }
+  }
+  return .{ valid: true, matched: false }
 }

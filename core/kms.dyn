@@ -65,9 +65,21 @@ struct VaultKmsSpec {
   ok: bool,
 }
 
+fn kms_host_without_port(authority: str) str {
+  if authority.len == 0 { return "" }
+  if authority[0] == '[' {
+    rb := find_byte(authority, ']')
+    if rb >= authority.len { return "" }
+    return authority[1..rb]
+  }
+  col := find_byte(authority, ':')
+  return authority[..col]
+}
+
 fn parse_vault_kms_uri(uri: str) VaultKmsSpec in region {
   scheme: str = "https"
   rest: str = ""
+  auto_loopback := false
   if strings.starts_with(uri, "vault+http://") {
     scheme = "http"
     rest = uri[13..]
@@ -76,15 +88,19 @@ fn parse_vault_kms_uri(uri: str) VaultKmsSpec in region {
     rest = uri[14..]
   } else if strings.starts_with(uri, "vault://") {
     rest = uri[8..]
-    if strings.starts_with(rest, "127.0.0.1") || strings.starts_with(rest, "localhost") || strings.starts_with(rest, "[::1]") {
-      scheme = "http"
-    }
+    auto_loopback = true
   } else {
     return .{ ok: false }
   }
   slash := find_byte(rest, '/')
   if slash == 0 || slash >= rest.len { return .{ ok: false } }
   host := rest[..slash]
+  if auto_loopback {
+    h := kms_host_without_port(host)
+    if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+      scheme = "http"
+    }
+  }
   path := rest[slash..]
   for path.len > 1 && path[path.len - 1] == '/' { path = path[..path.len - 1] }
   if !strings.starts_with(path, "/v1/") { return .{ ok: false } }
@@ -109,6 +125,7 @@ fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region {
   if region.len == 0 { region = "us-east-1" }
   access_key := kms_env("AWS_ACCESS_KEY_ID")
   secret_key := kms_env("AWS_SECRET_ACCESS_KEY")
+  if access_key.len == 0 || secret_key.len == 0 { fail .PermissionDenied }
   session_tok := kms_env("AWS_SESSION_TOKEN")
   endpoint := kms_env("AWS_KMS_ENDPOINT")
   url := strings.format("https://kms.{}.amazonaws.com/", region)
@@ -125,14 +142,29 @@ fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region {
   payload_hash := sha256_hex(body)
 
   ct := "application/x-amz-json-1.1"
-  canon_headers := strings.format(
-    "content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
-    ct,
-    host,
-    amz_date,
-    target_op,
-  )
-  signed_headers := "content-type;host;x-amz-date;x-amz-target"
+  canon_headers: str = if session_tok.len > 0 {
+    strings.format(
+      "content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\nx-amz-target:{}\n",
+      ct,
+      host,
+      amz_date,
+      session_tok,
+      target_op,
+    )
+  } else {
+    strings.format(
+      "content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
+      ct,
+      host,
+      amz_date,
+      target_op,
+    )
+  }
+  signed_headers: str = if session_tok.len > 0 {
+    "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+  } else {
+    "content-type;host;x-amz-date;x-amz-target"
+  }
   canon_req := strings.format("POST\n{}\n\n{}\n{}\n{}", path, canon_headers, signed_headers, payload_hash)
   scope := strings.format("{}/{}/kms/aws4_request", date_stamp, region)
   sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, sha256_hex(canon_req))
@@ -161,9 +193,7 @@ fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region {
   #push(&hdrs, strings.format("Content-Type: {}", ct))
   #push(&hdrs, strings.format("X-Amz-Date: {}", amz_date))
   #push(&hdrs, strings.format("X-Amz-Target: {}", target_op))
-  if access_key.len > 0 && secret_key.len > 0 {
-    #push(&hdrs, auth_hdr)
-  }
+  #push(&hdrs, auth_hdr)
   if session_tok.len > 0 {
     #push(&hdrs, strings.format("X-Amz-Security-Token: {}", session_tok))
   }
@@ -251,7 +281,13 @@ pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr in region {
     if !json.is_object(data) { fail .InvalidInput }
     pt_b64 = json.get<str>(data, "plaintext") catch ""
   } else if strings.starts_with(kms_uri, "aws-kms://") {
-    body := strings.format("{{\"CiphertextBlob\":{}}}", json.write_string(ciphertext))
+    key_id := kms_uri[10..]
+    if key_id.len == 0 { fail .InvalidInput }
+    body := strings.format(
+      "{{\"KeyId\":{},\"CiphertextBlob\":{}}}",
+      json.write_string(key_id),
+      json.write_string(ciphertext),
+    )
     resp := try aws_kms_signed_post("TrentService.Decrypt", body)
     parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
     pt_b64 = json.get<str>(parsed, "Plaintext") catch ""
@@ -300,9 +336,16 @@ pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in re
     json.write_string(kms_uri),
     json.write_string(ct),
   )
-  f := try fs.create_private(kms_path)
-  defer fs.close(&f)
-  try io.write_str(fs.writer(&f), envelope)
+  tmp_path := strings.format("{}.tmp", kms_path)
+  fs.remove(tmp_path) catch {}
+  f := try fs.create_private(tmp_path)
+  io.write_str(fs.writer(&f), envelope) catch {
+    fs.close(&f)
+    fs.remove(tmp_path) catch {}
+    fail .InvalidInput
+  }
+  fs.close(&f)
+  try fs.rename(tmp_path, kms_path)
   return key
 }
 

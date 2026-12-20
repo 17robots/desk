@@ -8,6 +8,7 @@ use slice_ops "core/slice"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
+use "std/crypto/random"
 use "std/fs"
 use "std/net"
 use "std/net/http"
@@ -262,14 +263,15 @@ fn cp_request_pooled(
     clear_anchors := false
     if ep.tls {
       insec_env := process.environment("DESK_TLS_INSECURE") catch ""
-      skip_verify := insec_env == "1" || ep.host == "127.0.0.1" || ep.host == "localhost"
+      skip_verify := insec_env == "1"
       roots: []const []const u8
       if cli_ca.len > 0 {
         roots = get_cached_ca_roots(cli_ca)
-        if roots.len > 0 {
-          skip_verify = false
-          clear_anchors = true
+        if roots.len == 0 {
+          return .{ ok: false, error: strings.format("failed to load CA roots from DESK_TLS_CA '{}'", cli_ca) }
         }
+        skip_verify = false
+        clear_anchors = true
       } else if !skip_verify {
         roots = get_cached_system_roots()
         if roots.len > 0 { clear_anchors = true }
@@ -306,11 +308,14 @@ fn cp_request_pooled(
         }
       } else {
         insec_env := process.environment("DESK_TLS_INSECURE") catch ""
-        skip_verify := insec_env == "1" || ep.host == "127.0.0.1" || ep.host == "localhost"
+        skip_verify := insec_env == "1"
         roots: []const []const u8
         if cli_ca.len > 0 {
           roots = get_cached_ca_roots(cli_ca)
-          if roots.len > 0 { skip_verify = false }
+          if roots.len == 0 {
+            return .{ ok: false, error: strings.format("failed to load CA roots from DESK_TLS_CA '{}'", cli_ca) }
+          }
+          skip_verify = false
         } else if !skip_verify {
           roots = get_cached_system_roots()
         }
@@ -405,6 +410,16 @@ nocopy struct AgentLogCache {
   states: map[str]AgentLogState,
 }
 
+struct AgentProbeState {
+  last_probe_ns: i64,
+  consec_fail: u32,
+}
+
+nocopy struct AgentProbeCache {
+  mem: region,
+  states: map[str]AgentProbeState,
+}
+
 nocopy struct AgentCache {
   version: u64,
   desired_cache: AgentDesiredCache,
@@ -417,12 +432,17 @@ nocopy struct AgentCache {
   netpol_synced_ver: u64,
   http_pool: http.ClientPool,
   log_cache: AgentLogCache,
+  probe_cache: AgentProbeCache,
   // Set when the server rejected a heartbeat's credential (401/403): `run_agent` registers again.
   reregister: bool,
 }
 
 fn agent_reset_log_states(cache: *AgentCache) {
   cache.log_cache = AgentLogCache{}
+}
+
+fn agent_reset_probe_states(cache: *AgentCache) {
+  cache.probe_cache = AgentProbeCache{}
 }
 
 fn agent_poll_instance_log_tail(cache: *AgentCache, inst: *const InstanceRecord) str in region {
@@ -513,13 +533,17 @@ fn assignment_env(store: *const StateStore, w: *const WorkloadSpec, d: *const De
   return merged_env[..]
 }
 
-// A cron run the control plane sent: run like a hook on this node, in its own thread (a run may
-// take up to the hook timeout, longer than heartbeats may pause), which reports the result.
+// A cron run or remote `desk exec` the control plane sent: runs in its own worker thread so
+// heartbeats never stall. Finished slots are joined and reclaimed from the main agent thread
+// (never self-cleared on the worker thread) and semaphores are initialized once and reused.
 const MaxAgentCronSlots: usize = 32
 
 nocopy struct AgentCronJob {
   mem: region,
   in_use: bool,
+  done: bool,
+  ready_init: bool,
+  is_exec: bool,
   server_url: str,
   node_token: str,
   node_name: str,
@@ -527,6 +551,7 @@ nocopy struct AgentCronJob {
   cmd: []str,
   env: []KvPair,
   workdir: str,
+  exec_inst: InstanceRecord,
   thread: *posix.Thread,
   ready: sync.Semaphore,
 }
@@ -534,30 +559,56 @@ nocopy struct AgentCronJob {
 g_agent_cron_lock: sync.Mutex
 g_agent_cron_slots: [MaxAgentCronSlots]AgentCronJob
 
+fn reclaim_finished_agent_cron_slots() {
+  for i in 0..MaxAgentCronSlots {
+    sync.lock(&g_agent_cron_lock)
+    if g_agent_cron_slots[i].in_use && g_agent_cron_slots[i].done {
+      // `done` is set as the final defer step after releasing `g_agent_cron_lock`,
+      // so the worker thread is already exiting and `posix.join` returns immediately.
+      in g_agent_cron_slots[i].mem {
+        if g_agent_cron_slots[i].thread != nil {
+          posix.join(g_agent_cron_slots[i].thread) catch {}
+        }
+      }
+      g_agent_cron_slots[i].thread = nil
+      g_agent_cron_slots[i].server_url = ""
+      g_agent_cron_slots[i].node_token = ""
+      g_agent_cron_slots[i].node_name = ""
+      g_agent_cron_slots[i].req_id = ""
+      g_agent_cron_slots[i].cmd = []
+      g_agent_cron_slots[i].env = []
+      g_agent_cron_slots[i].workdir = ""
+      g_agent_cron_slots[i].exec_inst = .{}
+      g_agent_cron_slots[i].is_exec = false
+      #clear(&g_agent_cron_slots[i].mem)
+      g_agent_cron_slots[i].done = false
+      g_agent_cron_slots[i].in_use = false
+    }
+    sync.unlock(&g_agent_cron_lock)
+  }
+}
+
 fn acquire_agent_cron_slot() *AgentCronJob {
+  reclaim_finished_agent_cron_slots()
   sync.lock(&g_agent_cron_lock)
   defer sync.unlock(&g_agent_cron_lock)
   for i in 0..MaxAgentCronSlots {
     if !g_agent_cron_slots[i].in_use {
       g_agent_cron_slots[i].in_use = true
+      g_agent_cron_slots[i].done = false
+      if !g_agent_cron_slots[i].ready_init {
+        g_agent_cron_slots[i].ready = sync.semaphore(0)
+        g_agent_cron_slots[i].ready_init = true
+      }
       return &g_agent_cron_slots[i]
     }
   }
   return nil
 }
 
-fn release_agent_cron_slot(job: *AgentCronJob) {
+fn mark_agent_cron_slot_done(job: *AgentCronJob) {
   sync.lock(&g_agent_cron_lock)
-  job.server_url = ""
-  job.node_token = ""
-  job.node_name = ""
-  job.req_id = ""
-  job.cmd = []
-  job.env = []
-  job.workdir = ""
-  job.thread = nil
-  #clear(&job.mem)
-  job.in_use = false
+  job.done = true
   sync.unlock(&g_agent_cron_lock)
 }
 
@@ -574,24 +625,115 @@ fn report_exec_result(server_url: str, node_token: str, node_name: str, req_id: 
 
 fn agent_cron_job_entry(job: *AgentCronJob) {
   sync.semaphore_wait(&job.ready)
-  defer release_agent_cron_slot(job)
+  defer mark_agent_cron_slot_done(job)
   region {
+    if job.is_exec {
+      exit_code: i32 = -1
+      out_str: str = ""
+      cap_ok := true
+      empty_cap := process.Captured{}
+      cap := runtime_exec(&job.exec_inst, job.cmd) catch empty_cap
+      if !cap.exit.finished && !cap.timed_out && cap.output.len == 0 && cap.errors.len == 0 {
+        cap_ok = false
+        out_str = "failed to execute command on worker node"
+      }
+      if cap_ok {
+        if cap.exit.finished {
+          exit_code = #cast(i32, cap.exit.code)
+        } else if cap.timed_out {
+          exit_code = 124
+        }
+        if cap.errors.len > 0 && cap.output.len > 0 {
+          out_str = strings.format("{}{}", process.output_str(&cap), process.errors_str(&cap))
+        } else if cap.output.len > 0 {
+          out_str = process.output_str(&cap)
+        } else {
+          out_str = process.errors_str(&cap)
+        }
+      }
+      report_exec_result(job.server_url, job.node_token, job.node_name, job.req_id, exit_code, out_str)
+      return
+    }
     hr := run_rollout_hook(job.cmd, job.env, job.workdir)
     exit_code: i32 = -1
-    if hr.ok { exit_code = #cast(i32, hr.exit_code) }
+    if hr.ok {
+      exit_code = #cast(i32, hr.exit_code)
+    } else if hr.exit_code > 0 {
+      exit_code = #cast(i32, hr.exit_code)
+    }
     report_exec_result(job.server_url, job.node_token, job.node_name, job.req_id, exit_code, hr.output)
   }
+}
+
+fn start_agent_exec_job(cfg: *const AgentConfig, inst: *const InstanceRecord, req_id: str, cmd: []const str) in region {
+  job := acquire_agent_cron_slot()
+  if job == nil {
+    report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent exec worker slots busy")
+    return
+  }
+  job.is_exec = true
+  no_t: *posix.Thread = nil
+  job.thread = nil
+  in job.mem {
+    job.cmd = #alloc([]str, cmd.len)
+    for i in 0..cmd.len { job.cmd[i] = #clone(cmd[i]) }
+    job.server_url = #clone(cfg.server_url)
+    job.node_token = #clone(cfg.node_token)
+    job.node_name = #clone(cfg.node_name)
+    job.req_id = #clone(req_id)
+    job.exec_inst = .{
+      id: #clone(inst.id),
+      namespace: #clone(inst.namespace),
+      workload: #clone(inst.workload),
+      replica_index: inst.replica_index,
+      runtime: #clone(inst.runtime),
+      container_id: #clone(inst.container_id),
+      pid: inst.pid,
+      pid_start: inst.pid_start,
+      log_path: #clone(inst.log_path),
+    }
+    job.thread = posix.spawn<AgentCronJob>(agent_cron_job_entry, job, .{ stack_size: 256 * 1024 }) catch no_t
+  }
+  if job.thread != nil {
+    sync.semaphore_post(&job.ready)
+  } else {
+    sync.semaphore_post(&job.ready)
+    agent_cron_job_entry(job)
+    reclaim_finished_agent_cron_slots()
+  }
+}
+
+fn allow_host_hooks_for_workload(w: *const WorkloadSpec) bool in region {
+  if w.runtime == .Process && w.security.sandbox != "firecracker" { return true }
+  return (process.environment("DESK_ALLOW_HOST_HOOKS") catch "") == "1"
 }
 
 // Starts a cron run for the replica `iid` of this node (see AgentCronJob). A run for a replica
 // this node no longer holds is reported failed at once.
 fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desired: []const DesiredAssignment, req_id: str, iid: str, cmd: []const str) in region {
+  no_insts: [0]InstanceRecord
+  start_agent_cron_job_with_insts(store, cfg, no_insts[..], desired, req_id, iid, cmd)
+}
+
+fn start_agent_cron_job_with_insts(
+  store: *const StateStore,
+  cfg: *const AgentConfig,
+  local_insts: []const InstanceRecord,
+  desired: []const DesiredAssignment,
+  req_id: str,
+  iid: str,
+  cmd: []const str,
+) in region {
   d: *const DesiredAssignment = nil
   for i in 0..desired.len {
     if desired[i].instance_id == iid { d = &desired[i] }
   }
   if d == nil {
     report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, strings.format("replica '{}' is not assigned to node '{}'", iid, cfg.node_name))
+    return
+  }
+  if d.secret_error.len > 0 {
+    report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, d.secret_error)
     return
   }
   w_ptr: *const WorkloadSpec = &d.workload_spec
@@ -607,13 +749,26 @@ fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desir
     report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, d.parsed_err)
     return
   }
+  // For container/sandboxed workloads, execute cron inside the workload's container rather than on
+  // the host unless DESK_ALLOW_HOST_HOOKS=1 is explicitly set.
+  if w_ptr.runtime != .Process || w_ptr.security.sandbox == "firecracker" {
+    inst := find_local_inst(local_insts, iid)
+    if inst != nil && instance_in_container(inst) && inst.status == "running" {
+      start_agent_exec_job(cfg, inst, req_id, cmd)
+      return
+    }
+    if !allow_host_hooks_for_workload(w_ptr) {
+      report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "refusing to execute host cron schedule for sandboxed/container workload without a running container (or DESK_ALLOW_HOST_HOOKS=1)")
+      return
+    }
+  }
   env := assignment_env(store, w_ptr, d)
   job := acquire_agent_cron_slot()
   if job == nil {
     report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent cron worker slots busy")
     return
   }
-  job.ready = sync.semaphore(0)
+  job.is_exec = false
   no_t: *posix.Thread = nil
   job.thread = nil
   in job.mem {
@@ -629,11 +784,11 @@ fn start_agent_cron_job(store: *const StateStore, cfg: *const AgentConfig, desir
     job.thread = posix.spawn<AgentCronJob>(agent_cron_job_entry, job, .{ stack_size: 256 * 1024 }) catch no_t
   }
   if job.thread != nil {
-    detach_posix_thread(job.thread)
     sync.semaphore_post(&job.ready)
   } else {
     sync.semaphore_post(&job.ready)
     agent_cron_job_entry(job)
+    reclaim_finished_agent_cron_slots()
   }
 }
 
@@ -644,6 +799,7 @@ fn execute_pending_execs(
   local_insts: []const InstanceRecord,
   desired: []const DesiredAssignment,
 ) {
+  reclaim_finished_agent_cron_slots()
   pe := json.object_get(parsed, "pending_execs")
   if !json.is_array(pe) { return }
   item := pe.first
@@ -662,37 +818,14 @@ fn execute_pending_execs(
           }
         }
         if req_id.len > 0 && cmd_arr.len > 0 && (json.get<bool>(item, "hook") catch false) {
-          start_agent_cron_job(store, cfg, desired, req_id, iid, cmd_arr[..])
+          start_agent_cron_job_with_insts(store, cfg, local_insts, desired, req_id, iid, cmd_arr[..])
         } else if req_id.len > 0 && cmd_arr.len > 0 {
           inst := find_local_inst(local_insts, iid)
-          exit_code: i32 = -1
-          out_str: str = ""
           if inst == nil {
-            out_str = strings.format("instance '{}' not found on node '{}'", iid, cfg.node_name)
+            report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, strings.format("instance '{}' not found on node '{}'", iid, cfg.node_name))
           } else {
-            cap_ok := true
-            empty_cap := process.Captured{}
-            cap := runtime_exec(inst, cmd_arr[..]) catch empty_cap
-            if !cap.exit.finished && !cap.timed_out && cap.output.len == 0 && cap.errors.len == 0 {
-              cap_ok = false
-              out_str = "failed to execute command on worker node"
-            }
-            if cap_ok {
-              if cap.exit.finished {
-                exit_code = #cast(i32, cap.exit.code)
-              } else if cap.timed_out {
-                exit_code = 124
-              }
-              if cap.errors.len > 0 && cap.output.len > 0 {
-                out_str = strings.format("{}{}", process.output_str(&cap), process.errors_str(&cap))
-              } else if cap.output.len > 0 {
-                out_str = process.output_str(&cap)
-              } else {
-                out_str = process.errors_str(&cap)
-              }
-            }
+            start_agent_exec_job(cfg, inst, req_id, cmd_arr[..])
           }
-          report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, exit_code, out_str)
         }
       }
     }
@@ -761,9 +894,12 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
   }
   oci_metrics := collect_oci_metrics_batch(oci_cids[..])
 
-  // Periodically prune accumulated log state entries for removed instances.
+  // Periodically prune accumulated log and probe state entries for removed instances.
   if cache.log_cache.states.len > local_insts.len * 2 + 16 {
     agent_reset_log_states(cache)
+  }
+  if cache.probe_cache.states.len > local_insts.len * 2 + 16 {
+    agent_reset_probe_states(cache)
   }
 
   hb := strings.Builder{}
@@ -800,12 +936,13 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
     log_tail := agent_poll_instance_log_tail(cache, inst)
     strings.push_format(
       &hb,
-      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"status\":{},\"healthy\":{},\"cpu_pct\":{},\"mem_mib\":{},\"log_tail\":{}}}",
+      "{{\"instance_id\":{},\"namespace\":{},\"workload\":{},\"status\":{},\"healthy\":{},\"port\":{},\"cpu_pct\":{},\"mem_mib\":{},\"log_tail\":{}}}",
       json.write_string(inst.id),
       json.write_string(inst.namespace),
       json.write_string(inst.workload),
       json.write_string(inst.status),
       hl_s,
+      inst.port,
       cpu_pct,
       mem_mib,
       json.write_string(log_tail),
@@ -959,12 +1096,18 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
     }
   }
 
-  agent_reconcile_desired(store, cfg, local_insts, cache.desired_cache.desired, cache.desired_cache.dns_hosts)
+  agent_reconcile_desired(store, cfg, cache, local_insts, cache.desired_cache.desired, cache.desired_cache.dns_hosts)
+}
+
+fn effective_runtime_name(w: *const WorkloadSpec) str {
+  if w.security.sandbox == "firecracker" { return "firecracker" }
+  return runtime_name(w.runtime)
 }
 
 fn agent_reconcile_desired(
   store: *const StateStore,
   cfg: *const AgentConfig,
+  cache: *AgentCache,
   local_insts: []const InstanceRecord,
   desired_slice: []const DesiredAssignment,
   dns_hosts_slice: []KvPair,
@@ -1034,11 +1177,31 @@ fn agent_reconcile_desired(
       }
 
       if existing != nil && existing.status == "running" && existing.spec_hash == d.spec_hash {
-        // Refresh probe health if configured, at the same target as the start path: the published
-        // host port, or inside the container (unpublished ports, exec probes).
+        // Refresh probe health if configured, honoring `w.health.interval_ns` and
+        // `w.health.unhealthy_after`, at the same target as the start path.
         if w.health.kind != .None {
-          pr := run_instance_probe(existing, w)
-          update_instance_health(store, existing.id, "running", pr.ok) catch {}
+          mt := time.monotonic_now()
+          now_ns := mt.seconds * time.Second + mt.nanoseconds
+          empty_ps := AgentProbeState{}
+          pst := cache.probe_cache.states[existing.id] catch empty_ps
+          iv_ns := #cast(i64, w.health.interval_ns)
+          if iv_ns <= 0 || pst.last_probe_ns == 0 || (now_ns - pst.last_probe_ns) >= iv_ns {
+            pr := run_instance_probe(existing, w)
+            next_ps := AgentProbeState{ last_probe_ns: now_ns, consec_fail: 0 }
+            if pr.ok {
+              update_instance_health(store, existing.id, "running", true) catch {}
+            } else {
+              next_ps.consec_fail = pst.consec_fail + 1
+              thresh := w.health.unhealthy_after
+              if thresh == 0 { thresh = 1 }
+              if next_ps.consec_fail >= thresh || !existing.healthy {
+                update_instance_health(store, existing.id, "running", false) catch {}
+              }
+            }
+            in cache.probe_cache.mem {
+              cache.probe_cache.states[#clone(existing.id)] = next_ps
+            }
+          }
         }
         for b in backoffs {
           if b.key == d.instance_id && now_s - b.last_failure_at >= CrashBackoffResetSecs {
@@ -1048,15 +1211,20 @@ fn agent_reconcile_desired(
         continue
       }
 
-      // A replica that crashed (same spec) or cannot get its secrets is retried with exponential
-      // backoff instead of being restarted on every tick.
-      crashed := existing != nil && existing.spec_hash == d.spec_hash
-      if crashed || d.secret_error.len > 0 {
+      // A replica that crashed (same spec), failed to start earlier, or cannot get its secrets
+      // is retried with exponential backoff instead of being restarted on every tick.
+      spec_changed := existing != nil && existing.spec_hash != d.spec_hash
+      if spec_changed {
+        clear_crash_backoff(store, d.instance_id)
+      } else {
         held := false
         for b in backoffs {
           if b.key == d.instance_id && b.next_restart_at > now_s { held = true }
         }
         if held { continue }
+      }
+      crashed := existing != nil && existing.spec_hash == d.spec_hash
+      if crashed || d.secret_error.len > 0 {
         reason := if d.secret_error.len > 0 { "secret" } else { "crashed" }
         nb := record_crash_failure(store, d.instance_id, d.namespace, d.workload, reason, now_s)
         if d.secret_error.len > 0 {
@@ -1073,22 +1241,45 @@ fn agent_reconcile_desired(
         delete_instance(store, existing.id) catch {}
       }
 
+      // Enforce Ed25519 image signature verification before starting a workload.
+      if w.verify_key.len > 0 && w.image.len > 0 {
+        vr := verify_image_signature(w.name, w.image, w.verify_key)
+        if !vr.ok {
+          console.eprintln("desk agent [{}]: image signature verification failed for {}: {}", cfg.node_name, d.instance_id, vr.error)
+          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "signature", now_s)
+          continue
+        }
+      }
+
       env := assignment_env(store, w, &d)
 
-      // Execute init_cmd if declared (like K8s initContainer)
+      // Execute init_cmd if declared (like K8s initContainer). For container/sandboxed workloads,
+      // host execution requires explicit DESK_ALLOW_HOST_HOOKS=1 opt-in.
       if w.init_cmd.len > 0 {
+        if !allow_host_hooks_for_workload(w) {
+          console.eprintln("desk agent [{}]: refusing host init_cmd for sandboxed workload {} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", cfg.node_name, d.instance_id)
+          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "init_hook_refused", now_s)
+          continue
+        }
         ir := run_rollout_hook(w.init_cmd, env, w.workdir)
         if !ir.ok {
           console.eprintln("desk agent [{}]: init_cmd failed for {}: {}", cfg.node_name, d.instance_id, ir.output)
+          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "init_cmd", now_s)
           continue
         }
       }
 
       // Execute before_switch hook if declared
       if w.rollout.before_switch.len > 0 {
+        if !allow_host_hooks_for_workload(w) {
+          console.eprintln("desk agent [{}]: refusing host before_switch hook for sandboxed workload {} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", cfg.node_name, d.instance_id)
+          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "hook_refused", now_s)
+          continue
+        }
         hr := run_rollout_hook(w.rollout.before_switch, env, w.workdir)
         if !hr.ok {
           console.eprintln("desk agent [{}]: before_switch hook failed for {}: {}", cfg.node_name, d.instance_id, hr.output)
+          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "before_switch", now_s)
           continue
         }
       }
@@ -1150,6 +1341,7 @@ fn agent_reconcile_desired(
       }
       started := runtime_start(&req) catch {
         console.eprintln("desk agent [{}]: failed to start {}", cfg.node_name, d.instance_id)
+        _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "start_failed", now_s)
         continue
       }
       ts := now_unix_secs()
@@ -1159,7 +1351,7 @@ fn agent_reconcile_desired(
         namespace: w.namespace,
         workload: w.name,
         replica_index: d.replica_index,
-        runtime: runtime_name(w.runtime),
+        runtime: effective_runtime_name(w),
         container_id: started.runtime_id,
         pid: started.pid,
         pid_start: started.pid_start,
@@ -1174,12 +1366,32 @@ fn agent_reconcile_desired(
       upsert_instance(store, &rec) catch {}
       job_exit: i64 = 0
       probe := wait_instance_ready_ex(&rec, w, &job_exit)
-      final_st := if probe.detail == "completed" { "completed" } else { "running" }
-      if w.mode == "job" && job_exit != 0 {
-        final_st = "failed"
-        update_instance_exit(store, rec.id, final_st, false, job_exit) catch {}
+      final_st := "running"
+      if w.mode == "job" {
+        if probe.detail == "completed" {
+          final_st = "completed"
+          update_instance_exit(store, rec.id, final_st, true, 0) catch {}
+        } else if probe.detail == "job timed out before completing" {
+          // Job is still running past ready_timeout; keep it "running" (unhealthy) so subsequent
+          // refresh ticks observe its real completion/exit code.
+          final_st = "running"
+          update_instance_health(store, rec.id, final_st, false) catch {}
+        } else {
+          final_st = "failed"
+          ec := if job_exit != 0 { job_exit } else { -1 }
+          update_instance_exit(store, rec.id, final_st, false, ec) catch {}
+        }
+      } else if !probe.ok {
+        insp := runtime_inspect(&rec)
+        if !insp.running {
+          final_st = "stopped"
+          update_instance_exit(store, rec.id, final_st, false, insp.exit_code) catch {}
+          _ = record_crash_failure(store, d.instance_id, d.namespace, d.workload, "startup_crash", now_unix_secs())
+        } else {
+          update_instance_health(store, rec.id, final_st, false) catch {}
+        }
       } else {
-        update_instance_health(store, rec.id, final_st, probe.ok) catch {}
+        update_instance_health(store, rec.id, final_st, true) catch {}
       }
       console.println("desk agent [{}]: started {} (pid={}, status={}, healthy={})", cfg.node_name, rec.id, rec.pid, final_st, probe.ok)
     }
@@ -1189,11 +1401,22 @@ fn agent_reconcile_desired(
 // Registers the worker node and runs the continuous reconciliation loop.
 pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
   region key_mem {
+    wg_tmp_dir := ""
     key_path := cfg.wg_key_path
     if key_path.len == 0 {
       base := store.state_dir
-      if base == ":memory:" || base.len == 0 { base = "/tmp" }
-      key_path = strings.format("{}/wg-{}.key", base, cfg.node_name)
+      if base == ":memory:" || base.len == 0 {
+        rnd: [12]u8
+        random.fill(rnd[..]) catch {}
+        wg_tmp_dir = strings.format("/tmp/desk-wg-{}", hex_encode(rnd[..]))
+        fs.make_directory_mode(wg_tmp_dir, 0o700) catch {}
+        key_path = strings.format("{}/wg.key", wg_tmp_dir)
+      } else {
+        key_path = strings.format("{}/wg-{}.key", base, cfg.node_name)
+      }
+    }
+    defer {
+      if wg_tmp_dir.len > 0 { fs.remove_tree_in(wg_tmp_dir) catch {} }
     }
     empty_kp := WgKeypair{}
     kp := ensure_node_wg_keypair(key_path) catch empty_kp
@@ -1260,7 +1483,11 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
         // The server rejected this node's credential (e.g. it was restarted with a new token or a
         // fresh state): join again and continue with the new credential.
         cache.reregister = false
+        cache.version = 0
+        cache.desired_cache.initialized = false
+        cache.netpol_synced_ver = 0
         agent_reset_log_states(&cache)
+        agent_reset_probe_states(&cache)
         http.pool_close(&cache.http_pool)
         console.eprintln("desk agent [{}]: heartbeat was rejected; registering again", cfg.node_name)
         region rereg_mem {

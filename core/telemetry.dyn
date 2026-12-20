@@ -6,70 +6,210 @@
 
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/console"
 use "std/net/http"
 use "std/process"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
 
-const MaxWebhookSlots: usize = 64
+const WebhookQueueCap: usize = 64
 
-nocopy struct WebhookJob {
+nocopy struct WebhookEntry {
   mem: region,
   url: str,
   auth_header: str,
   payload: str,
-  in_use: bool,
-  thread: *posix.Thread,
-  ready: sync.Semaphore,
 }
 
-g_webhook_lock: sync.Mutex
-g_webhook_slots: [MaxWebhookSlots]WebhookJob
+nocopy struct TelemetryHttpClient {
+  pool: http.ClientPool,
+  roots_mem: region,
+}
 
-fn acquire_webhook_slot() *WebhookJob {
-  sync.lock(&g_webhook_lock)
-  defer sync.unlock(&g_webhook_lock)
-  for i in 0..MaxWebhookSlots {
-    if !g_webhook_slots[i].in_use {
-      g_webhook_slots[i].in_use = true
-      return &g_webhook_slots[i]
+struct WebhookWorkerArg {
+  unused: u8,
+}
+
+nocopy struct WebhookWorkerHolder {
+  mem: region,
+  thread: *posix.Thread,
+}
+
+g_wh_lock: sync.Mutex
+g_wh_cond: sync.Condition
+g_wh_ring: [WebhookQueueCap]WebhookEntry
+g_wh_head: usize = 0
+g_wh_tail: usize = 0
+g_wh_count: usize = 0
+g_wh_dropped: u64 = 0
+g_wh_worker_started: bool = false
+g_wh_worker_starting: bool = false
+g_wh_worker_holder: WebhookWorkerHolder
+
+g_otlp_lock: sync.Mutex
+g_otlp_client: TelemetryHttpClient
+g_otlp_inited: bool = false
+
+fn telemetry_has_crlf(s: str) bool {
+  for b in s {
+    if b == '\r' || b == '\n' || b == 0 { return true }
+  }
+  return false
+}
+
+fn telemetry_is_loopback(host: str) bool {
+  if strings.equal_ascii_fold(host, "localhost") || host == "::1" { return true }
+  octets: [4]u8
+  if parse_ipv4_octets(host, &octets) && octets[0] == 127 { return true }
+  return false
+}
+
+fn telemetry_url_allowed(url: str) bool {
+  if url.len == 0 || telemetry_has_crlf(url) { return false }
+  parsed := http.parse_url(url) catch { return false }
+  if parsed.secure { return true }
+  if telemetry_is_loopback(parsed.host) { return true }
+  region scratch {
+    allow_insecure := strings.trim(process.environment("DESK_INSECURE_WEBHOOKS") catch "")
+    if allow_insecure == "1" { return true }
+  }
+  return false
+}
+
+fn telemetry_http_post_pooled(client: *TelemetryHttpClient, url: str, auth_header: str, payload: str) bool {
+  if !telemetry_url_allowed(url) {
+    console.eprintln("desk telemetry: refusing non-HTTPS non-loopback URL (set DESK_INSECURE_WEBHOOKS=1 to allow)")
+    return false
+  }
+  if telemetry_has_crlf(auth_header) {
+    console.eprintln("desk telemetry: rejecting Authorization header containing CR/LF")
+    return false
+  }
+  parsed := http.parse_url(url) catch { return false }
+  if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 && parsed.secure {
+    in client.roots_mem {
+      _ = http.pool_load_system_roots(&client.pool) catch {}
     }
   }
-  return nil
-}
-
-fn release_webhook_slot(job: *WebhookJob) {
-  sync.lock(&g_webhook_lock)
-  job.url = ""
-  job.auth_header = ""
-  job.payload = ""
-  job.thread = nil
-  #clear(&job.mem)
-  job.in_use = false
-  sync.unlock(&g_webhook_lock)
-}
-
-fn telemetry_http_post_sync(url: str, auth_header: str, payload: str) bool in region {
-  hdrs: [..]http.Header
-  #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
-  if auth_header.len > 0 {
-    #push(&hdrs, .{ name: "Authorization", value: auth_header })
+  region req_mem {
+    hdrs: [2]http.Header
+    n_hdrs: usize = 1
+    hdrs[0] = .{ name: "Content-Type", value: "application/json" }
+    if auth_header.len > 0 {
+      hdrs[1] = .{ name: "Authorization", value: auth_header }
+      n_hdrs = 2
+    }
+    // Disable automatic HTTP redirects (max_redirects = 0) to prevent SSRF via 307/308.
+    resp := http.client_fetch(&client.pool, url, "POST", hdrs[..n_hdrs], #cast([]const u8, payload), 0) catch {
+      return false
+    }
+    return resp.status >= 200 && resp.status < 300
   }
-  resp := native_http_do("POST", url, hdrs[..], payload, true, 10) catch { return false }
-  return resp.ok
 }
 
-fn webhook_worker(job: *WebhookJob) {
-  sync.semaphore_wait(&job.ready)
-  region {
-    _ = telemetry_http_post_sync(job.url, job.auth_header, job.payload)
+fn webhook_worker_loop(_arg: *WebhookWorkerArg) {
+  client: TelemetryHttpClient
+  client.pool.tls_insecure_skip_verify = false
+  client.pool.timeout_ns = 10 * time.Second
+  for {
+    entry := WebhookEntry{}
+    sync.lock(&g_wh_lock)
+    for g_wh_count == 0 {
+      sync.condition_wait(&g_wh_cond, &g_wh_lock)
+    }
+    entry = #take(&g_wh_ring[g_wh_head])
+    g_wh_head = (g_wh_head + 1) % WebhookQueueCap
+    g_wh_count -= 1
+    sync.unlock(&g_wh_lock)
+
+    _ = telemetry_http_post_pooled(&client, entry.url, entry.auth_header, entry.payload)
   }
-  release_webhook_slot(job)
+}
+
+fn enqueue_webhook(url: str, raw_auth: str, payload: str) {
+  if !telemetry_url_allowed(url) {
+    console.eprintln("desk telemetry: refusing non-HTTPS non-loopback webhook URL (set DESK_INSECURE_WEBHOOKS=1 to allow)")
+    return
+  }
+  if telemetry_has_crlf(raw_auth) {
+    console.eprintln("desk telemetry: rejecting webhook auth header containing CR/LF")
+    return
+  }
+  auth := strings.trim(raw_auth)
+
+  need_spawn := false
+  sync.lock(&g_wh_lock)
+  if !g_wh_worker_started && !g_wh_worker_starting {
+    g_wh_worker_starting = true
+    need_spawn = true
+  }
+  sync.unlock(&g_wh_lock)
+
+  if need_spawn {
+    next_holder := WebhookWorkerHolder{}
+    no_t: *posix.Thread = nil
+    no_arg: *WebhookWorkerArg = nil
+    spawned := false
+    in next_holder.mem {
+      th := posix.spawn<WebhookWorkerArg>(webhook_worker_loop, no_arg, .{ stack_size: 256 * 1024 }) catch no_t
+      if th != nil {
+        detach_posix_thread(th)
+        next_holder.thread = th
+        spawned = true
+      }
+    }
+    sync.lock(&g_wh_lock)
+    g_wh_worker_starting = false
+    if spawned {
+      g_wh_worker_holder = #take(&next_holder)
+      g_wh_worker_started = true
+      sync.unlock(&g_wh_lock)
+    } else {
+      g_wh_dropped += 1
+      dropped := g_wh_dropped
+      sync.unlock(&g_wh_lock)
+      console.eprintln("desk telemetry: failed to spawn webhook worker (dropped={})", dropped)
+      return
+    }
+  }
+
+  entry := WebhookEntry{}
+  in entry.mem {
+    entry.url = #clone(url)
+    entry.auth_header = #clone(auth)
+    entry.payload = #clone(payload)
+  }
+
+  old := WebhookEntry{}
+  full_dropped: u64 = 0
+  sync.lock(&g_wh_lock)
+  if g_wh_count >= WebhookQueueCap {
+    g_wh_dropped += 1
+    full_dropped = g_wh_dropped
+  } else {
+    old = #take(&g_wh_ring[g_wh_tail])
+    g_wh_ring[g_wh_tail] = #take(&entry)
+    g_wh_tail = (g_wh_tail + 1) % WebhookQueueCap
+    g_wh_count += 1
+    sync.condition_signal(&g_wh_cond)
+  }
+  sync.unlock(&g_wh_lock)
+  _ = &old
+
+  if full_dropped > 0 && (full_dropped == 1 || (full_dropped % 64) == 0) {
+    console.eprintln("desk telemetry: webhook queue full ({} event(s) dropped)", full_dropped)
+  }
+}
+
+pub fn webhook_dropped_count() u64 {
+  sync.lock(&g_wh_lock)
+  defer sync.unlock(&g_wh_lock)
+  return g_wh_dropped
 }
 
 // Formats an audit event as SIEM-ready JSON (including hash-chain links `prev_hash` & `entry_hash`)
-// and dispatches it asynchronously in a detached thread so control-plane API latency is unaffected.
+// and enqueues it for asynchronous delivery by the persistent background worker thread.
 pub fn dispatch_audit_webhook(
   webhook_url: str,
   subject: str,
@@ -82,13 +222,8 @@ pub fn dispatch_audit_webhook(
   entry_hash: str,
 ) {
   if webhook_url.len == 0 { return }
-  job := acquire_webhook_slot()
-  if job == nil { return }
-  job.ready = sync.semaphore(0)
-  no_t: *posix.Thread = nil
-  job.thread = nil
-  in job.mem {
-    auth := strings.trim(process.environment("DESK_AUDIT_WEBHOOK_AUTH") catch "")
+  region scratch {
+    raw_auth := process.environment("DESK_AUDIT_WEBHOOK_AUTH") catch ""
     payload := strings.format(
       "{{\"source\":\"desk\",\"event_type\":\"audit\",\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
       json.write_string(subject),
@@ -100,57 +235,31 @@ pub fn dispatch_audit_webhook(
       json.write_string(prev_hash),
       json.write_string(entry_hash),
     )
-    job.url = #clone(webhook_url)
-    job.auth_header = auth
-    job.payload = payload
-    job.thread = posix.spawn<WebhookJob>(webhook_worker, job, .{ stack_size: 256 * 1024 }) catch no_t
+    enqueue_webhook(webhook_url, raw_auth, payload)
   }
-  if job.thread == nil {
-    release_webhook_slot(job)
-    return
-  }
-  detach_posix_thread(job.thread)
-  sync.semaphore_post(&job.ready)
 }
 
 // Dispatches an operational alert (e.g. failed cron backup, secret rotation error) to a webhook URL
 // (`--alert-webhook` / `DESK_ALERT_WEBHOOK`, compatible with Discord, Slack, ntfy, and custom JSON receivers).
 pub fn dispatch_alert_webhook(webhook_url: str, severity: str, title: str, message: str) {
-  job := acquire_webhook_slot()
-  if job == nil { return }
-  job.ready = sync.semaphore(0)
-  no_t: *posix.Thread = nil
-  job.thread = nil
-  have_url := false
-  in job.mem {
+  region scratch {
     url := webhook_url
     if url.len == 0 {
       url = strings.trim(process.environment("DESK_ALERT_WEBHOOK") catch "")
     }
-    if url.len > 0 {
-      have_url = true
-      auth := strings.trim(process.environment("DESK_ALERT_WEBHOOK_AUTH") catch "")
-      summary := strings.format("[desk:{}] {} — {}", severity, title, message)
-      payload := strings.format(
-        "{{\"source\":\"desk\",\"event_type\":\"alert\",\"severity\":{},\"title\":{},\"message\":{},\"text\":{},\"content\":{}}}",
-        json.write_string(severity),
-        json.write_string(title),
-        json.write_string(message),
-        json.write_string(summary),
-        json.write_string(summary),
-      )
-      job.url = #clone(url)
-      job.auth_header = auth
-      job.payload = payload
-      job.thread = posix.spawn<WebhookJob>(webhook_worker, job, .{ stack_size: 256 * 1024 }) catch no_t
-    }
+    if url.len == 0 { return }
+    raw_auth := process.environment("DESK_ALERT_WEBHOOK_AUTH") catch ""
+    summary := strings.format("[desk:{}] {} — {}", severity, title, message)
+    payload := strings.format(
+      "{{\"source\":\"desk\",\"event_type\":\"alert\",\"severity\":{},\"title\":{},\"message\":{},\"text\":{},\"content\":{}}}",
+      json.write_string(severity),
+      json.write_string(title),
+      json.write_string(message),
+      json.write_string(summary),
+      json.write_string(summary),
+    )
+    enqueue_webhook(url, raw_auth, payload)
   }
-  if !have_url || job.thread == nil {
-    release_webhook_slot(job)
-    return
-  }
-  detach_posix_thread(job.thread)
-  sync.semaphore_post(&job.ready)
 }
 
 fn otlp_gauge(name: str, now_ns: i64, val: i64) str in region {
@@ -205,7 +314,19 @@ pub fn push_otlp_metrics(
   if !strings.ends_with(url, "/v1/metrics") {
     url = strings.format("{}/v1/metrics", ep)
   }
-  auth := strings.trim(process.environment("DESK_OTLP_AUTH") catch "")
+  raw_auth := process.environment("DESK_OTLP_AUTH") catch ""
+  if telemetry_has_crlf(raw_auth) {
+    console.eprintln("desk telemetry: rejecting DESK_OTLP_AUTH containing CR/LF")
+    return false
+  }
+  auth := strings.trim(raw_auth)
   payload := build_otlp_metrics_json(cluster_name, nodes_total, nodes_ready, assignments_total, assignments_healthy, revision_id)
-  return telemetry_http_post_sync(url, auth, payload)
+  sync.lock(&g_otlp_lock)
+  defer sync.unlock(&g_otlp_lock)
+  if !g_otlp_inited {
+    g_otlp_client.pool.tls_insecure_skip_verify = false
+    g_otlp_client.pool.timeout_ns = 10 * time.Second
+    g_otlp_inited = true
+  }
+  return telemetry_http_post_pooled(&g_otlp_client, url, auth, payload)
 }

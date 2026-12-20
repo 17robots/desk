@@ -6,13 +6,10 @@
 use "core/crypto/ed25519"
 use "core/crypto/p256"
 use "core/crypto/rsa"
-use "core/parse"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
-use "std/net"
 use "std/net/http"
-use "std/net/tls13"
 use "std/process"
 use "std/sync"
 
@@ -45,6 +42,8 @@ pub nocopy struct OidcVerifier {
   cfg: OidcConfig,
   keys_cache: OidcKeysCache,
   fetched_at: i64,
+  last_attempt_at: i64,
+  refresh_in_progress: bool,
   lock: sync.Mutex,
 }
 
@@ -114,52 +113,45 @@ pub fn base64url_decode(src: str) []u8 in region {
   return out[..olen]
 }
 
-fn oidc_http_get(url: str) str in region {
-  if strings.starts_with(url, "file://") {
-    p := url[7..]
-    return fs.read_text(p) catch ""
+fn oidc_is_loopback_host(host: str) bool {
+  return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+fn oidc_discovered_jwks_url_allowed(issuer: str, jwks_url: str) bool {
+  if jwks_url.len == 0 { return false }
+  if strings.starts_with(jwks_url, "file://") { return false }
+  if !strings.starts_with(jwks_url, "https://") && !strings.starts_with(jwks_url, "http://") { return false }
+  iss_ep := parse_server_url(issuer)
+  jwks_ep := parse_server_url(jwks_url)
+  if !iss_ep.ok || !jwks_ep.ok { return false }
+  if !jwks_ep.tls {
+    // Only permit http:// jwks_uri when the configured issuer is itself loopback http:// and origin matches.
+    if iss_ep.tls || !oidc_is_loopback_host(iss_ep.host) || !oidc_is_loopback_host(jwks_ep.host) { return false }
   }
-  if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
-    return fs.read_text(url) catch ""
-  }
-  ep := parse_server_url(url)
-  if !ep.ok { return "" }
-  conn := connect_tcp_host_ipv4(ep.host, ep.port) catch { return "" }
-  defer net.connection_close(&conn)
-  target := ep.prefix
-  if target.len == 0 { target = "/" }
-  host_hdr: str = strings.format("{}:{}", ep.host, ep.port)
-  if (!ep.tls && ep.port == 80) || (ep.tls && ep.port == 443) { host_hdr = ep.host }
-  req := http.ClientRequest{
-    method: "GET",
-    target: target,
-    host: host_hdr,
-    headers: [],
-    body: "",
-    keep_alive: false,
-  }
-  resp := http.ClientResponse{}
-  if ep.tls {
-    insec_env := process.environment("DESK_TLS_INSECURE") catch ""
-    skip_verify := insec_env == "1" || ep.host == "127.0.0.1" || ep.host == "localhost"
-    roots: []const []const u8
-    if !skip_verify {
-      roots = tls13.load_system_roots() catch []
+  // Require origin match (scheme + host + port) on discovered jwks_uri.
+  return jwks_ep.tls == iss_ep.tls && jwks_ep.host == iss_ep.host && jwks_ep.port == iss_ep.port
+}
+
+fn oidc_http_get(url: str, allow_local_file: bool) str in region {
+  if allow_local_file {
+    if strings.starts_with(url, "file://") {
+      p := url[7..]
+      return fs.read_text(p) catch ""
     }
-    tls_cfg := tls13.ClientConfig{
-      hostname: ep.host,
-      anchors: roots,
-      now_unix: now_unix_secs(),
-      insecure_skip_verify: skip_verify,
+    if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
+      return fs.read_text(url) catch ""
     }
-    sess := tls13.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch { return "" }
-    resp = http.client_do_with(tls13.reader(sess), tls13.writer(sess), req) catch { return "" }
-    tls13.close_notify(sess) catch {}
   } else {
-    resp = http.client_do_with(net.connection_reader(&conn), net.connection_writer(&conn), req) catch { return "" }
+    if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
+      return ""
+    }
   }
-  if resp.status < 200 || resp.status >= 300 { return "" }
-  return http.response_body_str(&resp)
+  insec_env := process.environment("DESK_TLS_INSECURE") catch ""
+  tls_verify := insec_env != "1"
+  empty_hdrs: [0]http.Header
+  resp := native_http_do("GET", url, empty_hdrs[..], "", tls_verify, 10) catch { return "" }
+  if !resp.ok || resp.status < 200 || resp.status >= 300 { return "" }
+  return #cast(str, resp.body)
 }
 
 pub fn parse_jwks_json(body: str) []JwkEntry in region {
@@ -171,6 +163,11 @@ pub fn parse_jwks_json(body: str) []JwkEntry in region {
   item := keys_node.first
   for item != nil {
     if json.is_object(item) {
+      use_val := json.get<str>(item, "use") catch ""
+      if use_val.len > 0 && use_val != "sig" {
+        item = item.next
+        continue
+      }
       kty := json.get<str>(item, "kty") catch ""
       if kty.len > 0 {
         kid := json.get<str>(item, "kid") catch ""
@@ -206,30 +203,43 @@ fn oidc_refresh_jwks(v: *OidcVerifier, force: bool) bool {
     sync.unlock(&v.lock)
     return true
   }
-  if force && v.fetched_at > 0 && now - v.fetched_at < 5 {
+  if v.refresh_in_progress {
     has_keys := v.keys_cache.keys.len > 0
     sync.unlock(&v.lock)
     return has_keys
   }
+  if v.last_attempt_at > 0 && now - v.last_attempt_at < 5 {
+    has_keys := v.keys_cache.keys.len > 0
+    sync.unlock(&v.lock)
+    return has_keys
+  }
+  v.refresh_in_progress = true
+  v.last_attempt_at = now
   url_len = copy_str_to_buf(url_buf[..], v.keys_cache.resolved_jwks_url)
   sync.unlock(&v.lock)
 
   next := OidcKeysCache{}
   ok := false
   in next.mem {
+    explicit_jwks := v.cfg.jwks_url.len > 0
     jwks_url := #clone(#cast(str, url_buf[..url_len]))
     if jwks_url.len == 0 && v.cfg.issuer.len > 0 {
       iss := v.cfg.issuer
       for iss.len > 0 && iss[iss.len - 1] == '/' { iss = iss[..iss.len - 1] }
       disc_url := strings.format("{}/.well-known/openid-configuration", iss)
-      disc_body := oidc_http_get(disc_url)
+      disc_body := oidc_http_get(disc_url, false)
       if disc_body.len > 0 {
-        droot := json.parse_borrowed(disc_body) catch { return false }
-        jwks_url = json.get<str>(droot, "jwks_uri") catch ""
+        droot := json.parse_borrowed(disc_body) catch nil
+        if droot != nil {
+          cand_uri := json.get<str>(droot, "jwks_uri") catch ""
+          if oidc_discovered_jwks_url_allowed(v.cfg.issuer, cand_uri) {
+            jwks_url = cand_uri
+          }
+        }
       }
     }
     if jwks_url.len > 0 {
-      body := oidc_http_get(jwks_url)
+      body := oidc_http_get(jwks_url, explicit_jwks)
       entries := parse_jwks_json(body)
       if entries.len > 0 {
         next.keys = entries
@@ -238,12 +248,18 @@ fn oidc_refresh_jwks(v: *OidcVerifier, force: bool) bool {
       }
     }
   }
-  if !ok { return false }
+  if !ok {
+    sync.lock(&v.lock)
+    v.refresh_in_progress = false
+    sync.unlock(&v.lock)
+    return false
+  }
   old := OidcKeysCache{}
   sync.lock(&v.lock)
   old = #take(&v.keys_cache)
   v.keys_cache = #take(&next)
   v.fetched_at = now
+  v.refresh_in_progress = false
   sync.unlock(&v.lock)
   _ = &old
   return true
@@ -275,27 +291,40 @@ fn copy_bytes_to_buf(dst: []u8, src: []const u8) usize {
 }
 
 fn snapshot_oidc_keys(v: *OidcVerifier) []JwkEntry in region {
-  sync.lock(&v.lock)
-  cnt := v.keys_cache.keys.len
-  sync.unlock(&v.lock)
-  if cnt == 0 { return [] }
-  snaps := #alloc([]JwkSnap, cnt)
+  snaps: []JwkSnap
   actual: usize = 0
-  sync.lock(&v.lock)
-  take_n := if v.keys_cache.keys.len < snaps.len { v.keys_cache.keys.len } else { snaps.len }
-  for i in 0..take_n {
-    k := &v.keys_cache.keys[i]
-    snaps[i].kid_len = copy_str_to_buf(snaps[i].kid[..], k.kid)
-    snaps[i].kty_len = copy_str_to_buf(snaps[i].kty[..], k.kty)
-    snaps[i].alg_len = copy_str_to_buf(snaps[i].alg[..], k.alg)
-    snaps[i].crv_len = copy_str_to_buf(snaps[i].crv[..], k.crv)
-    snaps[i].n_len = copy_bytes_to_buf(snaps[i].n[..], k.n)
-    snaps[i].e_len = copy_bytes_to_buf(snaps[i].e[..], k.e)
-    snaps[i].x_len = copy_bytes_to_buf(snaps[i].x[..], k.x)
-    snaps[i].y_len = copy_bytes_to_buf(snaps[i].y[..], k.y)
+  for attempt in 0..4 {
+    sync.lock(&v.lock)
+    cnt := v.keys_cache.keys.len
+    sync.unlock(&v.lock)
+    if cnt == 0 { return [] }
+    cand := #alloc([]JwkSnap, cnt + 4)
+    fit := true
+    sync.lock(&v.lock)
+    cur_n := v.keys_cache.keys.len
+    if cur_n > cand.len && attempt < 3 {
+      fit = false
+    } else {
+      take_n := if cur_n < cand.len { cur_n } else { cand.len }
+      for i in 0..take_n {
+        k := &v.keys_cache.keys[i]
+        cand[i].kid_len = copy_str_to_buf(cand[i].kid[..], k.kid)
+        cand[i].kty_len = copy_str_to_buf(cand[i].kty[..], k.kty)
+        cand[i].alg_len = copy_str_to_buf(cand[i].alg[..], k.alg)
+        cand[i].crv_len = copy_str_to_buf(cand[i].crv[..], k.crv)
+        cand[i].n_len = copy_bytes_to_buf(cand[i].n[..], k.n)
+        cand[i].e_len = copy_bytes_to_buf(cand[i].e[..], k.e)
+        cand[i].x_len = copy_bytes_to_buf(cand[i].x[..], k.x)
+        cand[i].y_len = copy_bytes_to_buf(cand[i].y[..], k.y)
+      }
+      actual = take_n
+    }
+    sync.unlock(&v.lock)
+    if fit {
+      snaps = cand
+      break
+    }
   }
-  actual = take_n
-  sync.unlock(&v.lock)
   out := #alloc([]JwkEntry, actual)
   for i in 0..actual {
     out[i] = .{
@@ -312,7 +341,12 @@ fn snapshot_oidc_keys(v: *OidcVerifier) []JwkEntry in region {
   return out
 }
 
+fn oidc_is_supported_alg(alg: str) bool {
+  return alg == "RS256" || alg == "RS384" || alg == "RS512" || alg == "ES256" || alg == "EdDSA"
+}
+
 fn verify_jwt_sig_with_jwk(alg: str, signing_input: []const u8, sig: []const u8, k: *const JwkEntry) bool {
+  if k.alg.len > 0 && k.alg != alg { return false }
   if alg == "RS256" || alg == "RS384" || alg == "RS512" {
     if k.kty != "RSA" || k.n.len == 0 || k.e.len == 0 { return false }
     halg := rsa.HashAlg.Sha256
@@ -321,7 +355,7 @@ fn verify_jwt_sig_with_jwk(alg: str, signing_input: []const u8, sig: []const u8,
     return rsa.verify_pkcs1v15(.{ modulus: k.n, exponent: k.e }, halg, signing_input, sig)
   }
   if alg == "ES256" {
-    if k.kty != "EC" || k.x.len == 0 || k.y.len == 0 || k.x.len > 32 || k.y.len > 32 || sig.len != 64 { return false }
+    if k.kty != "EC" || k.crv != "P-256" || k.x.len == 0 || k.y.len == 0 || k.x.len > 32 || k.y.len > 32 || sig.len != 64 { return false }
     pub65: [65]u8
     pub65[0] = 0x04
     x_off := 32 - k.x.len
@@ -331,7 +365,7 @@ fn verify_jwt_sig_with_jwk(alg: str, signing_input: []const u8, sig: []const u8,
     return p256.verify(sig, signing_input, pub65[..])
   }
   if alg == "EdDSA" {
-    if k.kty != "OKP" || k.x.len != 32 || sig.len != 64 { return false }
+    if k.kty != "OKP" || k.crv != "Ed25519" || k.x.len != 32 || sig.len != 64 { return false }
     return ed25519.verify(sig, signing_input, k.x)
   }
   return false
@@ -352,12 +386,48 @@ fn jwt_aud_matches(payload: *const json.Value, expected_aud: str) bool {
   return false
 }
 
-// Verifies a compact JWS JWT against an explicit JWK slice (used directly in unit tests & by OidcVerifier).
-pub fn verify_jwt_with_keys(
+// Inspects a compact JWS JWT without signature verification to decide whether it is structurally valid
+// with matching `iss`/`aud` and needs a JWKS load/refresh (empty keyset or unknown `kid`).
+struct JwtPrecheck {
+  structural_ok: bool,
+  kid: str,
+}
+
+fn jwt_precheck_claims(token: str, cfg: *const OidcConfig) JwtPrecheck in region {
+  d1 := find_dot(token)
+  if d1 == 0 || d1 + 1 >= token.len { return .{} }
+  rest := token[d1 + 1..]
+  d2 := find_dot(rest)
+  if d2 == 0 || d2 + 1 >= rest.len { return .{} }
+  hdr_b64 := token[..d1]
+  pay_b64 := rest[..d2]
+  sig_b64 := rest[d2 + 1..]
+  if find_dot(sig_b64) < sig_b64.len { return .{} }
+
+  hdr_raw := base64url_decode(hdr_b64)
+  pay_raw := base64url_decode(pay_b64)
+  sig_raw := base64url_decode(sig_b64)
+  if hdr_raw.len == 0 || pay_raw.len == 0 || sig_raw.len == 0 { return .{} }
+
+  hdr := json.parse_borrowed_bytes(hdr_raw) catch { return .{} }
+  pay := json.parse_borrowed_bytes(pay_raw) catch { return .{} }
+  alg := json.get<str>(hdr, "alg") catch ""
+  if !oidc_is_supported_alg(alg) { return .{} }
+  if cfg.issuer.len > 0 {
+    iss := json.get<str>(pay, "iss") catch ""
+    if iss != cfg.issuer { return .{} }
+  }
+  if !jwt_aud_matches(pay, cfg.audience) { return .{} }
+  kid := json.get<str>(hdr, "kid") catch ""
+  return .{ structural_ok: true, kid: #clone(kid) }
+}
+
+fn verify_jwt_with_keys_impl(
   token: str,
   cfg: *const OidcConfig,
   keys: []const JwkEntry,
   now_secs: i64,
+  allow_sub_fallback: bool,
 ) AuthSubject in region {
   d1 := find_dot(token)
   if d1 == 0 || d1 + 1 >= token.len { return .{ ok: false } }
@@ -379,30 +449,16 @@ pub fn verify_jwt_with_keys(
   pay := json.parse_borrowed_bytes(pay_raw) catch { return .{ ok: false } }
   alg := json.get<str>(hdr, "alg") catch ""
   kid := json.get<str>(hdr, "kid") catch ""
-  if alg.len == 0 || alg == "none" { return .{ ok: false } }
+  if !oidc_is_supported_alg(alg) { return .{ ok: false } }
 
-  // Validate issuer, audience, expiration, and not-before claims.
+  // Validate issuer and audience before signature work.
   if cfg.issuer.len > 0 {
     iss := json.get<str>(pay, "iss") catch ""
     if iss != cfg.issuer { return .{ ok: false } }
   }
   if !jwt_aud_matches(pay, cfg.audience) { return .{ ok: false } }
 
-  exp := json.get<i64>(pay, "exp") catch 0
-  nbf := json.get<i64>(pay, "nbf") catch 0
-  jti := json.get<str>(pay, "jti") catch ""
-  claim_name := cfg.subject_claim
-  if claim_name.len == 0 { claim_name = "sub" }
-  subj := json.get<str>(pay, claim_name) catch ""
-  if subj.len == 0 { subj = json.get<str>(pay, "sub") catch "" }
-  if subj.len == 0 { return .{ ok: false } }
-
-  if exp > 0 && now_secs > exp + 30 {
-    return .{ ok: false, subject: #clone(subj), jti: #clone(jti), expires_at: exp }
-  }
-  if nbf > 0 && now_secs + 30 < nbf { return .{ ok: false } }
-
-  // Verify signature against matching key (by `kid`, or any compatible key when `kid` is omitted).
+  // Verify cryptographic signature BEFORE checking exp/nbf or trusting any claims for audit logging.
   sig_ok := false
   for i in 0..keys.len {
     if kid.len > 0 && keys[i].kid.len > 0 && keys[i].kid != kid { continue }
@@ -413,6 +469,26 @@ pub fn verify_jwt_with_keys(
   }
   if !sig_ok { return .{ ok: false } }
 
+  // Strictly require a positive `exp` claim (reject non-expiring JWTs).
+  exp := json.get<i64>(pay, "exp") catch 0
+  if exp <= 0 { return .{ ok: false } }
+  nbf := json.get<i64>(pay, "nbf") catch 0
+  jti := json.get<str>(pay, "jti") catch ""
+  claim_name := cfg.subject_claim
+  if claim_name.len == 0 { claim_name = "sub" }
+  claim_node := json.object_get(pay, claim_name)
+  has_claim := !json.is_missing(claim_node) && !json.is_null(claim_node)
+  subj := if has_claim { json.get<str>(pay, claim_name) catch "" } else { "" }
+  if subj.len == 0 && !has_claim && allow_sub_fallback && claim_name != "sub" {
+    subj = json.get<str>(pay, "sub") catch ""
+  }
+  if subj.len == 0 { return .{ ok: false } }
+
+  if now_secs > exp + 30 {
+    return .{ ok: false, subject: #clone(subj), jti: #clone(jti), expires_at: exp }
+  }
+  if nbf > 0 && now_secs + 30 < nbf { return .{ ok: false } }
+
   return .{
     ok: true,
     is_admin: false,
@@ -422,18 +498,39 @@ pub fn verify_jwt_with_keys(
   }
 }
 
-// Verifies an OIDC JWT using the cached JWKS (auto-refreshing once on unknown `kid`).
+// Verifies a compact JWS JWT against an explicit JWK slice (used directly in unit tests & by OidcVerifier).
+pub fn verify_jwt_with_keys(
+  token: str,
+  cfg: *const OidcConfig,
+  keys: []const JwkEntry,
+  now_secs: i64,
+) AuthSubject in region {
+  return verify_jwt_with_keys_impl(token, cfg, keys, now_secs, true)
+}
+
+fn oidc_keys_have_kid(keys: []const JwkEntry, kid: str) bool {
+  for k in keys {
+    if k.kid == kid { return true }
+  }
+  return false
+}
+
+// Verifies an OIDC JWT using the cached JWKS (auto-refreshing once only for structurally valid JWTs
+// matching iss/aud whose `kid` is not in the cached keyset). Strictly enforces `subject_claim` with
+// no silent fallback to `sub`.
 pub fn oidc_verify_jwt(v: *OidcVerifier, token: str) AuthSubject in region {
   if !v.enabled { return .{ ok: false } }
+  pre := jwt_precheck_claims(token, &v.cfg)
+  if !pre.structural_ok { return .{ ok: false } }
   now := now_unix_secs()
   _ = oidc_refresh_jwks(v, false)
   keys := snapshot_oidc_keys(v)
-  res := verify_jwt_with_keys(token, &v.cfg, keys, now)
+  res := verify_jwt_with_keys_impl(token, &v.cfg, keys, now, false)
   if !res.ok && res.expires_at == 0 {
-    // Retry once after forcing a JWKS refresh in case the IdP rotated keys.
-    if oidc_refresh_jwks(v, true) {
+    unknown_kid := keys.len == 0 || (pre.kid.len > 0 && !oidc_keys_have_kid(keys, pre.kid))
+    if unknown_kid && oidc_refresh_jwks(v, true) {
       keys2 := snapshot_oidc_keys(v)
-      res = verify_jwt_with_keys(token, &v.cfg, keys2, now)
+      res = verify_jwt_with_keys_impl(token, &v.cfg, keys2, now, false)
     }
   }
   return res

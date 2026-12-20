@@ -6,6 +6,7 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
 use "std/net/http/evented"
+use "std/sync"
 use sq "vendor/sqlite"
 
 fn cp_list_volumes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -231,6 +232,101 @@ fn cp_dns(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.
   }
 }
 
+// Refreshes the cached parsed `ClusterSpec` keyed by `(rev.id, assignments_version)` outside
+// both `cp.lock` and `cp.spec_lock` so `/api/v1/routes` and `/api/v1/netpol` avoid re-parsing DCF
+// on every poll.
+fn cp_ensure_spec_cache(cp: *ControlPlane, rev: *const RevisionRecord) {
+  cur_ver := cp_auth_version(cp)
+  sync.lock(&cp.spec_lock)
+  hit := cp.spec_cache.initialized && cp.spec_cache.rev_id == rev.id && cp.spec_cache.ver == cur_ver
+  sync.unlock(&cp.spec_lock)
+  if hit { return }
+
+  next := CpSpecCache{ rev_id: rev.id, ver: cur_ver, initialized: true }
+  if rev.id > 0 && rev.canonical_dcf.len > 0 {
+    in next.mem {
+      loaded := parse_stored_cluster_source(rev.canonical_dcf, "cached_spec.dcf")
+      if loaded.ok {
+        next.cluster = loaded.cluster
+        next.has_cluster = true
+      }
+    }
+  }
+  old := CpSpecCache{}
+  sync.lock(&cp.spec_lock)
+  if !cp.spec_cache.initialized || cp.spec_cache.rev_id != rev.id || cp.spec_cache.ver < cur_ver {
+    old = #take(&cp.spec_cache)
+    cp.spec_cache = #take(&next)
+  }
+  sync.unlock(&cp.spec_lock)
+  _ = &old
+}
+
+struct CpRouteSnap {
+  namespace: str,
+  workload: str,
+  host: str,
+  path: str,
+  port: u16,
+  canary: CanarySpec,
+}
+
+// Snapshots ingress routes (and each route's optional canary config) from `cp.spec_cache`
+// without allocating while holding `cp.spec_lock`.
+fn cp_snapshot_routes(cp: *ControlPlane) []CpRouteSnap in region {
+  margin_cnt: usize = 4
+  margin_b: usize = 256
+  for attempt in 0..4 {
+    cnt: usize = 0
+    byte_need: usize = 0
+    sync.lock(&cp.spec_lock)
+    if cp.spec_cache.has_cluster {
+      for w in cp.spec_cache.cluster.workloads {
+        if w.ingress.enabled && w.ingress.port > 0 {
+          cnt += 1
+          byte_need += w.namespace.len + w.name.len + w.ingress.host.len + w.ingress.path.len
+          if w.canary.enabled { byte_need += w.canary.target.len }
+        }
+      }
+    }
+    sync.unlock(&cp.spec_lock)
+    if cnt == 0 { return [] }
+    snaps := #alloc([]CpRouteSnap, cnt + margin_cnt)
+    buf := #alloc([]u8, byte_need + margin_b)
+    margin_cnt *= 2
+    margin_b *= 2
+    n: usize = 0
+    pos: usize = 0
+    fit := true
+    sync.lock(&cp.spec_lock)
+    if cp.spec_cache.has_cluster {
+      for w in cp.spec_cache.cluster.workloads {
+        if !w.ingress.enabled || w.ingress.port == 0 { continue }
+        need := w.namespace.len + w.name.len + w.ingress.host.len + w.ingress.path.len
+        if w.canary.enabled { need += w.canary.target.len }
+        if n >= snaps.len || pos + need > buf.len {
+          if attempt < 3 { fit = false }
+          break
+        }
+        c := w.canary
+        c.target = if c.enabled && c.target.len > 0 { copy_str_append(buf, &pos, c.target) } else { "" }
+        snaps[n] = .{
+          namespace: copy_str_append(buf, &pos, w.namespace),
+          workload: copy_str_append(buf, &pos, w.name),
+          host: copy_str_append(buf, &pos, w.ingress.host),
+          path: copy_str_append(buf, &pos, w.ingress.path),
+          port: w.ingress.port,
+          canary: c,
+        }
+        n += 1
+      }
+    }
+    sync.unlock(&cp.spec_lock)
+    if fit { return snaps[..n] }
+  }
+  return []
+}
+
 // Exposes active cluster ingress routes + live healthy worker endpoints for multi-node `desk ingress`.
 fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
@@ -252,8 +348,9 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     b := strings.Builder{}
     strings.push_format(&b, "{{\"cluster\":{},\"routes\":[", json.write_string(rev.cluster_name))
     if rev.id > 0 && rev.canonical_dcf.len > 0 {
-      loaded := parse_stored_cluster_source(rev.canonical_dcf, "routes.dcf")
-      if loaded.ok {
+      cp_ensure_spec_cache(cp, &rev)
+      routes := cp_snapshot_routes(cp)
+      if routes.len > 0 {
         node_addrs: map[str]str
         #reserve(&node_addrs, nodes.len)
         for n in nodes {
@@ -287,19 +384,6 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
             asgn_tail[k] = ai
           }
         }
-        wl_map: map[str]usize
-        #reserve(&wl_map, loaded.cluster.workloads.len)
-        wl_kcap: usize = 0
-        for wi in 0..loaded.cluster.workloads.len { wl_kcap += loaded.cluster.workloads[wi].namespace.len + 1 + loaded.cluster.workloads[wi].name.len }
-        wl_kbuf := #alloc([]u8, wl_kcap)
-        wl_kpos: usize = 0
-        for wi in 0..loaded.cluster.workloads.len {
-          need := loaded.cluster.workloads[wi].namespace.len + 1 + loaded.cluster.workloads[wi].name.len
-          k := ns_name_key_buf(wl_kbuf[wl_kpos..wl_kpos + need], loaded.cluster.workloads[wi].namespace, loaded.cluster.workloads[wi].name)
-          wl_kpos += need
-          wl_map[k] = wi
-        }
-        routes := extract_ingress_routes(&loaded.cluster)
         key_buf: [512]u8
         n_out: usize = 0
         for i in 0..routes.len {
@@ -335,37 +419,33 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
           }
           strings.push(&b, "]")
           // Include optional canary traffic split endpoints if workload declares `canary { target = "..." }`
-          w_idx := wl_map[rk] catch loaded.cluster.workloads.len
-          if w_idx < loaded.cluster.workloads.len {
-            w_spec := &loaded.cluster.workloads[w_idx]
-            if w_spec.canary.enabled && w_spec.canary.target.len > 0 {
-              strings.push_format(
-                &b,
-                ",\"canary_target\":{},\"canary_weight\":{},\"canary_max_error_rate\":{},\"canary_min_requests\":{},\"canary_endpoints\":[",
-                json.write_string(w_spec.canary.target),
-                w_spec.canary.weight,
-                w_spec.canary.max_error_rate,
-                w_spec.canary.min_requests,
-              )
-              cep_n: usize = 0
-              ck := ns_name_key_buf(key_buf[..], r.namespace, w_spec.canary.target)
-              ci := asgn_head[ck] catch assignments.len
-              for ci < assignments.len {
-                a := &assignments[ci]
-                c_addr := node_addrs[a.node_name] catch ""
-                if c_addr.len > 0 {
-                  cp_p := a.port
-                  if cp_p <= 0 { cp_p = r.port }
-                  if cep_n > 0 { strings.push(&b, ",") }
-                  strings.push_format(&b, "{{\"address\":{},\"port\":{},\"node\":{},\"healthy\":{}}}", json.write_string(c_addr), cp_p, json.write_string(a.node_name), a.healthy)
-                  cep_n += 1
-                }
-                nxt := next_asgn[ci]
-                if nxt < 0 { break }
-                ci = #cast(usize, nxt)
+          if r.canary.enabled && r.canary.target.len > 0 {
+            strings.push_format(
+              &b,
+              ",\"canary_target\":{},\"canary_weight\":{},\"canary_max_error_rate\":{},\"canary_min_requests\":{},\"canary_endpoints\":[",
+              json.write_string(r.canary.target),
+              r.canary.weight,
+              r.canary.max_error_rate,
+              r.canary.min_requests,
+            )
+            cep_n: usize = 0
+            ck := ns_name_key_buf(key_buf[..], r.namespace, r.canary.target)
+            ci := asgn_head[ck] catch assignments.len
+            for ci < assignments.len {
+              a := &assignments[ci]
+              c_addr := node_addrs[a.node_name] catch ""
+              if c_addr.len > 0 {
+                cp_p := a.port
+                if cp_p <= 0 { cp_p = r.port }
+                if cep_n > 0 { strings.push(&b, ",") }
+                strings.push_format(&b, "{{\"address\":{},\"port\":{},\"node\":{},\"healthy\":{}}}", json.write_string(c_addr), cp_p, json.write_string(a.node_name), a.healthy)
+                cep_n += 1
               }
-              strings.push(&b, "]")
+              nxt := next_asgn[ci]
+              if nxt < 0 { break }
+              ci = #cast(usize, nxt)
             }
+            strings.push(&b, "]")
           }
           strings.push(&b, "}")
         }
@@ -411,6 +491,132 @@ fn cp_mesh(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io
   }
 }
 
+// Snapshots the netpol-relevant subset of `cp.spec_cache.cluster` (multi_tenant, network_policies,
+// and workloads with inline `allow_from`) without allocating while holding `cp.spec_lock`.
+fn cp_snapshot_netpol_cluster(cp: *ControlPlane, out_has: *bool) ClusterSpec in region {
+  out_has.* = false
+  margin_cnt: usize = 4
+  margin_sub: usize = 16
+  margin_b: usize = 256
+  for attempt in 0..4 {
+    has := false
+    mt := false
+    np_cnt: usize = 0
+    wl_cnt: usize = 0
+    af_cnt: usize = 0
+    port_cnt: usize = 0
+    byte_need: usize = 0
+    sync.lock(&cp.spec_lock)
+    if cp.spec_cache.has_cluster {
+      has = true
+      c := &cp.spec_cache.cluster
+      mt = c.multi_tenant
+      np_cnt = c.network_policies.len
+      for p in c.network_policies {
+        byte_need += p.name.len + p.namespace.len + p.target.len
+        af_cnt += p.allow_from.len
+        for a in p.allow_from { byte_need += a.len }
+        port_cnt += p.ports.len
+      }
+      for w in c.workloads {
+        if w.allow_from.len > 0 {
+          wl_cnt += 1
+          byte_need += w.name.len + w.namespace.len
+          af_cnt += w.allow_from.len
+          for a in w.allow_from { byte_need += a.len }
+        }
+      }
+    }
+    sync.unlock(&cp.spec_lock)
+    if !has { return ClusterSpec{} }
+    if np_cnt == 0 && wl_cnt == 0 {
+      out_has.* = true
+      return ClusterSpec{ multi_tenant: mt }
+    }
+    nps := #alloc([]NetworkPolicySpec, np_cnt + margin_cnt)
+    wls := #alloc([]WorkloadSpec, wl_cnt + margin_cnt)
+    afs := #alloc([]str, af_cnt + margin_sub)
+    ports := #alloc([]u16, port_cnt + margin_sub)
+    buf := #alloc([]u8, byte_need + margin_b)
+    margin_cnt *= 2
+    margin_sub *= 2
+    margin_b *= 2
+    np_n: usize = 0
+    wl_n: usize = 0
+    af_pos: usize = 0
+    port_pos: usize = 0
+    b_pos: usize = 0
+    fit := true
+    has2 := false
+    mt2 := false
+    sync.lock(&cp.spec_lock)
+    if cp.spec_cache.has_cluster {
+      has2 = true
+      c := &cp.spec_cache.cluster
+      mt2 = c.multi_tenant
+      for p in c.network_policies {
+        need := p.name.len + p.namespace.len + p.target.len
+        for a in p.allow_from { need += a.len }
+        if np_n >= nps.len || af_pos + p.allow_from.len > afs.len || port_pos + p.ports.len > ports.len || b_pos + need > buf.len {
+          if attempt < 3 { fit = false }
+          break
+        }
+        af_start := af_pos
+        for a in p.allow_from {
+          afs[af_pos] = copy_str_append(buf, &b_pos, a)
+          af_pos += 1
+        }
+        port_start := port_pos
+        for pt in p.ports {
+          ports[port_pos] = pt
+          port_pos += 1
+        }
+        nps[np_n] = .{
+          name: copy_str_append(buf, &b_pos, p.name),
+          namespace: copy_str_append(buf, &b_pos, p.namespace),
+          target: copy_str_append(buf, &b_pos, p.target),
+          allow_from: afs[af_start..af_pos],
+          ports: ports[port_start..port_pos],
+        }
+        np_n += 1
+      }
+      if fit {
+        for w in c.workloads {
+          if w.allow_from.len == 0 { continue }
+          need := w.name.len + w.namespace.len
+          for a in w.allow_from { need += a.len }
+          if wl_n >= wls.len || af_pos + w.allow_from.len > afs.len || b_pos + need > buf.len {
+            if attempt < 3 { fit = false }
+            break
+          }
+          af_start := af_pos
+          for a in w.allow_from {
+            afs[af_pos] = copy_str_append(buf, &b_pos, a)
+            af_pos += 1
+          }
+          wls[wl_n] = .{
+            name: copy_str_append(buf, &b_pos, w.name),
+            namespace: copy_str_append(buf, &b_pos, w.namespace),
+            allow_from: afs[af_start..af_pos],
+          }
+          wl_n += 1
+        }
+      }
+    }
+    sync.unlock(&cp.spec_lock)
+    if !has2 { return ClusterSpec{} }
+    if fit {
+      out_has.* = true
+      return ClusterSpec{
+        multi_tenant: mt2,
+        network_policies: nps[..np_n],
+        workloads: wls[..wl_n],
+      }
+    }
+  }
+  return ClusterSpec{}
+}
+
 fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
   region {
     auth := auth_subject(req, cp)
@@ -429,9 +635,11 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     pol_json := strings.Builder{}
     strings.push(&pol_json, "[")
     if rev.id > 0 && rev.canonical_dcf.len > 0 {
-      loaded := parse_stored_cluster_source(rev.canonical_dcf, "netpol.dcf")
-      if loaded.ok {
-        pols := collect_cluster_netpols(&loaded.cluster)
+      cp_ensure_spec_cache(cp, &rev)
+      has_cluster := false
+      snap := cp_snapshot_netpol_cluster(cp, &has_cluster)
+      if has_cluster {
+        pols := collect_cluster_netpols(&snap)
         for i in 0..pols.len {
           if i > 0 { strings.push(&pol_json, ",") }
           p := &pols[i]
@@ -448,7 +656,7 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
           }
           strings.push(&pol_json, "]}")
         }
-        nft_text = render_netpol_nftables(&loaded.cluster, dns_recs)
+        nft_text = render_netpol_nftables(&snap, dns_recs)
       }
     }
     strings.push(&pol_json, "]")

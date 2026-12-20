@@ -290,6 +290,10 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
+    if auth.node.len > 0 {
+      try send_json(res, 403, json_err("node credentials cannot apply manifests"))
+      return
+    }
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -307,14 +311,10 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       return
     }
 
-    if auth.node.len > 0 {
-      try send_json(res, 403, json_err("node credentials cannot apply manifests"))
-      return
-    }
     // RBAC for signed per-subject / OIDC tokens and master-token `X-Desk-Subject` impersonation is
     // evaluated against the ACTIVE revision's policy, never the rbac block of the submitted manifest.
     subj := effective_rbac_subject(&auth, req)
-    refusal := server_secret_ref_refusal(&loaded.cluster, cp.store.state_dir, cp.store.protected_file)
+    refusal := server_secret_ref_refusal_cp(&loaded.cluster, cp)
     if refusal.len > 0 {
       actor := subj
       if actor.len == 0 { actor = auth.subject }
@@ -384,6 +384,17 @@ fn cp_apply(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
             try send_json(res, 403, json_err(deny))
             return
           }
+        }
+        exp_refusal := server_secret_ref_refusal_cp(&expanded.cluster, cp)
+        if exp_refusal.len > 0 {
+          actor := attempt_subj
+          if actor.len == 0 { actor = auth.subject }
+          sq.checkout(&cp.lock)
+          cp_keep_operator_secrets_locked(cp, cs.operator[..])
+          record_audit(cp.store, actor, "apply", loaded.cluster.name, "denied_secret_ref", exp_refusal) catch {}
+          sq.checkin(&cp.lock)
+          try send_json(res, 403, json_err(exp_refusal))
+          return
         }
 
         quota_err := check_namespace_quotas(&expanded.cluster)
@@ -607,7 +618,10 @@ fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *Control
     rev := locked_latest_revision(cp)
     assignments := locked_list_assignments(cp)
     ready: usize = 0
+    total: usize = 0
     for a in assignments {
+      if !ns_filter_has(&nsf, a.namespace) { continue }
+      total += 1
       if a.healthy || a.status == "completed" { ready += 1 }
     }
     sq.checkout(&cp.lock)
@@ -626,7 +640,7 @@ fn cp_rollout_status(res: *http.Response, req: *const http.Request, cp: *Control
       pend,
       prev_ok,
       ready,
-      assignments.len,
+      total,
       elapsed,
       to_s,
     )
@@ -969,12 +983,27 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       try send_json(res, 422, json_err(quota_err))
       return
     }
+    sq.checkout(&cp.lock)
+    srv_pol := cp.server_policy
+    ttl := cp.cloud_cfg.node_ttl_secs
+    sq.checkin(&cp.lock)
+    eff_pol := merge_policies(&expanded.cluster.policies, &srv_pol)
+    if eff_pol.enabled {
+      pol_rep := evaluate_cluster_policy(&expanded.cluster, &eff_pol)
+      if !pol_rep.ok {
+        pol_err := format_policy_violations(&pol_rep)
+        audit_target := strings.format("{}/{}", ns, wl)
+        sq.checkout(&cp.lock)
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        record_audit(cp.store, auth.subject, "scale", audit_target, "denied_policy", pol_err) catch {}
+        sq.checkin(&cp.lock)
+        try send_json(res, 422, json_err(strings.format("policy admission denied: {}", pol_err)))
+        return
+      }
+    }
     fold_secret_hashes_guarded(cp.store, &cp.lock, &expanded.cluster, cs.written[..])
     nodes := locked_list_nodes(cp)
     now := now_unix_secs()
-    sq.checkout(&cp.lock)
-    ttl := cp.cloud_cfg.node_ttl_secs
-    sq.checkin(&cp.lock)
     if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
     sched := schedule_cluster(&expanded.cluster, nodes, now, ttl)
     if !sched.ok {
@@ -989,6 +1018,13 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
     assigns := assignments_from_placements(sched.placements, now)
     dns_recs := build_dns_records(next_loaded.cluster.dns_domain, sched.placements, now)
     evs: [1]ChangeEvent = [.{ namespace: ns, workload: wl, kind: "scale", message: note }]
+    audits: [1]ChangeAudit = [.{
+      subject: auth.subject,
+      action: "scale",
+      target: strings.format("{}/{}", ns, wl),
+      outcome: "ok",
+      detail: strings.format("replicas={}", replicas),
+    }]
     plan := PlannedChange{
       replace_assigns: true,
       assigns: assigns,
@@ -1001,6 +1037,7 @@ fn cp_scale(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !i
       secrets: cs.written[..],
       operator_secrets: cs.operator[..],
       events: evs[..],
+      audits: audits[..],
     }
     rev_id: i64 = 0
     change := cp_commit_change(cp, &plan, &rev_id)
@@ -1061,10 +1098,18 @@ fn cp_restart(res: *http.Response, req: *const http.Request, cp: *ControlPlane) 
       kind: "restart",
       message: strings.format("remote restart ({} replica(s))", restarted),
     }]
+    audits: [1]ChangeAudit = [.{
+      subject: auth.subject,
+      action: "restart",
+      target: strings.format("{}/{}", ns, wl),
+      outcome: "ok",
+      detail: strings.format("restarted={}", restarted),
+    }]
     plan := PlannedChange{
       replace_assigns: true,
       assigns: next_all,
       events: evs[..],
+      audits: audits[..],
     }
     change := cp_commit_change(cp, &plan, nil)
     if change != ChangeKept {
@@ -1166,7 +1211,7 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
         return
       }
     }
-    refusal := server_secret_ref_refusal(&loaded.cluster, cp.store.state_dir, cp.store.protected_file)
+    refusal := server_secret_ref_refusal_cp(&loaded.cluster, cp)
     if refusal.len > 0 {
       sq.checkout(&cp.lock)
       record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", refusal) catch {}
@@ -1196,12 +1241,44 @@ fn cp_rollback(res: *http.Response, req: *const http.Request, cp: *ControlPlane)
         return
       }
     }
+    exp_refusal := server_secret_ref_refusal_cp(&expanded.cluster, cp)
+    if exp_refusal.len > 0 {
+      sq.checkout(&cp.lock)
+      cp_keep_operator_secrets_locked(cp, cs.operator[..])
+      record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_secret_ref", exp_refusal) catch {}
+      sq.checkin(&cp.lock)
+      try send_json(res, 403, json_err(exp_refusal))
+      return
+    }
+    quota_err := check_namespace_quotas(&expanded.cluster)
+    if quota_err.len > 0 {
+      sq.checkout(&cp.lock)
+      cp_keep_operator_secrets_locked(cp, cs.operator[..])
+      record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_quota", quota_err) catch {}
+      sq.checkin(&cp.lock)
+      try send_json(res, 422, json_err(quota_err))
+      return
+    }
+    sq.checkout(&cp.lock)
+    srv_pol := cp.server_policy
+    ttl := cp.cloud_cfg.node_ttl_secs
+    sq.checkin(&cp.lock)
+    eff_pol := merge_policies(&expanded.cluster.policies, &srv_pol)
+    if eff_pol.enabled {
+      pol_rep := evaluate_cluster_policy(&expanded.cluster, &eff_pol)
+      if !pol_rep.ok {
+        pol_err := format_policy_violations(&pol_rep)
+        sq.checkout(&cp.lock)
+        cp_keep_operator_secrets_locked(cp, cs.operator[..])
+        record_audit(cp.store, auth.subject, "rollback", loaded.cluster.name, "denied_policy", pol_err) catch {}
+        sq.checkin(&cp.lock)
+        try send_json(res, 422, json_err(strings.format("policy admission denied: {}", pol_err)))
+        return
+      }
+    }
     fold_secret_hashes_guarded(cp.store, &cp.lock, &expanded.cluster, cs.written[..])
     nodes := locked_list_nodes(cp)
     now := now_unix_secs()
-    sq.checkout(&cp.lock)
-    ttl := cp.cloud_cfg.node_ttl_secs
-    sq.checkin(&cp.lock)
     if ttl <= 0 { ttl = DefaultHeartbeatTtlSecs }
     sched := schedule_cluster(&expanded.cluster, nodes, now, ttl)
     if !sched.ok {

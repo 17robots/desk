@@ -75,6 +75,8 @@ echo "==> two desk servers on it (the first is the leader) and an agent on the s
 # Replicas share the master key, so each can decrypt secrets and check node credentials.
 export DESK_MASTER_KEY
 DESK_MASTER_KEY="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')"
+# Allow the temporary CSI plugin created below inside $TMP_DIR.
+export DESK_CSI_PLUGIN_DIR="$TMP_DIR"
 # S1 reaches Postgres through a TCP proxy this script can stop, to cut S1 off from it. The proxy
 # reads enough of the PostgreSQL wire protocol to find the statements S1 sends, so it can also make
 # the reply to one of S1's COMMITs go missing: armed through the file $FAULT (see `arm`), it acts on
@@ -557,7 +559,7 @@ echo "==> events, the audit log, logs and live metrics read the same through eit
 # The agent reports to S2 only; S1 serves its logs and metrics from Postgres.
 wait_for 20 get_has "$S1" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S1 does not serve the log tail the agent sent to S2: $(cat "$TMP_DIR/body")"
 wait_for 20 get_has "$S2" /api/v1/logs/default/pg-db 'ha-log-marker' || fail "S2 does not serve the agent's log tail: $(cat "$TMP_DIR/body")"
-metrics_has() { curl -sf "$1/metrics" | grep -F 'desk_instance_memory_mib{namespace="default",workload="pg-db"' >/dev/null; }
+metrics_has() { curl -sf -H "Authorization: Bearer $TOKEN" "$1/metrics" | grep -F 'desk_instance_memory_mib{namespace="default",workload="pg-db"' >/dev/null; }
 wait_for 20 metrics_has "$S1" || fail "S1 has no live metrics of the agent that reports to S2"
 wait_for 20 metrics_has "$S2" || fail "S2 has no live metrics of its agent"
 # Events recorded by each replica (S1 applied the resource, S2 scaled during the race).
@@ -619,11 +621,11 @@ if [[ "$c" != 202 ]] || ! grep -F '"shared":false' "$TMP_DIR/body" >/dev/null; t
   fail "a revocation S1 could not share answered HTTP $c: $(cat "$TMP_DIR/body")"
 fi
 refused "$S1" "$T3" || fail "S1 does not refuse the token it revoked"
-outbox_depth() { curl -sf "$S1/metrics" | grep -E "^desk_ha_outbox_depth $1\$" >/dev/null; }
-outbox_depth 1 || fail "S1 does not report the queued revocation: $(curl -sf "$S1/metrics" | grep outbox)"
+outbox_depth() { curl -sf -H "Authorization: Bearer $TOKEN" "$S1/metrics" | grep -E "^desk_ha_outbox_depth $1\$" >/dev/null; }
+outbox_depth 1 || fail "S1 does not report the queued revocation: $(curl -sf -H "Authorization: Bearer $TOKEN" "$S1/metrics" | grep outbox)"
 start_proxy
 wait_for 30 refused "$S2" "$T3" || fail "S2 never received the revocation S1 queued (HTTP $(status_of "$S2" "$T3"))"
-wait_for 5 outbox_depth 0 || fail "S1 still reports queued writes: $(curl -sf "$S1/metrics" | grep outbox)"
+wait_for 5 outbox_depth 0 || fail "S1 still reports queued writes: $(curl -sf -H "Authorization: Bearer $TOKEN" "$S1/metrics" | grep outbox)"
 
 echo "==> a secret S1 queued while cut off does not overwrite the newer one S2 set meanwhile"
 stop_proxy
@@ -633,7 +635,7 @@ c="$(http POST "$S2/api/v1/secrets" "$TOKEN" '{"namespace":"default","name":"ha-
 [[ "$c" == 200 ]] || fail "S2 could not set the secret: HTTP $c: $(cat "$TMP_DIR/body")"
 newer="$(sql "SELECT seq || '|' || ciphertext FROM desk_secrets WHERE namespace = 'default' AND name = 'ha-race'")"
 start_proxy
-wait_for 30 outbox_depth 0 || fail "S1 never settled its queued secret: $(curl -sf "$S1/metrics" | grep outbox)"
+wait_for 30 outbox_depth 0 || fail "S1 never settled its queued secret: $(curl -sf -H "Authorization: Bearer $TOKEN" "$S1/metrics" | grep outbox)"
 [[ "$(sql "SELECT seq || '|' || ciphertext FROM desk_secrets WHERE namespace = 'default' AND name = 'ha-race'")" == "$newer" ]] || fail "S1's older queued value overwrote S2's newer one"
 wait_for 10 get_has "$S1" /api/v1/events '"kind":"secret_write_superseded"' || fail "S1 does not report the superseded write: $(cat "$TMP_DIR/body")"
 
@@ -672,8 +674,8 @@ workloads = [
   { name = cache, runtime = process, cmd = [/bin/sh, "-c", "sleep 600"], volumes = ["vdata2:/data:1GiB"] }
 ]
 volumes {
-  vdata { driver = csi-exec, csi_plugin = "$TMP_DIR/csi.sh", size = 1GiB }
-  vdata2 { driver = csi-exec, csi_plugin = "$TMP_DIR/csi.sh", size = 1GiB }
+  vdata { driver = csi-exec, csi_plugin = "csi.sh", size = 1GiB }
+  vdata2 { driver = csi-exec, csi_plugin = "csi.sh", size = 1GiB }
 }
 DCF
 cli "$S1" apply "$TMP_DIR/cluster4.dcf" >"$TMP_DIR/apply4.out" 2>&1 || fail "apply the volume workloads: $(cat "$TMP_DIR/apply4.out")"

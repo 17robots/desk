@@ -125,6 +125,7 @@ pub nocopy struct HaPostgres {
   pool_hits: u64,
   pool_dials: u64,
   pool_lock: sync.Mutex,
+  pool_cond: sync.Condition,
   // The protocol check (see ha_protocol.dyn) passed on this process's first connection: until it
   // has, the pool hands out no connection, so nothing is read or written before it. Under
   // pool_lock.
@@ -156,7 +157,9 @@ fn pg_env_or(name: str) str in region {
   return kit.env_or(name, "")
 }
 
-// Dials TCP and negotiates TLS per libpq sslmode/PGSSLMODE/PGSSLROOTCERT/~/.postgresql/root.crt.
+// Dials TCP via system resolver (`kitpg.dial_tcp`), sets socket timeouts before TLS/auth
+// handshakes, and negotiates TLS per libpq sslmode/PGSSLMODE/PGSSLROOTCERT/~/.postgresql/root.crt.
+// Refuses silent plaintext downgrade on non-loopback hosts when sslmode is omitted or `prefer`.
 fn pg_connect_transport(
   parsed: *const PgUrl,
   out_conn: *net.Connection,
@@ -164,7 +167,7 @@ fn pg_connect_transport(
   out_cli: *pgdb.Client,
 ) bool in region {
   mode: str = ""
-  mode_err := kitpg.effective_sslmode(parsed.sslmode, pg_env_or("PGSSLMODE"), &mode)
+  mode_err := kitpg.effective_sslmode_for_host(parsed.sslmode, pg_env_or("PGSSLMODE"), parsed.host, &mode)
   if mode_err.len > 0 {
     console.eprintln("desk ha: {}", mode_err)
     return false
@@ -180,18 +183,36 @@ fn pg_connect_transport(
       return false
     }
   }
-  conn := connect_tcp_host_ipv4(parsed.host, parsed.port) catch { return false }
+  kp := kitpg.ParsedUrl{
+    user: parsed.user,
+    password: parsed.password,
+    host: parsed.host,
+    sni_host: parsed.sni_host,
+    port: parsed.port,
+    database: parsed.database,
+    sslmode: parsed.sslmode,
+    ok: parsed.ok,
+    why: parsed.why,
+  }
+  conn := kitpg.dial_tcp(&kp) catch { return false }
+  socket.receive_timeout(conn.descriptor, PgReplyTimeout) catch {}
+  socket.send_timeout(conn.descriptor, PgReplyTimeout) catch {}
   out_conn.* = conn
   out_tls.* = nil
   if kitpg.wants_tls(mode) {
     sess := kitpg.tls_connect(out_conn, parsed.sni_host, verify, ca) catch err {
-      if err == .Unsupported && mode == "prefer" {
-        // Server declined TLS under sslmode=prefer: reconnect cleanly in plaintext.
+      if err == .Unsupported && kitpg.allows_plaintext_fallback(mode, parsed.host) {
+        // Loopback dev server declined TLS under sslmode=prefer: reconnect cleanly in plaintext.
         net.connection_close(out_conn)
-        plain := connect_tcp_host_ipv4(parsed.host, parsed.port) catch { return false }
+        plain := kitpg.dial_tcp(&kp) catch { return false }
+        socket.receive_timeout(plain.descriptor, PgReplyTimeout) catch {}
+        socket.send_timeout(plain.descriptor, PgReplyTimeout) catch {}
         out_conn.* = plain
         out_cli.* = pgdb.client(net.connection_reader(out_conn), net.connection_writer(out_conn))
         return true
+      }
+      if err == .Unsupported {
+        console.eprintln("desk ha: PostgreSQL server at '{}' declined TLS; refusing plaintext downgrade on non-loopback host (configure TLS or set sslmode=disable explicitly)", parsed.host)
       }
       net.connection_close(out_conn)
       return false
@@ -215,7 +236,7 @@ pub fn namespace_advisory_lock_id(ns: str) i64 {
 
 pub fn ha_init(pg_url: str) HaPostgres {
   if pg_url.len == 0 {
-    return .{ enabled: false, is_leader: true, lock: sync.mutex(), pool_lock: sync.mutex() }
+    return .{ enabled: false, is_leader: true, lock: sync.mutex(), pool_lock: sync.mutex(), pool_cond: sync.condition() }
   }
   return .{
     enabled: true,
@@ -227,6 +248,7 @@ pub fn ha_init(pg_url: str) HaPostgres {
     last_synced_ts: 0,
     lock: sync.mutex(),
     pool_lock: sync.mutex(),
+    pool_cond: sync.condition(),
   }
 }
 
@@ -247,7 +269,7 @@ pub fn ha_init(pg_url: str) HaPostgres {
 // (every session of this release sets "desk p<N>" first, see PgSessionSql), so one started on the
 // database later fails loudly at its first write instead of writing beside this release. It
 // costs one setting read per statement, not per row.
-const PgInitSchemaSql: str = "SELECT pg_advisory_xact_lock(7357002); SELECT pg_advisory_xact_lock(7357003); SELECT pg_advisory_xact_lock(7357004); SELECT pg_advisory_xact_lock(7357005); SELECT pg_advisory_xact_lock(7357006); SELECT pg_advisory_xact_lock(7357007); SELECT pg_advisory_xact_lock(7357008); SELECT pg_advisory_xact_lock(7357009); CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS origin_id BIGINT NOT NULL DEFAULT 0; CREATE UNIQUE INDEX IF NOT EXISTS desk_audit_log_origin ON desk_audit_log (origin, origin_id) WHERE origin <> ''; ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS segment INTEGER NOT NULL DEFAULT 0; CREATE TABLE IF NOT EXISTS desk_replicas (origin TEXT PRIMARY KEY, nonce TEXT NOT NULL, seen_at BIGINT NOT NULL); ALTER TABLE desk_replicas ADD COLUMN IF NOT EXISTS holder TEXT NOT NULL DEFAULT ''; CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at)); CREATE TABLE IF NOT EXISTS desk_node_jobs (req_id TEXT PRIMARY KEY, creator TEXT NOT NULL, node_name TEXT NOT NULL, instance_id TEXT NOT NULL, cmd_json TEXT NOT NULL, cron_run BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL, exit_code BIGINT NOT NULL DEFAULT -1, output TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, sent_at BIGINT NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS desk_node_jobs_by_node ON desk_node_jobs (node_name, state); CREATE TABLE IF NOT EXISTS desk_dns_records (fqdn TEXT NOT NULL, address TEXT NOT NULL, port BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (fqdn, address, port)); CREATE TABLE IF NOT EXISTS desk_custom_resources (namespace TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, spec_dcf TEXT NOT NULL, phase TEXT NOT NULL, message TEXT NOT NULL, children_dcf TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, kind, name)); CREATE TABLE IF NOT EXISTS desk_volumes (namespace TEXT NOT NULL, name TEXT NOT NULL, driver TEXT NOT NULL, provider_id TEXT NOT NULL, size_bytes BIGINT NOT NULL, access_mode TEXT NOT NULL, zone TEXT NOT NULL, storage_class TEXT NOT NULL, csi_plugin TEXT NOT NULL, attached_node TEXT NOT NULL, mount_path TEXT NOT NULL, phase TEXT NOT NULL, generation BIGINT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); ALTER TABLE desk_volumes ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS claim TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS intent TEXT NOT NULL DEFAULT ''; CREATE SEQUENCE IF NOT EXISTS desk_volumes_seq; CREATE INDEX IF NOT EXISTS desk_volumes_by_seq ON desk_volumes (seq); CREATE TABLE IF NOT EXISTS desk_events (id BIGSERIAL PRIMARY KEY, origin TEXT NOT NULL, origin_id BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at BIGINT NOT NULL, UNIQUE (origin, origin_id)); CREATE TABLE IF NOT EXISTS desk_live_metrics (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, cpu_pct BIGINT NOT NULL, mem_mib BIGINT NOT NULL, log_tail TEXT NOT NULL, updated_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS desk_live_metrics_by_time ON desk_live_metrics (updated_at); DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_schedule_runs' AND column_name = 'ran_at') THEN ALTER TABLE desk_schedule_runs ADD COLUMN IF NOT EXISTS id BIGSERIAL, ADD COLUMN IF NOT EXISTS node TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS dispatched_at BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS exit_code BIGINT NOT NULL DEFAULT -1, ADD COLUMN IF NOT EXISTS output TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS ran_at BIGINT NOT NULL DEFAULT 1; CREATE UNIQUE INDEX IF NOT EXISTS desk_schedule_runs_id ON desk_schedule_runs (id); END IF; IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_nodes' AND column_name = 'gpu_total') THEN ALTER TABLE desk_nodes ADD COLUMN IF NOT EXISTS gpu_total BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_used BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_model TEXT NOT NULL DEFAULT ''; ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS gpu_indices TEXT NOT NULL DEFAULT ''; END IF; END $$; ALTER TABLE desk_secrets ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT false; CREATE SEQUENCE IF NOT EXISTS desk_secrets_seq; CREATE INDEX IF NOT EXISTS desk_secrets_by_seq ON desk_secrets (seq); ALTER TABLE desk_revoked_tokens ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_revoked_tokens_seq; CREATE INDEX IF NOT EXISTS desk_revoked_tokens_by_seq ON desk_revoked_tokens (seq); ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_assignments_seq; CREATE INDEX IF NOT EXISTS desk_assignments_by_seq ON desk_assignments (seq); ALTER TABLE desk_volumes ALTER COLUMN seq SET DEFAULT nextval('desk_volumes_seq'); ALTER TABLE desk_secrets ALTER COLUMN seq SET DEFAULT nextval('desk_secrets_seq'); ALTER TABLE desk_revoked_tokens ALTER COLUMN seq SET DEFAULT nextval('desk_revoked_tokens_seq'); ALTER TABLE desk_assignments ALTER COLUMN seq SET DEFAULT nextval('desk_assignments_seq'); UPDATE desk_volumes SET seq = nextval('desk_volumes_seq') WHERE seq = 0; UPDATE desk_secrets SET seq = nextval('desk_secrets_seq') WHERE seq = 0; UPDATE desk_revoked_tokens SET seq = nextval('desk_revoked_tokens_seq') WHERE seq = 0; UPDATE desk_assignments SET seq = nextval('desk_assignments_seq') WHERE seq = 0; CREATE TABLE IF NOT EXISTS desk_operators (kind TEXT PRIMARY KEY, mode TEXT NOT NULL, endpoint TEXT NOT NULL, schema_dcf TEXT NOT NULL, registered_at BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT false, seq BIGINT NOT NULL DEFAULT 0); CREATE SEQUENCE IF NOT EXISTS desk_operators_seq; CREATE INDEX IF NOT EXISTS desk_operators_by_seq ON desk_operators (seq); CREATE OR REPLACE FUNCTION desk_refuse_legacy_writer() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF coalesce(current_setting('application_name', true), '') = '' THEN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'desk: this PostgreSQL database is shared by desk v0.27 or later, which refuses writes from sessions that set no application_name, as desk servers older than v0.26 do', HINT = 'Stop the older desk server (see Upgrading in docs/ENTERPRISE.md). A client of your own must set an application_name to write to desk tables.'; END IF; RETURN NULL; END $f$; DO $d$ DECLARE t text; BEGIN FOR t IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'r' AND left(c.relname, 5) = 'desk_' AND NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'desk_refuse_legacy_writer') LOOP EXECUTE format('CREATE TRIGGER desk_refuse_legacy_writer BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I FOR EACH STATEMENT EXECUTE PROCEDURE desk_refuse_legacy_writer()', t); END LOOP; END $d$;"
+const PgInitSchemaSql: str = "SELECT pg_advisory_xact_lock(7357002); SELECT pg_advisory_xact_lock(7357003); SELECT pg_advisory_xact_lock(7357004); SELECT pg_advisory_xact_lock(7357005); SELECT pg_advisory_xact_lock(7357006); SELECT pg_advisory_xact_lock(7357007); SELECT pg_advisory_xact_lock(7357008); SELECT pg_advisory_xact_lock(7357009); CREATE TABLE IF NOT EXISTS desk_ha_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ver BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_revisions (id BIGSERIAL PRIMARY KEY, cluster_name TEXT NOT NULL, cluster_hash TEXT NOT NULL, canonical_dcf TEXT NOT NULL, created_at BIGINT NOT NULL, note TEXT NOT NULL); CREATE TABLE IF NOT EXISTS desk_nodes (name TEXT PRIMARY KEY, address TEXT NOT NULL, labels_dcf TEXT NOT NULL, cpu_total BIGINT NOT NULL, mem_total BIGINT NOT NULL, cpu_used BIGINT NOT NULL, mem_used BIGINT NOT NULL, status TEXT NOT NULL, last_heartbeat BIGINT NOT NULL, joined_at BIGINT NOT NULL, wg_pubkey TEXT NOT NULL DEFAULT '', overlay_ip TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS idx_desk_nodes_heartbeat ON desk_nodes (last_heartbeat); CREATE TABLE IF NOT EXISTS desk_assignments (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, replica_index BIGINT NOT NULL, spec_hash TEXT NOT NULL, workload_dcf TEXT NOT NULL, status TEXT NOT NULL, healthy BOOLEAN NOT NULL, port BIGINT NOT NULL, updated_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_secrets (namespace TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); CREATE TABLE IF NOT EXISTS desk_revoked_tokens (jti TEXT PRIMARY KEY, revoked_by TEXT NOT NULL, reason TEXT NOT NULL, revoked_at BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS desk_audit_log (id BIGSERIAL PRIMARY KEY, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at BIGINT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS origin_id BIGINT NOT NULL DEFAULT 0; CREATE UNIQUE INDEX IF NOT EXISTS desk_audit_log_origin ON desk_audit_log (origin, origin_id) WHERE origin <> ''; ALTER TABLE desk_audit_log ADD COLUMN IF NOT EXISTS segment INTEGER NOT NULL DEFAULT 0; CREATE INDEX IF NOT EXISTS idx_desk_audit_log_seg_id ON desk_audit_log (segment, id); CREATE TABLE IF NOT EXISTS desk_replicas (origin TEXT PRIMARY KEY, nonce TEXT NOT NULL, seen_at BIGINT NOT NULL); ALTER TABLE desk_replicas ADD COLUMN IF NOT EXISTS holder TEXT NOT NULL DEFAULT ''; CREATE TABLE IF NOT EXISTS desk_schedule_runs (namespace TEXT NOT NULL, workload TEXT NOT NULL, schedule_name TEXT NOT NULL, due_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, PRIMARY KEY (namespace, workload, schedule_name, due_at)); CREATE TABLE IF NOT EXISTS desk_node_jobs (req_id TEXT PRIMARY KEY, creator TEXT NOT NULL, node_name TEXT NOT NULL, instance_id TEXT NOT NULL, cmd_json TEXT NOT NULL, cron_run BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL, exit_code BIGINT NOT NULL DEFAULT -1, output TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, sent_at BIGINT NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS desk_node_jobs_by_node ON desk_node_jobs (node_name, state); CREATE TABLE IF NOT EXISTS desk_dns_records (fqdn TEXT NOT NULL, address TEXT NOT NULL, port BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (fqdn, address, port)); CREATE TABLE IF NOT EXISTS desk_custom_resources (namespace TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, spec_dcf TEXT NOT NULL, phase TEXT NOT NULL, message TEXT NOT NULL, children_dcf TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, kind, name)); CREATE TABLE IF NOT EXISTS desk_volumes (namespace TEXT NOT NULL, name TEXT NOT NULL, driver TEXT NOT NULL, provider_id TEXT NOT NULL, size_bytes BIGINT NOT NULL, access_mode TEXT NOT NULL, zone TEXT NOT NULL, storage_class TEXT NOT NULL, csi_plugin TEXT NOT NULL, attached_node TEXT NOT NULL, mount_path TEXT NOT NULL, phase TEXT NOT NULL, generation BIGINT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (namespace, name)); ALTER TABLE desk_volumes ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS claim TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS intent TEXT NOT NULL DEFAULT ''; CREATE SEQUENCE IF NOT EXISTS desk_volumes_seq; CREATE INDEX IF NOT EXISTS desk_volumes_by_seq ON desk_volumes (seq); CREATE TABLE IF NOT EXISTS desk_events (id BIGSERIAL PRIMARY KEY, origin TEXT NOT NULL, origin_id BIGINT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, created_at BIGINT NOT NULL, UNIQUE (origin, origin_id)); CREATE INDEX IF NOT EXISTS idx_desk_events_created_id ON desk_events (created_at DESC, id DESC); CREATE TABLE IF NOT EXISTS desk_live_metrics (instance_id TEXT PRIMARY KEY, node_name TEXT NOT NULL, namespace TEXT NOT NULL, workload TEXT NOT NULL, cpu_pct BIGINT NOT NULL, mem_mib BIGINT NOT NULL, log_tail TEXT NOT NULL, updated_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS desk_live_metrics_by_time ON desk_live_metrics (updated_at); DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_schedule_runs' AND column_name = 'ran_at') THEN ALTER TABLE desk_schedule_runs ADD COLUMN IF NOT EXISTS id BIGSERIAL, ADD COLUMN IF NOT EXISTS node TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS dispatched_at BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS exit_code BIGINT NOT NULL DEFAULT -1, ADD COLUMN IF NOT EXISTS output TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS ran_at BIGINT NOT NULL DEFAULT 1; CREATE UNIQUE INDEX IF NOT EXISTS desk_schedule_runs_id ON desk_schedule_runs (id); END IF; IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'desk_nodes' AND column_name = 'gpu_total') THEN ALTER TABLE desk_nodes ADD COLUMN IF NOT EXISTS gpu_total BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_used BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS gpu_model TEXT NOT NULL DEFAULT ''; ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS gpu_indices TEXT NOT NULL DEFAULT ''; END IF; END $$; CREATE INDEX IF NOT EXISTS idx_desk_schedule_runs_open ON desk_schedule_runs (ran_at, due_at); CREATE INDEX IF NOT EXISTS idx_desk_schedule_runs_due ON desk_schedule_runs (due_at); ALTER TABLE desk_secrets ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT false; CREATE SEQUENCE IF NOT EXISTS desk_secrets_seq; CREATE INDEX IF NOT EXISTS desk_secrets_by_seq ON desk_secrets (seq); ALTER TABLE desk_revoked_tokens ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_revoked_tokens_seq; CREATE INDEX IF NOT EXISTS desk_revoked_tokens_by_seq ON desk_revoked_tokens (seq); ALTER TABLE desk_assignments ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 0; CREATE SEQUENCE IF NOT EXISTS desk_assignments_seq; CREATE INDEX IF NOT EXISTS desk_assignments_by_seq ON desk_assignments (seq); ALTER TABLE desk_volumes ALTER COLUMN seq SET DEFAULT nextval('desk_volumes_seq'); ALTER TABLE desk_secrets ALTER COLUMN seq SET DEFAULT nextval('desk_secrets_seq'); ALTER TABLE desk_revoked_tokens ALTER COLUMN seq SET DEFAULT nextval('desk_revoked_tokens_seq'); ALTER TABLE desk_assignments ALTER COLUMN seq SET DEFAULT nextval('desk_assignments_seq'); UPDATE desk_volumes SET seq = nextval('desk_volumes_seq') WHERE seq = 0; UPDATE desk_secrets SET seq = nextval('desk_secrets_seq') WHERE seq = 0; UPDATE desk_revoked_tokens SET seq = nextval('desk_revoked_tokens_seq') WHERE seq = 0; UPDATE desk_assignments SET seq = nextval('desk_assignments_seq') WHERE seq = 0; CREATE TABLE IF NOT EXISTS desk_operators (kind TEXT PRIMARY KEY, mode TEXT NOT NULL, endpoint TEXT NOT NULL, schema_dcf TEXT NOT NULL, registered_at BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT false, seq BIGINT NOT NULL DEFAULT 0); CREATE SEQUENCE IF NOT EXISTS desk_operators_seq; CREATE INDEX IF NOT EXISTS desk_operators_by_seq ON desk_operators (seq); CREATE OR REPLACE FUNCTION desk_refuse_legacy_writer() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF coalesce(current_setting('application_name', true), '') = '' THEN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'desk: this PostgreSQL database is shared by desk v0.27 or later, which refuses writes from sessions that set no application_name, as desk servers older than v0.26 do', HINT = 'Stop the older desk server (see Upgrading in docs/ENTERPRISE.md). A client of your own must set an application_name to write to desk tables.'; END IF; RETURN NULL; END $f$; DO $d$ DECLARE t text; BEGIN FOR t IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'r' AND left(c.relname, 5) = 'desk_' AND NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'desk_refuse_legacy_writer') LOOP EXECUTE format('CREATE TRIGGER desk_refuse_legacy_writer BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I FOR EACH STATEMENT EXECUTE PROCEDURE desk_refuse_legacy_writer()', t); END LOOP; END $d$;"
 
 // Run on every session desk opens, before anything else (see the lock order at DeskLeaderLockId):
 // a lock or statement waits a few seconds at most, a transaction left idle (its client gone
@@ -260,19 +282,96 @@ const PgSessionSql: str = "SET application_name = 'desk p1'; SET lock_timeout = 
 // than the statement_timeout above).
 const PgReplyTimeout: i64 = 45 * time.Second
 
-// The startup packet's `database` value, carrying `application_name` (HaApplicationName) after it.
-// The packet is a list of NUL-terminated names and values, and std's `encode_startup` writes
-// "database", NUL, this value, NUL: a value of "<db>" NUL "application_name" NUL "<name>" adds the
-// parameter (a test checks the bytes). Set at startup, the name is kept by a pooler that replays
-// startup parameters rather than session SETs; PgSessionSql sets it again on the session itself.
-fn pg_startup_database(database: str) str in region {
-  b := strings.Builder{}
-  strings.push(&b, database)
-  strings.push_byte(&b, 0)
-  strings.push(&b, "application_name")
-  strings.push_byte(&b, 0)
-  strings.push(&b, HaApplicationName)
-  return strings.text(&b)
+// Encodes a PostgreSQL v3.0 StartupMessage carrying `user`, `database`, and `application_name`
+// as separate NUL-validated parameters (compatible with preview 85's NUL-injection rejection in
+// `std/db/postgres.encode_startup`). Set at startup, `application_name` is preserved by poolers
+// that replay startup parameters rather than session SETs; PgSessionSql sets it again on the
+// session itself.
+fn pg_has_nul(s: str) bool {
+  for b in s {
+    if b == 0 { return true }
+  }
+  return false
+}
+
+fn pg_encode_startup_with_app_name(user: str, database: str, app_name: str) []u8 in region {
+  if pg_has_nul(user) || pg_has_nul(database) || pg_has_nul(app_name) {
+    empty: []u8
+    return empty
+  }
+  base := pgdb.encode_startup(user, database)
+  if base.len < 9 || base[base.len - 1] != 0 {
+    empty: []u8
+    return empty
+  }
+  key := "application_name"
+  extra := key.len + 1 + app_name.len + 1
+  if extra > 0x7fffffff - base.len {
+    empty: []u8
+    return empty
+  }
+  total := base.len + extra
+  buf := #alloc([]u8, total)
+  buf[0] = (total >> 24) & 0xff
+  buf[1] = (total >> 16) & 0xff
+  buf[2] = (total >> 8) & 0xff
+  buf[3] = total & 0xff
+  for i in 4..base.len - 1 {
+    buf[i] = base[i]
+  }
+  pos := base.len - 1
+  for b in key {
+    buf[pos] = b
+    pos += 1
+  }
+  buf[pos] = 0
+  pos += 1
+  for b in app_name {
+    buf[pos] = b
+    pos += 1
+  }
+  buf[pos] = 0
+  pos += 1
+  buf[pos] = 0
+  return buf
+}
+
+struct PgStartupAppNameWriter {
+  inner: io.Writer,
+  packet: []const u8,
+  sent: bool,
+}
+
+fn pg_startup_app_name_write(data: rawptr, source: []const u8) usize!io.IoErr {
+  w := #cast(*PgStartupAppNameWriter, data)
+  if !w.sent {
+    w.sent = true
+    try io.write(w.inner, w.packet)
+    return source.len
+  }
+  try io.write(w.inner, source)
+  return source.len
+}
+
+// Runs `pgdb.startup` while replacing its initial StartupMessage with one carrying
+// `application_name = HaApplicationName`.
+fn pg_startup_session(cli: *pgdb.Client, user: str, database: str, password: str) !io.IoErr {
+  if pg_has_nul(user) || pg_has_nul(database) || pg_has_nul(password) { fail .InvalidInput }
+  region scratch {
+    packet := pg_encode_startup_with_app_name(user, database, HaApplicationName)
+    if packet.len == 0 { fail .InvalidInput }
+    wrap := PgStartupAppNameWriter{ inner: cli.output, packet: packet, sent: false }
+    tmp := pgdb.client(cli.input, io.Writer{ data: &wrap, write: pg_startup_app_name_write })
+    try pgdb.startup(&tmp, user, database, password)
+    cli.backend_pid = tmp.backend_pid
+    cli.backend_key = tmp.backend_key
+    cli.tx_status = tmp.tx_status
+    cli.rbuf = tmp.rbuf
+    cli.rpos = tmp.rpos
+    cli.rlen = tmp.rlen
+    cli.wbuf = tmp.wbuf
+    cli.wlen = tmp.wlen
+  }
 }
 
 // Sets up a new session (`PgSessionSql`, and the reply timeout on its socket). False when it failed.
@@ -314,7 +413,7 @@ fn pg_dial_slot_in_region(pg_url: str, slot: *PgPoolSlot, init_schema: bool) boo
   parsed := parse_pg_url(pg_url)
   if !parsed.ok { return false }
   if !pg_connect_transport(&parsed, &slot.conn, &slot.tls_sess, &slot.client) { return false }
-  pgdb.startup(&slot.client, parsed.user, pg_startup_database(parsed.database), parsed.password) catch {
+  pg_startup_session(&slot.client, parsed.user, parsed.database, parsed.password) catch {
     if slot.tls_sess != nil {
       kitpg.tls_close(slot.tls_sess)
       slot.tls_sess = nil
@@ -352,12 +451,14 @@ fn pg_dial_slot_in_region(pg_url: str, slot: *PgPoolSlot, init_schema: bool) boo
   return true
 }
 
-// Acquires an idle PostgreSQL connection from the 8-slot pool (or dials a fresh slot).
+// Acquires an idle PostgreSQL connection from the 8-slot pool (or dials a fresh slot),
+// blocking on `ha.pool_cond` (up to 200ms) instead of busy-sleeping when all slots are in use.
 // Returns slot index `< PgPoolSize` on success, or `PgPoolSize` on failure.
 fn ha_pool_acquire(ha: *HaPostgres) usize {
   if !ha.enabled { return PgPoolSize }
-  for _attempt in 0..40 {
-    sync.lock(&ha.pool_lock)
+  deadline := time.deadline_after(200 * time.Millisecond)
+  sync.lock(&ha.pool_lock)
+  for {
     if !ha.protocol_ok {
       sync.unlock(&ha.pool_lock)
       return PgPoolSize
@@ -380,10 +481,9 @@ fn ha_pool_acquire(ha: *HaPostgres) usize {
         break
       }
     }
-    need_schema := !ha.schema_ready
-    sync.unlock(&ha.pool_lock)
-
     if free_idx < PgPoolSize {
+      need_schema := !ha.schema_ready
+      sync.unlock(&ha.pool_lock)
       #clear(&ha.pool[free_idx].mem)
       if pg_dial_slot(ha.pg_url, &ha.pool[free_idx], need_schema) {
         sync.lock(&ha.pool_lock)
@@ -396,12 +496,17 @@ fn ha_pool_acquire(ha: *HaPostgres) usize {
       sync.lock(&ha.pool_lock)
       ha.pool[free_idx].in_use = false
       ha.pool[free_idx].connected = false
+      sync.condition_signal(&ha.pool_cond)
       sync.unlock(&ha.pool_lock)
       return PgPoolSize
     }
-    time.sleep(5 * time.Millisecond)
+    rem := time.deadline_remaining(&deadline)
+    if rem == 0 {
+      sync.unlock(&ha.pool_lock)
+      return PgPoolSize
+    }
+    _ = sync.condition_wait_timeout(&ha.pool_cond, &ha.pool_lock, rem) catch sync.Wait.TimedOut
   }
-  return PgPoolSize
 }
 
 fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
@@ -411,11 +516,13 @@ fn ha_pool_release(ha: *HaPostgres, idx: usize, healthy: bool) {
     #clear(&ha.pool[idx].mem)
     sync.lock(&ha.pool_lock)
     ha.pool[idx].in_use = false
+    sync.condition_signal(&ha.pool_cond)
     sync.unlock(&ha.pool_lock)
     return
   }
   sync.lock(&ha.pool_lock)
   ha.pool[idx].in_use = false
+  sync.condition_signal(&ha.pool_cond)
   sync.unlock(&ha.pool_lock)
 }
 
@@ -456,7 +563,8 @@ fn pg_i64(v: str) i64 {
   return parse.value<i64>(v) catch 0
 }
 
-fn ha_disconnect_locked(ha: *HaPostgres) {
+// Closes the leader TCP/TLS/pgdb session without touching `ha.is_leader` (which is guarded by `ha.lock`).
+fn ha_close_leader_conn(ha: *HaPostgres) {
   if ha.connected {
     pgdb.terminate(&ha.leader.client) catch {}
     if ha.leader.tls_sess != nil {
@@ -465,9 +573,39 @@ fn ha_disconnect_locked(ha: *HaPostgres) {
     }
     net.connection_close(&ha.leader.conn)
     ha.connected = false
-    ha.is_leader = false
   }
   ha.leader.client = pgdb.Client{}
+}
+
+// Caller holds `ha.lock`.
+fn ha_disconnect_locked(ha: *HaPostgres) {
+  if ha.connected {
+    ha_close_leader_conn(ha)
+    ha.is_leader = false
+  }
+}
+
+fn ha_record_refusal(ha: *HaPostgres, refusal: str) {
+  if refusal.len == 0 { return }
+  next_ref := HaRefusalState{}
+  in next_ref.mem {
+    next_ref.refusal = #clone(refusal)
+  }
+  old_ref := HaRefusalState{}
+  sync.lock(&ha.lock)
+  old_ref = #take(&ha.refusal_state)
+  ha.refusal_state = #take(&next_ref)
+  sync.unlock(&ha.lock)
+  _ = &old_ref
+}
+
+fn ha_abort_leader_dial(ha: *HaPostgres) {
+  pgdb.terminate(&ha.leader.client) catch {}
+  if ha.leader.tls_sess != nil {
+    kitpg.tls_close(ha.leader.tls_sess)
+    ha.leader.tls_sess = nil
+  }
+  net.connection_close(&ha.leader.conn)
 }
 
 fn ha_ensure_connected_locked(ha: *HaPostgres) bool {
@@ -493,7 +631,7 @@ fn ha_ensure_connected_in_region(ha: *HaPostgres) bool in region {
     return false
   }
   if !pg_connect_transport(&parsed, &ha.leader.conn, &ha.leader.tls_sess, &ha.leader.client) { return false }
-  pgdb.startup(&ha.leader.client, parsed.user, pg_startup_database(parsed.database), parsed.password) catch {
+  pg_startup_session(&ha.leader.client, parsed.user, parsed.database, parsed.password) catch {
     if ha.leader.tls_sess != nil {
       kitpg.tls_close(ha.leader.tls_sess)
       ha.leader.tls_sess = nil
@@ -502,34 +640,57 @@ fn ha_ensure_connected_in_region(ha: *HaPostgres) bool in region {
     return false
   }
   if !pg_session_setup(&ha.leader.conn, &ha.leader.client) {
-    if ha.leader.tls_sess != nil {
-      kitpg.tls_close(ha.leader.tls_sess)
-      ha.leader.tls_sess = nil
-    }
-    net.connection_close(&ha.leader.conn)
+    ha_abort_leader_dial(ha)
     return false
   }
-  res := pgdb.query(&ha.leader.client, PgInitSchemaSql) catch {
-    if ha.leader.tls_sess != nil {
-      kitpg.tls_close(ha.leader.tls_sess)
-      ha.leader.tls_sess = nil
-    }
-    net.connection_close(&ha.leader.conn)
-    return false
-  }
-  if res.has_error {
-    if ha.leader.tls_sess != nil {
-      kitpg.tls_close(ha.leader.tls_sess)
-      ha.leader.tls_sess = nil
-    }
-    net.connection_close(&ha.leader.conn)
-    return false
-  }
+
   sync.lock(&ha.pool_lock)
   checked := ha.protocol_ok
   sync.unlock(&ha.pool_lock)
+  // Check `protocol_version` (when `desk_ha_kv` already exists) BEFORE running `PgInitSchemaSql`
+  // so an older replica never mutates the schema of a newer-protocol database.
   if !checked {
-    // Before anything else is read or written (see ha_protocol.dyn).
+    reg := pgdb.query(&ha.leader.client, "SELECT to_regclass('desk_ha_kv')::text") catch {
+      ha_abort_leader_dial(ha)
+      return false
+    }
+    if reg.has_error {
+      ha_abort_leader_dial(ha)
+      return false
+    }
+    if reg.rows.len > 0 && reg.rows[0].fields.len > 0 && reg.rows[0].fields[0].value.len > 0 {
+      pv := pgdb.query(&ha.leader.client, "SELECT ver FROM desk_ha_kv WHERE k = 'protocol_version'") catch {
+        ha_abort_leader_dial(ha)
+        return false
+      }
+      if pv.has_error {
+        ha_abort_leader_dial(ha)
+        return false
+      }
+      if pv.rows.len > 0 && pv.rows[0].fields.len > 0 {
+        req_ver := pg_i64(pv.rows[0].fields[0].value)
+        if req_ver > HaProtocolVersion {
+          pre_st := HaProtocolState{ reached: true, required: req_ver }
+          refusal := ha_protocol_refusal(HaProtocolVersion, HaMinPeerProtocol, &pre_st, ha.self_origin, ha.self_holder, now_unix_secs())
+          ha_record_refusal(ha, refusal)
+          ha_abort_leader_dial(ha)
+          return false
+        }
+      }
+    }
+  }
+
+  res := pgdb.query(&ha.leader.client, PgInitSchemaSql) catch {
+    ha_abort_leader_dial(ha)
+    return false
+  }
+  if res.has_error {
+    ha_abort_leader_dial(ha)
+    return false
+  }
+
+  if !checked {
+    // Full peer / leader / legacy session check before opening the pool (see ha_protocol.dyn).
     st := ha_read_protocol_state(&ha.leader.client, now_unix_secs(), true)
     st.allow_legacy_sessions = csi_env(HaAllowLegacySessionsEnv, "") == "1"
     refusal := if st.reached { ha_protocol_refusal(HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) } else { "" }
@@ -538,32 +699,20 @@ fn ha_ensure_connected_in_region(ha: *HaPostgres) bool in region {
       console.eprintln("desk ha: a session that may be an older desk server's is connected to this PostgreSQL database (it sets no application_name and {}); starting anyway", st.legacy_session)
     }
     if !st.reached || refusal.len > 0 {
-      if refusal.len > 0 {
-        next_ref := HaRefusalState{}
-        in next_ref.mem {
-          next_ref.refusal = #clone(refusal)
-        }
-        old_ref := HaRefusalState{}
-        sync.lock(&ha.lock)
-        old_ref = #take(&ha.refusal_state)
-        ha.refusal_state = #take(&next_ref)
-        sync.unlock(&ha.lock)
-        _ = &old_ref
-      }
-      pgdb.terminate(&ha.leader.client) catch {}
-      if ha.leader.tls_sess != nil {
-        kitpg.tls_close(ha.leader.tls_sess)
-        ha.leader.tls_sess = nil
-      }
-      net.connection_close(&ha.leader.conn)
+      ha_record_refusal(ha, refusal)
+      ha_abort_leader_dial(ha)
       return false
     }
     sync.lock(&ha.pool_lock)
     ha.protocol_ok = true
+    ha.schema_ready = true
+    sync.unlock(&ha.pool_lock)
+  } else {
+    sync.lock(&ha.pool_lock)
+    ha.schema_ready = true
     sync.unlock(&ha.pool_lock)
   }
   ha.connected = true
-  ha.schema_ready = true
   return true
 }
 
@@ -628,18 +777,21 @@ pub fn ha_elect_leader(ha: *HaPostgres) bool in region {
   }
   if ha_ensure_connected_locked(ha) {
     query_ok := true
+    had_pg_err := false
     {
       res := pgdb.query(&ha.leader.client, sql) catch {
         query_ok = false
         break .{ has_error: true }
       }
-      if query_ok && !res.has_error && res.rows.len > 0 && res.rows[0].fields.len > 0 {
+      if res.has_error {
+        had_pg_err = true
+      } else if query_ok && res.rows.len > 0 && res.rows[0].fields.len > 0 {
         val := res.rows[0].fields[0].value
         won = val == "t" || val == "true" || val == "1"
       }
     }
-    if !query_ok {
-      ha_disconnect_locked(ha)
+    if !query_ok || had_pg_err {
+      ha_close_leader_conn(ha)
       #clear(&ha.leader.mem)
     }
   } else {

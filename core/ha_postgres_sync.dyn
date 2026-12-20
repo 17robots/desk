@@ -2,6 +2,7 @@
 // control-plane replica's local SQLite state store.
 
 use "heap/strings"
+use "std/console"
 use pgdb "std/db/postgres"
 use "std/sync"
 
@@ -125,6 +126,7 @@ struct HaSyncBatch {
   // Whole placement set reload
   has_placements: bool,
   placements_ver: i64,
+  p_as_max_seq: i64,
   p_ares: HaQueryResult,
   p_dres: HaQueryResult,
   p_cres: HaQueryResult,
@@ -149,8 +151,21 @@ struct HaSyncBatch {
   next_ts: i64,
 }
 
-// Reads pending changes from PostgreSQL into `arena`. Touches no SQLite state store and needs no
-// `cp.lock` (only `ha.lock` briefly to read cursors and `ha.pool_lock` for PG queries).
+fn ha_query_on_conn(cli: *pgdb.Client, sql: str, params: []const str, healthy: *bool) HaQueryResult in region {
+  res := pgdb.query_params(cli, sql, params) catch {
+    healthy.* = false
+    return .{}
+  }
+  if res.has_error {
+    console.eprintln("desk ha: PostgreSQL statement failed: {}", res.error_message)
+    return .{}
+  }
+  return .{ ok: true, rows: res.rows }
+}
+
+// Reads pending changes from PostgreSQL into `arena` on a SINGLE pooled connection inside a
+// `REPEATABLE READ READ ONLY` transaction snapshot so all tables and `MAX(seq)` cursors are
+// mutually consistent. Touches no SQLite state store and needs no `cp.lock`.
 fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
   batch := HaSyncBatch{}
   if !ha.enabled { return batch }
@@ -165,114 +180,157 @@ fn ha_fetch_sync_batch(ha: *HaPostgres) HaSyncBatch in region {
   op_from := ha.operators_next_seq
   sync.unlock(&ha.lock)
 
+  idx := ha_pool_acquire(ha)
+  if idx >= PgPoolSize { return batch }
+  cli := &ha.pool[idx].client
+  healthy := true
   none: [0]str
-  res := ha_query(ha, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'", none[..])
-  if !res.ok { return batch }
-  batch.ok = true
-  if res.rows.len > 0 && res.rows[0].fields.len >= 2 {
-    ver := pg_i64(res.rows[0].fields[1].value)
-    if ver > cur_synced_ver {
-      payload := res.rows[0].fields[0].value
-      nl := payload.len
-      for i in 0..payload.len {
-        if payload[i] == '\n' {
-          nl = i
-          break
+
+  raw_rev_ver: i64 = 0
+  raw_rev_payload: str = ""
+
+  if pg_tx_step(cli, "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", none[..], &healthy) {
+    committed := false
+    for _once in 0..1 {
+      res := ha_query_on_conn(cli, "SELECT v, ver FROM desk_ha_kv WHERE k = 'active_revision'", none[..], &healthy)
+      if !res.ok { break }
+      batch.ok = true
+      if res.rows.len > 0 && res.rows[0].fields.len >= 2 {
+        ver := pg_i64(res.rows[0].fields[1].value)
+        if ver > cur_synced_ver {
+          raw_rev_ver = ver
+          raw_rev_payload = res.rows[0].fields[0].value
         }
       }
-      if nl + 1 < payload.len {
-        cname := payload[..nl]
-        dcf_text := payload[nl + 1..]
-        loaded := parse_stored_cluster_source(dcf_text, "ha_sync.dcf")
-        if loaded.ok {
-          batch.has_rev = true
-          batch.rev_ver = ver
-          batch.rev_cname = cname
-          batch.rev_hash = loaded.cluster.cluster_hash
-          batch.rev_dcf = loaded.cluster.canonical_dcf
+
+      // Volume records before any placement, in the order they were written (`seq`). When they
+      // cannot be read nothing else is pulled, so no new placement is judged on stale volumes.
+      seq_param: [1]str = [strings.format("{}", vol_from)]
+      vres := ha_query_on_conn(
+        cli,
+        "SELECT namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at, intent, seq FROM desk_volumes WHERE seq >= $1::bigint ORDER BY seq",
+        seq_param[..],
+        &healthy,
+      )
+      if !vres.ok { break }
+      batch.has_vols = true
+      batch.vol_from = vol_from
+      batch.vres = vres
+
+      // Whole placement set check + MAX(seq) computed in the same REPEATABLE READ snapshot.
+      pv_ok := false
+      pver: i64 = 0
+      region scratch {
+        pvres := ha_query_on_conn(cli, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..], &healthy)
+        pv_ok = pvres.ok
+        if pvres.ok && pvres.rows.len > 0 && pvres.rows[0].fields.len > 0 {
+          pver = pg_i64(pvres.rows[0].fields[0].value)
         }
       }
-    }
-  }
-
-  // Volume records before any placement, in the order they were written (`seq`). When they cannot
-  // be read nothing else is pulled, so no new placement is judged on volume records from before it.
-  seq_param: [1]str = [strings.format("{}", vol_from)]
-  vres := ha_query(
-    ha,
-    "SELECT namespace, name, driver, provider_id, size_bytes, access_mode, zone, storage_class, csi_plugin, attached_node, mount_path, phase, generation, updated_at, intent, seq FROM desk_volumes WHERE seq >= $1::bigint ORDER BY seq",
-    seq_param[..],
-  )
-  if !vres.ok { return batch }
-  batch.has_vols = true
-  batch.vol_from = vol_from
-  batch.vres = vres
-
-  // Whole placement set check.
-  pvres := ha_query(ha, "SELECT ver FROM desk_ha_kv WHERE k = 'placements'", none[..])
-  if pvres.ok {
-    pver: i64 = if pvres.rows.len > 0 && pvres.rows[0].fields.len > 0 { pg_i64(pvres.rows[0].fields[0].value) } else { 0 }
-    if pver > have_placements {
-      p_ares := ha_query(ha, "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments", none[..])
-      if p_ares.ok {
-        p_dres := ha_query(ha, "SELECT fqdn, address, port, namespace, workload, updated_at FROM desk_dns_records", none[..])
-        if p_dres.ok {
-          p_cres := ha_query(ha, "SELECT namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at FROM desk_custom_resources", none[..])
-          if p_cres.ok {
-            batch.has_placements = true
-            batch.placements_ver = pver
-            batch.p_ares = p_ares
-            batch.p_dres = p_dres
-            batch.p_cres = p_cres
+      if !pv_ok { break }
+      if pver > have_placements {
+        p_ares := ha_query_on_conn(cli, "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices FROM desk_assignments", none[..], &healthy)
+        if !p_ares.ok { break }
+        p_dres := ha_query_on_conn(cli, "SELECT fqdn, address, port, namespace, workload, updated_at FROM desk_dns_records", none[..], &healthy)
+        if !p_dres.ok { break }
+        p_cres := ha_query_on_conn(cli, "SELECT namespace, kind, name, spec_dcf, phase, message, children_dcf, updated_at FROM desk_custom_resources", none[..], &healthy)
+        if !p_cres.ok { break }
+        p_seq_ok := false
+        max_seq: i64 = 0
+        region scratch {
+          p_seq := ha_query_on_conn(cli, "SELECT COALESCE(MAX(seq), 0) FROM desk_assignments", none[..], &healthy)
+          p_seq_ok = p_seq.ok
+          if p_seq.ok && p_seq.rows.len > 0 && p_seq.rows[0].fields.len > 0 {
+            max_seq = pg_i64(p_seq.rows[0].fields[0].value)
           }
         }
+        if !p_seq_ok { break }
+        batch.has_placements = true
+        batch.placements_ver = pver
+        batch.p_as_max_seq = max_seq
+        batch.p_ares = p_ares
+        batch.p_dres = p_dres
+        batch.p_cres = p_cres
+      }
+
+      // Nodes pulled by heartbeat time.
+      ts_param: [1]str = [strings.format("{}", cur_synced_ts)]
+      nres := ha_query_on_conn(
+        cli,
+        "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
+        ts_param[..],
+        &healthy,
+      )
+      if !nres.ok { break }
+      batch.has_nodes = true
+      batch.nres = nres
+
+      if !batch.has_placements {
+        ares := ha_query_on_conn(
+          cli,
+          "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices, seq FROM desk_assignments WHERE seq >= $1::bigint ORDER BY seq",
+          seq_params(as_from)[..],
+          &healthy,
+        )
+        if !ares.ok { break }
+        batch.has_assigns = true
+        batch.as_from = as_from
+        batch.ares = ares
+      }
+
+      rres := ha_query_on_conn(cli, "SELECT jti, revoked_by, reason, revoked_at, seq FROM desk_revoked_tokens WHERE seq >= $1::bigint ORDER BY seq", seq_params(rv_from)[..], &healthy)
+      if !rres.ok { break }
+      batch.has_revoked = true
+      batch.rv_from = rv_from
+      batch.rres = rres
+
+      sres := ha_query_on_conn(cli, "SELECT namespace, name, ciphertext, deleted, updated_at, seq FROM desk_secrets WHERE seq >= $1::bigint ORDER BY seq", seq_params(sc_from)[..], &healthy)
+      if !sres.ok { break }
+      batch.has_secrets = true
+      batch.sc_from = sc_from
+      batch.sres = sres
+
+      ores := ha_query_on_conn(cli, "SELECT kind, mode, endpoint, schema_dcf, registered_at, deleted, seq FROM desk_operators WHERE seq >= $1::bigint ORDER BY seq", seq_params(op_from)[..], &healthy)
+      if !ores.ok { break }
+      batch.has_ops = true
+      batch.op_from = op_from
+      batch.ores = ores
+
+      next_ts := now_unix_secs() - 2
+      if next_ts < 0 { next_ts = 0 }
+      batch.completed = true
+      batch.next_ts = next_ts
+      committed = true
+    }
+    if healthy {
+      fin := if committed { "COMMIT" } else { "ROLLBACK" }
+      _ = pg_tx_step(cli, fin, none[..], &healthy)
+    }
+  }
+  ha_pool_release(ha, idx, healthy)
+
+  // Parse revision DCF after releasing the PostgreSQL connection.
+  if raw_rev_ver > cur_synced_ver && raw_rev_payload.len > 0 {
+    nl := raw_rev_payload.len
+    for i in 0..raw_rev_payload.len {
+      if raw_rev_payload[i] == '\n' {
+        nl = i
+        break
+      }
+    }
+    if nl + 1 < raw_rev_payload.len {
+      cname := raw_rev_payload[..nl]
+      dcf_text := raw_rev_payload[nl + 1..]
+      loaded := parse_stored_cluster_source(dcf_text, "ha_sync.dcf")
+      if loaded.ok {
+        batch.has_rev = true
+        batch.rev_ver = raw_rev_ver
+        batch.rev_cname = cname
+        batch.rev_hash = loaded.cluster.cluster_hash
+        batch.rev_dcf = loaded.cluster.canonical_dcf
       }
     }
   }
-
-  // Nodes pulled by heartbeat time.
-  ts_param: [1]str = [strings.format("{}", cur_synced_ts)]
-  nres := ha_query(
-    ha,
-    "SELECT name, address, labels_dcf, cpu_total, mem_total, cpu_used, mem_used, status, last_heartbeat, joined_at, wg_pubkey, overlay_ip, gpu_total, gpu_used, gpu_model FROM desk_nodes WHERE last_heartbeat >= $1::bigint",
-    ts_param[..],
-  )
-  if !nres.ok { return batch }
-  batch.has_nodes = true
-  batch.nres = nres
-
-  ares := ha_query(
-    ha,
-    "SELECT instance_id, node_name, namespace, workload, replica_index, spec_hash, workload_dcf, status, healthy, port, updated_at, gpu_indices, seq FROM desk_assignments WHERE seq >= $1::bigint ORDER BY seq",
-    seq_params(as_from)[..],
-  )
-  if !ares.ok { return batch }
-  batch.has_assigns = true
-  batch.as_from = as_from
-  batch.ares = ares
-
-  rres := ha_query(ha, "SELECT jti, revoked_by, reason, revoked_at, seq FROM desk_revoked_tokens WHERE seq >= $1::bigint ORDER BY seq", seq_params(rv_from)[..])
-  if !rres.ok { return batch }
-  batch.has_revoked = true
-  batch.rv_from = rv_from
-  batch.rres = rres
-
-  sres := ha_query(ha, "SELECT namespace, name, ciphertext, deleted, updated_at, seq FROM desk_secrets WHERE seq >= $1::bigint ORDER BY seq", seq_params(sc_from)[..])
-  if !sres.ok { return batch }
-  batch.has_secrets = true
-  batch.sc_from = sc_from
-  batch.sres = sres
-
-  ores := ha_query(ha, "SELECT kind, mode, endpoint, schema_dcf, registered_at, deleted, seq FROM desk_operators WHERE seq >= $1::bigint ORDER BY seq", seq_params(op_from)[..])
-  if !ores.ok { return batch }
-  batch.has_ops = true
-  batch.op_from = op_from
-  batch.ores = ores
-
-  next_ts := now_unix_secs() - 2
-  if next_ts < 0 { next_ts = 0 }
-  batch.completed = true
-  batch.next_ts = next_ts
   return batch
 }
 
@@ -413,7 +471,10 @@ fn ha_apply_sync_batch_locked(ha: *HaPostgres, store: *const StateStore, batch: 
 
   sync.lock(&ha.lock)
   if do_vols && ha.volumes_next_seq == batch.vol_from { ha.volumes_next_seq = vol_next }
-  if do_placements && batch.placements_ver > ha.placements_ver { ha.placements_ver = batch.placements_ver }
+  if do_placements {
+    if batch.placements_ver > ha.placements_ver { ha.placements_ver = batch.placements_ver }
+    if batch.p_as_max_seq + 1 > ha.assignments_next_seq { ha.assignments_next_seq = batch.p_as_max_seq + 1 }
+  }
   if do_assigns && ha.assignments_next_seq == batch.as_from { ha.assignments_next_seq = as_next }
   if do_revoked && ha.revoked_next_seq == batch.rv_from { ha.revoked_next_seq = rv_next }
   if do_secrets && ha.secrets_next_seq == batch.sc_from { ha.secrets_next_seq = sc_next }

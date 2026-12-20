@@ -9,9 +9,13 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
+use netdns "std/net/dns"
 use "std/net/http"
 use "std/process"
+use "std/time"
 use dcf "../deps/dcf"
+use kit "../deps/kit"
+use kitpg "../deps/kit/pg"
 
 pub struct ParsedOciRef {
   registry: str,
@@ -90,6 +94,127 @@ pub fn parse_oci_image_ref(raw_ref: str) ParsedOciRef in region {
   }
 }
 
+// Strict OCI sha256 digest validator: exact `sha256:<64 lowercase hex chars>`.
+pub fn is_valid_sha256_digest(dig: str) bool {
+  if dig.len != 71 || !strings.starts_with(dig, "sha256:") { return false }
+  for i in 7..71 {
+    c := dig[i]
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+  }
+  return true
+}
+
+fn is_valid_oci_registry(r: str) bool {
+  if r.len == 0 || r.len > 255 || r[0] == '-' || r[0] == '.' { return false }
+  for c in r {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':' || c == '[' || c == ']'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn is_valid_oci_repo(repo: str) bool {
+  if repo.len == 0 || repo.len > 255 { return false }
+  start: usize = 0
+  for i in 0..repo.len + 1 {
+    if i == repo.len || repo[i] == '/' {
+      seg := repo[start..i]
+      if seg.len == 0 || seg == "." || seg == ".." { return false }
+      c0 := seg[0]
+      c1 := seg[seg.len - 1]
+      if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) { return false }
+      if !((c1 >= 'a' && c1 <= 'z') || (c1 >= '0' && c1 <= '9')) { return false }
+      for c in seg {
+        ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+      }
+      start = i + 1
+    }
+  }
+  return true
+}
+
+fn is_valid_oci_tag(tag: str) bool {
+  if tag.len == 0 || tag.len > 128 { return false }
+  c0 := tag[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9') || c0 == '_') { return false }
+  for c in tag {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+const OciUrlHex: str = "0123456789ABCDEF"
+
+fn oci_url_encode(s: str) str in region {
+  b := strings.make_builder(s.len)
+  for c in s {
+    unreserved := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+    if unreserved {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, OciUrlHex[c >> 4])
+      strings.push_byte(&b, OciUrlHex[c & 15])
+    }
+  }
+  return strings.text(&b)
+}
+
+fn oci_registry_host(registry: str) str {
+  if registry.len > 0 && registry[0] == '[' {
+    close := strings.find_byte(registry, ']') catch registry.len
+    if close < registry.len { return registry[1..close] }
+    return registry
+  }
+  col := strings.find_byte(registry, ':') catch registry.len
+  return registry[..col]
+}
+
+fn is_private_or_metadata_ipv4(a: u8, b: u8) bool {
+  if a == 0 || a == 10 || a == 127 { return true }
+  if a == 169 && b == 254 { return true }
+  if a == 172 && b >= 16 && b <= 31 { return true }
+  if a == 192 && b == 168 { return true }
+  if a == 100 && b >= 64 && b <= 127 { return true }
+  return false
+}
+
+fn is_blocked_realm_host(raw_host: str, registry_is_loopback: bool) bool in region {
+  h := raw_host
+  if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
+    h = h[1..h.len - 1]
+  }
+  if h.len == 0 { return true }
+  // Always block cloud metadata and unspecified hosts.
+  if h == "0.0.0.0" || h == "::" || strings.starts_with(h, "169.254.") { return true }
+  if strings.equal_ascii_fold(h, "metadata.google.internal") || strings.equal_ascii_fold(h, "metadata.goog") || strings.equal_ascii_fold(h, "metadata.azure.com") || strings.equal_ascii_fold(h, "instance-data") {
+    return true
+  }
+  if strings.equal_ascii_fold(h, "fd00:ec2::254") { return true }
+  if kitpg.loopback_host(h) { return !registry_is_loopback }
+  // IPv6 literals: block link-local, ULA, and IPv4-mapped addresses.
+  if strings.contains(h, ":") {
+    if h.len >= 2 && (h[0] == 'f' || h[0] == 'F') && (h[1] == 'c' || h[1] == 'C' || h[1] == 'd' || h[1] == 'D' || h[1] == 'e' || h[1] == 'E') {
+      return true
+    }
+    if strings.starts_with(h, "::") { return true }
+    return false
+  }
+  oct: [4]u8
+  if parse_ipv4_octets(h, &oct) {
+    return is_private_or_metadata_ipv4(oct[0], oct[1])
+  }
+  // Hostname: resolve and refuse if it points to any private/metadata/loopback IP.
+  ips := netdns.lookup_ipv4(h, 3 * time.Second) catch []
+  for ip in ips {
+    if ip.a == 127 && registry_is_loopback { continue }
+    if is_private_or_metadata_ipv4(ip.a, ip.b) { return true }
+  }
+  return false
+}
+
 fn extract_auth_param(hdr: str, key: str) str {
   needle := key
   pos := strings.find(hdr, needle) catch { return "" }
@@ -100,9 +225,22 @@ fn extract_auth_param(hdr: str, key: str) str {
   return rest[..end]
 }
 
-fn fetch_oci_bearer_token(www_auth: str) str in region {
+fn fetch_oci_bearer_token(www_auth: str, registry_host: str) str in region {
   realm := extract_auth_param(www_auth, "realm=")
   if realm.len == 0 { return "" }
+  for c in realm {
+    if c <= 0x20 || c == 0x7f { return "" }
+  }
+  u := http.parse_url(realm) catch { return "" }
+  if u.host.len == 0 { return "" }
+  reg_loopback := kitpg.loopback_host(registry_host)
+  allow_insecure := kit.env_or("DESK_ALLOW_INSECURE_REGISTRY", "") == "1"
+  if !u.secure && !(reg_loopback && kitpg.loopback_host(u.host)) && !allow_insecure {
+    return ""
+  }
+  if is_blocked_realm_host(u.host, reg_loopback) {
+    return ""
+  }
   service := extract_auth_param(www_auth, "service=")
   scope := extract_auth_param(www_auth, "scope=")
   b := strings.Builder{}
@@ -111,13 +249,13 @@ fn fetch_oci_bearer_token(www_auth: str) str in region {
   if service.len > 0 {
     strings.push(&b, sep)
     strings.push(&b, "service=")
-    strings.push(&b, service)
+    strings.push(&b, oci_url_encode(service))
     sep = "&"
   }
   if scope.len > 0 {
     strings.push(&b, sep)
     strings.push(&b, "scope=")
-    strings.push(&b, scope)
+    strings.push(&b, oci_url_encode(scope))
   }
   empty_h: [0]http.Header
   empty_r := NativeHttpResp{}
@@ -131,17 +269,20 @@ fn fetch_oci_bearer_token(www_auth: str) str in region {
 }
 
 fn resolve_oci_digest_via_registry(parsed: *const ParsedOciRef) str!io.IoErr in region {
+  if !is_valid_oci_registry(parsed.registry) || !is_valid_oci_repo(parsed.repo) || !is_valid_oci_tag(parsed.tag) {
+    fail .InvalidInput
+  }
   accept := "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
   url := strings.format("https://{}/v2/{}/manifests/{}", parsed.registry, parsed.repo, parsed.tag)
 
   r1 := try native_http_do("HEAD", url, [.{ name: "Accept", value: accept }], "", true, 15)
   if r1.ok {
     dig := strings.trim(http.header(r1.raw, "Docker-Content-Digest") catch "")
-    if strings.starts_with(dig, "sha256:") { return #clone(dig) }
+    if is_valid_sha256_digest(dig) { return #clone(dig) }
   }
   if r1.status == 401 {
     www := http.header(r1.raw, "WWW-Authenticate") catch ""
-    tok := fetch_oci_bearer_token(www)
+    tok := fetch_oci_bearer_token(www, oci_registry_host(parsed.registry))
     if tok.len == 0 { fail .PermissionDenied }
     h2: [2]http.Header = [
       .{ name: "Accept", value: accept },
@@ -150,29 +291,41 @@ fn resolve_oci_digest_via_registry(parsed: *const ParsedOciRef) str!io.IoErr in 
     r2 := try native_http_do("HEAD", url, h2[..], "", true, 15)
     if r2.ok {
       dig := strings.trim(http.header(r2.raw, "Docker-Content-Digest") catch "")
-      if strings.starts_with(dig, "sha256:") { return #clone(dig) }
+      if is_valid_sha256_digest(dig) { return #clone(dig) }
     }
     // Some registries omit Docker-Content-Digest on HEAD; fall back to GET and SHA-256 the manifest body.
     r3 := try native_http_do("GET", url, h2[..], "", true, 15)
     if r3.ok {
       dig := strings.trim(http.header(r3.raw, "Docker-Content-Digest") catch "")
-      if strings.starts_with(dig, "sha256:") { return #clone(dig) }
-      if r3.body.len > 0 { return strings.format("sha256:{}", sha256_hex(r3.body)) }
+      if is_valid_sha256_digest(dig) { return #clone(dig) }
+      if r3.body.len > 0 {
+        cand := strings.format("sha256:{}", sha256_hex(r3.body))
+        if is_valid_sha256_digest(cand) { return cand }
+      }
     }
   }
   fail .NotFound
 }
 
 fn resolve_oci_digest_local(image_ref: str) str in region {
+  if image_ref.len == 0 || image_ref[0] == '-' || path_has_control(image_ref) { return "" }
   bins: [2]str = ["podman", "docker"]
   for bin in bins {
-    argv: [4]str = [bin, "inspect", "--format", "{{index .RepoDigests 0}}"]
-    // Build full argv including image_ref
-    cap := process.capture_text(bin, [argv[0], argv[1], argv[2], argv[3], image_ref], .{}, .{}) catch .{}
-    if cap.exit.finished && cap.exit.code == 0 {
+    exe := resolve_executable(bin)
+    if exe.len == 0 { continue }
+    cap := process.capture_text(
+      exe,
+      [exe, "inspect", "--format", "{{index .RepoDigests 0}}", "--", image_ref],
+      .{ group: true },
+      .{ timeout: 15 * time.Second, output_limit: 16 * 1024, error_limit: 16 * 1024 },
+    ) catch .{}
+    if !cap.timed_out && cap.exit.finished && cap.exit.code == 0 {
       out := strings.trim(cap.output)
       at := strings.find(out, "@sha256:") catch out.len
-      if at < out.len { return #clone(out[at + 1..]) }
+      if at < out.len {
+        cand := strings.trim(out[at + 1..])
+        if is_valid_sha256_digest(cand) { return #clone(cand) }
+      }
     }
   }
   return ""
@@ -180,11 +333,11 @@ fn resolve_oci_digest_local(image_ref: str) str in region {
 
 pub fn resolve_oci_image_digest(image_ref: str) str!io.IoErr in region {
   parsed := parse_oci_image_ref(image_ref)
-  if strings.starts_with(parsed.digest, "sha256:") { return parsed.digest }
+  if is_valid_sha256_digest(parsed.digest) { return parsed.digest }
   reg_dig := resolve_oci_digest_via_registry(&parsed) catch ""
-  if strings.starts_with(reg_dig, "sha256:") { return reg_dig }
+  if is_valid_sha256_digest(reg_dig) { return reg_dig }
   loc := resolve_oci_digest_local(image_ref)
-  if strings.starts_with(loc, "sha256:") { return loc }
+  if is_valid_sha256_digest(loc) { return loc }
   fail .NotFound
 }
 
@@ -217,11 +370,11 @@ pub fn save_image_lockfile(lock_path: str, items: []const LockedImage) !io.IoErr
   strings.push(&b, "// Managed by `desk lock` — immutable OCI image digest lockfile.\n")
   strings.push(&b, "images {\n")
   for it in items {
-    strings.push_format(&b, "  \"{}\" {{\n", it.image)
-    strings.push_format(&b, "    digest = \"{}\"\n", it.digest)
-    strings.push_format(&b, "    pinned = \"{}\"\n", it.pinned)
+    strings.push_format(&b, "  {} {{\n", dcf_quote_str(it.image))
+    strings.push_format(&b, "    digest = {}\n", dcf_quote_str(it.digest))
+    strings.push_format(&b, "    pinned = {}\n", dcf_quote_str(it.pinned))
     if it.workload.len > 0 {
-      strings.push_format(&b, "    workload = \"{}\"\n", it.workload)
+      strings.push_format(&b, "    workload = {}\n", dcf_quote_str(it.workload))
     }
     strings.push(&b, "  }\n")
   }
@@ -282,7 +435,7 @@ pub fn check_cluster_image_lock(cluster: *const ClusterSpec, lock_path: str) Ima
     if w.image.len == 0 { continue }
     found := false
     for it in locked {
-      if it.image == w.image && strings.starts_with(it.digest, "sha256:") {
+      if it.image == w.image && is_valid_sha256_digest(it.digest) {
         found = true
         break
       }

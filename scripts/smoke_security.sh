@@ -147,7 +147,9 @@ IID="$(curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/status" | python3 
 printf '{"statuses":[{"instance_id":"%s","namespace":"prod","workload":"db","cpu_pct":99,"log_tail":"FORGED BY w2"},{"instance_id":"fake-1","namespace":"prod","workload":"db","log_tail":"ALSO FORGED"}]}' "$IID" > "$TMP_DIR/forged.json"
 [ "$(http POST "$URL/api/v1/nodes/w2/heartbeat" "$W2" "$(cat "$TMP_DIR/forged.json")")" = 200 ] || fail "w2 heartbeat"
 curl -s -H "Authorization: Bearer $TOKEN" "$URL/api/v1/logs/prod/db" | grep 'FORGED' >/dev/null && fail "forged logs accepted"
-curl -s "$URL/metrics" | grep 'desk_ignored_heartbeat_statuses_total 2' >/dev/null || fail "ignored statuses not counted"
+c="$(curl -s -o /dev/null -w '%{http_code}' "$URL/metrics")"
+[ "$c" = 401 ] || fail "unauthenticated /metrics returned HTTP $c (expected 401)"
+curl -s -H "Authorization: Bearer $TOKEN" "$URL/metrics" | grep 'desk_ignored_heartbeat_statuses_total 2' >/dev/null || fail "ignored statuses not counted"
 # Exec jobs are bound to their creator and to the node that runs them (dev/feed runs on w1).
 c="$(http POST "$URL/api/v1/exec/dev/feed" "$TOKEN" '{"cmd":["/bin/echo","exec-ok"]}')"
 [ "$c" = 200 ] || fail "exec job: HTTP $c $(cat "$TMP_DIR/body")"

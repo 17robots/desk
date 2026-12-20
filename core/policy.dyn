@@ -20,6 +20,11 @@ pub struct PolicySpec {
   required_labels: []str,
   max_replicas_per_workload: u32,
   forbid_host_network: bool,
+  forbid_host_volumes: bool,
+  forbid_host_devices: bool,
+  trusted_verify_key: str,
+  sandboxes_unsatisfiable: bool,
+  registries_unsatisfiable: bool,
 }
 
 pub struct PolicyLoadResult {
@@ -73,6 +78,12 @@ fn pol_str_list_field(tbl: *const dcf.Value, key: str) []str in region {
   return out[..]
 }
 
+fn pol_str_field(tbl: *const dcf.Value, key: str) str {
+  v := dcf.get(tbl, key)
+  if !dcf.is_missing(v) && dcf.kind(v) == .String { return v.text }
+  return ""
+}
+
 pub fn parse_policy_spec_node(node: *const dcf.Value) PolicySpec in region {
   if node == nil || dcf.is_missing(node) || dcf.kind(node) != .Table { return .{} }
   // Support both top-level fields and nested `policies { ... }` block
@@ -93,8 +104,11 @@ pub fn parse_policy_spec_node(node: *const dcf.Value) PolicySpec in region {
     required_labels: pol_str_list_field(tbl, "required_labels"),
     max_replicas_per_workload: pol_u32_field(tbl, "max_replicas_per_workload"),
     forbid_host_network: pol_bool_field(tbl, "forbid_host_network"),
+    forbid_host_volumes: pol_bool_field(tbl, "forbid_host_volumes"),
+    forbid_host_devices: pol_bool_field(tbl, "forbid_host_devices"),
+    trusted_verify_key: pol_str_field(tbl, "trusted_verify_key"),
   }
-  p.enabled = p.require_read_only_rootfs || p.require_non_root || p.require_no_new_privileges || p.require_sandbox || p.allowed_sandboxes.len > 0 || p.require_signed_images || p.require_slsa_provenance || p.allowed_registries.len > 0 || p.required_labels.len > 0 || p.max_replicas_per_workload > 0 || p.forbid_host_network
+  p.enabled = p.require_read_only_rootfs || p.require_non_root || p.require_no_new_privileges || p.require_sandbox || p.allowed_sandboxes.len > 0 || p.require_signed_images || p.require_slsa_provenance || p.allowed_registries.len > 0 || p.required_labels.len > 0 || p.max_replicas_per_workload > 0 || p.forbid_host_network || p.forbid_host_volumes || p.forbid_host_devices || p.trusted_verify_key.len > 0
   return p
 }
 
@@ -133,7 +147,42 @@ fn concat_str_lists(a: []const str, b: []const str) []str in region {
   out: [..]str
   #reserve(&out, a.len + b.len)
   for x in a { #push(&out, #clone(x)) }
-  for y in b { #push(&out, #clone(y)) }
+  for y in b {
+    if !str_in_slice_pol(out[..], y) { #push(&out, #clone(y)) }
+  }
+  return out[..]
+}
+
+fn pol_registry_prefix_within(candidate: str, parent: str) bool {
+  if candidate.len == 0 || parent.len == 0 { return false }
+  c := strings.strip_suffix(candidate, "/")
+  p := strings.strip_suffix(parent, "/")
+  if c.len == 0 || p.len == 0 { return false }
+  if c == p { return true }
+  return strings.starts_with(c, p) && c.len > p.len && c[p.len] == '/'
+}
+
+fn intersect_sandboxes(a: []const str, b: []const str) []str in region {
+  out: [..]str
+  for x in a {
+    if str_in_slice_pol(b, x) && !str_in_slice_pol(out[..], x) {
+      #push(&out, #clone(x))
+    }
+  }
+  return out[..]
+}
+
+fn intersect_registries(a: []const str, b: []const str) []str in region {
+  out: [..]str
+  for x in a {
+    for y in b {
+      if pol_registry_prefix_within(x, y) {
+        if !str_in_slice_pol(out[..], x) { #push(&out, #clone(x)) }
+      } else if pol_registry_prefix_within(y, x) {
+        if !str_in_slice_pol(out[..], y) { #push(&out, #clone(y)) }
+      }
+    }
+  }
   return out[..]
 }
 
@@ -145,9 +194,34 @@ pub fn merge_policies(base: *const PolicySpec, extra: *const PolicySpec) PolicyS
       max_r = extra.max_replicas_per_workload
     }
   }
-  // For allowed_registries / allowed_sandboxes, server-level `extra` takes precedence if set.
-  regs := if extra.allowed_registries.len > 0 { extra.allowed_registries } else { base.allowed_registries }
-  sboxes := if extra.allowed_sandboxes.len > 0 { extra.allowed_sandboxes } else { base.allowed_sandboxes }
+  // Intersect allowed_registries and allowed_sandboxes when both policies restrict them.
+  reg_unsat := base.registries_unsatisfiable || extra.registries_unsatisfiable
+  regs: []str
+  if !reg_unsat {
+    if base.allowed_registries.len > 0 && extra.allowed_registries.len > 0 {
+      regs = intersect_registries(base.allowed_registries, extra.allowed_registries)
+      if regs.len == 0 { reg_unsat = true }
+    } else if extra.allowed_registries.len > 0 {
+      regs = concat_str_lists([], extra.allowed_registries)
+    } else if base.allowed_registries.len > 0 {
+      regs = concat_str_lists(base.allowed_registries, [])
+    }
+  }
+
+  sb_unsat := base.sandboxes_unsatisfiable || extra.sandboxes_unsatisfiable
+  sboxes: []str
+  if !sb_unsat {
+    if base.allowed_sandboxes.len > 0 && extra.allowed_sandboxes.len > 0 {
+      sboxes = intersect_sandboxes(base.allowed_sandboxes, extra.allowed_sandboxes)
+      if sboxes.len == 0 { sb_unsat = true }
+    } else if extra.allowed_sandboxes.len > 0 {
+      sboxes = concat_str_lists([], extra.allowed_sandboxes)
+    } else if base.allowed_sandboxes.len > 0 {
+      sboxes = concat_str_lists(base.allowed_sandboxes, [])
+    }
+  }
+
+  tkey := if extra.trusted_verify_key.len > 0 { #clone(extra.trusted_verify_key) } else { #clone(base.trusted_verify_key) }
 
   m := PolicySpec{
     require_read_only_rootfs: base.require_read_only_rootfs || extra.require_read_only_rootfs,
@@ -161,6 +235,11 @@ pub fn merge_policies(base: *const PolicySpec, extra: *const PolicySpec) PolicyS
     required_labels: concat_str_lists(base.required_labels, extra.required_labels),
     max_replicas_per_workload: max_r,
     forbid_host_network: base.forbid_host_network || extra.forbid_host_network,
+    forbid_host_volumes: base.forbid_host_volumes || extra.forbid_host_volumes,
+    forbid_host_devices: base.forbid_host_devices || extra.forbid_host_devices,
+    trusted_verify_key: tkey,
+    sandboxes_unsatisfiable: sb_unsat,
+    registries_unsatisfiable: reg_unsat,
   }
   m.enabled = base.enabled || extra.enabled
   return m
@@ -183,9 +262,23 @@ fn str_in_slice_pol(list: []const str, needle: str) bool {
 fn image_matches_allowed_registries(image: str, allowed: []const str) bool {
   if allowed.len == 0 { return true }
   for pref in allowed {
-    if strings.starts_with(image, pref) { return true }
+    if pref.len == 0 { continue }
+    if !strings.starts_with(image, pref) { continue }
+    if pref[pref.len - 1] == '/' { return true }
+    if image.len > pref.len && image[pref.len] == '/' { return true }
   }
   return false
+}
+
+fn pol_has_valid_sha256_digest(image: str) bool {
+  at := strings.find(image, "@sha256:") catch { return false }
+  if at == 0 { return false }
+  hex := image[at + 8..]
+  if hex.len != 64 { return false }
+  for c in hex {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+  }
+  return true
 }
 
 pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySpec) PolicyEvalResult in region {
@@ -234,7 +327,14 @@ pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySp
       })
     }
 
-    if pol.allowed_sandboxes.len > 0 && sb.len > 0 && sb != "none" {
+    if pol.sandboxes_unsatisfiable {
+      #push(&vlist, .{
+        rule: "allowed_sandboxes",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format("workload '{}/{}' cannot satisfy conflicting allowed_sandboxes policies (empty intersection)", ns, w.name),
+      })
+    } else if pol.allowed_sandboxes.len > 0 && sb.len > 0 && sb != "none" {
       if !str_in_slice_pol(pol.allowed_sandboxes, sb) {
         #push(&vlist, .{
           rule: "allowed_sandboxes",
@@ -254,6 +354,29 @@ pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySp
       })
     }
 
+    if pol.forbid_host_volumes {
+      for vm in w.volumes {
+        if vm.kind == "host" || vm.kind == "bind" {
+          #push(&vlist, .{
+            rule: "forbid_host_volumes",
+            namespace: ns,
+            workload: w.name,
+            message: strings.format("workload '{}/{}' cannot mount host volume '{}'", ns, w.name, vm.source),
+          })
+          break
+        }
+      }
+    }
+
+    if pol.forbid_host_devices && w.devices.len > 0 {
+      #push(&vlist, .{
+        rule: "forbid_host_devices",
+        namespace: ns,
+        workload: w.name,
+        message: strings.format("workload '{}/{}' cannot expose host devices", ns, w.name),
+      })
+    }
+
     if pol.max_replicas_per_workload > 0 && w.replicas > pol.max_replicas_per_workload {
       #push(&vlist, .{
         rule: "max_replicas_per_workload",
@@ -264,25 +387,51 @@ pub fn evaluate_cluster_policy(cluster: *const ClusterSpec, pol: *const PolicySp
     }
 
     if is_container_runtime(w.runtime) {
-      has_verify_key := w.verify_key.len > 0 || cluster.verify_key.len > 0
-      has_digest := strings.contains(w.image, "@sha256:")
-      if pol.require_signed_images && !has_verify_key {
+      eff_key := if w.verify_key.len > 0 { w.verify_key } else { cluster.verify_key }
+      trusted_key := if pol.trusted_verify_key.len > 0 { pol.trusted_verify_key } else { cluster.verify_key }
+      key_valid := eff_key.len > 0
+      key_override_bad := false
+      if trusted_key.len > 0 {
+        if pol.trusted_verify_key.len > 0 {
+          if eff_key != pol.trusted_verify_key {
+            key_valid = false
+            key_override_bad = eff_key.len > 0
+          }
+        } else if w.verify_key.len > 0 && w.verify_key != cluster.verify_key {
+          key_valid = false
+          key_override_bad = true
+        }
+      }
+      has_digest := pol_has_valid_sha256_digest(w.image)
+      if pol.require_signed_images && !key_valid {
+        msg := if key_override_bad {
+          strings.format("OCI workload '{}/{}' ({}) cannot override the cluster/policy trusted verify_key", ns, w.name, w.image)
+        } else {
+          strings.format("OCI workload '{}/{}' ({}) must configure verify_key for Ed25519 signature verification", ns, w.name, w.image)
+        }
         #push(&vlist, .{
           rule: "require_signed_images",
           namespace: ns,
           workload: w.name,
-          message: strings.format("OCI workload '{}/{}' ({}) must configure verify_key for Ed25519 signature verification", ns, w.name, w.image),
+          message: msg,
         })
       }
-      if pol.require_slsa_provenance && (!has_verify_key || !has_digest) {
+      if pol.require_slsa_provenance && (!key_valid || !has_digest) {
         #push(&vlist, .{
           rule: "require_slsa_provenance",
           namespace: ns,
           workload: w.name,
-          message: strings.format("OCI workload '{}/{}' ({}) requires both verify_key and an immutable @sha256: digest for SLSA v1.0 provenance", ns, w.name, w.image),
+          message: strings.format("OCI workload '{}/{}' ({}) requires both a trusted verify_key and an immutable @sha256:<64-hex> digest for SLSA v1.0 provenance", ns, w.name, w.image),
         })
       }
-      if pol.allowed_registries.len > 0 && !image_matches_allowed_registries(w.image, pol.allowed_registries) {
+      if pol.registries_unsatisfiable {
+        #push(&vlist, .{
+          rule: "allowed_registries",
+          namespace: ns,
+          workload: w.name,
+          message: strings.format("OCI workload '{}/{}' cannot satisfy conflicting allowed_registries policies (empty intersection)", ns, w.name),
+        })
+      } else if pol.allowed_registries.len > 0 && !image_matches_allowed_registries(w.image, pol.allowed_registries) {
         #push(&vlist, .{
           rule: "allowed_registries",
           namespace: ns,

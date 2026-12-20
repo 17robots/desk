@@ -253,12 +253,33 @@ pub fn ha_release_volume_claims(ha: *HaPostgres) usize in region {
   return rem
 }
 
-// Writes the local volume records `vols` that are ahead of the shared ones: what the backend
-// reported for a volume this replica claimed, when the ledger could not take it then (the local
-// record is the generation after the ledger's claim), and volumes the ledger does not have at all
-// (recorded before it existed). A record another replica changed since is left as it is.
+const PgBatchVolumesRows: usize = 250
+const PgVolumeSetExcluded: str = "driver = EXCLUDED.driver, provider_id = EXCLUDED.provider_id, size_bytes = EXCLUDED.size_bytes, access_mode = EXCLUDED.access_mode, zone = EXCLUDED.zone, storage_class = EXCLUDED.storage_class, csi_plugin = EXCLUDED.csi_plugin, attached_node = EXCLUDED.attached_node, mount_path = EXCLUDED.mount_path, phase = EXCLUDED.phase, generation = EXCLUDED.generation, updated_at = EXCLUDED.updated_at, intent = EXCLUDED.intent"
+
+// Writes the local volume records `vols` that are ahead of the shared ones in chunked multi-row
+// upserts: what the backend reported for a volume this replica claimed, when the ledger could not
+// take it then (the local record is the generation after the ledger's claim), and volumes the
+// ledger does not have at all (recorded before it existed). A record another replica changed since
+// is left as it is.
 pub fn ha_push_volumes(ha: *HaPostgres, vols: []const PersistentVolumeRecord) in region {
   if !ha.enabled || vols.len == 0 { return }
+  settled: [..]PersistentVolumeRecord
+  #reserve(&settled, vols.len)
+  for v in vols {
+    // Only settled records: a claim is written by the claim itself.
+    if volume_in_progress(&v) { continue }
+    found := false
+    for i in 0..settled.len {
+      if settled[i].namespace == v.namespace && settled[i].name == v.name {
+        found = true
+        if v.generation >= settled[i].generation { settled[i] = v }
+        break
+      }
+    }
+    if !found { #push(&settled, v) }
+  }
+  if settled.len == 0 { return }
+
   idx := ha_pool_acquire(ha)
   if idx >= PgPoolSize { return }
   cli := &ha.pool[idx].client
@@ -267,15 +288,59 @@ pub fn ha_push_volumes(ha: *HaPostgres, vols: []const PersistentVolumeRecord) in
   ok := false
   if pg_tx_step(cli, "BEGIN", none[..], &healthy) {
     ok = pg_lock(cli, DeskVolumesLockId, &healthy)
-    sql := strings.format("INSERT INTO desk_volumes ({}, seq) VALUES ({}, nextval('desk_volumes_seq')) ON CONFLICT (namespace, name) DO UPDATE SET {}, claim = '', seq = EXCLUDED.seq WHERE desk_volumes.generation = EXCLUDED.generation - 1 AND desk_volumes.{}", PgVolumeColumns, PgVolumeValues, PgVolumeSet, PgVolumeInProgress)
-    for v in vols {
-      if !ok { break }
-      // Only settled records: a claim is written by the claim itself.
-      if volume_in_progress(&v) { continue }
+    pos: usize = 0
+    for ok && pos < settled.len {
+      end := pos + PgBatchVolumesRows
+      if end > settled.len { end = settled.len }
+      chunk := settled[pos..end]
       region scratch {
-        vp := pg_volume_params(&v)
-        ok = pg_tx_step(cli, sql, vp[..], &healthy)
+        params: [..]str
+        #reserve(&params, chunk.len * 15)
+        sql := strings.Builder{}
+        strings.push_format(&sql, "INSERT INTO desk_volumes ({}, seq) VALUES ", PgVolumeColumns)
+        for k in 0..chunk.len {
+          v := &chunk[k]
+          base := k * 15
+          if k > 0 { strings.push(&sql, ", ") }
+          strings.push_format(
+            &sql,
+            "(${}, ${}, ${}, ${}, ${}::bigint, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::bigint, ${}::bigint, ${}, nextval('desk_volumes_seq'))",
+            base + 1,
+            base + 2,
+            base + 3,
+            base + 4,
+            base + 5,
+            base + 6,
+            base + 7,
+            base + 8,
+            base + 9,
+            base + 10,
+            base + 11,
+            base + 12,
+            base + 13,
+            base + 14,
+            base + 15,
+          )
+          #push(&params, v.namespace)
+          #push(&params, v.name)
+          #push(&params, v.driver)
+          #push(&params, v.provider_id)
+          #push(&params, strings.format("{}", v.size_bytes))
+          #push(&params, v.access_mode)
+          #push(&params, v.zone)
+          #push(&params, v.storage_class)
+          #push(&params, v.csi_plugin)
+          #push(&params, v.attached_node)
+          #push(&params, v.mount_path)
+          #push(&params, v.phase)
+          #push(&params, strings.format("{}", v.generation))
+          #push(&params, strings.format("{}", v.updated_at))
+          #push(&params, v.intent)
+        }
+        strings.push_format(&sql, " ON CONFLICT (namespace, name) DO UPDATE SET {}, claim = '', seq = EXCLUDED.seq WHERE desk_volumes.generation = EXCLUDED.generation - 1 AND desk_volumes.{}", PgVolumeSetExcluded, PgVolumeInProgress)
+        ok = pg_tx_step(cli, strings.text(&sql), params[..], &healthy)
       }
+      pos = end
     }
     if healthy {
       fin := if !ok { "ROLLBACK" } else { "COMMIT" }

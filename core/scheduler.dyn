@@ -53,14 +53,38 @@ fn node_matches_zone(node_labels: *const dcf.Value, req_zone: str) bool {
   return dcf.kind(v) == .String && v.text == req_zone
 }
 
-fn workload_required_volume_zone(cluster: *const ClusterSpec, w: *const WorkloadSpec) str {
+struct VolumeZoneResult {
+  zone: str,
+  conflict: str,
+}
+
+fn workload_required_volume_zone(cluster: *const ClusterSpec, w: *const WorkloadSpec) VolumeZoneResult in region {
+  zone := ""
+  zone_vol := ""
   for vm in w.volumes {
     if vm.kind != "persistent" { continue }
     for pvc in cluster.volumes {
-      if pvc.namespace == w.namespace && pvc.name == vm.name && pvc.zone.len > 0 { return pvc.zone }
+      if pvc.namespace == w.namespace && pvc.name == vm.name && pvc.zone.len > 0 {
+        if zone.len == 0 {
+          zone = pvc.zone
+          zone_vol = pvc.name
+        } else if pvc.zone != zone {
+          return .{
+            conflict: strings.format(
+              "{}/{} mounts persistent volumes {} (zone '{}') and {} (zone '{}') in conflicting zones",
+              w.namespace,
+              w.name,
+              zone_vol,
+              zone,
+              pvc.name,
+              pvc.zone,
+            ),
+          }
+        }
+      }
     }
   }
-  return ""
+  return .{ zone: zone }
 }
 
 // The ReadWriteOnce volumes of `cluster` workload `w` mounts.
@@ -212,14 +236,19 @@ pub fn schedule_cluster(
     for n in nodes {
       if !is_node_eligible(&n, now_secs, heartbeat_ttl_secs) { continue }
       parsed_lbls: *const dcf.Value = if need_labels { parse_node_labels(n.labels_dcf) } else { nil }
+      // Cap tracked GPUs at 64 (the width of `gpu_used_mask`), so `allocate_gpu_indices`
+      // never runs out of bits and returns "" (which OCI runtimes interpret as `gpu=all`).
+      gpu_cap := n.gpu_total
+      if gpu_cap > 64 { gpu_cap = 64 }
+      if gpu_cap < 0 { gpu_cap = 0 }
       #push(&budgets, .{
         name: n.name,
         address: n.address,
         labels: parsed_lbls,
         cpu_free: n.cpu_total,
         mem_free: n.mem_total,
-        gpu_total: n.gpu_total,
-        gpu_free: n.gpu_total,
+        gpu_total: gpu_cap,
+        gpu_free: gpu_cap,
         gpu_used_mask: 0,
         gpu_model: n.gpu_model,
         total_assigned: 0,
@@ -255,7 +284,13 @@ pub fn schedule_cluster(
       mem_need := #cast(i64, w.memory_bytes)
       gpu_need := #cast(i64, w.gpus)
       wl_port := primary_port(&w)
-      req_zone := workload_required_volume_zone(cluster, &w)
+      zone_res := workload_required_volume_zone(cluster, &w)
+      if zone_res.conflict.len > 0 {
+        in out {
+          return .{ ok: false, error: #clone(zone_res.conflict) }
+        }
+      }
+      req_zone := zone_res.zone
       hash_prefix := w.spec_hash
       if hash_prefix.len > 8 { hash_prefix = hash_prefix[..8] }
       // The node an earlier workload's replicas put a ReadWriteOnce volume this one mounts on.
@@ -322,17 +357,42 @@ pub fn schedule_cluster(
       }
 
       // Pre-filter eligible nodes once per workload & reset anti-affinity counts.
+      // When a workload mounts a ReadWriteOnce volume, all of its replicas must land on a single
+      // node, so require capacity for all `w.replicas` when selecting/pinning that node.
+      fit_cpu := cpu_need
+      fit_mem := mem_need
+      fit_gpu := gpu_need
+      if rwo.len > 0 && w.replicas > 1 {
+        reps_i64 := #cast(i64, w.replicas)
+        fit_cpu = cpu_need * reps_i64
+        fit_mem = mem_need * reps_i64
+        fit_gpu = gpu_need * reps_i64
+      }
       heap_len: usize = 0
       for i in 0..budgets.len {
         same_wl_count[i] = 0
         nb := &budgets[i]
-        if nb.cpu_free < cpu_need || nb.mem_free < mem_need || nb.gpu_free < gpu_need { continue }
+        if nb.cpu_free < fit_cpu || nb.mem_free < fit_mem || nb.gpu_free < fit_gpu { continue }
         if gpu_need > 0 && !gpu_model_matches(nb.gpu_model, w.gpu_model) { continue }
         if !node_matches_labels(nb.labels, w.labels) { continue }
         if !node_matches_zone(nb.labels, req_zone) { continue }
         if pinned && i != pin { continue }
         heap[heap_len] = i
         heap_len += 1
+      }
+      // If no single node can fit all replicas of an unpinned RWO workload, fall back to
+      // single-replica eligibility so replica 0 pins a node and subsequent replicas report
+      // the clear RWO node-pinning capacity error.
+      if heap_len == 0 && rwo.len > 0 && w.replicas > 1 && !pinned {
+        for i in 0..budgets.len {
+          nb := &budgets[i]
+          if nb.cpu_free < cpu_need || nb.mem_free < mem_need || nb.gpu_free < gpu_need { continue }
+          if gpu_need > 0 && !gpu_model_matches(nb.gpu_model, w.gpu_model) { continue }
+          if !node_matches_labels(nb.labels, w.labels) { continue }
+          if !node_matches_zone(nb.labels, req_zone) { continue }
+          heap[heap_len] = i
+          heap_len += 1
+        }
       }
       // Floyd O(N) heapify
       if heap_len > 1 {

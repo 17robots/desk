@@ -169,10 +169,16 @@ fn encode_dns_name_into(dst: []u8, name: str) usize {
 }
 
 // Allocation-free RFC 1035 DNS query processor into `out` (returns bytes written).
-fn handle_dns_query_packet_into(pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64, out: []u8) usize {
-  if pkt.len < 12 || out.len < 12 { return 0 }
+fn handle_dns_query_packet_into(pkt: []const u8, entries: []const LiveDnsEntry, rr_tick: *u64, out_in: []u8) usize {
+  if pkt.len < 12 || out_in.len < 12 { return 0 }
   qdcount := (#cast(u16, pkt[4]) << 8) | #cast(u16, pkt[5])
   if qdcount == 0 { return 0 }
+  arcount := (#cast(u16, pkt[10]) << 8) | #cast(u16, pkt[11])
+  // RFC 1035: cap non-EDNS0 UDP replies at 512 bytes.
+  max_len := out_in.len
+  if arcount == 0 && max_len > 512 { max_len = 512 }
+  out := out_in[..max_len]
+
   qname_buf: [256]u8
   qend: usize = 0
   qname := dns_decode_qname_into(pkt, 12, qname_buf[..], &qend)
@@ -182,15 +188,30 @@ fn handle_dns_query_packet_into(pkt: []const u8, entries: []const LiveDnsEntry, 
   _ = qclass
   question_end := qend + 4
 
-  // Match against fqdn, <wl>.<ns>, or <wl> (bounded stack array; UDP DNS fits <= 32 answers).
+  // Pass 1: exact FQDN or namespace-qualified `<wl>.<ns>`.
   matched_idx: [32]usize
   matched_n: usize = 0
+  total_matched: usize = 0
   for i in 0..entries.len {
     e := &entries[i]
-    if strings.equal_ascii_fold(qname, e.fqdn) || strings.equal_ascii_fold(qname, e.short_ns) || strings.equal_ascii_fold(qname, e.short_name) {
+    if strings.equal_ascii_fold(qname, e.fqdn) || strings.equal_ascii_fold(qname, e.short_ns) {
+      total_matched += 1
       if matched_n < matched_idx.len {
         matched_idx[matched_n] = i
         matched_n += 1
+      }
+    }
+  }
+  // Pass 2: unqualified `<wl>` matches ONLY within the `default` namespace to prevent cross-namespace spoofing.
+  if total_matched == 0 {
+    for i in 0..entries.len {
+      e := &entries[i]
+      if strings.ends_with(e.short_ns, ".default") && strings.equal_ascii_fold(qname, e.short_name) {
+        total_matched += 1
+        if matched_n < matched_idx.len {
+          matched_idx[matched_n] = i
+          matched_n += 1
+        }
       }
     }
   }
@@ -217,6 +238,7 @@ fn handle_dns_query_packet_into(pkt: []const u8, entries: []const LiveDnsEntry, 
     start := #cast(usize, rr_tick.* % matched_n)
     rr_tick.* += 1
     written_ans: u16 = 0
+    truncated := total_matched > matched_n
     tgt_buf: [260]u8
     for i in 0..matched_n {
       e := &entries[matched_idx[(start + i) % matched_n]]
@@ -243,9 +265,13 @@ fn handle_dns_query_packet_into(pkt: []const u8, entries: []const LiveDnsEntry, 
       }
       if !ok {
         pos = saved
+        truncated = true
         break
       }
       written_ans += 1
+    }
+    if truncated {
+      out[2] = out[2] | 0x02 // RFC 1035 TC (TrunCation) flag
     }
     out[6] = (written_ans >> 8) & 0xff
     out[7] = written_ans & 0xff
@@ -389,8 +415,10 @@ fn peer_matches_rule(rule_ref: str, caller_ns: str, caller_wl: str, target_ns: s
     if rwl == "*" { return true }
     return rwl == caller_wl
   }
-  // Unqualified name: matches same namespace (or "ingress" pseudo-caller)
-  if rule_ref == "ingress" && caller_wl == "ingress" { return true }
+  // Unqualified name: matches same namespace; "ingress" pseudo-caller only crosses namespaces from reserved system namespaces.
+  if rule_ref == "ingress" && caller_wl == "ingress" {
+    return caller_ns == target_ns || caller_ns == "desk-system" || caller_ns == "system" || caller_ns == ""
+  }
   return caller_ns == target_ns && rule_ref == caller_wl
 }
 
@@ -436,6 +464,32 @@ fn str_in(list: []const str, s: str) bool {
   return false
 }
 
+fn is_safe_nft_ident(s: str, allow_star: bool) bool {
+  if s.len == 0 || s.len > 128 { return false }
+  if allow_star && s == "*" { return true }
+  for b in s {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' {
+      continue
+    }
+    return false
+  }
+  return true
+}
+
+fn normalize_nft_ipv4(ip_str: str) str in region {
+  oct: [4]u8
+  if !parse_ipv4_octets(ip_str, &oct) { return "" }
+  return strings.format("{}.{}.{}.{}", oct[0], oct[1], oct[2], oct[3])
+}
+
+fn policy_port_matches(ports: []const u16, port: u16) bool {
+  if ports.len == 0 || port == 0 { return true }
+  for pp in ports {
+    if pp == port { return true }
+  }
+  return false
+}
+
 // Renders declarative Linux nftables rules for `desk netpol` inspection & optional node enforcement.
 pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const DnsRecord) str in region {
   pols := collect_cluster_netpols(cluster)
@@ -446,20 +500,29 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
   strings.push(&b, "    type filter hook forward priority 0; policy accept;\n")
   strings.push(&b, "    ct state established,related accept\n")
   if cluster.multi_tenant {
-    strings.push(&b, "\n    # Multi-tenant cloud metadata isolation (AWS/GCP/Azure IMDS blocked)\n")
+    strings.push(&b, "\n    # Multi-tenant cloud metadata isolation (AWS/GCP/Azure IMDS IPv4 + IPv6 blocked)\n")
     strings.push(&b, "    ip daddr 169.254.169.254 counter drop\n")
     strings.push(&b, "    ip daddr 169.254.170.2 counter drop\n")
+    strings.push(&b, "    ip6 daddr fd00:ec2::254 counter drop\n")
     strings.push(&b, "\n    # Multi-tenant default-deny cross-namespace workload isolation\n")
+    mt_pair_drops: [..]str
+    mt_seen_rules: [..]str
     for a in dns_recs {
+      if !is_safe_nft_ident(a.namespace, false) || !is_safe_nft_ident(a.workload, false) { continue }
+      a_ip := normalize_nft_ipv4(a.address)
+      if a_ip.len == 0 { continue }
       for c in dns_recs {
+        if !is_safe_nft_ident(c.namespace, false) || !is_safe_nft_ident(c.workload, false) { continue }
         if a.namespace == c.namespace { continue }
-        if a.address == c.address { continue }
+        c_ip := normalize_nft_ipv4(c.address)
+        if c_ip.len == 0 || a_ip == c_ip { continue }
         allowed := false
         for p in pols {
           pns := p.namespace
           if pns.len == 0 { pns = "default" }
           if pns != c.namespace { continue }
           if p.target != "*" && p.target != c.workload { continue }
+          if !policy_port_matches(p.ports, #cast(u16, c.port)) { continue }
           for src in p.allow_from {
             if peer_matches_rule(src, a.namespace, a.workload, c.namespace) {
               allowed = true
@@ -469,11 +532,33 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
           if allowed { break }
         }
         if allowed {
-          strings.push_format(&b, "    ip saddr {} ip daddr {} tcp dport {} accept\n", a.address, c.address, c.port)
+          rule := if c.port > 0 {
+            strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", a_ip, c_ip, c.port)
+          } else {
+            strings.format("    ip saddr {} ip daddr {} accept\n", a_ip, c_ip)
+          }
+          if !str_in(mt_seen_rules[..], rule) {
+            #push(&mt_seen_rules, rule)
+            strings.push(&b, rule)
+          }
         } else {
-          strings.push_format(&b, "    ip saddr {} ip daddr {} tcp dport {} counter drop\n", a.address, c.address, c.port)
+          if c.port > 0 {
+            rule := strings.format("    ip saddr {} ip daddr {} tcp dport {} counter drop\n", a_ip, c_ip, c.port)
+            if !str_in(mt_seen_rules[..], rule) {
+              #push(&mt_seen_rules, rule)
+              strings.push(&b, rule)
+            }
+          }
+          pair_drop := strings.format("    ip saddr {} ip daddr {} counter drop\n", a_ip, c_ip)
+          if !str_in(mt_pair_drops[..], pair_drop) {
+            #push(&mt_pair_drops, pair_drop)
+          }
         }
       }
+    }
+    // Terminal L3/all-L4 drop for cross-namespace pairs so UDP/ICMP/SCTP/other ports are blocked.
+    for pd in mt_pair_drops[..] {
+      strings.push(&b, pd)
     }
   }
   // Group by destination: every destination targeted by one or more policies gets the accepts of ALL
@@ -483,6 +568,7 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
   for p in pols {
     pns := p.namespace
     if pns.len == 0 { pns = "default" }
+    if !is_safe_nft_ident(p.name, false) || !is_safe_nft_ident(pns, false) || !is_safe_nft_ident(p.target, true) { continue }
     strings.push_format(&b, "\n    # Policy '{}' -> target {}/{}", p.name, pns, p.target)
   }
   if pols.len > 0 { strings.push(&b, "\n") }
@@ -490,8 +576,13 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
   #reserve(&seen_dst, dns_recs.len)
   seen_rule: [..]str
   #reserve(&seen_rule, dns_recs.len)
+  targeted_ips: [..]str
+  full_dropped_ips: [..]str
   for dst in dns_recs {
-    dst_key := strings.format("{}|{}", dst.address, dst.port)
+    if !is_safe_nft_ident(dst.namespace, false) || !is_safe_nft_ident(dst.workload, false) { continue }
+    dst_ip := normalize_nft_ipv4(dst.address)
+    if dst_ip.len == 0 { continue }
+    dst_key := strings.format("{}|{}", dst_ip, dst.port)
     if str_in(seen_dst[..], dst_key) { continue }
     #push(&seen_dst, dst_key)
     names := strings.Builder{}
@@ -499,6 +590,7 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
     for p in pols {
       pns := p.namespace
       if pns.len == 0 { pns = "default" }
+      if !is_safe_nft_ident(p.name, false) || !is_safe_nft_ident(pns, false) || !is_safe_nft_ident(p.target, true) { continue }
       if pns != dst.namespace { continue }
       if p.target != "*" && p.target != dst.workload { continue }
       if n_pol > 0 { strings.push(&names, ", ") }
@@ -506,19 +598,31 @@ pub fn render_netpol_nftables(cluster: *const ClusterSpec, dns_recs: []const Dns
       n_pol += 1
     }
     if n_pol == 0 { continue }
+    if !str_in(targeted_ips[..], dst_ip) { #push(&targeted_ips, dst_ip) }
     strings.push_format(&b, "\n    # Policies [{}] -> target {}/{}\n", strings.text(&names), dst.namespace, dst.workload)
     #clear(&seen_rule)
     for src in dns_recs {
+      if !is_safe_nft_ident(src.namespace, false) || !is_safe_nft_ident(src.workload, false) { continue }
+      src_ip := normalize_nft_ipv4(src.address)
+      if src_ip.len == 0 { continue }
       if !netpol_allows(pols, src.namespace, src.workload, dst.namespace, dst.workload, #cast(u16, dst.port)) { continue }
-      rule: str = if dst.port > 0 { strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", src.address, dst.address, dst.port) } else { strings.format("    ip saddr {} ip daddr {} accept\n", src.address, dst.address) }
+      rule: str = if dst.port > 0 { strings.format("    ip saddr {} ip daddr {} tcp dport {} accept\n", src_ip, dst_ip, dst.port) } else { strings.format("    ip saddr {} ip daddr {} accept\n", src_ip, dst_ip) }
       if str_in(seen_rule[..], rule) { continue }
       #push(&seen_rule, rule)
       strings.push(&b, rule)
     }
     if dst.port > 0 {
-      strings.push_format(&b, "    ip daddr {} tcp dport {} counter drop\n", dst.address, dst.port)
+      strings.push_format(&b, "    ip daddr {} tcp dport {} counter drop\n", dst_ip, dst.port)
     } else {
-      strings.push_format(&b, "    ip daddr {} counter drop\n", dst.address)
+      strings.push_format(&b, "    ip daddr {} counter drop\n", dst_ip)
+      if !str_in(full_dropped_ips[..], dst_ip) { #push(&full_dropped_ips, dst_ip) }
+    }
+  }
+  // Drop all remaining L4 protocols (UDP, ICMP, SCTP, other TCP ports) to targeted IPs
+  // after all per-port accept rules have been evaluated.
+  for tip in targeted_ips[..] {
+    if !str_in(full_dropped_ips[..], tip) {
+      strings.push_format(&b, "    ip daddr {} counter drop\n", tip)
     }
   }
   strings.push(&b, "  }\n}\n")
@@ -540,14 +644,20 @@ pub fn apply_netpol_nftables(nft_script: str, check_only: bool) NetpolApplyResul
     return .{ ok: false, rules_hash: h, error: "nft binary not found on PATH (install nftables to enforce network policies)" }
   }
   fs.make_directory_all(".desk") catch {}
-  path := strings.format(".desk/netpol-{}.nft", h)
+  path := strings.format(".desk/netpol-{}-{}.nft", h, random_hex_suffix())
   // Prepend table flush so repeated reconciles are idempotent and atomic.
   full := strings.format("table inet desk_netpol\nflush table inet desk_netpol\n{}", nft_script)
-  fs.write_text(path, full) catch {
-    return .{ ok: false, rules_hash: h, error: strings.format("failed to write '{}'", path) }
+  nf := fs.create_private(path) catch {
+    return .{ ok: false, rules_hash: h, error: strings.format("failed to create private '{}'", path) }
   }
+  w_ok := true
+  fs.write(&nf, full) catch { w_ok = false }
+  fs.close(&nf)
   defer {
     fs.remove(path) catch {}
+  }
+  if !w_ok {
+    return .{ ok: false, rules_hash: h, error: strings.format("failed to write '{}'", path) }
   }
   args: [..]str
   #push(&args, nft_bin)

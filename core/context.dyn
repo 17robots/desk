@@ -5,7 +5,9 @@ use "core/io"
 use "heap/strings"
 use "std/fs"
 use "std/process"
+use "std/time"
 use dcf "../deps/dcf"
+use kit "../deps/kit"
 
 pub struct ContextEntry {
   name: str,
@@ -19,6 +21,51 @@ pub struct ContextConfig {
   contexts: []ContextEntry,
 }
 
+const DcfHexDigits: str = "0123456789abcdef"
+
+// Escapes a string for embedding inside double-quoted DCF string literals.
+fn dcf_escape_str(s: str) str in region {
+  needs := false
+  for b in s {
+    if b == '\\' || b == '"' || b < 0x20 || b == 0x7f {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
+  b := strings.make_builder(s.len + 8)
+  for c in s {
+    if c == '\\' {
+      strings.push(&b, "\\\\")
+    } else if c == '"' {
+      strings.push(&b, "\\\"")
+    } else if c == '\n' {
+      strings.push(&b, "\\n")
+    } else if c == '\r' {
+      strings.push(&b, "\\r")
+    } else if c == '\t' {
+      strings.push(&b, "\\t")
+    } else if c < 0x20 || c == 0x7f {
+      strings.push(&b, "\\u{")
+      strings.push_byte(&b, DcfHexDigits[c >> 4])
+      strings.push_byte(&b, DcfHexDigits[c & 15])
+      strings.push_byte(&b, '}')
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.text(&b)
+}
+
+/// True when `name` is a non-empty context name free of ASCII control characters.
+pub fn is_valid_context_name(name: str) bool {
+  if name.len == 0 || name.len > 128 { return false }
+  for c in name {
+    if c < 0x20 || c == 0x7f { return false }
+  }
+  return true
+}
+
 pub fn default_config_path() str in region {
   env_path := process.environment_or("DESK_CONFIG", "")
   if env_path.len > 0 { return env_path }
@@ -26,19 +73,22 @@ pub fn default_config_path() str in region {
   return strings.format("{}/.desk/config.dcf", home)
 }
 
-pub fn load_context_config(path: str) ContextConfig in region {
+/// Loads `path` strictly: missing files return an empty config, while unreadable or
+/// syntactically invalid DCF files fail with an error so callers do not overwrite them.
+pub fn load_context_config_strict(path: str) ContextConfig!io.IoErr in region {
   if !fs.exists(path) { return .{ current: "", contexts: [] } }
-  src := fs.read_text(path) catch {
-    return .{ current: "", contexts: [] }
-  }
+  src := try fs.read_text(path)
   problem: dcf.Problem
   _ = problem
   root := dcf.parse_tree(src, &problem) catch {
-    return .{ current: "", contexts: [] }
+    fail .InvalidInput
   }
   cur := val_str(dcf.get(root, "current"), "")
   list: [..]ContextEntry
   ctxs := dcf.get(root, "contexts")
+  if ctxs != nil && dcf.kind(ctxs) != .Table {
+    fail .InvalidInput
+  }
   if dcf.kind(ctxs) == .Table {
     child := ctxs.first
     for child != nil {
@@ -56,35 +106,59 @@ pub fn load_context_config(path: str) ContextConfig in region {
   return .{ current: cur, contexts: list[..] }
 }
 
+pub fn load_context_config(path: str) ContextConfig in region {
+  return load_context_config_strict(path) catch .{ current: "", contexts: [] }
+}
+
 pub fn save_context_config(path: str, cfg: *const ContextConfig) !io.IoErr in region {
+  if cfg.current.len > 0 && !is_valid_context_name(cfg.current) {
+    fail .InvalidInput
+  }
+  for c in cfg.contexts {
+    if !is_valid_context_name(c.name) { fail .InvalidInput }
+  }
   dir := parent_dir_of(path)
   if dir.len > 0 && dir != "." {
-    try fs.make_directory_all(dir)
+    parent := parent_dir_of(dir)
+    if parent.len > 0 && parent != "." && parent != dir {
+      try fs.make_directory_all(parent)
+    }
+    try fs.make_directory_mode(dir, 0o700)
   }
   b := strings.Builder{}
   strings.push(&b, "// Desk cluster contexts (managed by `desk context`)\n")
   if cfg.current.len > 0 {
-    strings.push_format(&b, "current = \"{}\"\n\n", cfg.current)
+    strings.push_format(&b, "current = \"{}\"\n\n", dcf_escape_str(cfg.current))
   }
   strings.push(&b, "contexts {\n")
   for c in cfg.contexts {
-    strings.push_format(&b, "  \"{}\" {{\n", c.name)
+    strings.push_format(&b, "  \"{}\" {{\n", dcf_escape_str(c.name))
     if c.server.len > 0 {
-      strings.push_format(&b, "    server = \"{}\"\n", c.server)
+      strings.push_format(&b, "    server = \"{}\"\n", dcf_escape_str(c.server))
     }
     if c.token.len > 0 {
-      strings.push_format(&b, "    token = \"{}\"\n", c.token)
+      strings.push_format(&b, "    token = \"{}\"\n", dcf_escape_str(c.token))
     }
     if c.state_path.len > 0 {
-      strings.push_format(&b, "    state = \"{}\"\n", c.state_path)
+      strings.push_format(&b, "    state = \"{}\"\n", dcf_escape_str(c.state_path))
     }
     strings.push(&b, "  }\n")
   }
   strings.push(&b, "}\n")
-  f := try fs.create(path)
-  defer fs.close(&f)
-  fs.set_permissions(&f, 0o600) catch {}
+
+  pid := process.process_id()
+  nonce := kit.random_hex(4) catch strings.format("{}", time.monotonic_now().nanoseconds)
+  tmp_path := strings.format("{}.tmp-{}-{}", path, pid, nonce)
+  f := try fs.create_private(tmp_path)
+  errdefer {
+    fs.close(&f)
+    fs.remove(tmp_path) catch {}
+  }
+  try fs.set_permissions(&f, 0o600)
   try io.write_str(fs.writer(&f), strings.text(&b))
+  try fs.sync(&f)
+  fs.close(&f)
+  try fs.rename(tmp_path, path)
 }
 
 pub fn upsert_context(cfg: *ContextConfig, entry: ContextEntry) in region {

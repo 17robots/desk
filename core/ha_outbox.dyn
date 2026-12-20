@@ -137,6 +137,25 @@ pub fn outbox_list(store: *const StateStore, limit: i64) []OutboxEntry in region
   return rows[..]
 }
 
+// The oldest `limit` queued revocation entries, in the order they were queued.
+fn outbox_list_revokes(store: *const StateStore, limit: i64) []OutboxEntry in region {
+  prep := sq.prepare_str(store.db, "SELECT id, kind, a, b, c, base FROM ha_outbox WHERE kind = 'revoke' ORDER BY id LIMIT ?") catch { return [] }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, limit) catch { return [] }
+  rows: [..]OutboxEntry
+  for sq.next(&prep.statement) catch false {
+    #push(&rows, .{
+      id: sq.integer(&prep.statement, 0),
+      kind: sq.text_str(&prep.statement, 1),
+      a: sq.text_str(&prep.statement, 2),
+      b: sq.text_str(&prep.statement, 3),
+      c: sq.text_str(&prep.statement, 4),
+      base: sq.integer(&prep.statement, 5),
+    })
+  }
+  return rows[..]
+}
+
 // The writes to the same secret queued after entry `e` and made on the same version were made on
 // top of it: once it landed as version `seq`, they are based on that.
 fn outbox_rebase(store: *const StateStore, e: *const OutboxEntry, seq: i64) !io.IoErr {
@@ -167,33 +186,34 @@ pub fn superseded_secret_message(e: *const OutboxEntry, r: *const OutboxResult) 
 // Records what became of entry `e` and takes it off the queue; false when the state store failed.
 // `superseded_msg` must be pre-formatted outside any lock when `r.state == OutboxSuperseded`.
 fn outbox_settle_msg(store: *const StateStore, e: *const OutboxEntry, r: *const OutboxResult, superseded_msg: str) bool {
-  began := store_begin(store)
+  if !store_begin(store) { return false }
+  ok := true
   if outbox_is_secret(e.kind) {
     if r.state == OutboxSent && r.seq > 0 {
-      note_secret_shared_seq(store, e.a, e.b, r.seq) catch {}
-      outbox_rebase(store, e, r.seq) catch {}
+      note_secret_shared_seq(store, e.a, e.b, r.seq) catch { ok = false }
+      if ok { outbox_rebase(store, e, r.seq) catch { ok = false } }
     } else if r.state == OutboxSuperseded {
       // The newer shared value replaces the local one, as a pull would.
       if r.deleted {
-        delete_secret(store, e.a, e.b) catch {}
+        delete_secret(store, e.a, e.b) catch { ok = false }
       } else {
-        put_secret_ciphertext(store, e.a, e.b, r.ciphertext) catch {}
+        put_secret_ciphertext(store, e.a, e.b, r.ciphertext) catch { ok = false }
       }
-      note_secret_shared_seq(store, e.a, e.b, r.seq) catch {}
-      console.eprintln("desk ha: {}", superseded_msg)
-      record_event(store, e.a, e.b, "secret_write_superseded", superseded_msg) catch {}
+      if ok { note_secret_shared_seq(store, e.a, e.b, r.seq) catch { ok = false } }
+      if ok {
+        console.eprintln("desk ha: {}", superseded_msg)
+        record_event(store, e.a, e.b, "secret_write_superseded", superseded_msg) catch { ok = false }
+      }
     }
   }
-  removed := true
-  outbox_remove(store, e.id) catch { removed = false }
-  if began {
-    if !removed {
-      store_rollback(store)
-      return false
-    }
-    return store_commit(store)
+  if ok {
+    outbox_remove(store, e.id) catch { ok = false }
   }
-  return removed
+  if !ok {
+    store_rollback(store)
+    return false
+  }
+  return store_commit(store)
 }
 
 fn outbox_remove(store: *const StateStore, id: i64) !io.IoErr {
@@ -220,25 +240,36 @@ pub fn outbox_pending(store: *const StateStore, id: i64) bool {
 }
 
 // Sends the queued entries in order, each removed only once `send` settled it (taken, or
-// superseded by a newer shared write), and stops at the first that fails (the later ones wait, so
-// a secret set and then deleted is never sent the other way round). `guard` (cp.lock) is held only
-// while the state store is read or written, never while `send` runs. One flush at a time: the
-// caller serializes them. The ids of the entries superseded are added to `superseded` (unless
-// nil). Returns how many entries are left queued.
+// superseded by a newer shared write). If a secret entry fails, remaining secret entries wait (so
+// a secret set and then deleted is never sent the other way round), while independent token
+// revocations (`OutboxRevoke`) still flush so revoked tokens are not head-of-line blocked.
+// `guard` (cp.lock) is held only while the state store is read or written, never while `send` runs.
+// One flush at a time: the caller serializes them. The ids of the entries superseded are added to
+// `superseded` (unless nil). Returns how many entries are left queued.
 pub fn outbox_flush(store: *const StateStore, guard: *sq.Gate, send: OutboxSendFn, ctx: rawptr, superseded: *[..]i64) i64 in region out {
+  secrets_blocked := false
   for {
     region scratch {
       // One at a time: settling an entry can rebase the ones after it.
       sq.checkout(guard)
-      next := outbox_list(store, 1)
+      next := if secrets_blocked { outbox_list_revokes(store, 1) } else { outbox_list(store, 1) }
+      if next.len == 0 {
+        left: i64 = if secrets_blocked { outbox_depth(store) } else { 0 }
+        sq.checkin(guard)
+        return left
+      }
       sq.checkin(guard)
-      if next.len == 0 { return 0 }
       e := next[0]
       r := send(ctx, &e)
       sup_msg := if r.state == OutboxSuperseded && outbox_is_secret(e.kind) { superseded_secret_message(&e, &r) } else { "" }
       sq.checkout(guard)
       settled := r.state != OutboxFailed && outbox_settle_msg(store, &e, &r, sup_msg)
       if !settled {
+        if !secrets_blocked && e.kind != OutboxRevoke {
+          secrets_blocked = true
+          sq.checkin(guard)
+          continue
+        }
         left := outbox_depth(store)
         sq.checkin(guard)
         return left
@@ -255,18 +286,28 @@ pub fn outbox_flush(store: *const StateStore, guard: *sq.Gate, send: OutboxSendF
 // Like `outbox_flush`, but checks for a single watched entry id without allocating in a caller
 // region (so callers serializing flushes under a mutex stay allocation-free).
 pub fn outbox_flush_watch(store: *const StateStore, guard: *sq.Gate, send: OutboxSendFn, ctx: rawptr, watch_id: i64, was_superseded: *bool) i64 {
+  secrets_blocked := false
   for {
     region scratch {
       sq.checkout(guard)
-      next := outbox_list(store, 1)
+      next := if secrets_blocked { outbox_list_revokes(store, 1) } else { outbox_list(store, 1) }
+      if next.len == 0 {
+        left: i64 = if secrets_blocked { outbox_depth(store) } else { 0 }
+        sq.checkin(guard)
+        return left
+      }
       sq.checkin(guard)
-      if next.len == 0 { return 0 }
       e := next[0]
       r := send(ctx, &e)
       sup_msg := if r.state == OutboxSuperseded && outbox_is_secret(e.kind) { superseded_secret_message(&e, &r) } else { "" }
       sq.checkout(guard)
       settled := r.state != OutboxFailed && outbox_settle_msg(store, &e, &r, sup_msg)
       if !settled {
+        if !secrets_blocked && e.kind != OutboxRevoke {
+          secrets_blocked = true
+          sq.checkin(guard)
+          continue
+        }
         left := outbox_depth(store)
         sq.checkin(guard)
         return left

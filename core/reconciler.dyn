@@ -16,19 +16,23 @@ pub struct ReconcileResult {
   error: str,
 }
 
-// Refreshes live status & health of every stored instance via the runtime (batching OCI inspects).
+// Refreshes live status & health of every stored instance via the runtime (batching OCI & containerd inspects).
 pub fn refresh_instances(store: *const StateStore) []InstanceRecord!io.IoErr in region {
   stored := try list_instances(store)
   oci_cids: [..]str
   oci_map := #alloc([]isize, stored.len)
+  has_containerd := false
   for i in 0..stored.len {
     oci_map[i] = -1
     if stored[i].runtime == "oci" {
       oci_map[i] = #cast(isize, oci_cids.len)
       #push(&oci_cids, stored[i].container_id)
+    } else if stored[i].runtime == "containerd" {
+      has_containerd = true
     }
   }
   oci_alive := oci_inspect_batch(oci_cids[..])
+  ctr_tasks_ls := if has_containerd { containerd_list_tasks() } else { "" }
 
   out: [..]InstanceRecord
   #reserve(&out, stored.len)
@@ -46,9 +50,15 @@ pub fn refresh_instances(store: *const StateStore) []InstanceRecord!io.IoErr in 
           exit_code = oci_inspect(inst.container_id).exit_code
         }
       }
+    } else if inst.runtime == "containerd" {
+      region scratch {
+        insp := containerd_inspect_cached(inst.container_id, existing_job_exit_file(inst.log_path), ctr_tasks_ls)
+        running = insp.running
+        if !running { exit_code = insp.exit_code }
+      }
     } else {
-      // Process instances (wait status / job exit file / PID identity) and crun & containerd
-      // containers (their own CLI) are each inspected through their runtime driver.
+      // Process instances (wait status / job exit file / PID identity) and crun & firecracker
+      // instances are each inspected through their runtime driver.
       region scratch {
         insp := runtime_inspect(&inst)
         running = insp.running
@@ -101,6 +111,31 @@ pub fn reconcile_cluster_opts(
   return reconcile_cluster_impl(store, raw_cluster, note, zero_downtime_oci, [])
 }
 
+fn check_workload_image_signature(w: *const WorkloadSpec) str in region {
+  if is_container_runtime(w.runtime) && w.verify_key.len > 0 {
+    vr := verify_image_signature(w.name, w.image, w.verify_key)
+    if !vr.ok {
+      return strings.format("image signature verification failed for {}/{} ({}): {}", w.namespace, w.name, w.image, vr.error)
+    }
+  }
+  return ""
+}
+
+fn run_workload_init_once(store: *const StateStore, w: *const WorkloadSpec) str in region {
+  if w.init_cmd.len == 0 { return "" }
+  if !allow_host_hooks_for_workload(w) {
+    return strings.format("refusing host init_cmd for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name)
+  }
+  env := resolve_workload_env(store, w) catch {
+    return strings.format("failed to resolve secrets/env for {}/{} init_cmd", w.namespace, w.name)
+  }
+  ir := run_rollout_hook(w.init_cmd, env, w.workdir)
+  if !ir.ok {
+    return strings.format("init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output)
+  }
+  return ""
+}
+
 // Reconciles like `reconcile_cluster_opts`, but leaves the workloads named in `hold` ("ns/name",
 // e.g. those in crash-loop backoff) untouched: their dead rows are kept and they are not restarted.
 fn reconcile_cluster_impl(
@@ -109,6 +144,17 @@ fn reconcile_cluster_impl(
   note: str,
   zero_downtime_oci: bool,
   hold: []const str,
+) ReconcileResult in region out {
+  return reconcile_cluster_ex(store, raw_cluster, note, zero_downtime_oci, hold, true)
+}
+
+fn reconcile_cluster_ex(
+  store: *const StateStore,
+  raw_cluster: *const ClusterSpec,
+  note: str,
+  zero_downtime_oci: bool,
+  hold: []const str,
+  save_rev: bool,
 ) ReconcileResult in region out {
   expanded := expand_cluster_resources(store, raw_cluster)
   if !expanded.ok { return .{ ok: false, error: expanded.error } }
@@ -211,21 +257,24 @@ fn reconcile_cluster_impl(
         .Create => {
           w := find_workload(cluster, act.namespace, act.name)
           if w == nil { continue }
-          if is_container_runtime(w.runtime) && w.verify_key.len > 0 {
-            vr := verify_image_signature(w.name, w.image, w.verify_key)
-            if !vr.ok {
+          sig_err := check_workload_image_signature(w)
+          if sig_err.len > 0 {
+            in out {
+              return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(sig_err) }
+            }
+          }
+          if w.rollout.before_switch.len > 0 {
+            if !allow_host_hooks_for_workload(w) {
               in out {
                 return .{
                   ok: false,
                   plan: plan,
                   started: started,
                   stopped: stopped,
-                  error: strings.format("image signature verification failed for {}/{} ({}): {}", w.namespace, w.name, w.image, vr.error),
+                  error: strings.format("refusing host before_switch hook for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name),
                 }
               }
             }
-          }
-          if w.rollout.before_switch.len > 0 {
             hook_env := resolve_workload_env(store, w) catch []
             hr := run_rollout_hook(w.rollout.before_switch, hook_env, w.workdir)
             if !hr.ok {
@@ -256,6 +305,12 @@ fn reconcile_cluster_impl(
           if w == nil { continue }
           existing := list_workload_instances(store, act.namespace, act.name) catch []
           if w.replicas > act.current_replicas {
+            sig_err := check_workload_image_signature(w)
+            if sig_err.len > 0 {
+              in out {
+                return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(sig_err) }
+              }
+            }
             needed := #cast(usize, w.replicas - act.current_replicas)
             used_indices: [..]i64
             #reserve(&used_indices, existing.len + needed)
@@ -289,7 +344,24 @@ fn reconcile_cluster_impl(
         .Update => {
           w := find_workload(cluster, act.namespace, act.name)
           if w == nil { continue }
+          sig_err := check_workload_image_signature(w)
+          if sig_err.len > 0 {
+            in out {
+              return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(sig_err) }
+            }
+          }
           if w.rollout.before_switch.len > 0 {
+            if !allow_host_hooks_for_workload(w) {
+              in out {
+                return .{
+                  ok: false,
+                  plan: plan,
+                  started: started,
+                  stopped: stopped,
+                  error: strings.format("refusing host before_switch hook for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name),
+                }
+              }
+            }
             hook_env := resolve_workload_env(store, w) catch []
             hr := run_rollout_hook(w.rollout.before_switch, hook_env, w.workdir)
             if !hr.ok {
@@ -302,6 +374,12 @@ fn reconcile_cluster_impl(
                   error: strings.format("before_switch hook failed for {}/{} (exit {}): {}", w.namespace, w.name, hr.exit_code, hr.output),
                 }
               }
+            }
+          }
+          init_err := run_workload_init_once(store, w)
+          if init_err.len > 0 {
+            in out {
+              return .{ ok: false, plan: plan, started: started, stopped: stopped, error: #clone(init_err) }
             }
           }
           old_instances := list_workload_instances(store, act.namespace, act.name) catch []
@@ -318,93 +396,109 @@ fn reconcile_cluster_impl(
               }
               stopped += 1
             }
+            created: [..]InstanceRecord
+            #reserve(&created, #cast(usize, w.replicas))
             for idx in 0..w.replicas {
-              region rep_mem {
-                inst := launch_replica_opts(store, w, idx, false) catch {
-                  in out {
-                    return .{
-                      ok: false,
-                      plan: plan,
-                      started: started,
-                      stopped: stopped,
-                      error: strings.format("failed to launch updated {}/{}", w.namespace, w.name),
-                    }
+              inst := launch_replica_opts_ex(store, w, idx, false, false) catch {
+                _ = parallel_stop_instances(store, created[..], 2000000000)
+                in out {
+                  return .{
+                    ok: false,
+                    plan: plan,
+                    started: started,
+                    stopped: stopped,
+                    error: strings.format("failed to launch updated {}/{}", w.namespace, w.name),
                   }
                 }
-                u_exit: i64 = 0
-                probe := wait_instance_ready_ex(&inst, w, &u_exit)
-                if !probe.ok {
-                  finish_failed_launch(store, &inst, w, u_exit)
-                  in out {
-                    return .{
-                      ok: false,
-                      plan: plan,
-                      started: started,
-                      stopped: stopped,
-                      error: strings.format("updated {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
-                    }
-                  }
-                }
-                final_st := if probe.detail == "completed" { "completed" } else { "running" }
-                update_instance_health(store, inst.id, final_st, true) catch {}
               }
+              u_exit: i64 = 0
+              probe := wait_instance_ready_ex(&inst, w, &u_exit)
+              if !probe.ok {
+                region fail_mem {
+                  finish_failed_launch(store, &inst, w, u_exit)
+                  _ = parallel_stop_instances(store, created[..], 2000000000)
+                }
+                in out {
+                  return .{
+                    ok: false,
+                    plan: plan,
+                    started: started,
+                    stopped: stopped,
+                    error: strings.format("updated {}/{} failed health check: {}", w.namespace, w.name, probe.detail),
+                  }
+                }
+              }
+              final_st := if probe.detail == "completed" { "completed" } else { "running" }
+              update_instance_health(store, inst.id, final_st, true) catch {}
+              #push(&created, inst)
               started += 1
             }
           } else {
-            // Zero-downtime rolling replacement: start new healthy replicas first, then drain old ones.
-            new_instances: [..]InstanceRecord
-            #reserve(&new_instances, #cast(usize, w.replicas))
-            for idx in 0..w.replicas {
-              inst := launch_replica_opts(store, w, idx, oci_zero_dt) catch {
-                // Rollback newly started instances on error.
-                for ni in new_instances[..] {
-                  region stop_mem {
-                    runtime_stop(&ni, 2000000000) catch {}
-                    delete_instance(store, ni.id) catch {}
-                  }
-                }
-                in out {
-                  return .{
-                    ok: false,
-                    plan: plan,
-                    started: started,
-                    stopped: stopped,
-                    error: strings.format("rolling update failed to start {}/{}", w.namespace, w.name),
-                  }
-                }
-              }
-              r_exit: i64 = 0
-              probe := wait_instance_ready_ex(&inst, w, &r_exit)
-              if !probe.ok {
-                region fail_mem {
-                  finish_failed_launch(store, &inst, w, r_exit)
-                  for ni in new_instances[..] {
-                    region stop_mem {
-                      runtime_stop(&ni, 2000000000) catch {}
-                      delete_instance(store, ni.id) catch {}
+            // Zero-downtime rolling replacement in waves bounded by `w.rollout.max_surge`:
+            // start a batch of healthy new replicas first, then drain a matching batch of old ones.
+            surge: usize = if w.rollout.max_surge > 0 { w.rollout.max_surge } else { 1 }
+            total_reps := #cast(usize, w.replicas)
+            old_idx: usize = 0
+            wave_start: usize = 0
+            for wave_start < total_reps {
+              wave_end := wave_start + surge
+              if wave_end > total_reps { wave_end = total_reps }
+              wave_new: [..]InstanceRecord
+              #reserve(&wave_new, wave_end - wave_start)
+              for idx_u in wave_start..wave_end {
+                idx := #cast(i64, idx_u)
+                inst := launch_replica_opts_ex(store, w, idx, oci_zero_dt, false) catch {
+                  _ = parallel_stop_instances(store, wave_new[..], 2000000000)
+                  in out {
+                    return .{
+                      ok: false,
+                      plan: plan,
+                      started: started,
+                      stopped: stopped,
+                      error: strings.format("rolling update failed to start {}/{}", w.namespace, w.name),
                     }
                   }
                 }
-                in out {
-                  return .{
-                    ok: false,
-                    plan: plan,
-                    started: started,
-                    stopped: stopped,
-                    error: strings.format("rolling update {}/{} failed health check: {} (old replicas preserved)", w.namespace, w.name, probe.detail),
+                r_exit: i64 = 0
+                probe := wait_instance_ready_ex(&inst, w, &r_exit)
+                if !probe.ok {
+                  region fail_mem {
+                    finish_failed_launch(store, &inst, w, r_exit)
+                    _ = parallel_stop_instances(store, wave_new[..], 2000000000)
+                  }
+                  in out {
+                    return .{
+                      ok: false,
+                      plan: plan,
+                      started: started,
+                      stopped: stopped,
+                      error: strings.format("rolling update {}/{} failed health check: {} (old replicas preserved)", w.namespace, w.name, probe.detail),
+                    }
                   }
                 }
+                final_st2 := if probe.detail == "completed" { "completed" } else { "running" }
+                update_instance_health(store, inst.id, final_st2, true) catch {}
+                #push(&wave_new, inst)
+                started += 1
               }
-              final_st2 := if probe.detail == "completed" { "completed" } else { "running" }
-              update_instance_health(store, inst.id, final_st2, true) catch {}
-              #push(&new_instances, inst)
-              started += 1
+              drain_cnt := wave_new.len
+              for _di in 0..drain_cnt {
+                if old_idx >= old_instances.len { break }
+                region stop_mem {
+                  runtime_stop(&old_instances[old_idx], w.rollout.drain_timeout_ns) catch {}
+                  delete_instance(store, old_instances[old_idx].id) catch {}
+                }
+                old_idx += 1
+                stopped += 1
+              }
+              wave_start = wave_end
             }
-            for old in old_instances {
+            for old_idx < old_instances.len {
               region stop_mem {
-                runtime_stop(&old, w.rollout.drain_timeout_ns) catch {}
-                delete_instance(store, old.id) catch {}
+                runtime_stop(&old_instances[old_idx], w.rollout.drain_timeout_ns) catch {}
+                delete_instance(store, old_instances[old_idx].id) catch {}
               }
+              old_idx += 1
               stopped += 1
             }
           }
@@ -415,11 +509,11 @@ fn reconcile_cluster_impl(
     }
   }
 
-  // Save a new revision when changes were applied or when no revision exists yet.
+  // Save a new revision when requested and changes were applied (or when no revision exists yet).
   rev_id: i64 = 0
   empty_rev := RevisionRecord{ id: 0 }
   latest := latest_revision(store) catch empty_rev
-  if latest.id == 0 || plan.has_changes || latest.cluster_hash != cluster.cluster_hash {
+  if save_rev && (latest.id == 0 || plan.has_changes || latest.cluster_hash != cluster.cluster_hash) {
     rev_id = save_revision(store, cluster.name, cluster.cluster_hash, cluster.canonical_dcf, note) catch 0
   } else {
     rev_id = latest.id
@@ -537,6 +631,14 @@ pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileR
   if w == nil {
     return .{ ok: false, error: strings.format("workload '{}/{}' not found", ns, name) }
   }
+  sig_err := check_workload_image_signature(w)
+  if sig_err.len > 0 {
+    return .{ ok: false, error: sig_err }
+  }
+  init_err := run_workload_init_once(store, w)
+  if init_err.len > 0 {
+    return .{ ok: false, error: init_err }
+  }
   existing := list_workload_instances(store, ns, name) catch []
   stopped: usize = 0
   for inst in existing {
@@ -547,24 +649,25 @@ pub fn restart_workload(store: *const StateStore, ns: str, name: str) ReconcileR
     stopped += 1
   }
   started: usize = 0
+  restarted_insts: [..]InstanceRecord
+  #reserve(&restarted_insts, #cast(usize, w.replicas))
   for idx in 0..w.replicas {
-    region scratch {
-      inst := launch_replica_opts(store, w, idx, false) catch {
-        in out {
-          return .{ ok: false, started: started, stopped: stopped, error: strings.format("failed to restart {}/{}", ns, name) }
-        }
-      }
-      rs_exit: i64 = 0
-      probe := wait_instance_ready_ex(&inst, w, &rs_exit)
-      if !probe.ok {
-        finish_failed_launch(store, &inst, w, rs_exit)
-        in out {
-          return .{ ok: false, started: started, stopped: stopped, error: strings.format("restarted {}/{} failed health check: {}", ns, name, probe.detail) }
-        }
-      }
-      final_st := if probe.detail == "completed" { "completed" } else { "running" }
-      update_instance_health(store, inst.id, final_st, true) catch {}
+    inst := launch_replica_opts_ex(store, w, idx, false, false) catch {
+      _ = parallel_stop_instances(store, restarted_insts[..], 2000000000)
+      return .{ ok: false, started: started, stopped: stopped, error: strings.format("failed to restart {}/{}", ns, name) }
     }
+    rs_exit: i64 = 0
+    probe := wait_instance_ready_ex(&inst, w, &rs_exit)
+    if !probe.ok {
+      region fail_mem {
+        finish_failed_launch(store, &inst, w, rs_exit)
+        _ = parallel_stop_instances(store, restarted_insts[..], 2000000000)
+      }
+      return .{ ok: false, started: started, stopped: stopped, error: strings.format("restarted {}/{} failed health check: {}", ns, name, probe.detail) }
+    }
+    final_st := if probe.detail == "completed" { "completed" } else { "running" }
+    update_instance_health(store, inst.id, final_st, true) catch {}
+    #push(&restarted_insts, inst)
     started += 1
   }
   record_event(store, ns, name, "restart", strings.format("restarted {} instance(s)", started)) catch {}

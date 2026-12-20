@@ -76,6 +76,7 @@ pub fn runtime_inspect(inst: *const InstanceRecord) InspectResult in region {
   if inst.runtime == "oci" { return oci_inspect(inst.container_id) }
   if inst.runtime == "containerd" { return containerd_inspect(inst.container_id, existing_job_exit_file(inst.log_path)) }
   if inst.runtime == "crun" { return crun_inspect(inst.container_id, existing_job_exit_file(inst.log_path)) }
+  if inst.runtime == "firecracker" { return firecracker_inspect(inst) }
   return process_inspect_instance(inst)
 }
 
@@ -174,11 +175,15 @@ pub fn runtime_stop(inst: *const InstanceRecord, drain_timeout_ns: u64) !io.IoEr
     return
   }
   if inst.runtime == "containerd" {
-    try containerd_stop(inst.container_id)
+    try containerd_stop_timeout(inst.container_id, drain_timeout_ns)
     return
   }
   if inst.runtime == "crun" {
-    try crun_stop(inst.container_id)
+    try crun_stop_timeout(inst.container_id, drain_timeout_ns)
+    return
+  }
+  if inst.runtime == "firecracker" {
+    firecracker_stop(inst, drain_timeout_ns)
     return
   }
   process_stop(inst.pid, inst.pid_start, drain_timeout_ns)
@@ -207,10 +212,14 @@ pub fn runtime_logs_follow(inst: *const InstanceRecord, tail_lines: usize) !io.I
   if inst.log_path.len == 0 { return }
   offset: usize = 0
   if fs.exists(inst.log_path) {
-    initial := fs.read_text_bounded(inst.log_path, 4 * (1024 * 1024)) catch ""
-    offset = initial.len
+    f0 := fs.open(inst.log_path) catch .{}
+    if fs.is_open(&f0) {
+      offset = fs.seek(&f0, 0, fs.SeekEnd) catch 0
+      fs.close(&f0)
+    }
+    initial := process_logs(inst.log_path, tail_lines) catch ""
     if initial.len > 0 {
-      console.print("{}", tail_text_lines(initial, tail_lines))
+      console.print("{}", initial)
     }
   }
   buf: [8192]u8
@@ -233,7 +242,7 @@ pub fn runtime_logs_follow(inst: *const InstanceRecord, tail_lines: usize) !io.I
       }
       fs.close(&f)
     }
-    if !pid_is_alive(inst.pid) { break }
+    if !pid_is_alive(inst.pid) || !pid_identity_matches(inst.pid, inst.pid_start, false) { break }
   }
 }
 
@@ -265,6 +274,7 @@ const DeskExecTimeoutNs: i64 = 60 * time.Second
 // `runtime_exec` of a container instance with runtime CLI `cli`.
 fn runtime_exec_in_container(cli: str, inst: *const InstanceRecord, cmd: []const str) process.Captured!io.IoErr in region {
   if inst.container_id.len == 0 { fail .NotFound }
+  if !oci_is_safe_arg(inst.container_id) { fail .InvalidInput }
   exec_id := strings.format("desk-exec-{}", time.monotonic_ns())
   args := container_exec_argv(cli, inst.runtime, inst.container_id, exec_id, cmd)
   return try process.capture(
@@ -282,6 +292,7 @@ pub fn runtime_exec_interactive(inst: *const InstanceRecord, cmd: []const str, t
   if instance_in_container(inst) {
     cli := instance_runtime_cli(inst.runtime)
     if cli.len == 0 || inst.container_id.len == 0 { fail .NotFound }
+    if !oci_is_safe_arg(inst.container_id) { fail .InvalidInput }
     exec_id := strings.format("desk-exec-{}", time.monotonic_ns())
     args := container_exec_argv_opts(cli, inst.runtime, inst.container_id, exec_id, cmd, true, tty)
     child := try process.spawn(cli, args, .{
@@ -546,6 +557,14 @@ fn pid_identity_matches(pid: i64, expected: i64, allow_spawn: bool) bool {
   return cur == expected
 }
 
+// Strict identity check for destructive signals (`process_stop`): when `expected != 0`, fails closed
+// if the current start identity cannot be read (`cur == 0`) or does not match `expected`.
+fn pid_identity_matches_strict(pid: i64, expected: i64, allow_spawn: bool) bool {
+  if expected == 0 { return true }
+  cur := process_start_identity(pid, allow_spawn)
+  return cur != 0 && cur == expected
+}
+
 fn process_group_alive(pid: i64) bool {
   if pid <= 0 { return false }
   p := #cast(isize, pid)
@@ -601,8 +620,9 @@ fn process_inspect_instance(inst: *const InstanceRecord) InspectResult {
 }
 
 // Stops a process instance's whole process group: SIGTERM, wait up to the drain timeout, then SIGKILL.
-// The group is signalled even when its leader already exited, so orphaned children are not left behind.
-// If the leader PID is alive but belongs to a different process (PID reuse), nothing is signalled.
+// The group is signalled even when its leader already exited (while PGID `pid` still has members,
+// POSIX prevents PID `pid` from being reassigned to a new process). If the leader PID is alive
+// but its identity cannot be verified or does not match `pid_start`, nothing is signalled.
 fn process_stop(pid: i64, pid_start: i64, drain_timeout_ns: u64) {
   if pid <= 0 { return }
   p := #cast(isize, pid)
@@ -610,13 +630,19 @@ fn process_stop(pid: i64, pid_start: i64, drain_timeout_ns: u64) {
   _ = reap_child(pid, &ec)
   leader_alive := true
   unix.send_signal(p, 0) catch { leader_alive = false }
-  if leader_alive && !pid_identity_matches(pid, pid_start, true) { return }
+  if leader_alive && !pid_identity_matches_strict(pid, pid_start, true) { return }
   if !leader_alive && !process_group_alive(pid) { return }
 
   // SIGTERM (15) to the process group first, then the leader directly.
-  unix.send_signal(0 - p, 15) catch {}
   if leader_alive {
+    unix.send_signal(0 - p, 15) catch {}
     unix.send_signal(p, 15) catch {}
+  } else {
+    // Re-check leader did not appear as an unrelated PID before signalling the orphan PGID.
+    appeared := true
+    unix.send_signal(p, 0) catch { appeared = false }
+    if appeared && !pid_identity_matches_strict(pid, pid_start, true) { return }
+    unix.send_signal(0 - p, 15) catch {}
   }
 
   wait_ns := #cast(i64, drain_timeout_ns)
@@ -629,10 +655,19 @@ fn process_stop(pid: i64, pid_start: i64, drain_timeout_ns: u64) {
     time.sleep(50 * time.Millisecond)
   }
 
-  // SIGKILL (9) whatever is left of the group after the drain timeout.
-  unix.send_signal(0 - p, 9) catch {}
-  if pid_is_alive(pid) {
+  // Re-verify identity before SIGKILL so a recycled PID is never killed.
+  still_leader := pid_is_alive(pid)
+  if still_leader {
+    if !pid_identity_matches_strict(pid, pid_start, true) { return }
+    unix.send_signal(0 - p, 9) catch {}
     unix.send_signal(p, 9) catch {}
+  } else if process_group_alive(pid) {
+    appeared := true
+    unix.send_signal(p, 0) catch { appeared = false }
+    if appeared && !pid_identity_matches_strict(pid, pid_start, true) { return }
+    unix.send_signal(0 - p, 9) catch {}
+  } else {
+    return
   }
   kill_deadline := time.deadline_after(2 * time.Second)
   for !time.deadline_expired(&kill_deadline) {
@@ -644,9 +679,40 @@ fn process_stop(pid: i64, pid_start: i64, drain_timeout_ns: u64) {
 
 fn process_logs(log_path: str, tail_lines: usize) str!io.IoErr in region {
   if log_path.len == 0 || !fs.exists(log_path) { return "" }
-  raw := try fs.read_text(log_path)
-  if tail_lines == 0 { return raw }
-  return tail_text_lines(raw, tail_lines)
+  if tail_lines == 0 { return try fs.read_text(log_path) }
+  f := try fs.open(log_path)
+  defer fs.close(&f)
+  size := try fs.seek(&f, 0, fs.SeekEnd)
+  if size == 0 { return "" }
+  max_window: usize = 4 * (1024 * 1024)
+  window: usize = 64 * 1024
+  if window > size { window = size }
+  for {
+    start := size - window
+    _ = try fs.seek(&f, #cast(isize, start), fs.SeekStart)
+    buf := #alloc([]u8, window)
+    total: usize = 0
+    for total < window {
+      n := try fs.read(&f, buf[total..])
+      if n == 0 { break }
+      total += n
+    }
+    chunk := #cast(str, buf[..total])
+    newlines: usize = 0
+    for b in chunk {
+      if b == '\n' { newlines += 1 }
+    }
+    if newlines > tail_lines || window >= size || window >= max_window {
+      return tail_text_lines(chunk, tail_lines)
+    }
+    next_window := window * 2
+    if next_window > max_window { next_window = max_window }
+    if next_window > size { next_window = size }
+    if next_window <= window {
+      return tail_text_lines(chunk, tail_lines)
+    }
+    window = next_window
+  }
 }
 
 pub fn tail_text_lines(text: str, max_lines: usize) str {
@@ -700,6 +766,63 @@ pub fn oci_cli_default_network(cli: str) str {
   return "bridge"
 }
 
+fn oci_is_safe_arg(s: str) bool {
+  if s.len == 0 || s[0] == '-' { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c < 0x20 || c == 0x7F { return false }
+  }
+  return true
+}
+
+fn oci_is_safe_image(s: str) bool {
+  if !oci_is_safe_arg(s) { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c == ' ' || c == '\t' || c == ',' { return false }
+  }
+  return true
+}
+
+fn oci_is_safe_token(s: str) bool {
+  if !oci_is_safe_arg(s) { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c == ':' || c == ',' || c == ' ' || c == '\t' { return false }
+  }
+  return true
+}
+
+fn oci_has_dotdot(s: str) bool {
+  if s == ".." { return true }
+  if strings.starts_with(s, "../") || strings.ends_with(s, "/..") || strings.contains(s, "/../") { return true }
+  return false
+}
+
+fn oci_is_safe_path(s: str) bool {
+  if !oci_is_safe_arg(s) { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c == ':' || c == ',' { return false }
+  }
+  if oci_has_dotdot(s) { return false }
+  return true
+}
+
+fn oci_is_safe_device(s: str) bool {
+  if !oci_is_safe_path(s) { return false }
+  return strings.starts_with(s, "/dev/")
+}
+
+fn oci_format_cpus(millicores: u32) str in region {
+  whole := millicores / 1000
+  frac := millicores % 1000
+  if frac == 0 { return strings.format("{}", whole) }
+  if frac < 10 { return strings.format("{}.00{}", whole, frac) }
+  if frac < 100 { return strings.format("{}.0{}", whole, frac) }
+  return strings.format("{}.{}", whole, frac)
+}
+
 // `run` arguments joining a container to several networks (`networks = [default, cache-net]`),
 // with the workload's DNS aliases on each, so peers on any of them reach it by name. `default`
 // resolves to `default_net` (the workload's `network` or `network.oci_network`), else the CLI's
@@ -718,6 +841,7 @@ pub fn oci_network_args(cli: str, networks: []const str, default_net: str, workl
       name = default_net
       if name.len == 0 { name = oci_cli_default_network(cli) }
     }
+    if !oci_is_safe_token(name) { continue }
     dup := false
     for prev in seen[..] {
       if prev == name { dup = true }
@@ -797,9 +921,16 @@ pub fn oci_remove_managed_network(cli: str, name: str) bool in region {
 fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
   cli := detect_oci_cli()
   if cli.len == 0 { fail .NotFound }
+  if !oci_is_safe_image(req.image) { fail .InvalidInput }
+  if !oci_is_safe_token(req.instance_id) { fail .InvalidInput }
+  if req.oci_network.len > 0 && !oci_is_safe_token(req.oci_network) { fail .InvalidInput }
+  for net_n in req.oci_networks {
+    if !oci_is_safe_token(net_n) { fail .InvalidInput }
+  }
+  if req.workdir.len > 0 && !oci_is_safe_arg(req.workdir) { fail .InvalidInput }
 
   args: [..]str
-  #reserve(&args, 24 + req.env.len * 2 + req.files.len * 2 + req.cmd.len + req.ports.len * 2 + req.volumes.len * 2)
+  #reserve(&args, 28 + req.env.len * 2 + req.files.len * 2 + req.cmd.len + req.ports.len * 2 + req.volumes.len * 2)
   #push(&args, cli)
   #push(&args, "run")
   #push(&args, "-d")
@@ -829,6 +960,10 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
     #push(&args, "--network-alias")
     #push(&args, strings.format("{}.{}", req.workload, req.namespace))
   }
+  if req.cpu_millicores > 0 {
+    #push(&args, "--cpus")
+    #push(&args, oci_format_cpus(req.cpu_millicores))
+  }
   if req.memory_bytes > 0 {
     #push(&args, "--memory")
     #push(&args, strings.format("{}", req.memory_bytes))
@@ -857,6 +992,7 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   for cap_name in req.security.drop_caps {
     if cap_name.len > 0 {
+      if !oci_is_safe_token(cap_name) { fail .InvalidInput }
       #push(&args, "--cap-drop")
       #push(&args, cap_name)
     }
@@ -874,23 +1010,33 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   for kv in req.extra_hosts {
     if kv.key.len > 0 && kv.value.len > 0 {
+      if !oci_is_safe_token(kv.key) || !oci_is_safe_arg(kv.value) { fail .InvalidInput }
       #push(&args, "--add-host")
       #push(&args, strings.format("{}:{}", kv.key, kv.value))
     }
   }
+  // Pass `-e KEY` without `=VALUE` and supply `KEY=VALUE` via child process environment
+  // so secret values never appear in `/proc/<pid>/cmdline`.
+  child_extra_env: [..]KvPair
+  #reserve(&child_extra_env, req.env.len + 3)
   for kv in req.env {
+    if !oci_is_safe_arg(kv.key) || strings.contains(kv.key, "=") { fail .InvalidInput }
     #push(&args, "-e")
-    #push(&args, strings.format("{}={}", kv.key, kv.value))
+    #push(&args, kv.key)
+    #push(&child_extra_env, kv)
   }
   if req.gpu_indices.len > 0 {
     #push(&args, "-e")
-    #push(&args, strings.format("CUDA_VISIBLE_DEVICES={}", req.gpu_indices))
+    #push(&args, "CUDA_VISIBLE_DEVICES")
+    #push(&child_extra_env, .{ key: "CUDA_VISIBLE_DEVICES", value: req.gpu_indices })
     #push(&args, "-e")
-    #push(&args, strings.format("NVIDIA_VISIBLE_DEVICES={}", req.gpu_indices))
+    #push(&args, "NVIDIA_VISIBLE_DEVICES")
+    #push(&child_extra_env, .{ key: "NVIDIA_VISIBLE_DEVICES", value: req.gpu_indices })
   }
   if req.gpu_mig.len > 0 {
     #push(&args, "-e")
-    #push(&args, strings.format("NVIDIA_MIG_CONFIG_DEVICES={}", req.gpu_mig))
+    #push(&args, "NVIDIA_MIG_CONFIG_DEVICES")
+    #push(&child_extra_env, .{ key: "NVIDIA_MIG_CONFIG_DEVICES", value: req.gpu_mig })
   }
   if req.gpus > 0 {
     if strings.ends_with(cli, "/podman") || cli == "podman" {
@@ -911,6 +1057,7 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   for dev in req.devices {
     if dev.len > 0 {
+      if !oci_is_safe_device(dev) { fail .InvalidInput }
       #push(&args, "--device")
       #push(&args, dev)
     }
@@ -919,6 +1066,7 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
     case vol.kind {
       "host" => {
         if vol.source.len > 0 && vol.mount.len > 0 {
+          if !oci_is_safe_path(vol.source) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           #push(&args, "-v")
           if vol.readonly {
             #push(&args, strings.format("{}:{}:ro", vol.source, vol.mount))
@@ -929,12 +1077,14 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
       }
       "persistent" => {
         if vol.name.len > 0 && vol.mount.len > 0 {
+          if !is_valid_object_name(vol.name) || !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           #push(&args, "-v")
           #push(&args, strings.format("{}:{}", vol.name, vol.mount))
         }
       }
       "ephemeral" => {
         if vol.mount.len > 0 {
+          if !oci_is_safe_path(vol.mount) { fail .InvalidInput }
           #push(&args, "--tmpfs")
           if vol.size_bytes > 0 {
             #push(&args, strings.format("{}:size={}", vol.mount, vol.size_bytes))
@@ -948,6 +1098,7 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   // After the volumes, so a file inside a volume's directory is mounted on top of it.
   for m in req.files {
+    if !oci_is_safe_path(m.source) || !oci_is_safe_path(m.target) { fail .InvalidInput }
     #push(&args, "-v")
     #push(&args, strings.format("{}:{}:ro", m.source, m.target))
   }
@@ -956,10 +1107,11 @@ fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
     #push(&args, c)
   }
 
+  child_env := build_child_env(child_extra_env[..])
   cap := try process.capture_text(
     cli,
     args[..],
-    .{ environment: inherit_base_env(), group: true },
+    .{ environment: child_env, group: true },
     .{ timeout: 120 * time.Second, output_limit: 65536, error_limit: 65536 },
   )
   if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {

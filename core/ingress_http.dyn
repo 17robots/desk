@@ -6,7 +6,10 @@ use "core/io"
 use "core/parse"
 use "heap/strings"
 use "std/net"
+use "std/net/http"
+use "std/net/socket"
 use "std/sync"
+use "std/time"
 
 fn ascii_contains_icase(hay: str, needle: str) bool {
   if needle.len == 0 { return true }
@@ -38,6 +41,12 @@ fn write_http_response_ka(conn: *net.Connection, status: u16, reason: str, ctype
 
 fn write_http_response(conn: *net.Connection, status: u16, reason: str, ctype: str, body: str) in region {
   write_http_response_ka(conn, status, reason, ctype, body, false)
+}
+
+fn write_503_capacity_and_close(client: *net.Connection) {
+  socket.send_timeout(client.descriptor, 200 * time.Millisecond) catch {}
+  write_all_conn(client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 33\r\nConnection: close\r\n\r\ndesk ingress: server at capacity\n") catch {}
+  net.connection_close(client)
 }
 
 const IngressRecvBufSize: usize = 65536
@@ -113,44 +122,99 @@ struct ParsedRawHttpReq {
   hdr_end: usize,
 }
 
-// Tracks sliding 5-byte window for HTTP/1.1 chunked body terminator (`0\r\n\r\n` or `\r\n0\r\n\r\n`).
+// RFC 9112 state-machine HTTP/1.1 chunked body parser: parses hex chunk sizes,
+// optional `;ext`, exact countdown of chunk payload bytes + `\r\n`, and optional
+// trailer lines terminated by `\r\n`.
 struct ChunkTailMatcher {
-  tail: [7]u8,
-  len: usize,
-  total: usize,
+  reader: http.ChunkReader,
+  failed: bool,
 }
 
 fn chunk_tail_feed_at(m: *ChunkTailMatcher, data: []const u8, consumed_out: *usize) bool {
-  for i in 0..data.len {
-    b := data[i]
-    m.total += 1
-    if m.len < 7 {
-      m.tail[m.len] = b
-      m.len += 1
-    } else {
-      for k in 0..6 { m.tail[k] = m.tail[k + 1] }
-      m.tail[6] = b
-    }
-    if m.total == 5 && m.len >= 5 {
-      if m.tail[0] == '0' && m.tail[1] == '\r' && m.tail[2] == '\n' && m.tail[3] == '\r' && m.tail[4] == '\n' {
-        consumed_out.* = i + 1
-        return true
-      }
-    }
-    if m.len == 7 {
-      if m.tail[0] == '\r' && m.tail[1] == '\n' && m.tail[2] == '0' && m.tail[3] == '\r' && m.tail[4] == '\n' && m.tail[5] == '\r' && m.tail[6] == '\n' {
-        consumed_out.* = i + 1
-        return true
-      }
-    }
+  if m.failed {
+    consumed_out.* = 0
+    return false
   }
-  consumed_out.* = data.len
+  pos: usize = 0
+  for pos < data.len {
+    step := http.chunk_step(&m.reader, data[pos..]) catch {
+      m.failed = true
+      consumed_out.* = pos
+      return false
+    }
+    pos += step.consumed
+    if step.ended {
+      consumed_out.* = pos
+      return true
+    }
+    if step.consumed == 0 { break }
+  }
+  consumed_out.* = pos
   return false
 }
 
 fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
   used: usize = 0
   return chunk_tail_feed_at(m, data, &used)
+}
+
+fn is_http_token_byte(b: u8) bool {
+  if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { return true }
+  return b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+fn has_bad_http_ctl(s: []const u8, allow_tab: bool) bool {
+  for b in s {
+    if b == 0x7f { return true }
+    if b < 0x20 && !(allow_tab && b == '\t') { return true }
+  }
+  return false
+}
+
+fn trim_http_ows(s: str) str {
+  start: usize = 0
+  for start < s.len && (s[start] == ' ' || s[start] == '\t') { start += 1 }
+  end := s.len
+  for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') { end -= 1 }
+  return s[start..end]
+}
+
+fn has_http_token_icase(val: str, want: str) bool {
+  pos: usize = 0
+  for pos < val.len {
+    end := pos
+    for end < val.len && val[end] != ',' { end += 1 }
+    tok := trim_http_ows(val[pos..end])
+    if tok.len == want.len && strings.equal_ascii_fold(tok, want) { return true }
+    pos = if end < val.len { end + 1 } else { val.len }
+  }
+  return false
+}
+
+fn parse_strict_content_length(val: str, out: *usize) bool {
+  if val.len == 0 { return false }
+  for b in val {
+    if b < '0' || b > '9' { return false }
+  }
+  parsed := parse.value<usize>(val) catch { return false }
+  out.* = parsed
+  return true
+}
+
+fn is_valid_single_chunked_te(val: str) bool {
+  if val.len == 0 { return false }
+  count: usize = 0
+  pos: usize = 0
+  for pos < val.len {
+    end := pos
+    for end < val.len && val[end] != ',' { end += 1 }
+    tok := trim_http_ows(val[pos..end])
+    if tok.len == 0 { return false }
+    if count > 0 || !strings.equal_ascii_fold(tok, "chunked") { return false }
+    count += 1
+    pos = if end < val.len { end + 1 } else { val.len }
+  }
+  return count == 1
 }
 
 fn find_header_end(buf: []const u8) usize {
@@ -172,6 +236,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     line_end += 1
   }
   req_line := hdrs[..line_end]
+  if req_line.len == 0 || has_bad_http_ctl(req_line, false) { return .{ ok: false } }
   sp1: usize = req_line.len
   for i in 0..req_line.len {
     if req_line[i] == ' ' {
@@ -179,7 +244,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
       break
     }
   }
-  if sp1 >= req_line.len { return .{ ok: false } }
+  if sp1 == 0 || sp1 >= req_line.len { return .{ ok: false } }
   sp2: usize = req_line.len
   for i in (sp1 + 1)..req_line.len {
     if req_line[i] == ' ' {
@@ -187,9 +252,20 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
       break
     }
   }
-  if sp2 <= sp1 + 1 { return .{ ok: false } }
+  if sp2 <= sp1 + 1 || sp2 >= req_line.len { return .{ ok: false } }
   method := req_line[..sp1]
+  for b in method {
+    if !is_http_token_byte(b) { return .{ ok: false } }
+  }
   target := req_line[sp1 + 1..sp2]
+  for b in target {
+    if b == ' ' || b <= 0x20 || b == 0x7f { return .{ ok: false } }
+  }
+  version := req_line[sp2 + 1..]
+  is_http11 := version.len == 8 && bytes.equal(version, "HTTP/1.1")
+  is_http10 := version.len == 8 && bytes.equal(version, "HTTP/1.0")
+  if !is_http11 && !is_http10 { return .{ ok: false } }
+
   path := target
   for i in 0..target.len {
     if target[i] == '?' {
@@ -199,11 +275,12 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   }
 
   host: str = "localhost"
-  is_upgrade := false
-  is_chunked := false
+  has_host := false
+  has_upgrade_hdr := false
+  conn_upgrade := false
+  has_te := false
+  has_cl := false
   content_len: usize = 0
-  version := req_line[sp2 + 1..]
-  is_http10 := version.len >= 8 && bytes.equal_ascii_fold(version[..8], "HTTP/1.0")
   conn_close := is_http10
   conn_ka := false
 
@@ -216,6 +293,9 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     }
     line := hdrs[pos..le]
     pos = le + 2
+    if line.len == 0 { return .{ ok: false } }
+    // Reject obs-fold (leading whitespace on header line)
+    if line[0] == ' ' || line[0] == '\t' { return .{ ok: false } }
     colon: usize = line.len
     for i in 0..line.len {
       if line[i] == ':' {
@@ -223,25 +303,44 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
         break
       }
     }
-    if colon < line.len {
-      name := strings.trim(#cast(str, line[..colon]))
-      val := strings.trim(#cast(str, line[colon + 1..]))
-      if strings.equal_ascii_fold(name, "Host") {
-        host = val
-      } else if strings.equal_ascii_fold(name, "Upgrade") && val.len > 0 {
-        is_upgrade = true
-      } else if strings.equal_ascii_fold(name, "Connection") {
-        if ascii_contains_icase(val, "upgrade") { is_upgrade = true }
-        if ascii_contains_icase(val, "close") { conn_close = true }
-        if ascii_contains_icase(val, "keep-alive") { conn_ka = true }
-      } else if strings.equal_ascii_fold(name, "Transfer-Encoding") && ascii_contains_icase(val, "chunked") {
-        is_chunked = true
-      } else if strings.equal_ascii_fold(name, "Content-Length") {
-        content_len = parse.value<usize>(val) catch 0
+    if colon == 0 || colon >= line.len { return .{ ok: false } }
+    raw_name := line[..colon]
+    for b in raw_name {
+      if !is_http_token_byte(b) { return .{ ok: false } }
+    }
+    raw_val := line[colon + 1..]
+    if has_bad_http_ctl(raw_val, true) { return .{ ok: false } }
+    name := #cast(str, raw_name)
+    val := trim_http_ows(#cast(str, raw_val))
+    if strings.equal_ascii_fold(name, "Host") {
+      if has_host && !strings.equal_ascii_fold(host, val) { return .{ ok: false } }
+      for b in val {
+        if b == ' ' || b == '\t' { return .{ ok: false } }
       }
+      has_host = true
+      host = val
+    } else if strings.equal_ascii_fold(name, "Upgrade") && val.len > 0 {
+      has_upgrade_hdr = true
+    } else if strings.equal_ascii_fold(name, "Connection") {
+      if has_http_token_icase(val, "upgrade") { conn_upgrade = true }
+      if has_http_token_icase(val, "close") { conn_close = true }
+      if has_http_token_icase(val, "keep-alive") { conn_ka = true }
+    } else if strings.equal_ascii_fold(name, "Transfer-Encoding") {
+      if has_te || !is_valid_single_chunked_te(val) { return .{ ok: false } }
+      has_te = true
+    } else if strings.equal_ascii_fold(name, "Content-Length") {
+      cl: usize = 0
+      if !parse_strict_content_length(val, &cl) { return .{ ok: false } }
+      if has_cl && cl != content_len { return .{ ok: false } }
+      has_cl = true
+      content_len = cl
     }
   }
 
+  // RFC 9112 §6.3: reject messages containing both Transfer-Encoding and Content-Length.
+  if has_te && has_cl { return .{ ok: false } }
+
+  is_upgrade := has_upgrade_hdr && conn_upgrade
   return .{
     ok: true,
     method: #cast(str, method),
@@ -249,11 +348,33 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     path: #cast(str, path),
     host: host,
     is_upgrade: is_upgrade,
-    is_chunked: is_chunked,
+    is_chunked: has_te,
     keep_alive: !is_upgrade && (!conn_close || (is_http10 && conn_ka)),
     content_length: content_len,
     hdr_end: hdr_end,
   }
+}
+
+fn is_standard_hop_by_hop(name: str, is_upgrade: bool) bool {
+  if strings.equal_ascii_fold(name, "Keep-Alive") ||
+    strings.equal_ascii_fold(name, "Proxy-Connection") ||
+    strings.equal_ascii_fold(name, "Proxy-Authenticate") ||
+    strings.equal_ascii_fold(name, "Proxy-Authorization") ||
+    strings.equal_ascii_fold(name, "TE") ||
+    strings.equal_ascii_fold(name, "Trailers") {
+    return true
+  }
+  if !is_upgrade && (strings.equal_ascii_fold(name, "Connection") || strings.equal_ascii_fold(name, "Upgrade")) {
+    return true
+  }
+  return false
+}
+
+fn token_in_list_icase(list: []const str, name: str) bool {
+  for tok in list {
+    if tok.len == name.len && strings.equal_ascii_fold(tok, name) { return true }
+  }
+  return false
 }
 
 fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHttpReq, proto: str, keep_alive: bool) []const u8 in region {
@@ -266,6 +387,45 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
   }
   strings.push_bytes(&b, hdrs[..line_end])
   strings.push(&b, "\r\n")
+
+  // First pass: collect hop-by-hop header names nominated in any Connection header.
+  conn_tokens: [..]str
+  scan := line_end + 2
+  for scan < hdrs.len {
+    le := scan
+    for le + 1 < hdrs.len {
+      if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
+      le += 1
+    }
+    line := hdrs[scan..le]
+    scan = le + 2
+    if line.len == 0 { continue }
+    colon: usize = line.len
+    for i in 0..line.len {
+      if line[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    if colon < line.len {
+      name := trim_http_ows(#cast(str, line[..colon]))
+      if strings.equal_ascii_fold(name, "Connection") {
+        val := trim_http_ows(#cast(str, line[colon + 1..]))
+        tp: usize = 0
+        for tp < val.len {
+          te := tp
+          for te < val.len && val[te] != ',' { te += 1 }
+          tok := trim_http_ows(val[tp..te])
+          if tok.len > 0 && !strings.equal_ascii_fold(tok, "close") && !strings.equal_ascii_fold(tok, "keep-alive") {
+            if !parsed.is_upgrade || !strings.equal_ascii_fold(tok, "upgrade") {
+              #push(&conn_tokens, tok)
+            }
+          }
+          tp = if te < val.len { te + 1 } else { val.len }
+        }
+      }
+    }
+  }
 
   pos := line_end + 2
   for pos < hdrs.len {
@@ -285,8 +445,10 @@ fn build_forwarded_headers_proto_ka(raw: []const u8, parsed: *const ParsedRawHtt
       }
     }
     if colon < line.len {
-      name := strings.trim(#cast(str, line[..colon]))
-      if !parsed.is_upgrade && strings.equal_ascii_fold(name, "Connection") { continue }
+      name := trim_http_ows(#cast(str, line[..colon]))
+      if is_standard_hop_by_hop(name, parsed.is_upgrade) { continue }
+      if strings.equal_ascii_fold(name, "X-Forwarded-Proto") || strings.equal_ascii_fold(name, "X-Forwarded-Host") { continue }
+      if token_in_list_icase(conn_tokens[..], name) { continue }
     }
     strings.push_bytes(&b, line)
     strings.push(&b, "\r\n")
