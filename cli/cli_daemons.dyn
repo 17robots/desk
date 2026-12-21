@@ -65,43 +65,48 @@ fn is_valid_agent_node_name(name: str) bool {
   return true
 }
 
-fn cmd_dev(args: []str) i32 in region {
+fn cmd_dev(args: []str) i32 in region out {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: desk dev <cluster.dcf> [--with-infra] [--port PORT] [--state PATH]")
     return 2
   }
-  if has_flag(args, "--with-infra") {
-    if !core.pre_bootstrap_cluster_file(path, true, true) { return 1 }
+  // T0 boot region: pre-bootstrap, draw recipe builds, and initial parse exit before serving.
+  region boot(label: "dev.boot", limit: 16 * 1024 * 1024) {
+    if has_flag(args, "--with-infra") {
+      if !core.pre_bootstrap_cluster_file(path, true, true) { return 1 }
+    }
+    boot_loaded := core.load_cluster_file(path)
+    if !boot_loaded.ok && strings.contains(boot_loaded.error, "cannot read imported file") {
+      if !core.pre_bootstrap_cluster_file(path, true, true) { return 1 }
+      boot_loaded = core.load_cluster_file(path)
+    }
+    if !boot_loaded.ok {
+      console.eprintln("error: {}", boot_loaded.error)
+      return 1
+    }
+    if !core.build_cluster_draw_recipes(&boot_loaded.cluster, path) { return 1 }
   }
   loaded := core.load_cluster_file(path)
-  if !loaded.ok && strings.contains(loaded.error, "cannot read imported file") {
-    if !core.pre_bootstrap_cluster_file(path, true, true) { return 1 }
-    loaded = core.load_cluster_file(path)
-  }
-  if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
-    return 1
-  }
-  if !core.build_cluster_draw_recipes(&loaded.cluster, path) { return 1 }
-  loaded = core.load_cluster_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
   state_path := resolve_local_target_state(args, loaded.cluster.state_path)
-  store := core.open_sqlite_store(state_path) catch {
-    console.eprintln("error: cannot open state store '{}'", state_path)
-    return 1
-  }
-  defer core.close_store(&store)
+  region boot_reconcile(label: "dev.boot_reconcile", limit: 32 * 1024 * 1024) {
+    store := core.open_sqlite_store(state_path) catch {
+      console.eprintln("error: cannot open state store '{}'", state_path)
+      return 1
+    }
+    defer core.close_store(&store)
 
-  res := core.reconcile_cluster(&store, &loaded.cluster, strings.format("dev {}", path))
-  if !res.ok {
-    console.eprintln("dev apply failed: {}", res.error)
-    return 1
+    res := core.reconcile_cluster(&store, &loaded.cluster, strings.format("dev {}", path))
+    if !res.ok {
+      console.eprintln("dev apply failed: {}", res.error)
+      return 1
+    }
+    console.println("desk dev: cluster '{}' reconciled (rev {})", loaded.cluster.name, res.revision_id)
   }
-  console.println("desk dev: cluster '{}' reconciled (rev {})", loaded.cluster.name, res.revision_id)
 
   port := loaded.cluster.ingress_port
   if !parse_u16_flag(args, "--port", port, &port) { return 2 }
@@ -239,7 +244,7 @@ fn cmd_agent(args: []str) i32 in region {
   return 0
 }
 
-fn cmd_ingress(args: []str) i32 in region {
+fn cmd_ingress(args: []str) i32 in region out {
   tgt := resolve_target(args, "")
   if tgt.server.len == 0 {
     console.eprintln("usage: desk ingress --server URL --token TOK [--port 8080] [--tls-cert C --tls-key K] [--tls-dir DIR] [--http2] [--http3] [--trust-proxy] [--proxy-protocol] [--acme-auto] [--max-conns 4096] [--rate-limit RPS] [--interval MS]")
@@ -271,15 +276,20 @@ fn cmd_ingress(args: []str) i32 in region {
     has_acme = true
   }
   if acme_domain.len > 0 && (tls_cert.len == 0 || tls_key.len == 0) {
-    acme_res := core.acme_obtain_certificate(&acme_cfg)
-    if !acme_res.ok {
-      console.eprintln("error: ACME certificate provisioning failed: {}", acme_res.error)
-      return 1
-    }
-    tls_cert = acme_res.cert_path
-    tls_key = acme_res.key_path
-    if acme_res.reused {
-      console.println("desk acme: reusing cached certificate for '{}' -> {}", acme_domain, tls_cert)
+    // T0 boot region: ACME HTTP-01 provisioning scratch exits before long-lived ingress serving.
+    region boot_acme(label: "ingress.boot_acme", limit: 8 * 1024 * 1024) {
+      acme_res := core.acme_obtain_certificate(&acme_cfg)
+      if !acme_res.ok {
+        console.eprintln("error: ACME certificate provisioning failed: {}", acme_res.error)
+        return 1
+      }
+      in out {
+        tls_cert = #clone(acme_res.cert_path)
+        tls_key = #clone(acme_res.key_path)
+      }
+      if acme_res.reused {
+        console.println("desk acme: reusing cached certificate for '{}' -> {}", acme_domain, tls_cert)
+      }
     }
   }
   poll_ms: i64 = 1000

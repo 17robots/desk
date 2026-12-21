@@ -5,6 +5,7 @@
 use "core/io"
 use "core/parse"
 use slice_ops "core/slice"
+use "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
@@ -144,13 +145,11 @@ fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
   if hit {
     ptr := atomic.load_usize(&g_ca_roots_slice_ptr, atomic.Acquire)
     cnt := atomic.load_usize(&g_ca_roots_slice_len, atomic.Acquire)
-    if ptr != 0 && cnt > 0 {
-      return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt))
-    }
+    if ptr != 0 && cnt > 0 { return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt)) }
     return []
   }
   if !already_loaded && ca_path.len <= CaPathBufLen {
-    next := CachedCaRoots{}
+    next := CachedCaRoots{ mem: region(label: "agent.ca_roots", limit: 2 * 1024 * 1024) }
     ok := false
     in next.mem {
       empty_b: []u8
@@ -183,9 +182,7 @@ fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
     if installed {
       ptr := atomic.load_usize(&g_ca_roots_slice_ptr, atomic.Acquire)
       cnt := atomic.load_usize(&g_ca_roots_slice_len, atomic.Acquire)
-      if ptr != 0 && cnt > 0 {
-        return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt))
-      }
+      if ptr != 0 && cnt > 0 { return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt)) }
       return []
     }
     return clone_der_roots(next.roots)
@@ -420,14 +417,14 @@ struct AgentLogState {
 }
 
 nocopy struct AgentDesiredCache {
-  mem: region,
+  mem: region = region(label: "agent.desired_cache", limit: 16 * 1024 * 1024),
   initialized: bool,
   desired: []DesiredAssignment,
   dns_hosts: []KvPair,
 }
 
 nocopy struct AgentLogCache {
-  mem: region,
+  mem: region = region(label: "agent.log_cache", limit: 8 * 1024 * 1024),
   states: map[str]AgentLogState,
   keys: map[str]str,
 }
@@ -438,7 +435,7 @@ struct AgentProbeState {
 }
 
 nocopy struct AgentProbeCache {
-  mem: region,
+  mem: region = region(label: "agent.probe_cache", limit: 4 * 1024 * 1024),
   states: map[str]AgentProbeState,
   keys: map[str]str,
 }
@@ -567,16 +564,14 @@ fn assignment_env(store: *const StateStore, w: *const WorkloadSpec, d: *const De
   return merged_env[..]
 }
 
-// A cron run or remote `desk exec` the control plane sent: runs in its own worker thread so
-// heartbeats never stall. Finished slots are joined and reclaimed from the main agent thread
-// (never self-cleared on the worker thread) and semaphores are initialized once and reused.
+// A cron run or remote `desk exec` the control plane sent: ownership moves via
+// `sync.Channel<AgentCronJob>` + `#take` to a bounded pool of POSIX worker threads so heartbeats
+// never stall and every job's `mem: region` auto-releases (scrubbing tokens/secrets) on completion.
 const MaxAgentCronSlots: usize = 32
+const AgentCronWorkerCount: usize = 4
 
 nocopy struct AgentCronJob {
-  mem: region,
-  in_use: bool,
-  done: bool,
-  ready_init: bool,
+  mem: region = region(label: "agent.job", limit: 512 * 1024, zero_on_exit: true),
   is_exec: bool,
   server_url: str,
   node_token: str,
@@ -586,65 +581,18 @@ nocopy struct AgentCronJob {
   env: []KvPair,
   workdir: str,
   exec_inst: InstanceRecord,
-  thread: *posix.Thread,
-  ready: sync.Semaphore,
+}
+
+nocopy struct AgentJobPool {
+  mem: region,
+  ch: *sync.Channel<AgentCronJob>,
+  threads: []*posix.Thread,
 }
 
 g_agent_cron_lock: sync.Mutex
-g_agent_cron_slots: [MaxAgentCronSlots]AgentCronJob
-
-fn reclaim_finished_agent_cron_slots() {
-  for i in 0..MaxAgentCronSlots {
-    sync.lock(&g_agent_cron_lock)
-    if g_agent_cron_slots[i].in_use && g_agent_cron_slots[i].done {
-      // `done` is set as the final defer step after releasing `g_agent_cron_lock`,
-      // so the worker thread is already exiting and `posix.join` returns immediately.
-      in g_agent_cron_slots[i].mem {
-        if g_agent_cron_slots[i].thread != nil {
-          posix.join(g_agent_cron_slots[i].thread) catch {}
-        }
-      }
-      g_agent_cron_slots[i].thread = nil
-      g_agent_cron_slots[i].server_url = ""
-      g_agent_cron_slots[i].node_token = ""
-      g_agent_cron_slots[i].node_name = ""
-      g_agent_cron_slots[i].req_id = ""
-      g_agent_cron_slots[i].cmd = []
-      g_agent_cron_slots[i].env = []
-      g_agent_cron_slots[i].workdir = ""
-      g_agent_cron_slots[i].exec_inst = .{}
-      g_agent_cron_slots[i].is_exec = false
-      #clear(&g_agent_cron_slots[i].mem)
-      g_agent_cron_slots[i].done = false
-      g_agent_cron_slots[i].in_use = false
-    }
-    sync.unlock(&g_agent_cron_lock)
-  }
-}
-
-fn acquire_agent_cron_slot() *AgentCronJob {
-  reclaim_finished_agent_cron_slots()
-  sync.lock(&g_agent_cron_lock)
-  defer sync.unlock(&g_agent_cron_lock)
-  for i in 0..MaxAgentCronSlots {
-    if !g_agent_cron_slots[i].in_use {
-      g_agent_cron_slots[i].in_use = true
-      g_agent_cron_slots[i].done = false
-      if !g_agent_cron_slots[i].ready_init {
-        g_agent_cron_slots[i].ready = sync.semaphore(0)
-        g_agent_cron_slots[i].ready_init = true
-      }
-      return &g_agent_cron_slots[i]
-    }
-  }
-  return nil
-}
-
-fn mark_agent_cron_slot_done(job: *AgentCronJob) {
-  sync.lock(&g_agent_cron_lock)
-  job.done = true
-  sync.unlock(&g_agent_cron_lock)
-}
+g_agent_cron_cond: sync.Condition
+g_agent_cron_starting: bool = false
+g_agent_cron_pool: AgentJobPool
 
 fn report_exec_result(server_url: str, node_token: str, node_name: str, req_id: str, exit_code: i32, output: str) in region {
   res_path := strings.format("/api/v1/nodes/{}/exec_result", node_name)
@@ -657,10 +605,8 @@ fn report_exec_result(server_url: str, node_token: str, node_name: str, req_id: 
   _ = cp_request(server_url, node_token, "POST", res_path, res_body)
 }
 
-fn agent_cron_job_entry(job: *AgentCronJob) {
-  sync.semaphore_wait(&job.ready)
-  defer mark_agent_cron_slot_done(job)
-  region {
+fn agent_run_job(job: *AgentCronJob) {
+  region job_run(label: "agent.job_run", limit: 16 * 1024 * 1024) {
     if job.is_exec {
       exit_code: i32 = -1
       out_str: str = ""
@@ -699,15 +645,91 @@ fn agent_cron_job_entry(job: *AgentCronJob) {
   }
 }
 
-fn start_agent_exec_job(cfg: *const AgentConfig, inst: *const InstanceRecord, req_id: str, cmd: []const str) in region {
-  job := acquire_agent_cron_slot()
-  if job == nil {
-    report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent exec worker slots busy")
-    return
+fn agent_cron_worker_loop(ch: *sync.Channel<AgentCronJob>) {
+  for {
+    job := sync.receive(ch) catch { break }
+    agent_run_job(&job)
   }
-  job.is_exec = true
+}
+
+fn ensure_agent_job_workers_started() bool {
+  sync.lock(&g_agent_cron_lock)
+  for g_agent_cron_starting {
+    sync.condition_wait(&g_agent_cron_cond, &g_agent_cron_lock)
+  }
+  if g_agent_cron_pool.ch != nil {
+    sync.unlock(&g_agent_cron_lock)
+    return true
+  }
+  g_agent_cron_starting = true
+  sync.unlock(&g_agent_cron_lock)
+
+  next := AgentJobPool{ mem: region(label: "agent.job_pool", limit: 256 * 1024) }
   no_t: *posix.Thread = nil
-  job.thread = nil
+  started: usize = 0
+  in next.mem {
+    ch := sync.channel<AgentCronJob>(MaxAgentCronSlots)
+    next.threads = #alloc([]*posix.Thread, AgentCronWorkerCount)
+    for _ in 0..AgentCronWorkerCount {
+      th := posix.spawn<sync.Channel<AgentCronJob>>(agent_cron_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
+      if th != nil {
+        next.threads[started] = th
+        started += 1
+      }
+    }
+    if started > 0 {
+      next.ch = ch
+      next.threads = next.threads[..started]
+    } else {
+      next.threads = []
+      sync.close(ch)
+    }
+  }
+
+  sync.lock(&g_agent_cron_lock)
+  g_agent_cron_starting = false
+  if started > 0 {
+    g_agent_cron_pool = #take(&next)
+    sync.condition_broadcast(&g_agent_cron_cond)
+    sync.unlock(&g_agent_cron_lock)
+    return true
+  }
+  sync.condition_broadcast(&g_agent_cron_cond)
+  sync.unlock(&g_agent_cron_lock)
+  return false
+}
+
+// Closes the agent cron/exec job channel and joins all worker threads cleanly outside any lock.
+pub fn shutdown_agent_job_workers() {
+  pool_state := AgentJobPool{}
+  sync.lock(&g_agent_cron_lock)
+  for g_agent_cron_starting {
+    sync.condition_wait(&g_agent_cron_cond, &g_agent_cron_lock)
+  }
+  pool_state = #take(&g_agent_cron_pool)
+  sync.unlock(&g_agent_cron_lock)
+  if pool_state.ch != nil {
+    sync.close(pool_state.ch)
+  }
+  for th in pool_state.threads {
+    if th != nil {
+      posix.join(th) catch {}
+    }
+  }
+}
+
+fn enqueue_agent_job(job: *AgentCronJob) i32 {
+  // Returns: 1 = queued, 0 = queue full, -1 = no worker threads available (run inline).
+  if !ensure_agent_job_workers_started() { return -1 }
+  sync.lock(&g_agent_cron_lock)
+  defer sync.unlock(&g_agent_cron_lock)
+  if g_agent_cron_pool.ch == nil { return -1 }
+  sent := sync.try_send(g_agent_cron_pool.ch, #take(job)) catch false
+  return if sent { 1 } else { 0 }
+}
+
+fn start_agent_exec_job(cfg: *const AgentConfig, inst: *const InstanceRecord, req_id: str, cmd: []const str) in region {
+  job := AgentCronJob{ is_exec: true }
   in job.mem {
     job.cmd = #alloc([]str, cmd.len)
     for i in 0..cmd.len { job.cmd[i] = #clone(cmd[i]) }
@@ -726,14 +748,12 @@ fn start_agent_exec_job(cfg: *const AgentConfig, inst: *const InstanceRecord, re
       pid_start: inst.pid_start,
       log_path: #clone(inst.log_path),
     }
-    job.thread = posix.spawn<AgentCronJob>(agent_cron_job_entry, job, .{ stack_size: 256 * 1024 }) catch no_t
   }
-  if job.thread != nil {
-    sync.semaphore_post(&job.ready)
-  } else {
-    sync.semaphore_post(&job.ready)
-    agent_cron_job_entry(job)
-    reclaim_finished_agent_cron_slots()
+  st := enqueue_agent_job(&job)
+  if st == 0 {
+    report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent exec worker slots busy")
+  } else if st < 0 {
+    agent_run_job(&job)
   }
 }
 
@@ -797,14 +817,7 @@ fn start_agent_cron_job_with_insts(
     }
   }
   env := assignment_env(store, w_ptr, d)
-  job := acquire_agent_cron_slot()
-  if job == nil {
-    report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent cron worker slots busy")
-    return
-  }
-  job.is_exec = false
-  no_t: *posix.Thread = nil
-  job.thread = nil
+  job := AgentCronJob{ is_exec: false }
   in job.mem {
     job.cmd = #alloc([]str, cmd.len)
     for i in 0..cmd.len { job.cmd[i] = #clone(cmd[i]) }
@@ -815,14 +828,12 @@ fn start_agent_cron_job_with_insts(
     job.node_name = #clone(cfg.node_name)
     job.req_id = #clone(req_id)
     job.workdir = #clone(w_ptr.workdir)
-    job.thread = posix.spawn<AgentCronJob>(agent_cron_job_entry, job, .{ stack_size: 256 * 1024 }) catch no_t
   }
-  if job.thread != nil {
-    sync.semaphore_post(&job.ready)
-  } else {
-    sync.semaphore_post(&job.ready)
-    agent_cron_job_entry(job)
-    reclaim_finished_agent_cron_slots()
+  st := enqueue_agent_job(&job)
+  if st == 0 {
+    report_exec_result(cfg.server_url, cfg.node_token, cfg.node_name, req_id, -1, "agent cron worker slots busy")
+  } else if st < 0 {
+    agent_run_job(&job)
   }
 }
 
@@ -833,7 +844,6 @@ fn execute_pending_execs(
   local_insts: []const InstanceRecord,
   desired: []const DesiredAssignment,
 ) {
-  reclaim_finished_agent_cron_slots()
   pe := json.object_get(parsed, "pending_execs")
   if !json.is_array(pe) { return }
   item := pe.first
@@ -1508,9 +1518,32 @@ fn agent_reconcile_desired(
   }
 }
 
+fn agent_stop_requested(stop_flag: *atomic.AtomicU32) bool {
+  return stop_flag != nil && atomic.load_u32(stop_flag, atomic.Acquire) != 0
+}
+
+fn agent_sleep_stoppable(dur_ns: i64, stop_flag: *atomic.AtomicU32) bool {
+  if stop_flag == nil {
+    time.sleep(dur_ns)
+    return true
+  }
+  rem := dur_ns
+  for rem > 0 {
+    if agent_stop_requested(stop_flag) { return false }
+    chunk := if rem > 100 * time.Millisecond { 100 * time.Millisecond } else { rem }
+    time.sleep(chunk)
+    rem -= chunk
+  }
+  return !agent_stop_requested(stop_flag)
+}
+
 // Registers the worker node and runs the continuous reconciliation loop.
 pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
-  region key_mem {
+  try run_agent_stoppable(store, cfg, nil)
+}
+
+fn run_agent_stoppable(store: *StateStore, cfg: *const AgentConfig, stop_flag: *atomic.AtomicU32) !io.IoErr {
+  region agent_mem(label: "agent.root") {
     wg_tmp_dir := ""
     key_path := cfg.wg_key_path
     if key_path.len == 0 {
@@ -1526,7 +1559,9 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
       }
     }
     defer {
-      if wg_tmp_dir.len > 0 { fs.remove_tree_in(wg_tmp_dir) catch {} }
+      if wg_tmp_dir.len > 0 {
+        fs.remove_tree_in(wg_tmp_dir) catch {}
+      }
     }
     empty_kp := WgKeypair{}
     kp := ensure_node_wg_keypair(key_path) catch empty_kp
@@ -1534,9 +1569,13 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     gpu_total := cfg.gpu_total
     gpu_model := cfg.gpu_model
     if gpu_total <= 0 {
-      inv := detect_host_gpus()
-      gpu_total = inv.count
-      if gpu_model.len == 0 { gpu_model = inv.model }
+      region boot_gpu(label: "agent.boot_gpu", limit: 256 * 1024) {
+        inv := detect_host_gpus()
+        gpu_total = inv.count
+        if gpu_model.len == 0 {
+          in agent_mem { gpu_model = #clone(inv.model) }
+        }
+      }
     }
     reg_body := strings.format(
       "{{\"name\":{},\"address\":{},\"labels_dcf\":{},\"wg_pubkey\":{},\"cpu_total\":{},\"mem_total\":{},\"gpu_total\":{},\"gpu_model\":{}}}",
@@ -1552,7 +1591,8 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     acfg := cfg.*
     // Registration is retried with capped backoff until the server accepts it (it may not be up yet).
     // The agent never heartbeats before a successful registration.
-    reg := agent_register_until_ok(cfg, reg_body)
+    reg := agent_register_until_ok(cfg, reg_body, stop_flag)
+    if !reg.ok { return }
     acfg.node_token = reg.node_token
     overlay_ip := reg.overlay_ip
     pk_short := kp.public_key
@@ -1583,12 +1623,14 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
     }
     defer {
       http.pool_close(&cache.http_pool)
+      shutdown_agent_job_workers()
     }
     rereg_tok_buf: [256]u8
-    for {
-      region tick_mem {
+    for !agent_stop_requested(stop_flag) {
+      region tick_mem(label: "agent.tick", limit: 32 * 1024 * 1024) {
         agent_tick_cached(store, &acfg, &cache) catch {}
       }
+      if agent_stop_requested(stop_flag) { break }
       if cache.reregister {
         // The server rejected this node's credential (e.g. it was restarted with a new token or a
         // fresh state): join again and continue with the new credential.
@@ -1600,13 +1642,15 @@ pub fn run_agent(store: *StateStore, cfg: *const AgentConfig) !io.IoErr {
         agent_reset_probe_states(&cache)
         http.pool_close(&cache.http_pool)
         console.eprintln("desk agent [{}]: heartbeat was rejected; registering again", cfg.node_name)
-        region rereg_mem {
-          rr := agent_register_until_ok(cfg, reg_body)
+        region rereg_mem(label: "agent.reregister", limit: 2 * 1024 * 1024) {
+          rr := agent_register_until_ok(cfg, reg_body, stop_flag)
+          if !rr.ok { break }
           tn := copy_str_to_buf(rereg_tok_buf[..], rr.node_token)
           acfg.node_token = #cast(str, rereg_tok_buf[..tn])
         }
+        if agent_stop_requested(stop_flag) { break }
       }
-      time.sleep(interval_ns)
+      if !agent_sleep_stoppable(interval_ns, stop_flag) { break }
     }
   }
 }
@@ -1645,14 +1689,15 @@ pub fn agent_register_backoff_ms(attempt: u32) i64 {
   return ms
 }
 
-fn agent_register_until_ok(cfg: *const AgentConfig, reg_body: str) AgentRegistration in region {
+fn agent_register_until_ok(cfg: *const AgentConfig, reg_body: str, stop_flag: *atomic.AtomicU32) AgentRegistration in region {
   attempt: u32 = 0
-  for {
+  for !agent_stop_requested(stop_flag) {
     r := agent_register_once(cfg, reg_body)
     if r.ok { return r }
     wait_ms := agent_register_backoff_ms(attempt)
     console.eprintln("desk agent [{}]: failed to join {}: {} (retrying in {}s)", cfg.node_name, cfg.server_url, r.error, wait_ms / 1000)
-    time.sleep(wait_ms * time.Millisecond)
+    if !agent_sleep_stoppable(wait_ms * time.Millisecond, stop_flag) { break }
     if attempt < 16 { attempt += 1 }
   }
+  return .{ ok: false, error: "stopped" }
 }

@@ -27,102 +27,93 @@ fn pf_copy_loop(p: *PfPipe) {
   socket.shutdown(p.src.descriptor, socket.ShutdownBoth) catch {}
 }
 
-const MaxPfSlots: usize = 128
+const MaxPfQueue: usize = 128
+const PfWorkerCount: usize = 16
 
-nocopy struct PfConnCtx {
-  mem: region,
+nocopy struct PfConnJob {
+  mem: region = region(label: "pf.conn", limit: 256 * 1024),
   client: net.Connection,
   target_host: str,
   target_port: u16,
-  in_use: bool,
-  thread: *posix.Thread,
-  ready: sync.Semaphore,
 }
 
-g_pf_lock: sync.Mutex
-g_pf_slots: [MaxPfSlots]PfConnCtx
-
-fn acquire_pf_slot() *PfConnCtx {
-  sync.lock(&g_pf_lock)
-  defer sync.unlock(&g_pf_lock)
-  for i in 0..MaxPfSlots {
-    if !g_pf_slots[i].in_use {
-      g_pf_slots[i].in_use = true
-      return &g_pf_slots[i]
-    }
-  }
-  return nil
-}
-
-fn release_pf_slot(ctx: *PfConnCtx) {
-  sync.lock(&g_pf_lock)
-  ctx.target_host = ""
-  ctx.thread = nil
-  #clear(&ctx.mem)
-  ctx.in_use = false
-  sync.unlock(&g_pf_lock)
-}
-
-fn pf_handle_conn(ctx: *PfConnCtx) {
-  sync.semaphore_wait(&ctx.ready)
-  defer {
-    net.connection_close(&ctx.client)
-    release_pf_slot(ctx)
-  }
-  region {
-    upstream := connect_tcp_host_ipv4(ctx.target_host, ctx.target_port) catch {
-      console.eprintln("desk port-forward: failed to connect to {}:{}", ctx.target_host, ctx.target_port)
+fn pf_handle_job(job: *PfConnJob) {
+  defer net.connection_close(&job.client)
+  region pipe_mem(label: "pf.pipe", limit: 256 * 1024) {
+    upstream := connect_tcp_host_ipv4(job.target_host, job.target_port) catch {
+      console.eprintln("desk port-forward: failed to connect to {}:{}", job.target_host, job.target_port)
       return
     }
     defer net.connection_close(&upstream)
-    socket.receive_timeout(ctx.client.descriptor, PfIdleTimeoutNs) catch {}
-    socket.send_timeout(ctx.client.descriptor, PfSendTimeoutNs) catch {}
+    socket.receive_timeout(job.client.descriptor, PfIdleTimeoutNs) catch {}
+    socket.send_timeout(job.client.descriptor, PfSendTimeoutNs) catch {}
     socket.receive_timeout(upstream.descriptor, PfIdleTimeoutNs) catch {}
     socket.send_timeout(upstream.descriptor, PfSendTimeoutNs) catch {}
 
-    p1 := PfPipe{ src: &ctx.client, dst: &upstream }
-    p2 := PfPipe{ src: &upstream, dst: &ctx.client }
+    p1 := PfPipe{ src: &job.client, dst: &upstream }
+    p2 := PfPipe{ src: &upstream, dst: &job.client }
     no_t: *posix.Thread = nil
     th := posix.spawn<PfPipe>(pf_copy_loop, &p1, .{ stack_size: 256 * 1024 }) catch no_t
     if th == nil { return }
     pf_copy_loop(&p2)
-    socket.shutdown(ctx.client.descriptor, socket.ShutdownBoth) catch {}
+    socket.shutdown(job.client.descriptor, socket.ShutdownBoth) catch {}
     socket.shutdown(upstream.descriptor, socket.ShutdownBoth) catch {}
     posix.join(th) catch {}
   }
 }
 
-pub fn run_port_forward(local_port: u16, target_host: str, target_port: u16) !io.IoErr {
-  bind_addr := socket.ipv4(127, 0, 0, 1, local_port)
-  ln := try net.listen_tcp_ipv4(&bind_addr, 32)
-  defer net.listener_close(&ln)
-  console.println("Forwarding 127.0.0.1:{} -> {}:{} (Ctrl+C to stop)...", local_port, target_host, target_port)
+fn pf_worker_loop(ch: *sync.Channel<PfConnJob>) {
   for {
-    client := net.listener_accept(&ln) catch {
-      time.sleep(10 * time.Millisecond)
-      continue
-    }
-    ctx := acquire_pf_slot()
-    if ctx == nil {
-      console.eprintln("desk port-forward: max concurrent connections ({}) reached; dropping client", MaxPfSlots)
-      net.connection_close(&client)
-      continue
-    }
-    ctx.client = client
-    ctx.target_port = target_port
-    ctx.ready = sync.semaphore(0)
+    job := sync.receive(ch) catch { break }
+    pf_handle_job(&job)
+  }
+}
+
+pub fn run_port_forward(local_port: u16, target_host: str, target_port: u16) !io.IoErr {
+  region pf_mem(label: "pf.root", limit: 4 * 1024 * 1024) {
+    bind_addr := socket.ipv4(127, 0, 0, 1, local_port)
+    ln := try net.listen_tcp_ipv4(&bind_addr, 32)
+    defer net.listener_close(&ln)
+
+    ch := sync.channel<PfConnJob>(MaxPfQueue)
+    threads := #alloc([]*posix.Thread, PfWorkerCount)
+    started: usize = 0
     no_t: *posix.Thread = nil
-    ctx.thread = nil
-    in ctx.mem {
-      ctx.target_host = #clone(target_host)
-      ctx.thread = posix.spawn<PfConnCtx>(pf_handle_conn, ctx, .{ stack_size: 256 * 1024 }) catch no_t
+    for _ in 0..PfWorkerCount {
+      th := posix.spawn<sync.Channel<PfConnJob>>(pf_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
+      if th != nil {
+        threads[started] = th
+        started += 1
+      }
     }
-    if ctx.thread != nil {
-      detach_posix_thread(ctx.thread)
-      sync.semaphore_post(&ctx.ready)
-    } else {
-      net.connection_close(&ctx.client)
-      release_pf_slot(ctx)
+    defer {
+      sync.close(ch)
+      for i in 0..started {
+        posix.join(threads[i]) catch {}
+      }
+    }
+    if started == 0 {
+      console.eprintln("desk port-forward: failed to start worker threads")
+      fail .InvalidInput
+    }
+
+    console.println("Forwarding 127.0.0.1:{} -> {}:{} (Ctrl+C to stop)...", local_port, target_host, target_port)
+    for {
+      client := net.listener_accept(&ln) catch {
+        time.sleep(10 * time.Millisecond)
+        continue
+      }
+      if sync.channel_count(ch) >= MaxPfQueue {
+        console.eprintln("desk port-forward: max concurrent connections ({}) reached; dropping client", MaxPfQueue)
+        net.connection_close(&client)
+        continue
+      }
+      job := PfConnJob{ client: client, target_port: target_port }
+      in job.mem {
+        job.target_host = #clone(target_host)
+      }
+      // Single producer on `ch`: `channel_count < MaxPfQueue` guarantees `try_send` succeeds.
+      _ = sync.try_send(ch, #take(&job)) catch false
     }
   }
 }

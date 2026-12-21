@@ -381,7 +381,14 @@ fn cp_pull_live_metrics(cp: *ControlPlane) in region {
   need_rebuild := false
 
   // Fast path: update matching entries in-place under metrics_lock with zero allocations.
+  // Slow path: claim exclusive `metrics_busy` under the same lock acquisition and rebuild once.
+  snap_gen: u64 = 0
+  snap_n: usize = 0
+  snap_bytes: usize = 0
   sync.lock(&cp.metrics_lock)
+  for cp.metrics_busy {
+    sync.condition_wait(&cp.metrics_cond, &cp.metrics_lock)
+  }
   for ri in 0..pulled.rows.len {
     r := &pulled.rows[ri]
     idx := cp.metrics_cache.index[r.instance_id] catch cp.metrics_cache.items.len
@@ -420,110 +427,96 @@ fn cp_pull_live_metrics(cp: *ControlPlane) in region {
     }
     need_rebuild = true
   }
+  if need_rebuild {
+    cp.metrics_busy = true
+    snap_gen = cp.metrics_cache.gen
+    snap_n = cp.metrics_cache.items.len
+    snap_bytes = metrics_cache_measure_bytes_locked(cp)
+  }
   sync.unlock(&cp.metrics_lock)
 
   if need_rebuild {
-    // Slow path: insert new entries or grow log buffers outside metrics_lock via CoW.
-    for _ in 0..8 {
-      swapped := false
-      old := CpMetricsCache{}
-      cand_n := push_n
-      region scratch {
-        snap_gen: u64 = 0
-        snap_ok := false
-        snap := snapshot_metrics_cache_checked(cp, &snap_gen, &snap_ok)
-        if !snap_ok { continue }
-        next := CpMetricsCache{ gen: snap_gen + 1 }
-        in next.mem {
-          #reserve(&next.items, snap.len + pulled.rows.len)
-          #reserve(&next.index, snap.len + pulled.rows.len)
-          for i in 0..snap.len {
-            metrics_cache_push_cloned(&next, &snap[i])
-          }
-          secondary_dirty := false
-          for ri in 0..pulled.rows.len {
-            if handled[ri] { continue }
-            r := &pulled.rows[ri]
-            idx := next.index[r.instance_id] catch next.items.len
-            if idx < next.items.len {
-              if next.items[idx].updated_at >= r.updated_at { continue }
-              if next.items[idx].node_name != r.node_name {
-                next.items[idx].node_name = #clone(r.node_name)
-                secondary_dirty = true
-              }
-              if next.items[idx].namespace != r.namespace {
-                next.items[idx].namespace = #clone(r.namespace)
-                secondary_dirty = true
-              }
-              if next.items[idx].workload != r.workload {
-                next.items[idx].workload = #clone(r.workload)
-                secondary_dirty = true
-              }
-              next.items[idx].cpu_pct = r.cpu_pct
-              next.items[idx].mem_mib = r.mem_mib
-              if r.log_tail.len > 0 && next.items[idx].log_tail != r.log_tail {
-                d := compute_log_delta(next.items[idx].log_tail, r.log_tail)
-                if d.delta.len > 0 && cand_n < pushes.len {
-                  pushes[cand_n] = .{
-                    ns: r.namespace,
-                    wl: r.workload,
-                    iid: r.instance_id,
-                    node: r.node_name,
-                    delta: d.delta,
-                    reset: d.reset,
-                    offset: next.items[idx].log_offset + d.delta.len,
-                  }
-                  cand_n += 1
+    region scratch(label: "cp.metrics_ha_pull", limit: 32 * 1024 * 1024) {
+      snap := metrics_snapshot_frozen(cp, snap_n, snap_bytes)
+      next := CpMetricsCache{ gen: snap_gen + 1 }
+      in next.mem {
+        #reserve(&next.items, snap.len + pulled.rows.len)
+        #reserve(&next.index, snap.len + pulled.rows.len)
+        for i in 0..snap.len {
+          metrics_cache_push_cloned(&next, &snap[i])
+        }
+        secondary_dirty := false
+        for ri in 0..pulled.rows.len {
+          if handled[ri] { continue }
+          r := &pulled.rows[ri]
+          idx := next.index[r.instance_id] catch next.items.len
+          if idx < next.items.len {
+            if next.items[idx].updated_at >= r.updated_at { continue }
+            if next.items[idx].node_name != r.node_name {
+              next.items[idx].node_name = #clone(r.node_name)
+              secondary_dirty = true
+            }
+            if next.items[idx].namespace != r.namespace {
+              next.items[idx].namespace = #clone(r.namespace)
+              secondary_dirty = true
+            }
+            if next.items[idx].workload != r.workload {
+              next.items[idx].workload = #clone(r.workload)
+              secondary_dirty = true
+            }
+            next.items[idx].cpu_pct = r.cpu_pct
+            next.items[idx].mem_mib = r.mem_mib
+            if r.log_tail.len > 0 && next.items[idx].log_tail != r.log_tail {
+              d := compute_log_delta(next.items[idx].log_tail, r.log_tail)
+              if d.delta.len > 0 && push_n < pushes.len {
+                pushes[push_n] = .{
+                  ns: r.namespace,
+                  wl: r.workload,
+                  iid: r.instance_id,
+                  node: r.node_name,
+                  delta: d.delta,
+                  reset: d.reset,
+                  offset: next.items[idx].log_offset + d.delta.len,
                 }
-                live_metric_set_log(&next.items[idx], r.log_tail)
-                next.items[idx].log_offset += d.delta.len
+                push_n += 1
               }
-              next.items[idx].updated_at = r.updated_at
-              next.items[idx].log_dirty = false
-              continue
+              live_metric_set_log(&next.items[idx], r.log_tail)
+              next.items[idx].log_offset += d.delta.len
             }
-            entry := LiveMetric{
-              instance_id: r.instance_id,
-              node_name: r.node_name,
-              namespace: r.namespace,
-              workload: r.workload,
-              cpu_pct: r.cpu_pct,
-              mem_mib: r.mem_mib,
-              log_tail: r.log_tail,
-              log_offset: r.log_tail.len,
-              updated_at: r.updated_at,
-            }
-            metrics_cache_push_cloned(&next, &entry)
-            if r.log_tail.len > 0 && cand_n < pushes.len {
-              pushes[cand_n] = .{
-                ns: r.namespace,
-                wl: r.workload,
-                iid: r.instance_id,
-                node: r.node_name,
-                delta: r.log_tail,
-                reset: true,
-                offset: r.log_tail.len,
-              }
-              cand_n += 1
-            }
+            next.items[idx].updated_at = r.updated_at
+            next.items[idx].log_dirty = false
+            continue
           }
-          if secondary_dirty {
-            metrics_cache_rebuild_secondary_indexes(&next)
+          entry := LiveMetric{
+            instance_id: r.instance_id,
+            node_name: r.node_name,
+            namespace: r.namespace,
+            workload: r.workload,
+            cpu_pct: r.cpu_pct,
+            mem_mib: r.mem_mib,
+            log_tail: r.log_tail,
+            log_offset: r.log_tail.len,
+            updated_at: r.updated_at,
+          }
+          metrics_cache_push_cloned(&next, &entry)
+          if r.log_tail.len > 0 && push_n < pushes.len {
+            pushes[push_n] = .{
+              ns: r.namespace,
+              wl: r.workload,
+              iid: r.instance_id,
+              node: r.node_name,
+              delta: r.log_tail,
+              reset: true,
+              offset: r.log_tail.len,
+            }
+            push_n += 1
           }
         }
-        sync.lock(&cp.metrics_lock)
-        if cp.metrics_cache.gen == snap_gen {
-          old = #take(&cp.metrics_cache)
-          cp.metrics_cache = #take(&next)
-          swapped = true
+        if secondary_dirty {
+          metrics_cache_rebuild_secondary_indexes(&next)
         }
-        sync.unlock(&cp.metrics_lock)
       }
-      _ = &old
-      if swapped {
-        push_n = cand_n
-        break
-      }
+      metrics_commit_swap(cp, &next)
     }
   }
 

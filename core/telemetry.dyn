@@ -16,7 +16,7 @@ use "std/time"
 const WebhookQueueCap: usize = 64
 
 nocopy struct WebhookEntry {
-  mem: region,
+  mem: region = region(label: "telemetry.webhook", limit: 256 * 1024, zero_on_exit: true),
   url: str,
   auth_header: str,
   payload: str,
@@ -27,27 +27,21 @@ nocopy struct TelemetryHttpClient {
   roots_mem: region,
 }
 
-struct WebhookWorkerArg {
-  unused: u8,
-}
-
-nocopy struct WebhookWorkerHolder {
+nocopy struct WebhookWorkerState {
   mem: region,
+  ch: *sync.Channel<WebhookEntry>,
   thread: *posix.Thread,
 }
 
 g_wh_lock: sync.Mutex
 g_wh_cond: sync.Condition
-g_wh_ring: [WebhookQueueCap]WebhookEntry
-g_wh_head: usize = 0
-g_wh_tail: usize = 0
-g_wh_count: usize = 0
 g_wh_dropped: u64 = 0
-g_wh_worker_started: bool = false
 g_wh_worker_starting: bool = false
-g_wh_worker_holder: WebhookWorkerHolder
+g_wh_worker: WebhookWorkerState
 
 g_otlp_lock: sync.Mutex
+g_otlp_cond: sync.Condition
+g_otlp_busy: bool = false
 g_otlp_client: TelemetryHttpClient
 g_otlp_inited: bool = false
 
@@ -92,7 +86,7 @@ fn telemetry_http_post_pooled(client: *TelemetryHttpClient, url: str, auth_heade
       _ = http.pool_load_system_roots(&client.pool) catch {}
     }
   }
-  region req_mem {
+  region req_mem(label: "telemetry.http", limit: 2 * 1024 * 1024) {
     hdrs: [2]http.Header
     n_hdrs: usize = 1
     hdrs[0] = .{ name: "Content-Type", value: "application/json" }
@@ -108,22 +102,78 @@ fn telemetry_http_post_pooled(client: *TelemetryHttpClient, url: str, auth_heade
   }
 }
 
-fn webhook_worker_loop(_arg: *WebhookWorkerArg) {
-  client: TelemetryHttpClient
+fn telemetry_deliver_webhook(client: *TelemetryHttpClient, entry: *WebhookEntry) {
+  _ = telemetry_http_post_pooled(client, entry.url, entry.auth_header, entry.payload)
+}
+
+fn webhook_worker_loop(ch: *sync.Channel<WebhookEntry>) {
+  client := TelemetryHttpClient{ roots_mem: region(label: "telemetry.roots", limit: 2 * 1024 * 1024) }
   client.pool.tls_insecure_skip_verify = false
   client.pool.timeout_ns = 10 * time.Second
+  defer http.pool_close(&client.pool)
   for {
-    entry := WebhookEntry{}
-    sync.lock(&g_wh_lock)
-    for g_wh_count == 0 {
-      sync.condition_wait(&g_wh_cond, &g_wh_lock)
-    }
-    entry = #take(&g_wh_ring[g_wh_head])
-    g_wh_head = (g_wh_head + 1) % WebhookQueueCap
-    g_wh_count -= 1
-    sync.unlock(&g_wh_lock)
+    entry := sync.receive(ch) catch { break }
+    telemetry_deliver_webhook(&client, &entry)
+  }
+}
 
-    _ = telemetry_http_post_pooled(&client, entry.url, entry.auth_header, entry.payload)
+fn ensure_webhook_worker_started() bool {
+  sync.lock(&g_wh_lock)
+  for g_wh_worker_starting {
+    sync.condition_wait(&g_wh_cond, &g_wh_lock)
+  }
+  if g_wh_worker.ch != nil {
+    sync.unlock(&g_wh_lock)
+    return true
+  }
+  g_wh_worker_starting = true
+  sync.unlock(&g_wh_lock)
+
+  next := WebhookWorkerState{ mem: region(label: "telemetry.worker", limit: 256 * 1024) }
+  no_t: *posix.Thread = nil
+  spawned := false
+  in next.mem {
+    ch := sync.channel<WebhookEntry>(WebhookQueueCap)
+    th := posix.spawn<sync.Channel<WebhookEntry>>(webhook_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
+    if th != nil {
+      next.ch = ch
+      next.thread = th
+      spawned = true
+    } else {
+      sync.close(ch)
+    }
+  }
+
+  sync.lock(&g_wh_lock)
+  g_wh_worker_starting = false
+  if spawned {
+    g_wh_worker = #take(&next)
+    sync.condition_broadcast(&g_wh_cond)
+    sync.unlock(&g_wh_lock)
+    return true
+  }
+  g_wh_dropped += 1
+  dropped := g_wh_dropped
+  sync.condition_broadcast(&g_wh_cond)
+  sync.unlock(&g_wh_lock)
+  console.eprintln("desk telemetry: failed to spawn webhook worker (dropped={})", dropped)
+  return false
+}
+
+// Closes the webhook channel and joins the background worker thread after all producers stop.
+pub fn shutdown_webhook_worker() {
+  worker := WebhookWorkerState{}
+  sync.lock(&g_wh_lock)
+  for g_wh_worker_starting {
+    sync.condition_wait(&g_wh_cond, &g_wh_lock)
+  }
+  worker = #take(&g_wh_worker)
+  sync.unlock(&g_wh_lock)
+  if worker.ch != nil {
+    sync.close(worker.ch)
+  }
+  if worker.thread != nil {
+    posix.join(worker.thread) catch {}
   }
 }
 
@@ -138,41 +188,7 @@ fn enqueue_webhook(url: str, raw_auth: str, payload: str) {
   }
   auth := strings.trim(raw_auth)
 
-  need_spawn := false
-  sync.lock(&g_wh_lock)
-  if !g_wh_worker_started && !g_wh_worker_starting {
-    g_wh_worker_starting = true
-    need_spawn = true
-  }
-  sync.unlock(&g_wh_lock)
-
-  if need_spawn {
-    next_holder := WebhookWorkerHolder{}
-    no_t: *posix.Thread = nil
-    no_arg: *WebhookWorkerArg = nil
-    spawned := false
-    in next_holder.mem {
-      th := posix.spawn<WebhookWorkerArg>(webhook_worker_loop, no_arg, .{ stack_size: 256 * 1024 }) catch no_t
-      if th != nil {
-        detach_posix_thread(th)
-        next_holder.thread = th
-        spawned = true
-      }
-    }
-    sync.lock(&g_wh_lock)
-    g_wh_worker_starting = false
-    if spawned {
-      g_wh_worker_holder = #take(&next_holder)
-      g_wh_worker_started = true
-      sync.unlock(&g_wh_lock)
-    } else {
-      g_wh_dropped += 1
-      dropped := g_wh_dropped
-      sync.unlock(&g_wh_lock)
-      console.eprintln("desk telemetry: failed to spawn webhook worker (dropped={})", dropped)
-      return
-    }
-  }
+  if !ensure_webhook_worker_started() { return }
 
   entry := WebhookEntry{}
   in entry.mem {
@@ -181,21 +197,19 @@ fn enqueue_webhook(url: str, raw_auth: str, payload: str) {
     entry.payload = #clone(payload)
   }
 
-  old := WebhookEntry{}
   full_dropped: u64 = 0
   sync.lock(&g_wh_lock)
-  if g_wh_count >= WebhookQueueCap {
+  if g_wh_worker.ch != nil {
+    sent := sync.try_send(g_wh_worker.ch, #take(&entry)) catch false
+    if !sent {
+      g_wh_dropped += 1
+      full_dropped = g_wh_dropped
+    }
+  } else {
     g_wh_dropped += 1
     full_dropped = g_wh_dropped
-  } else {
-    old = #take(&g_wh_ring[g_wh_tail])
-    g_wh_ring[g_wh_tail] = #take(&entry)
-    g_wh_tail = (g_wh_tail + 1) % WebhookQueueCap
-    g_wh_count += 1
-    sync.condition_signal(&g_wh_cond)
   }
   sync.unlock(&g_wh_lock)
-  _ = &old
 
   if full_dropped > 0 && (full_dropped == 1 || (full_dropped % 64) == 0) {
     console.eprintln("desk telemetry: webhook queue full ({} event(s) dropped)", full_dropped)
@@ -222,7 +236,7 @@ pub fn dispatch_audit_webhook(
   entry_hash: str,
 ) {
   if webhook_url.len == 0 { return }
-  region scratch {
+  region scratch(label: "telemetry.audit_fmt", limit: 256 * 1024, zero_on_exit: true) {
     raw_auth := process.environment("DESK_AUDIT_WEBHOOK_AUTH") catch ""
     payload := strings.format(
       "{{\"source\":\"desk\",\"event_type\":\"audit\",\"subject\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"prev_hash\":{},\"entry_hash\":{}}}",
@@ -242,7 +256,7 @@ pub fn dispatch_audit_webhook(
 // Dispatches an operational alert (e.g. failed cron backup, secret rotation error) to a webhook URL
 // (`--alert-webhook` / `DESK_ALERT_WEBHOOK`, compatible with Discord, Slack, ntfy, and custom JSON receivers).
 pub fn dispatch_alert_webhook(webhook_url: str, severity: str, title: str, message: str) {
-  region scratch {
+  region scratch(label: "telemetry.alert_fmt", limit: 256 * 1024, zero_on_exit: true) {
     url := webhook_url
     if url.len == 0 {
       url = strings.trim(process.environment("DESK_ALERT_WEBHOOK") catch "")
@@ -322,12 +336,26 @@ pub fn push_otlp_metrics(
   }
   auth := strings.trim(raw_auth)
   payload := build_otlp_metrics_json(cluster_name, nodes_total, nodes_ready, assignments_total, assignments_healthy, revision_id)
+  // Check out the pooled OTLP client via `#take` so `g_otlp_lock` is never held across network I/O.
+  client := TelemetryHttpClient{}
   sync.lock(&g_otlp_lock)
-  defer sync.unlock(&g_otlp_lock)
+  for g_otlp_busy {
+    sync.condition_wait(&g_otlp_cond, &g_otlp_lock)
+  }
   if !g_otlp_inited {
+    g_otlp_client = TelemetryHttpClient{ roots_mem: region(label: "telemetry.otlp_roots", limit: 2 * 1024 * 1024) }
     g_otlp_client.pool.tls_insecure_skip_verify = false
     g_otlp_client.pool.timeout_ns = 10 * time.Second
     g_otlp_inited = true
   }
-  return telemetry_http_post_pooled(&g_otlp_client, url, auth, payload)
+  client = #take(&g_otlp_client)
+  g_otlp_busy = true
+  sync.unlock(&g_otlp_lock)
+  ok := telemetry_http_post_pooled(&client, url, auth, payload)
+  sync.lock(&g_otlp_lock)
+  g_otlp_client = #take(&client)
+  g_otlp_busy = false
+  sync.condition_signal(&g_otlp_cond)
+  sync.unlock(&g_otlp_lock)
+  return ok
 }

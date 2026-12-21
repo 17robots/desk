@@ -202,9 +202,7 @@ fn plan_waiting_placements_cached(
         }
       }
     }
-    if !has_waiting {
-      return own
-    }
+    if !has_waiting { return own }
     chg_map: map[str]str
     #reserve(&chg_map, changes.len)
     for c in changes[..] {
@@ -356,8 +354,16 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
   push_offset: u64 = 0
 
   // Fast path: update an existing entry in-place with zero allocations when its log buffer fits.
+  // Slow path: claim exclusive `metrics_busy` under the same lock acquisition, snapshot once
+  // without retries, rebuild into a fresh `CpMetricsCache` outside the lock, and swap via `#take`.
   handled := false
+  snap_gen: u64 = 0
+  snap_n: usize = 0
+  snap_bytes: usize = 0
   sync.lock(&cp.metrics_lock)
+  for cp.metrics_busy {
+    sync.condition_wait(&cp.metrics_cond, &cp.metrics_lock)
+  }
   idx := cp.metrics_cache.index[iid] catch cp.metrics_cache.items.len
   if idx < cp.metrics_cache.items.len {
     m := &cp.metrics_cache.items[idx]
@@ -380,97 +386,79 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
       handled = true
     }
   }
+  if !handled {
+    cp.metrics_busy = true
+    snap_gen = cp.metrics_cache.gen
+    snap_n = cp.metrics_cache.items.len
+    snap_bytes = metrics_cache_measure_bytes_locked(cp)
+  }
   sync.unlock(&cp.metrics_lock)
 
   if !handled {
-    // Slow path: brand-new instance or log_buf needs growth. Rebuild outside metrics_lock via CoW.
-    for _ in 0..8 {
-      swapped := false
-      old := CpMetricsCache{}
-      region scratch {
-        snap_gen: u64 = 0
-        snap_ok := false
-        snap := snapshot_metrics_cache_checked(cp, &snap_gen, &snap_ok)
-        if !snap_ok { continue }
-        next := CpMetricsCache{ gen: snap_gen + 1 }
-        found := false
-        cand_delta: str = ""
-        cand_reset := false
-        cand_offset: u64 = 0
-        in next.mem {
-          #reserve(&next.items, snap.len + 1)
-          #reserve(&next.index, snap.len + 1)
-          for i in 0..snap.len {
-            m := &snap[i]
-            if m.instance_id == iid {
-              found = true
-              lm := LiveMetric{
-                instance_id: #clone(m.instance_id),
-                node_name: #clone(node),
-                namespace: #clone(ns),
-                workload: #clone(wl),
-                cpu_pct: cpu,
-                mem_mib: mem_m,
-                log_offset: m.log_offset,
-                updated_at: now,
-                log_dirty: m.log_dirty,
-              }
-              if log_tail.len > 0 && m.log_tail != log_tail {
-                d := compute_log_delta(m.log_tail, log_tail)
-                if d.delta.len > 0 {
-                  cand_delta = d.delta
-                  cand_reset = d.reset
-                }
-                live_metric_set_log(&lm, log_tail)
-                lm.log_offset += d.delta.len
-                lm.log_dirty = true
-                if cand_delta.len > 0 { cand_offset = lm.log_offset }
-              } else {
-                live_metric_set_log(&lm, m.log_tail)
-              }
-              new_i := next.items.len
-              #push(&next.items, lm)
-              metrics_cache_index_entry(&next, new_i)
-            } else {
-              metrics_cache_push_cloned(&next, m)
-            }
-          }
-          if !found {
-            entry := LiveMetric{
-              instance_id: iid,
-              node_name: node,
-              namespace: ns,
-              workload: wl,
+    region scratch(label: "cp.metrics_upsert", limit: 32 * 1024 * 1024) {
+      snap := metrics_snapshot_frozen(cp, snap_n, snap_bytes)
+      next := CpMetricsCache{ gen: snap_gen + 1 }
+      found := false
+      in next.mem {
+        #reserve(&next.items, snap.len + 1)
+        #reserve(&next.index, snap.len + 1)
+        for i in 0..snap.len {
+          m := &snap[i]
+          if m.instance_id == iid {
+            found = true
+            lm := LiveMetric{
+              instance_id: #clone(m.instance_id),
+              node_name: #clone(node),
+              namespace: #clone(ns),
+              workload: #clone(wl),
               cpu_pct: cpu,
               mem_mib: mem_m,
-              log_tail: log_tail,
-              log_offset: log_tail.len,
+              log_offset: m.log_offset,
               updated_at: now,
-              log_dirty: log_tail.len > 0,
+              log_dirty: m.log_dirty,
             }
-            metrics_cache_push_cloned(&next, &entry)
-            if log_tail.len > 0 {
-              cand_delta = log_tail
-              cand_reset = true
-              cand_offset = log_tail.len
+            if log_tail.len > 0 && m.log_tail != log_tail {
+              d := compute_log_delta(m.log_tail, log_tail)
+              if d.delta.len > 0 {
+                push_delta = d.delta
+                push_reset = d.reset
+              }
+              live_metric_set_log(&lm, log_tail)
+              lm.log_offset += d.delta.len
+              lm.log_dirty = true
+              if push_delta.len > 0 { push_offset = lm.log_offset }
+            } else {
+              live_metric_set_log(&lm, m.log_tail)
             }
+            new_i := next.items.len
+            #push(&next.items, lm)
+            metrics_cache_index_entry(&next, new_i)
+          } else {
+            metrics_cache_push_cloned(&next, m)
           }
         }
-        sync.lock(&cp.metrics_lock)
-        if cp.metrics_cache.gen == snap_gen {
-          old = #take(&cp.metrics_cache)
-          cp.metrics_cache = #take(&next)
-          swapped = true
-        }
-        sync.unlock(&cp.metrics_lock)
-        if swapped {
-          push_delta = cand_delta
-          push_reset = cand_reset
-          push_offset = cand_offset
+        if !found {
+          entry := LiveMetric{
+            instance_id: iid,
+            node_name: node,
+            namespace: ns,
+            workload: wl,
+            cpu_pct: cpu,
+            mem_mib: mem_m,
+            log_tail: log_tail,
+            log_offset: log_tail.len,
+            updated_at: now,
+            log_dirty: log_tail.len > 0,
+          }
+          metrics_cache_push_cloned(&next, &entry)
+          if log_tail.len > 0 {
+            push_delta = log_tail
+            push_reset = true
+            push_offset = log_tail.len
+          }
         }
       }
-      _ = &old
-      if swapped { break }
+      metrics_commit_swap(cp, &next)
     }
   }
 
@@ -480,7 +468,7 @@ fn upsert_live_metric(cp: *ControlPlane, iid: str, node: str, ns: str, wl: str, 
 }
 
 fn cp_list_nodes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region {
+  region req_mem(label: "cp.list_nodes", limit: 16 * 1024 * 1024) {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -574,7 +562,7 @@ fn node_is_valid_wg_pubkey(key: str) bool in region {
 }
 
 fn cp_register_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region {
+  region req_mem(label: "cp.register_node", limit: 16 * 1024 * 1024) {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -745,6 +733,9 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
     w_cnt: usize = 0
     rpos: usize = 0
     sync.lock(&cp.metrics_lock)
+    for cp.metrics_busy {
+      sync.condition_wait(&cp.metrics_cond, &cp.metrics_lock)
+    }
     // Verify capacity before mutating any `log_dirty` flag unless on the final attempt.
     if attempt < 3 {
       need_n: usize = 0
@@ -809,6 +800,9 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
   if ha_share_live_metrics(&cp.ha, reported[..written]) { return }
   // Not written: send the log tails again with the next heartbeat.
   sync.lock(&cp.metrics_lock)
+  for cp.metrics_busy {
+    sync.condition_wait(&cp.metrics_cond, &cp.metrics_lock)
+  }
   for r in reported[..written] {
     if r.log_tail.len == 0 { continue }
     idx := cp.metrics_cache.index[r.instance_id] catch cp.metrics_cache.items.len
@@ -818,7 +812,7 @@ fn ha_share_heartbeat(cp: *ControlPlane, node_name: str, cpu_used: i64, mem_used
 }
 
 fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region out {
+  region out(label: "cp.heartbeat", limit: 32 * 1024 * 1024) {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -1172,7 +1166,7 @@ fn cp_heartbeat(res: *http.Response, req: *const http.Request, cp: *ControlPlane
 }
 
 fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region {
+  region req_mem(label: "cp.cordon_node", limit: 4 * 1024 * 1024) {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -1208,7 +1202,7 @@ fn cp_cordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPla
 }
 
 fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region {
+  region req_mem(label: "cp.uncordon_node", limit: 4 * 1024 * 1024) {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))
@@ -1244,7 +1238,7 @@ fn cp_uncordon_node(res: *http.Response, req: *const http.Request, cp: *ControlP
 }
 
 fn cp_drain_node(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "cp.drain_node", limit: 32 * 1024 * 1024) {
     auth := auth_subject(req, cp)
     if !auth.ok {
       try send_json(res, 401, json_err("unauthorized"))

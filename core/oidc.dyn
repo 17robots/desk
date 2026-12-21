@@ -33,7 +33,7 @@ pub struct JwkEntry {
 }
 
 nocopy struct OidcKeysCache {
-  mem: region,
+  mem: region = region(label: "oidc.jwks_cache", limit: 4 * 1024 * 1024),
   resolved_jwks_url: str,
   keys: []JwkEntry,
 }
@@ -83,7 +83,7 @@ pub fn oidc_verifier_release(v: *OidcVerifier) {
 // RFC 4648 base64url decoder (supports unpadded and padded URL-safe or standard alphabets).
 pub fn base64url_decode(src: str) []u8 in region {
   if src.len == 0 { return [] }
-  out := #alloc([]u8, (src.len * 3) / 4 + 4)
+  out := #try_alloc([]u8, (src.len * 3) / 4 + 4) catch { return [] }
   olen: usize = 0
   acc: u32 = 0
   bits: u32 = 0
@@ -137,7 +137,7 @@ fn oidc_discovered_jwks_url_allowed(issuer: str, jwks_url: str) bool {
       return true
     }
     if (strings.equal_ascii_fold(iss_ep.host, "login.microsoftonline.com") ||
-      strings.equal_ascii_fold(iss_ep.host, "sts.windows.net")) &&
+        strings.equal_ascii_fold(iss_ep.host, "sts.windows.net")) &&
       strings.equal_ascii_fold(jwks_ep.host, "login.microsoftonline.com") {
       return true
     }
@@ -156,9 +156,7 @@ fn oidc_http_get(url: str, allow_local_file: bool) str in region {
       return fs.read_text(url) catch ""
     }
   } else {
-    if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
-      return ""
-    }
+    if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") { return "" }
   }
   insec_env := process.environment("DESK_OIDC_INSECURE_TLS") catch ""
   tls_verify := insec_env != "1"
@@ -454,7 +452,7 @@ fn verify_jwt_with_keys_impl(
   keys: []const JwkEntry,
   now_secs: i64,
   allow_sub_fallback: bool,
-) AuthSubject in region {
+) AuthSubject in region out {
   d1 := find_dot(token)
   if d1 == 0 || d1 + 1 >= token.len { return .{ ok: false } }
   rest := token[d1 + 1..]
@@ -466,79 +464,85 @@ fn verify_jwt_with_keys_impl(
   if find_dot(sig_b64) < sig_b64.len { return .{ ok: false } }
 
   signing_input := token[..d1 + 1 + d2]
-  hdr_raw := base64url_decode(hdr_b64)
-  pay_raw := base64url_decode(pay_b64)
-  sig_raw := base64url_decode(sig_b64)
-  if hdr_raw.len == 0 || pay_raw.len == 0 || sig_raw.len == 0 { return .{ ok: false } }
+  region sec(label: "oidc.jwt_verify", limit: 128 * 1024, zero_on_exit: true) {
+    hdr_raw := base64url_decode(hdr_b64)
+    pay_raw := base64url_decode(pay_b64)
+    sig_raw := base64url_decode(sig_b64)
+    if hdr_raw.len == 0 || pay_raw.len == 0 || sig_raw.len == 0 { return .{ ok: false } }
 
-  hdr := json.parse_borrowed_bytes(hdr_raw) catch { return .{ ok: false } }
-  pay := json.parse_borrowed_bytes(pay_raw) catch { return .{ ok: false } }
-  alg := json.get<str>(hdr, "alg") catch ""
-  kid := json.get<str>(hdr, "kid") catch ""
-  if !oidc_is_supported_alg(alg) { return .{ ok: false } }
+    hdr := json.parse_borrowed_bytes(hdr_raw) catch { return .{ ok: false } }
+    pay := json.parse_borrowed_bytes(pay_raw) catch { return .{ ok: false } }
+    alg := json.get<str>(hdr, "alg") catch ""
+    kid := json.get<str>(hdr, "kid") catch ""
+    if !oidc_is_supported_alg(alg) { return .{ ok: false } }
 
-  // Validate issuer and audience before signature work.
-  if cfg.issuer.len > 0 {
-    iss := json.get<str>(pay, "iss") catch ""
-    if iss != cfg.issuer { return .{ ok: false } }
-  }
-  if !jwt_aud_matches(pay, cfg.audience) { return .{ ok: false } }
-
-  // Verify cryptographic signature BEFORE checking exp/nbf or trusting any claims for audit logging.
-  sig_ok := false
-  for i in 0..keys.len {
-    if kid.len > 0 && keys[i].kid.len > 0 && keys[i].kid != kid { continue }
-    if verify_jwt_sig_with_jwk(alg, signing_input, sig_raw, &keys[i]) {
-      sig_ok = true
-      break
+    // Validate issuer and audience before signature work.
+    if cfg.issuer.len > 0 {
+      iss := json.get<str>(pay, "iss") catch ""
+      if iss != cfg.issuer { return .{ ok: false } }
     }
-  }
-  if !sig_ok { return .{ ok: false } }
+    if !jwt_aud_matches(pay, cfg.audience) { return .{ ok: false } }
 
-  // Strictly require a positive `exp` claim (reject non-expiring JWTs).
-  exp := json.get<i64>(pay, "exp") catch 0
-  if exp <= 0 { return .{ ok: false } }
-  // If `nbf` is present and non-null, it MUST parse as a valid NumericDate (fail closed on malformed nbf).
-  nbf: i64 = 0
-  nbf_node := json.object_get(pay, "nbf")
-  if !json.is_missing(nbf_node) && !json.is_null(nbf_node) {
-    nbf_ok := true
-    nbf = json.as<i64>(nbf_node) catch {
-      fval := json.as<f64>(nbf_node) catch {
-        nbf_ok = false
-        break 0.0
+    // Verify cryptographic signature BEFORE checking exp/nbf or trusting any claims for audit logging.
+    sig_ok := false
+    for i in 0..keys.len {
+      if kid.len > 0 && keys[i].kid.len > 0 && keys[i].kid != kid { continue }
+      if verify_jwt_sig_with_jwk(alg, signing_input, sig_raw, &keys[i]) {
+        sig_ok = true
+        break
       }
-      if !nbf_ok || fval < 0.0 || fval > 9007199254740991.0 || fval != fval {
-        nbf_ok = false
-        break 0
-      }
-      break #cast(i64, fval)
     }
-    if !nbf_ok || nbf < 0 { return .{ ok: false } }
-  }
-  jti := json.get<str>(pay, "jti") catch ""
-  claim_name := cfg.subject_claim
-  if claim_name.len == 0 { claim_name = "sub" }
-  claim_node := json.object_get(pay, claim_name)
-  has_claim := !json.is_missing(claim_node) && !json.is_null(claim_node)
-  subj := if has_claim { json.get<str>(pay, claim_name) catch "" } else { "" }
-  if subj.len == 0 && !has_claim && allow_sub_fallback && claim_name != "sub" {
-    subj = json.get<str>(pay, "sub") catch ""
-  }
-  if subj.len == 0 { return .{ ok: false } }
+    if !sig_ok { return .{ ok: false } }
 
-  // Overflow-safe clock-skew checks (30s leeway).
-  if now_secs > exp && now_secs - exp > 30 {
-    return .{ ok: false, subject: #clone(subj), jti: #clone(jti), expires_at: exp }
-  }
-  if nbf > 0 && nbf > now_secs && nbf - now_secs > 30 { return .{ ok: false } }
+    // Strictly require a positive `exp` claim (reject non-expiring JWTs).
+    exp := json.get<i64>(pay, "exp") catch 0
+    if exp <= 0 { return .{ ok: false } }
+    // If `nbf` is present and non-null, it MUST parse as a valid NumericDate (fail closed on malformed nbf).
+    nbf: i64 = 0
+    nbf_node := json.object_get(pay, "nbf")
+    if !json.is_missing(nbf_node) && !json.is_null(nbf_node) {
+      nbf_ok := true
+      nbf = json.as<i64>(nbf_node) catch {
+        fval := json.as<f64>(nbf_node) catch {
+          nbf_ok = false
+          break 0.0
+        }
+        if !nbf_ok || fval < 0.0 || fval > 9007199254740991.0 || fval != fval {
+          nbf_ok = false
+          break 0
+        }
+        break #cast(i64, fval)
+      }
+      if !nbf_ok || nbf < 0 { return .{ ok: false } }
+    }
+    jti := json.get<str>(pay, "jti") catch ""
+    claim_name := cfg.subject_claim
+    if claim_name.len == 0 { claim_name = "sub" }
+    claim_node := json.object_get(pay, claim_name)
+    has_claim := !json.is_missing(claim_node) && !json.is_null(claim_node)
+    subj := if has_claim { json.get<str>(pay, claim_name) catch "" } else { "" }
+    if subj.len == 0 && !has_claim && allow_sub_fallback && claim_name != "sub" {
+      subj = json.get<str>(pay, "sub") catch ""
+    }
+    if subj.len == 0 { return .{ ok: false } }
 
-  return .{
-    ok: true,
-    is_admin: false,
-    subject: #clone(subj),
-    jti: #clone(jti),
-    expires_at: exp,
+    // Overflow-safe clock-skew checks (30s leeway).
+    if now_secs > exp && now_secs - exp > 30 {
+      in out {
+        return .{ ok: false, subject: #clone(subj), jti: #clone(jti), expires_at: exp }
+      }
+    }
+    if nbf > 0 && nbf > now_secs && nbf - now_secs > 30 { return .{ ok: false } }
+
+    in out {
+      return .{
+        ok: true,
+        is_admin: false,
+        subject: #clone(subj),
+        jti: #clone(jti),
+        expires_at: exp,
+      }
+    }
   }
 }
 

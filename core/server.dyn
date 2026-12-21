@@ -4,6 +4,7 @@
 // server_ops; HA coordination lives in server_ha and background loops in server_loops.
 
 use "core/io"
+use "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
@@ -38,13 +39,13 @@ struct CachedVolReq {
 }
 
 nocopy struct CpFedCache {
-  mem: region,
+  mem: region = region(label: "cp.fed_cache", limit: 8 * 1024 * 1024),
   json: str,
   at: i64,
 }
 
 nocopy struct CpMetricsCache {
-  mem: region,
+  mem: region = region(label: "cp.metrics_cache", limit: 64 * 1024 * 1024),
   gen: u64,
   items: [..]LiveMetric,
   index: map[str]usize,
@@ -57,14 +58,14 @@ nocopy struct CpMetricsCache {
 }
 
 nocopy struct CpVolReqsCache {
-  mem: region,
+  mem: region = region(label: "cp.vol_reqs_cache", limit: 16 * 1024 * 1024),
   ver: u64,
   initialized: bool,
   reqs: map[str]CachedVolReq,
 }
 
 nocopy struct CpRbacCache {
-  mem: region,
+  mem: region = region(label: "cp.rbac_cache", limit: 8 * 1024 * 1024),
   ver: u64,
   initialized: bool,
   policy: RbacPolicy,
@@ -73,7 +74,7 @@ nocopy struct CpRbacCache {
 }
 
 nocopy struct CpCronCache {
-  mem: region,
+  mem: region = region(label: "cp.cron_cache", limit: 16 * 1024 * 1024),
   rev_id: i64,
   ver: u64,
   initialized: bool,
@@ -82,7 +83,7 @@ nocopy struct CpCronCache {
 }
 
 nocopy struct CpSpecCache {
-  mem: region,
+  mem: region = region(label: "cp.spec_cache", limit: 16 * 1024 * 1024),
   rev_id: i64,
   cluster_hash: str,
   ver: u64,
@@ -92,7 +93,7 @@ nocopy struct CpSpecCache {
 }
 
 nocopy struct CpNetpolCache {
-  mem: region,
+  mem: region = region(label: "cp.netpol_cache", limit: 16 * 1024 * 1024),
   rev_id: i64,
   cluster_hash: str,
   ver: u64,
@@ -107,7 +108,7 @@ struct AutoscaleCooldown {
 }
 
 nocopy struct CpRevokedCache {
-  mem: region,
+  mem: region = region(label: "cp.revoked_cache", limit: 8 * 1024 * 1024),
   initialized: bool,
   jtis: []str,
   rows: i64,
@@ -115,7 +116,7 @@ nocopy struct CpRevokedCache {
 }
 
 nocopy struct CpOriginCache {
-  mem: region,
+  mem: region = region(label: "cp.origin_cache", limit: 2 * 1024 * 1024),
   candidates: [..]str,
 }
 
@@ -162,6 +163,8 @@ nocopy struct ControlPlane {
   fed_refreshing: bool,
   metrics_cache: CpMetricsCache,
   metrics_lock: sync.Mutex,
+  metrics_cond: sync.Condition,
+  metrics_busy: bool,
   // Cached persistent volume names per assignment instance_id (under cp.lock, invalidated on assignments_version change).
   vol_reqs_cache: CpVolReqsCache,
   // Cached parsed + expanded ClusterSpec for cron ticks (under cp.lock, invalidated on rev_id or assignments_version change).
@@ -238,6 +241,12 @@ nocopy struct ControlPlane {
   // HA: this replica's operator registrations were uploaded to Postgres (see core/ha_operators.dyn);
   // nothing is pulled before.
   operators_seeded: bool,
+  // Coordinated shutdown for background loops (`cp_health_loop`, `cp_cron_loop`, `cp_obs_loop`,
+  // and `cp_dev_agent_loop`).
+  stop_lock: sync.Mutex,
+  stop_cond: sync.Condition,
+  stopping: bool,
+  stop_flag: atomic.AtomicU32,
   lock: sq.Gate,
 }
 
@@ -314,9 +323,7 @@ fn json_err(msg: str) str in region {
 }
 
 fn cp_fallback(res: *http.Response, _req: *const http.Request, _cp: *ControlPlane) !io.IoErr {
-  region {
-    try send_json(res, 404, json_err("not found"))
-  }
+  try send_json(res, 404, "{\"error\":\"not found\"}")
 }
 
 fn cp_web_ui(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -345,7 +352,7 @@ fn cp_web_ui(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     })
     return
   }
-  region ui_mem {
+  region ui_mem(label: "cp.web_ui", limit: 8 * 1024 * 1024) {
     html := enterprise_web_ui_html()
     hdrs: [6]http.Header = [
       .{ name: "X-Content-Type-Options", value: "nosniff" },
@@ -405,7 +412,7 @@ fn cp_web_ui_js(res: *http.Response, _req: *const http.Request, cp: *ControlPlan
 }
 
 fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) !io.IoErr {
-  region {
+  region req_mem(label: "cp.health", limit: 4 * 1024 * 1024) {
     suite := kit.suite_links_from_env()
     suite_json := kit.suite_links_json(&suite)
     sq.checkout(&cp.lock)
@@ -435,95 +442,54 @@ fn cp_health(res: *http.Response, _req: *const http.Request, cp: *ControlPlane) 
   }
 }
 
-// Snapshots all live metrics into a caller-owned region without allocating while holding
-// `cp.metrics_lock`. Sets `out_ok.* = true` only when the full cache fit without truncation.
-fn snapshot_metrics_cache_checked(cp: *ControlPlane, out_gen: *u64, out_ok: *bool) []LiveMetric in region {
-  out_ok.* = false
-  n: usize = 0
+// Measures exact snapshot byte demand of `cp.metrics_cache` while caller holds `cp.metrics_lock`.
+fn metrics_cache_measure_bytes_locked(cp: *const ControlPlane) usize {
   byte_need: usize = 0
-  margin_n: usize = 4
-  margin_b: usize = 1024
-  for attempt in 0..8 {
-    if attempt == 0 {
-      sync.lock(&cp.metrics_lock)
-      n = cp.metrics_cache.items.len
-      byte_need = 0
-      for i in 0..n {
-        m := &cp.metrics_cache.items[i]
-        byte_need += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
-      }
-      gen := cp.metrics_cache.gen
-      sync.unlock(&cp.metrics_lock)
-      if n == 0 {
-        out_gen.* = gen
-        out_ok.* = true
-        return []
-      }
-    } else {
-      margin_n *= 2
-      margin_b *= 2
-    }
-    items := #alloc([]LiveMetric, n + margin_n)
-    buf := #alloc([]u8, byte_need + margin_b)
-    pos: usize = 0
-    fit := true
-    copied_n: usize = 0
-    next_n: usize = 0
-    next_bytes: usize = 0
-    sync.lock(&cp.metrics_lock)
-    out_gen.* = cp.metrics_cache.gen
-    cur_n := cp.metrics_cache.items.len
-    if cur_n > items.len {
-      fit = false
-    } else {
-      for i in 0..cur_n {
-        m := &cp.metrics_cache.items[i]
-        need := m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
-        if pos + need > buf.len {
-          fit = false
-          break
-        }
-        items[i] = .{
-          instance_id: copy_str_append(buf, &pos, m.instance_id),
-          node_name: copy_str_append(buf, &pos, m.node_name),
-          namespace: copy_str_append(buf, &pos, m.namespace),
-          workload: copy_str_append(buf, &pos, m.workload),
-          cpu_pct: m.cpu_pct,
-          mem_mib: m.mem_mib,
-          log_tail: copy_str_append(buf, &pos, m.log_tail),
-          log_offset: m.log_offset,
-          updated_at: m.updated_at,
-          log_dirty: m.log_dirty,
-        }
-        copied_n += 1
-      }
-    }
-    if !fit {
-      next_n = cur_n
-      next_bytes = 0
-      for i in 0..cur_n {
-        m := &cp.metrics_cache.items[i]
-        next_bytes += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
-      }
-    }
-    sync.unlock(&cp.metrics_lock)
-    if fit {
-      out_ok.* = true
-      return items[..copied_n]
-    }
-    n = next_n
-    byte_need = next_bytes
-    if n == 0 {
-      out_ok.* = true
-      return []
-    }
+  for i in 0..cp.metrics_cache.items.len {
+    m := &cp.metrics_cache.items[i]
+    byte_need += m.instance_id.len + m.node_name.len + m.namespace.len + m.workload.len + m.log_tail.len
   }
-  return []
+  return byte_need
 }
 
-fn snapshot_metrics_cache(cp: *ControlPlane, out_gen: *u64) []LiveMetric in region {
-  ok := false
-  return snapshot_metrics_cache_checked(cp, out_gen, &ok)
+// Snapshots a frozen `cp.metrics_cache` (while the caller owns exclusive `cp.metrics_busy == true`)
+// into the caller's region in one guaranteed pass without allocating while holding `cp.metrics_lock`.
+fn metrics_snapshot_frozen(cp: *ControlPlane, n: usize, byte_need: usize) []LiveMetric in region {
+  if n == 0 { return [] }
+  items := #alloc([]LiveMetric, n)
+  buf := #alloc([]u8, byte_need)
+  pos: usize = 0
+  sync.lock(&cp.metrics_lock)
+  for i in 0..n {
+    m := &cp.metrics_cache.items[i]
+    items[i] = .{
+      instance_id: copy_str_append(buf, &pos, m.instance_id),
+      node_name: copy_str_append(buf, &pos, m.node_name),
+      namespace: copy_str_append(buf, &pos, m.namespace),
+      workload: copy_str_append(buf, &pos, m.workload),
+      cpu_pct: m.cpu_pct,
+      mem_mib: m.mem_mib,
+      log_tail: copy_str_append(buf, &pos, m.log_tail),
+      log_offset: m.log_offset,
+      updated_at: m.updated_at,
+      log_dirty: m.log_dirty,
+    }
+  }
+  sync.unlock(&cp.metrics_lock)
+  return items
+}
+
+// Swaps in a newly built `CpMetricsCache` via `#take`, clears `cp.metrics_busy`, wakes waiting
+// writers, and releases the old cache's `mem: region` outside `cp.metrics_lock`.
+fn metrics_commit_swap(cp: *ControlPlane, next: *CpMetricsCache) {
+  old := CpMetricsCache{}
+  sync.lock(&cp.metrics_lock)
+  old = #take(&cp.metrics_cache)
+  cp.metrics_cache = #take(next)
+  cp.metrics_busy = false
+  sync.condition_broadcast(&cp.metrics_cond)
+  sync.unlock(&cp.metrics_lock)
+  _ = &old
 }
 
 fn metrics_cache_index_entry(cache: *CpMetricsCache, idx: usize) in region {
@@ -582,39 +548,34 @@ fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in re
 }
 
 fn compact_cp_arenas_locked(cp: *ControlPlane, now: i64) {
-  // Compact live metrics region outside `metrics_lock` via generation-checked CoW swap.
+  // Single-flight compaction outside `cp.metrics_lock`: claim exclusive writer status, snapshot
+  // once without retries, rebuild into a fresh `CpMetricsCache`, and swap via `#take`.
   sync.lock(&cp.metrics_lock)
-  has_items := cp.metrics_cache.items.len > 0
+  for cp.metrics_busy {
+    sync.condition_wait(&cp.metrics_cond, &cp.metrics_lock)
+  }
+  n := cp.metrics_cache.items.len
+  if n == 0 {
+    sync.unlock(&cp.metrics_lock)
+    return
+  }
+  cp.metrics_busy = true
+  snap_gen := cp.metrics_cache.gen
+  byte_need := metrics_cache_measure_bytes_locked(cp)
   sync.unlock(&cp.metrics_lock)
-  if !has_items { return }
 
-  for _ in 0..4 {
-    swapped := false
-    old := CpMetricsCache{}
-    region scratch {
-      snap_gen: u64 = 0
-      snap_ok := false
-      snap := snapshot_metrics_cache_checked(cp, &snap_gen, &snap_ok)
-      if !snap_ok { continue }
-      next := CpMetricsCache{ gen: snap_gen + 1 }
-      in next.mem {
-        #reserve(&next.items, snap.len)
-        #reserve(&next.index, snap.len)
-        for i in 0..snap.len {
-          if now - snap[i].updated_at > 600 { continue }
-          metrics_cache_push_cloned(&next, &snap[i])
-        }
+  region scratch(label: "cp.metrics_compact", limit: 32 * 1024 * 1024) {
+    snap := metrics_snapshot_frozen(cp, n, byte_need)
+    next := CpMetricsCache{ gen: snap_gen + 1 }
+    in next.mem {
+      #reserve(&next.items, snap.len)
+      #reserve(&next.index, snap.len)
+      for i in 0..snap.len {
+        if now - snap[i].updated_at > 600 { continue }
+        metrics_cache_push_cloned(&next, &snap[i])
       }
-      sync.lock(&cp.metrics_lock)
-      if cp.metrics_cache.gen == snap_gen {
-        old = #take(&cp.metrics_cache)
-        cp.metrics_cache = #take(&next)
-        swapped = true
-      }
-      sync.unlock(&cp.metrics_lock)
     }
-    _ = &old
-    if swapped { return }
+    metrics_commit_swap(cp, &next)
   }
 }
 
@@ -749,6 +710,30 @@ fn warn_invalid_stored_names(store: *const StateStore) in region {
   console.eprintln("desk server: warning: active revision {} has names that are no longer valid ({}). It keeps running, but the next apply must rename them.", rev.id, strings.text(&b))
 }
 
+fn cp_is_stopping(cp: *ControlPlane) bool {
+  sync.lock(&cp.stop_lock)
+  s := cp.stopping
+  sync.unlock(&cp.stop_lock)
+  return s
+}
+
+fn cp_request_stop(cp: *ControlPlane) {
+  atomic.store_u32(&cp.stop_flag, 1, atomic.SeqCst)
+  sync.lock(&cp.stop_lock)
+  cp.stopping = true
+  sync.condition_broadcast(&cp.stop_cond)
+  sync.unlock(&cp.stop_lock)
+}
+
+// Waits up to `dur_ns` for shutdown, returning false immediately once stop is requested.
+fn cp_wait_or_stop(cp: *ControlPlane, dur_ns: i64) bool {
+  sync.lock(&cp.stop_lock)
+  defer sync.unlock(&cp.stop_lock)
+  if cp.stopping { return false }
+  _ = sync.condition_wait_timeout(&cp.stop_cond, &cp.stop_lock, dur_ns) catch sync.Wait.TimedOut
+  return !cp.stopping
+}
+
 // Parameters for the embedded local worker node auto-started by `desk server --dev`.
 // Runs on its own isolated SQLite state store and communicates over HTTP like any remote agent.
 struct DevAgentParams {
@@ -757,14 +742,15 @@ struct DevAgentParams {
   db_path: str,
   node_name: str,
   address: str,
+  cp: *ControlPlane,
   ready: sync.Semaphore,
 }
 
 fn cp_dev_agent_loop(p: *DevAgentParams) {
   sync.semaphore_wait(&p.ready)
   // Give the HTTP listener a brief moment to bind so first registration succeeds cleanly.
-  time.sleep(250 * time.Millisecond)
-  region {
+  if !cp_wait_or_stop(p.cp, 250 * time.Millisecond) { return }
+  region dev_agent_mem(label: "cp.dev_agent", limit: 16 * 1024 * 1024) {
     agent_store := open_sqlite_store(p.db_path) catch {
       console.eprintln("desk dev-agent: cannot open state store '{}'", p.db_path)
       return
@@ -786,7 +772,7 @@ fn cp_dev_agent_loop(p: *DevAgentParams) {
       mesh_conf_path: "",
       enforce_netpol: false,
     }
-    run_agent(&agent_store, &cfg) catch {}
+    run_agent_stoppable(&agent_store, &cfg, &p.cp.stop_flag) catch {}
   }
 }
 
@@ -798,23 +784,30 @@ pub fn serve_control_plane_opts(
   tls_key: str,
   cloud_cfg: *const CloudNodeConfig,
 ) !io.IoErr {
-  region tok_mem {
+  region server_mem(label: "cp.root") {
     oidc_on := cloud_cfg.oidc_issuer.len > 0 || cloud_cfg.oidc_jwks_url.len > 0
-    sa := resolve_server_auth(store, override_token, oidc_on, cloud_cfg.bootstrap_subject)
-    if !sa.ok {
-      console.eprintln("desk server: {}", sa.error)
-      fail .InvalidInput
-    }
-    token := sa.token
-    node_key := sa.node_key
+    token: str = ""
+    node_key: str = ""
     bootstrap_subject := cloud_cfg.bootstrap_subject
-    if token.len == 0 {
-      console.println("desk server: OIDC-only mode (no master token); node credentials are signed with a key derived from the cluster master key")
-      if sa.needs_bootstrap {
-        console.println("desk server: bootstrap: OIDC subject '{}' may apply the first manifest", bootstrap_subject)
+    // T0 boot region: startup credential resolution and stored-name audit exit before serving.
+    region boot_mem(label: "cp.boot", limit: 4 * 1024 * 1024) {
+      sa := resolve_server_auth(store, override_token, oidc_on, cloud_cfg.bootstrap_subject)
+      if !sa.ok {
+        console.eprintln("desk server: {}", sa.error)
+        fail .InvalidInput
       }
+      in server_mem {
+        token = #clone(sa.token)
+        node_key = #clone(sa.node_key)
+      }
+      if token.len == 0 {
+        console.println("desk server: OIDC-only mode (no master token); node credentials are signed with a key derived from the cluster master key")
+        if sa.needs_bootstrap {
+          console.println("desk server: bootstrap: OIDC subject '{}' may apply the first manifest", bootstrap_subject)
+        }
+      }
+      warn_invalid_stored_names(store)
     }
-    warn_invalid_stored_names(store)
 
     pol_path := cloud_cfg.policy_file
     srv_pol := PolicySpec{}
@@ -902,11 +895,14 @@ pub fn serve_control_plane_opts(
       federation_file: fed_path,
       fed_lock: sync.mutex(),
       metrics_lock: sync.mutex(),
+      metrics_cond: sync.condition(),
       netpol_cond: sync.condition(),
       spec_lock: sync.mutex(),
       rbac_lock: sync.mutex(),
       outbox_lock: sync.mutex(),
       auth_lock: sync.mutex(),
+      stop_lock: sync.mutex(),
+      stop_cond: sync.condition(),
       lock: sq.gate(),
     }
     defer oidc_verifier_release(&cp.oidc)
@@ -925,7 +921,7 @@ pub fn serve_control_plane_opts(
       }
       // Load the shared state before serving: a change made from a cache that has not seen the
       // shared placement set would only be refused as a conflict.
-      region sync_mem {
+      region sync_mem(label: "cp.boot_sync", limit: 16 * 1024 * 1024) {
         _ = cp_pull_shared(&cp)
       }
       cp_init_event_sharing(&cp)
@@ -934,10 +930,34 @@ pub fn serve_control_plane_opts(
     cp_refresh_revoked_locked(&cp, true)
     cp.auth_version = cp.assignments_version
     defer ha_disconnect(&cp.ha)
+    // Registered before background thread joins so LIFO joins `cp_*_loop` first, then closes
+    // and joins the async webhook delivery worker after all producers have stopped.
+    defer shutdown_webhook_worker()
     no_t: *posix.Thread = nil
-    _ = posix.spawn<ControlPlane>(cp_health_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
-    _ = posix.spawn<ControlPlane>(cp_cron_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
-    _ = posix.spawn<ControlPlane>(cp_obs_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
+    health_th: *posix.Thread = nil
+    cron_th: *posix.Thread = nil
+    obs_th: *posix.Thread = nil
+    dev_th: *posix.Thread = nil
+    // Registered after `ha_disconnect` and `oidc_verifier_release` so LIFO teardown signals stop
+    // and joins all background threads before `cp`, `cp.ha`, `cp.oidc`, or `server_mem` exit.
+    defer {
+      cp_request_stop(&cp)
+      if dev_th != nil {
+        posix.join(dev_th) catch {}
+      }
+      if obs_th != nil {
+        posix.join(obs_th) catch {}
+      }
+      if cron_th != nil {
+        posix.join(cron_th) catch {}
+      }
+      if health_th != nil {
+        posix.join(health_th) catch {}
+      }
+    }
+    health_th = posix.spawn<ControlPlane>(cp_health_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
+    cron_th = posix.spawn<ControlPlane>(cp_cron_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
+    obs_th = posix.spawn<ControlPlane>(cp_obs_loop, &cp, .{ stack_size: 512 * 1024 }) catch no_t
 
     if cloud_cfg.dev_mode {
       scheme := if tls_cert.len > 0 && tls_key.len > 0 { "https" } else { "http" }
@@ -967,13 +987,13 @@ pub fn serve_control_plane_opts(
           db_path: agent_db,
           node_name: "local",
           address: #clone(display_host),
+          cp: &cp,
           ready: sync.semaphore(0),
         }
-        dev_th := posix.spawn<DevAgentParams>(cp_dev_agent_loop, dev_params, .{ stack_size: 1024 * 1024 }) catch no_t
+        dev_th = posix.spawn<DevAgentParams>(cp_dev_agent_loop, dev_params, .{ stack_size: 1024 * 1024 }) catch no_t
         if dev_th != nil {
-          detach_posix_thread(dev_th)
+          sync.semaphore_post(&dev_params.ready)
         }
-        sync.semaphore_post(&dev_params.ready)
       }
     }
 
