@@ -8,7 +8,7 @@
 
 use "core/io"
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use pgdb "std/db/postgres"
 use "std/fs"
@@ -207,7 +207,7 @@ fn pg_connect_transport(
   conn := kitpg.dial_tcp(&kp) catch { return false }
   socket.receive_timeout(conn.descriptor, PgReplyTimeout) catch {}
   socket.send_timeout(conn.descriptor, PgReplyTimeout) catch {}
-  out_conn.* = conn
+  out_conn.* = #take(&conn)
   out_tls.* = nil
   if kitpg.wants_tls(mode) {
     sess := kitpg.tls_connect(out_conn, parsed.sni_host, verify, ca) catch err {
@@ -217,7 +217,7 @@ fn pg_connect_transport(
         plain := kitpg.dial_tcp(&kp) catch { return false }
         socket.receive_timeout(plain.descriptor, PgReplyTimeout) catch {}
         socket.send_timeout(plain.descriptor, PgReplyTimeout) catch {}
-        out_conn.* = plain
+        out_conn.* = #take(&plain)
         out_cli.* = pgdb.client(net.connection_reader(out_conn), net.connection_writer(out_conn))
         return true
       }
@@ -396,7 +396,7 @@ fn pg_startup_session(cli: *pgdb.Client, user: str, database: str, password: str
     packet := pg_encode_startup_with_app_name(user, database, HaApplicationName)
     if packet.len == 0 { fail .InvalidInput }
     wrap := PgStartupAppNameWriter{ inner: cli.output, packet: packet, sent: false }
-    tmp := pgdb.client(cli.input, io.Writer{ data: &wrap, write: pg_startup_app_name_write })
+    tmp := pgdb.client(cli.input, .{ data: &wrap, write: pg_startup_app_name_write })
     try pgdb.startup(&tmp, user, database, password)
     cli.backend_pid = tmp.backend_pid
     cli.backend_key = tmp.backend_key
@@ -429,7 +429,7 @@ fn pg_close_slot_conn(slot: *PgPoolSlot) {
     net.connection_close(&slot.conn)
     slot.connected = false
   }
-  slot.client = pgdb.Client{}
+  slot.client = .{}
 }
 
 fn pg_dial_slot(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
@@ -439,7 +439,7 @@ fn pg_dial_slot(pg_url: str, slot: *PgPoolSlot, init_schema: bool) bool {
   }
   if !ok {
     slot.tls_sess = nil
-    slot.client = pgdb.Client{}
+    slot.client = .{}
   }
   return ok
 }
@@ -540,7 +540,7 @@ fn ha_pool_acquire(ha: *HaPostgres) usize {
       sync.unlock(&ha.pool_lock)
       return PgPoolSize
     }
-    _ = sync.condition_wait_timeout(&ha.pool_cond, &ha.pool_lock, rem) catch sync.Wait.TimedOut
+    _ = sync.condition_wait_timeout(&ha.pool_cond, &ha.pool_lock, rem) catch .TimedOut
   }
 }
 
@@ -574,10 +574,7 @@ pub fn ha_query(ha: *HaPostgres, sql: str, params: []const str) HaQueryResult in
   idx := ha_pool_acquire(ha)
   if idx >= PgPoolSize { return .{} }
   ok := true
-  res := pgdb.query_params(&ha.pool[idx].client, sql, params) catch {
-    ok = false
-    break .{ has_error: true }
-  }
+  res := pg_query_params_checked(&ha.pool[idx].client, sql, params, &ok)
   if !ok {
     ha_pool_release(ha, idx, false)
     return .{}
@@ -609,7 +606,7 @@ fn ha_close_leader_conn(ha: *HaPostgres) {
     net.connection_close(&ha.leader.conn)
     ha.connected = false
   }
-  ha.leader.client = pgdb.Client{}
+  ha.leader.client = .{}
 }
 
 // Caller holds `ha.lock`.
@@ -652,7 +649,7 @@ fn ha_ensure_connected_locked(ha: *HaPostgres) bool {
   }
   if !ok {
     ha.leader.tls_sess = nil
-    ha.leader.client = pgdb.Client{}
+    ha.leader.client = .{}
   }
   return ok
 }
@@ -728,7 +725,10 @@ fn ha_ensure_connected_in_region(ha: *HaPostgres) bool in region {
     // Full peer / leader / legacy session check before opening the pool (see ha_protocol.dyn).
     st := ha_read_protocol_state(&ha.leader.client, now_unix_secs(), true)
     st.allow_legacy_sessions = csi_env(HaAllowLegacySessionsEnv, "") == "1"
-    refusal := if st.reached { ha_protocol_refusal(HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs()) } else { "" }
+    refusal := ""
+    if st.reached {
+      refusal = ha_protocol_refusal(HaProtocolVersion, HaMinPeerProtocol, &st, ha.self_origin, ha.self_holder, now_unix_secs())
+    }
     if refusal.len == 0 && st.legacy_session.len > 0 {
       // A weak sign, or one the operator said to let pass: reported, not refused.
       console.eprintln("desk ha: a session that may be an older desk server's is connected to this PostgreSQL database (it sets no application_name and {}); starting anyway", st.legacy_session)
@@ -756,7 +756,11 @@ pub fn ha_refusal(ha: *HaPostgres) str in region {
   buf: [512]u8
   n: usize = 0
   sync.lock(&ha.lock)
-  n = if ha.refusal_state.refusal.len <= buf.len { ha.refusal_state.refusal.len } else { buf.len }
+  if ha.refusal_state.refusal.len <= buf.len {
+    n = ha.refusal_state.refusal.len
+  } else {
+    n = buf.len
+  }
   for i in 0..n { buf[i] = ha.refusal_state.refusal[i] }
   sync.unlock(&ha.lock)
   if n == 0 { return "" }
@@ -816,10 +820,7 @@ pub fn ha_elect_leader(ha: *HaPostgres) bool in region {
     query_ok := true
     had_pg_err := false
     {
-      res := pgdb.query(&ha.leader.client, sql) catch {
-        query_ok = false
-        break .{ has_error: true }
-      }
+      res := pg_query_checked(&ha.leader.client, sql, &query_ok)
       if res.has_error {
         had_pg_err = true
       } else if query_ok && res.rows.len > 0 && res.rows[0].fields.len > 0 {
@@ -855,6 +856,20 @@ fn pg_lock(cli: *pgdb.Client, id: i64, healthy: *bool) bool in region {
 }
 
 // Runs one statement of a transaction; `healthy` turns false when the connection broke.
+fn pg_query_params_checked(cli: *pgdb.Client, sql: str, params: []const str, healthy: *bool) pgdb.QueryResult in region {
+  return pgdb.query_params(cli, sql, params) catch {
+    healthy.* = false
+    return .{ has_error: true }
+  }
+}
+
+fn pg_query_checked(cli: *pgdb.Client, sql: str, healthy: *bool) pgdb.QueryResult in region {
+  return pgdb.query(cli, sql) catch {
+    healthy.* = false
+    return .{ has_error: true }
+  }
+}
+
 fn pg_tx_step(cli: *pgdb.Client, sql: str, params: []const str, healthy: *bool) bool in region {
   res := pgdb.query_params(cli, sql, params) catch {
     healthy.* = false
