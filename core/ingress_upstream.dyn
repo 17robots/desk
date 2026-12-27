@@ -1,7 +1,8 @@
 // Ingress upstream keep-alive connection pool and upstream response framing.
 
+use "core/bytes"
 use "core/io"
-use "core/parse"
+use xslice "core/slice"
 use "std/net"
 use "std/sync"
 use "core/strings"
@@ -22,16 +23,22 @@ struct UpstreamPoolSlot {
 
 pub struct UpstreamConnPool {
   slots: [UpstreamPoolCap]UpstreamPoolSlot,
+  active_end: usize,
+  last_sweep_ms: i64,
   hits: u64,
   misses: u64,
   lock: sync.Mutex,
 }
 
 pub fn upstream_pool_init(pool: *UpstreamConnPool) {
+  pool.active_end = 0
+  pool.last_sweep_ms = 0
   pool.hits = 0
   pool.misses = 0
   pool.lock = sync.mutex()
 }
+
+const UpstreamSweepIntervalMs: i64 = 5000
 
 pub fn upstream_pool_acquire(
   pool: *UpstreamConnPool,
@@ -46,7 +53,11 @@ pub fn upstream_pool_acquire(
     found := false
     found_conn := net.Connection{}
     sync.lock(&pool.lock)
-    for i in 0..UpstreamPoolCap {
+    do_sweep := (now - pool.last_sweep_ms) >= UpstreamSweepIntervalMs
+    if do_sweep { pool.last_sweep_ms = now }
+    new_end: usize = 0
+    limit := pool.active_end
+    for i in 0..limit {
       s := &pool.slots[i]
       if !s.occupied { continue }
       if now - s.idle_since_ms > UpstreamIdleTtlMs {
@@ -60,6 +71,19 @@ pub fn upstream_pool_acquire(
         s.occupied = false
         pool.hits += 1
         found = true
+        if !do_sweep {
+          new_end = limit
+          break
+        }
+        continue
+      }
+      new_end = i + 1
+    }
+    if do_sweep || !found {
+      pool.active_end = new_end
+    } else {
+      for pool.active_end > 0 && !pool.slots[pool.active_end - 1].occupied {
+        pool.active_end -= 1
       }
     }
     if !found { pool.misses += 1 }
@@ -86,7 +110,12 @@ pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn
   expired_n: usize = 0
   placed := false
   sync.lock(&pool.lock)
-  for i in 0..UpstreamPoolCap {
+  do_sweep := (now - pool.last_sweep_ms) >= UpstreamSweepIntervalMs
+  if do_sweep { pool.last_sweep_ms = now }
+  scan_end := pool.active_end
+  if scan_end < UpstreamPoolCap { scan_end += 1 }
+  new_end: usize = 0
+  for i in 0..scan_end {
     s := &pool.slots[i]
     if s.occupied && now - s.idle_since_ms > UpstreamIdleTtlMs {
       expired[expired_n] = #take(&s.conn)
@@ -95,14 +124,22 @@ pub fn upstream_pool_release(pool: *UpstreamConnPool, host: str, port: u16, conn
     }
     if !placed && !s.occupied {
       s.occupied = true
-      for k in 0..host.len { s.host_buf[k] = host[k] }
+      _ = xslice.copy(s.host_buf[..host.len], host)
       s.host_len = host.len
       s.port = port
       s.conn = #take(conn)
       s.idle_since_ms = now
       placed = true
+      if i + 1 > new_end { new_end = i + 1 }
+      if !do_sweep {
+        if pool.active_end > new_end { new_end = pool.active_end }
+        break
+      }
+      continue
     }
+    if s.occupied { new_end = i + 1 }
   }
+  pool.active_end = new_end
   sync.unlock(&pool.lock)
   for k in 0..expired_n {
     net.connection_close(&expired[k])
@@ -117,13 +154,14 @@ pub fn upstream_pool_close_all(pool: *UpstreamConnPool) {
   to_close: [UpstreamPoolCap]net.Connection
   close_n: usize = 0
   sync.lock(&pool.lock)
-  for i in 0..UpstreamPoolCap {
+  for i in 0..pool.active_end {
     if pool.slots[i].occupied {
       to_close[close_n] = #take(&pool.slots[i].conn)
       close_n += 1
       pool.slots[i].occupied = false
     }
   }
+  pool.active_end = 0
   sync.unlock(&pool.lock)
   for k in 0..close_n {
     net.connection_close(&to_close[k])
@@ -156,7 +194,7 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
   for k in 9..12 {
     if status_line[k] < '0' || status_line[k] > '9' { return .{ ok: false } }
   }
-  status := parse.value<u16>(status_line[9..12]) catch { return .{ ok: false } }
+  status := #cast(u16, status_line[9] - '0') * 100 + #cast(u16, status_line[10] - '0') * 10 + #cast(u16, status_line[11] - '0')
   if status < 100 || status > 599 { return .{ ok: false } }
 
   has_cl := false
@@ -170,21 +208,16 @@ fn parse_upstream_resp_meta(hdr_bytes: []const u8, req_method: str) UpstreamResp
 
   pos := line_end + 2
   for pos < hdr_bytes.len {
-    le := pos
-    for le + 1 < hdr_bytes.len {
-      if hdr_bytes[le] == '\r' && hdr_bytes[le + 1] == '\n' { break }
-      le += 1
-    }
+    rel_crlf := bytes.find(hdr_bytes[pos..], "\r\n") catch (hdr_bytes.len - pos)
+    le := pos + rel_crlf
     line := hdr_bytes[pos..le]
-    pos = le + 2
-    if line.len == 0 { break }
-    colon: usize = line.len
-    for i in 0..line.len {
-      if line[i] == ':' {
-        colon = i
-        break
-      }
+    if le + 2 <= hdr_bytes.len {
+      pos = le + 2
+    } else {
+      pos = hdr_bytes.len
     }
+    if line.len == 0 { break }
+    colon := bytes.find_byte(line, ':') catch line.len
     if colon < line.len {
       name := trim_http_ows(#cast(str, line[..colon]))
       val := trim_http_ows(#cast(str, line[colon + 1..]))

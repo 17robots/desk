@@ -1,8 +1,11 @@
 // Multi-node edge load balancer (`desk ingress`): polls the control plane for
 // routes and proxies to endpoints on remote nodes, with canary weighting.
 
+use ccore "core/crypto/core"
+use "core/crypto/sha256"
 use "core/io"
 use json "core/encoding/json"
+use xslice "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -49,14 +52,42 @@ pub fn canary_record_outcome(state: *CanaryRouterState, is_5xx: bool, max_error_
   return false
 }
 
-// Computes a deterministic fingerprint of the TLS certificate + private key files for live hot-reload detection.
-pub fn tls_cert_fingerprint(cert_path: str, key_path: str) str in region {
+fn hash_cert_and_key_short(c: []const u8, k: []const u8) str in region {
+  h := sha256.make()
+  sha256.update(&h, c)
+  sha256.update(&h, "\n---\n")
+  sha256.update(&h, k)
+  digest: [32]u8
+  _ = sha256.finish(&h, digest[..])
+  full := hex_encode(digest[..])
+  if full.len > 16 { return full[..16] }
+  return full
+}
+
+// Computes a deterministic fingerprint of the TLS certificate + private key files for live hot-reload detection,
+// streaming SHA-256 without copying key bytes into the caller's region and wiping the key buffer before exit.
+pub fn tls_cert_fingerprint(cert_path: str, key_path: str) str in region out {
   if cert_path.len == 0 || key_path.len == 0 { return "" }
-  empty: []u8
-  c := fs.read_all(cert_path, 512 * 1024) catch empty
-  k := fs.read_all(key_path, 512 * 1024) catch empty
-  if c.len == 0 || k.len == 0 { return "" }
-  return short_hash(strings.format("{}\n---\n{}", c, k))
+  region scratch {
+    empty: []u8
+    c := fs.read_all(cert_path, 512 * 1024) catch empty
+    k := fs.read_all(key_path, 512 * 1024) catch empty
+    defer ccore.zeroize(k)
+    if c.len == 0 || k.len == 0 { return "" }
+    in out { return hash_cert_and_key_short(c, k) }
+  }
+}
+
+fn tls_cert_fingerprint_in(root: fs.Root, cert_name: str, key_name: str) str in region out {
+  if cert_name.len == 0 || key_name.len == 0 { return "" }
+  region scratch {
+    empty: []u8
+    c := fs.read_in(root, cert_name, 512 * 1024) catch empty
+    k := fs.read_in(root, key_name, 512 * 1024) catch empty
+    defer ccore.zeroize(k)
+    if c.len == 0 || k.len == 0 { return "" }
+    in out { return hash_cert_and_key_short(c, k) }
+  }
 }
 
 pub struct RemoteIngressRoute {
@@ -340,18 +371,13 @@ struct EpSnapBuf {
 }
 
 fn copy_str_to_buf(dst: []u8, src: str) usize {
-  n := dst.len
-  if src.len <= dst.len {
-    n = src.len
-  }
-  for i in 0..n { dst[i] = src[i] }
-  return n
+  return xslice.copy(dst, src)
 }
 
-fn select_remote_endpoints(
+fn select_remote_endpoints_normalized(
   proxy: *RemoteIngressProxy,
   req_host: str,
-  req_path: str,
+  norm_path: str,
   wl_ns_out: *str,
   wl_name_out: *str,
   matched_out: *bool,
@@ -373,12 +399,7 @@ fn select_remote_endpoints(
   snaps: [128]EpSnapBuf
   snap_n: usize = 0
   start: usize = 0
-
-  norm_buf: [4096]u8
-  norm_path := req_path
-  if req_path.len <= norm_buf.len {
-    norm_path = normalize_http_path_into(req_path, norm_buf[..])
-  }
+  ch := strip_host_port(req_host)
 
   sync.lock(&proxy.lock)
   best_idx: usize = proxy.routes_cache.routes.len
@@ -386,7 +407,7 @@ fn select_remote_endpoints(
   best_len: usize = 0
   for i in 0..proxy.routes_cache.routes.len {
     r := &proxy.routes_cache.routes[i].base
-    if !host_matches_route(r.host, req_host) { continue }
+    if !host_matches_route_stripped(r.host, ch) { continue }
     if !path_prefix_matches(norm_path, r.path) { continue }
     is_exact := r.host != "*"
     if best_idx >= proxy.routes_cache.routes.len || (is_exact && !best_exact) || (is_exact == best_exact && r.path.len >= best_len) {
@@ -462,6 +483,23 @@ fn select_remote_endpoints(
   return picked
 }
 
+fn select_remote_endpoints(
+  proxy: *RemoteIngressProxy,
+  req_host: str,
+  req_path: str,
+  wl_ns_out: *str,
+  wl_name_out: *str,
+  matched_out: *bool,
+  pick_out: *CanaryPick,
+) []RemoteEndpoint in region {
+  norm_buf: [4096]u8
+  norm_path := req_path
+  if req_path.len <= norm_buf.len {
+    norm_path = normalize_http_path_into(req_path, norm_buf[..])
+  }
+  return select_remote_endpoints_normalized(proxy, req_host, norm_path, wl_ns_out, wl_name_out, matched_out, pick_out)
+}
+
 const RemoteIngressMaxWorkers: usize = 64
 const RemoteIngressQueueCap: usize = 256
 
@@ -484,6 +522,12 @@ fn remote_stream_serve_conn(
   if proxy.proxy_protocol {
     if !consume_proxy_protocol_on_socket(client, &pp_ip) { return }
   }
+  peer_ip_buf: [64]u8
+  peer_ip_len: usize = 0
+  region peer_tmp {
+    peer_ip_len = copy_str_to_buf(peer_ip_buf[..], peer_ip_text(client.descriptor))
+  }
+  peer_ip := #cast(str, peer_ip_buf[..peer_ip_len])
   buffered: usize = 0
   req_count: usize = 0
   for {
@@ -571,7 +615,13 @@ fn remote_stream_serve_conn(
         if cur_w * 4 >= max_workers * 3 { allow_ka = false }
       }
 
-      norm_path := normalize_http_path(parsed.path)
+      norm_buf: [4096]u8
+      norm_path: str
+      if parsed.path.len <= norm_buf.len {
+        norm_path = normalize_http_path_into(parsed.path, norm_buf[..])
+      } else {
+        norm_path = normalize_http_path(parsed.path)
+      }
 
       if norm_path == "/_desk/health" {
         extra_len := total - hdr_end
@@ -600,7 +650,7 @@ fn remote_stream_serve_conn(
         req_consumed := hdr_end + parsed.content_length
         if req_consumed < total {
           rem_len := total - req_consumed
-          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          _ = xslice.move(buf[..rem_len], buf[req_consumed..total])
           buffered = rem_len
         } else {
           buffered = 0
@@ -612,7 +662,7 @@ fn remote_stream_serve_conn(
       wl_name: str = ""
       matched := false
       pick := CanaryPick{}
-      eps := select_remote_endpoints(proxy, parsed.host, norm_path, &wl_ns, &wl_name, &matched, &pick)
+      eps := select_remote_endpoints_normalized(proxy, parsed.host, norm_path, &wl_ns, &wl_name, &matched, &pick)
       if !matched {
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
@@ -630,7 +680,7 @@ fn remote_stream_serve_conn(
         req_consumed := hdr_end + parsed.content_length
         if req_consumed < total {
           rem_len := total - req_consumed
-          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          _ = xslice.move(buf[..rem_len], buf[req_consumed..total])
           buffered = rem_len
         } else {
           buffered = 0
@@ -640,7 +690,7 @@ fn remote_stream_serve_conn(
       if parsed.is_upgrade {
         socket.receive_timeout(client.descriptor, PfIdleTimeoutNs) catch {}
       }
-      res := proxy_stream_to_endpoints_ka_trust(
+      res := proxy_stream_to_endpoints_ka_peer(
         client,
         buf[..total],
         &parsed,
@@ -650,12 +700,13 @@ fn remote_stream_serve_conn(
         &proxy.upstream_pool,
         allow_ka,
         proxy.trust_proxy,
+        peer_ip,
       )
       _ = record_canary_response(proxy, &pick, res.status)
       if !res.client_keep_alive { break }
       if res.req_consumed < total {
         rem_len := total - res.req_consumed
-        for k in 0..rem_len { buf[k] = buf[res.req_consumed + k] }
+        _ = xslice.move(buf[..rem_len], buf[res.req_consumed..total])
         buffered = rem_len
       } else {
         buffered = 0
@@ -824,7 +875,7 @@ pub fn serve_remote_ingress_full(
     if acme_a && tls_dir.len > 0 && acme_cfg != nil {
       _ = acme_sync_routes_to_tls_dir(proxy.routes_cache.routes, tls_dir, acme_cfg)
     }
-    poll_th = posix.spawn<RemoteIngressProxy>(remote_ingress_poll_loop, proxy, .{ stack_size: 512 * 1024 }) catch no_t
+    poll_th = posix_spawn_guarded(remote_ingress_poll_loop, proxy, .{ stack_size: 512 * 1024 }) catch no_t
 
     has_tls := (tls_cert.len > 0 && tls_key.len > 0) || tls_dir.len > 0
     if has_tls && (want_h2 || want_h3) {
@@ -885,7 +936,7 @@ pub fn serve_remote_ingress_full(
         }
         slot.client = #take(&client)
         slot.proxy = proxy
-        if !tpool.submit(pool, remote_dispatch_worker, slot) {
+        if !tpool_submit_guarded(pool, remote_dispatch_worker, slot) {
           write_503_capacity_and_close(&slot.client)
           remote_dispatch_release_slot(dispatch, slot.slot_idx)
           _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)

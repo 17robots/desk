@@ -1,0 +1,101 @@
+#raw
+// Minimal type-erasure bridges for typed VolumeLedger / PlacementPublishFn callbacks
+// and internally-synchronized coordinator thread spawns / thread-pool slot submits,
+// keeping business-logic and test files 100% safe without `#raw`.
+
+use "core/io"
+use "core/sync/atomic"
+use thread "std/thread"
+use tpool "std/thread/pool"
+use "std/thread/posix"
+use dcf "../deps/dcf"
+use sq "vendor/sqlite"
+
+pub fn volume_ledger<T>(
+  write: fn(*T, *const PersistentVolumeRecord, i64) i32,
+  ctx: *T,
+  defer_local: bool,
+) VolumeLedger {
+  l := VolumeLedger{
+    write: #cast(VolumeWriteFn, write),
+    ctx: #cast(rawptr, ctx),
+    defer_local: defer_local,
+    release: nil,
+    outcome: VolumeWritten,
+  }
+  return #take(&l)
+}
+
+// A ledger that acquires `lock` only around short SQLite reads/writes, never around the backend
+// or shared ledger (see `VolumeLedger.release`).
+pub fn volume_ledger_releasing<T>(
+  write: fn(*T, *const PersistentVolumeRecord, i64) i32,
+  ctx: *T,
+  lock: *sq.Gate,
+) VolumeLedger {
+  l := VolumeLedger{
+    write: #cast(VolumeWriteFn, write),
+    ctx: #cast(rawptr, ctx),
+    defer_local: false,
+    release: lock,
+    outcome: VolumeWritten,
+  }
+  return #take(&l)
+}
+
+pub fn cp_set_publish_hook<T>(
+  cp: *ControlPlane,
+  publish: fn(*T, []const SecretCipher) i32,
+  ctx: *T,
+) {
+  cp.publish = #cast(PlacementPublishFn, publish)
+  cp.publish_ctx = #cast(rawptr, ctx)
+}
+
+// Spawns a POSIX thread sharing an internally-synchronized coordinator pointer (`*ControlPlane`,
+// `*RemoteIngressProxy`, `*TlsContextHolder`, `*DevSupervisorCtx`) whose lifetime outlives join.
+fn posix_spawn_guarded<T>(
+  entry: fn(*T),
+  state: *T,
+  options: thread.SpawnOptions,
+) *posix.Thread!io.IoErr in region {
+  #tie(return, state)
+  #tie(return, options)
+  return try posix.spawn_raw(#cast(fn(rawptr), entry), #cast(rawptr, state), options)
+}
+
+// Submits an exclusively-acquired connection slot to a thread pool without extra mutex overhead.
+fn tpool_submit_guarded<T>(
+  pool: *tpool.Pool,
+  work: fn(*T),
+  slot: *T,
+) bool {
+  #tie(pool, slot)
+  return tpool.submit_raw(pool, #cast(fn(rawptr), work), #cast(rawptr, slot))
+}
+
+// Lock-free publication helpers for write-once process-lifetime immutable caches
+// (compiled DCF schemas and DER CA root bundles).
+fn atomic_load_schema(slot: *const atomic.AtomicUsize) *const dcf.Schema {
+  ptr := atomic.load_usize(slot, atomic.Acquire)
+  if ptr == 0 { return nil }
+  return #cast(*const dcf.Schema, ptr)
+}
+
+fn atomic_store_schema(slot: *atomic.AtomicUsize, schema: *const dcf.Schema) {
+  atomic.store_usize(slot, #cast(usize, schema), atomic.Release)
+}
+
+fn atomic_store_der_roots(ptr_slot: *atomic.AtomicUsize, len_slot: *atomic.AtomicUsize, roots: []const []const u8) {
+  p: usize = 0
+  if roots.len > 0 { p = #cast(usize, &roots[0]) }
+  atomic.store_usize(len_slot, roots.len, atomic.Release)
+  atomic.store_usize(ptr_slot, p, atomic.Release)
+}
+
+fn atomic_clone_der_roots(ptr_slot: *const atomic.AtomicUsize, len_slot: *const atomic.AtomicUsize) []const []const u8 in region {
+  ptr := atomic.load_usize(ptr_slot, atomic.Acquire)
+  cnt := atomic.load_usize(len_slot, atomic.Acquire)
+  if ptr == 0 || cnt == 0 { return [] }
+  return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt))
+}

@@ -66,7 +66,7 @@ fn test_token_checks_read_the_revoked_snapshot_without_cp_lock() {
     // Spawn a second thread to run `auth_subject` while this thread holds `cp.lock`.
     probe := AuthProbe{ req: &req, cp: cp }
     no_t: *posix.Thread = nil
-    th := posix.spawn<AuthProbe>(auth_probe_entry, &probe, .{ stack_size: 256 * 1024 }) catch no_t
+    th := posix_spawn_guarded(auth_probe_entry, &probe, .{ stack_size: 256 * 1024 }) catch no_t
     sq.checkout(&cp.lock)
     if th != nil {
       posix.join(th) catch {}
@@ -113,13 +113,14 @@ fn store_has_event(store: *const StateStore, kind: str) bool in region {
 
 // The caller's lock is never held while the backend provisions and attaches the volume: the plugin
 // signals entry, then waits for another thread to take that lock while the plugin is running.
-struct LockProbe {
+nocopy struct LockProbe {
+  mem: region = region(label: "test.lock_probe", limit: 16 * 1024),
   lock: *sq.Gate,
   entered: str,
   flag: str,
 }
 
-fn lock_probe_entry(p: *LockProbe) {
+fn lock_probe_entry(p: LockProbe) {
   for _ in 0..200 {
     if fs.exists(p.entered) { break }
     time.sleep(50 * time.Millisecond)
@@ -143,9 +144,13 @@ fn test_volume_backend_calls_run_without_the_callers_lock() {
     }
     defer close_store(&store)
     lock := sq.gate()
-    probe := LockProbe{ lock: &lock, entered: entered, flag: flag }
+    probe := LockProbe{ lock: &lock }
+    in probe.mem {
+      probe.entered = #clone(entered)
+      probe.flag = #clone(flag)
+    }
     no_t: *posix.Thread = nil
-    th := posix.spawn<LockProbe>(lock_probe_entry, &probe, .{ stack_size: 256 * 1024 }) catch no_t
+    th := posix.spawn(lock_probe_entry, #take(&probe), .{ stack_size: 256 * 1024 }) catch no_t
     l := volume_ledger_releasing(fake_volume_write, nil, &lock)
     cluster := volume_test_cluster(plugin, "1GiB")
     on_n1 := db_on("n1")
@@ -263,9 +268,8 @@ struct UnlockedWrites {
   settles_seeing_claim: i64,
 }
 
-fn unlocked_volume_write(ctx: rawptr, next: *const PersistentVolumeRecord, expect: i64) i32 {
+fn unlocked_volume_write(u: *UnlockedWrites, next: *const PersistentVolumeRecord, expect: i64) i32 {
   region {
-    u := #cast(*UnlockedWrites, ctx)
     sq.checkout(u.lock)
     sq.checkin(u.lock)
     if !volume_in_progress(next) {
@@ -389,9 +393,8 @@ struct FailoverWrites {
   claims: i64,
 }
 
-fn failover_volume_write(ctx: rawptr, next: *const PersistentVolumeRecord, expect: i64) i32 {
+fn failover_volume_write(f: *FailoverWrites, next: *const PersistentVolumeRecord, expect: i64) i32 {
   region {
-    f := #cast(*FailoverWrites, ctx)
     if volume_in_progress(next) {
       f.claims += 1
       for a in list_assignments(f.store) catch [] {

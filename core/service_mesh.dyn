@@ -4,6 +4,7 @@
 use "core/fmt"
 use "core/io"
 use "core/sync/atomic"
+use xslice "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -30,13 +31,21 @@ nocopy struct DnsEntriesCache {
   entries: []LiveDnsEntry,
 }
 
-pub nocopy struct DnsServer {
-  lock: sync.Mutex,
+nocopy struct DnsServerState {
   entries_cache: DnsEntriesCache,
   rr_tick: u64,
   sock_fd: isize,
-  port: u16,
+}
+
+nocopy struct DnsServerShared {
+  state: sync.Locked<DnsServerState>,
   running: atomic.AtomicU32,
+}
+
+pub nocopy struct DnsServer {
+  shared: DnsServerShared,
+  sock_fd: isize,
+  port: u16,
   thread: *posix.Thread,
 }
 
@@ -95,10 +104,7 @@ fn dns_decode_qname_into(pkt: []const u8, offset: usize, dst: []u8, next_out: *u
       next_out.* = pkt.len
       return ""
     }
-    for i in 0..l {
-      dst[out_n] = pkt[pos + i]
-      out_n += 1
-    }
+    out_n += xslice.copy(dst[out_n..out_n + l], pkt[pos..pos + l])
     pos += l
     first = false
   }
@@ -108,9 +114,7 @@ fn dns_decode_qname_into(pkt: []const u8, offset: usize, dst: []u8, next_out: *u
 
 fn buf_push_bytes(dst: []u8, pos: *usize, src: []const u8) bool {
   if pos.* + src.len > dst.len { return false }
-  for i in 0..src.len {
-    dst[pos.* + i] = src[i]
-  }
+  _ = xslice.copy(dst[pos.*..pos.* + src.len], src)
   pos.* += src.len
   return true
 }
@@ -319,24 +323,24 @@ pub fn handle_dns_query_packet(pkt: []const u8, entries: []const LiveDnsEntry, r
   return #clone(buf[..n])
 }
 
-fn dns_server_loop(srv: *DnsServer) {
-  sync.lock(&srv.lock)
-  fd := srv.sock_fd
-  sync.unlock(&srv.lock)
+fn dns_server_loop(shared: *const DnsServerShared) {
+  st0 := sync.acquire(&shared.state)
+  fd := st0.sock_fd
+  sync.release(&shared.state)
   req_buf: [1024]u8
   resp_buf: [1024]u8
   peer_buf: [128]u8
-  for atomic.load_u32(&srv.running, atomic.SeqCst) != 0 {
+  for atomic.load_u32(&shared.running, atomic.SeqCst) != 0 {
     peer_len: u32 = 128
     n := socket.receive_from(fd, req_buf[..], 0, peer_buf[..], &peer_len) catch {
-      if atomic.load_u32(&srv.running, atomic.SeqCst) == 0 { break }
+      if atomic.load_u32(&shared.running, atomic.SeqCst) == 0 { break }
       time.sleep(10 * time.Millisecond)
       continue
     }
     if n < 12 { continue }
-    sync.lock(&srv.lock)
-    resp_len := handle_dns_query_packet_into(req_buf[..n], srv.entries_cache.entries, &srv.rr_tick, resp_buf[..])
-    sync.unlock(&srv.lock)
+    st := sync.acquire(&shared.state)
+    resp_len := handle_dns_query_packet_into(req_buf[..n], st.entries_cache.entries, &st.rr_tick, resp_buf[..])
+    sync.release(&shared.state)
     if resp_len > 0 && peer_len > 0 && #cast(usize, peer_len) <= peer_buf.len {
       _ = socket.send_to(fd, resp_buf[..resp_len], 0, peer_buf[..peer_len]) catch 0
     }
@@ -354,12 +358,14 @@ pub fn start_dns_server(port: u16) *DnsServer!io.IoErr in region {
   socket.receive_timeout(fd, 250 * time.Millisecond) catch {}
 
   srv := #alloc(DnsServer)
-  srv.lock = sync.mutex()
   srv.sock_fd = fd
+  st := sync.acquire(&srv.shared.state)
+  st.sock_fd = fd
+  sync.release(&srv.shared.state)
   srv.port = port
-  atomic.store_u32(&srv.running, 1, atomic.SeqCst)
+  atomic.store_u32(&srv.shared.running, 1, atomic.SeqCst)
   no_t: *posix.Thread = nil
-  srv.thread = posix.spawn<DnsServer>(dns_server_loop, srv, .{ stack_size: 256 * 1024 }) catch no_t
+  srv.thread = posix.spawn_shared(dns_server_loop, &srv.shared, .{ stack_size: 256 * 1024 }) catch no_t
   if srv.thread == nil {
     socket.close(fd)
     fail .InvalidInput
@@ -386,23 +392,25 @@ pub fn dns_server_update(srv: *DnsServer, recs: []const DnsRecord) {
     }
     next.entries = list[..]
   }
-  sync.lock(&srv.lock)
-  old := #take(&srv.entries_cache)
-  srv.entries_cache = #take(&next)
-  sync.unlock(&srv.lock)
+  st := sync.acquire(&srv.shared.state)
+  old := #take(&st.entries_cache)
+  st.entries_cache = #take(&next)
+  sync.release(&srv.shared.state)
   _ = &old
 }
 
 // Stops the server, joins its thread and clears its cached entries.
 pub fn dns_server_stop(srv: *DnsServer) {
   if srv == nil { return }
-  atomic.store_u32(&srv.running, 0, atomic.SeqCst)
+  atomic.store_u32(&srv.shared.running, 0, atomic.SeqCst)
   if srv.thread != nil {
     posix.join(srv.thread) catch {}
   }
-  socket.close(srv.sock_fd)
-  srv.entries_cache.entries = []
-  #clear(&srv.entries_cache.mem)
+  st := sync.acquire(&srv.shared.state)
+  socket.close(st.sock_fd)
+  st.entries_cache.entries = []
+  #clear(&st.entries_cache.mem)
+  sync.release(&srv.shared.state)
 }
 
 // ============================================================

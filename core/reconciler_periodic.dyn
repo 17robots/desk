@@ -25,11 +25,7 @@ pub struct DueSchedule {
   spec: *const WorkloadSpec,
 }
 
-// Claims the run of one schedule due at `due_at` (the start of a minute, unix seconds). Returns
-// the run's `schedule_runs` id, or 0 when the run was claimed before or cannot be claimed now.
-pub type ScheduleClaimFn = fn(rawptr, *const StateStore, str, str, str, i64) i64
-
-fn claim_schedule_run_in_store(_ctx: rawptr, store: *const StateStore, ns: str, wl: str, name: str, due_at: i64) i64 {
+fn claim_schedule_run_in_store(_ctx: *u8, store: *const StateStore, ns: str, wl: str, name: str, due_at: i64) i64 {
   return claim_schedule_run(store, ns, wl, name, due_at)
 }
 
@@ -49,13 +45,13 @@ pub fn latest_cron_minute(cron: str, since_unix: i64, now_unix: i64) i64 {
 // For every schedule in `cluster`, claims its latest run due in [since_unix, now_unix] that was
 // not claimed before. A schedule that matched several minutes of the window fires once, for the
 // latest one.
-pub fn claim_due_schedules(
+pub fn claim_due_schedules<C>(
   store: *const StateStore,
   cluster: *const ClusterSpec,
   now_unix: i64,
   since_unix: i64,
-  claim: ScheduleClaimFn,
-  claim_ctx: rawptr,
+  claim: fn(*C, *const StateStore, str, str, str, i64) i64,
+  claim_ctx: *C,
 ) []DueSchedule in region {
   out: [..]DueSchedule
   for i in 0..cluster.workloads.len {
@@ -204,18 +200,21 @@ struct DialRotBackoffEntry {
   next_retry_at: i64,
 }
 
-g_dial_rot_lock: sync.Mutex
-g_dial_rot_entries: [MaxDialRotBackoffs]DialRotBackoffEntry
-g_dial_rot_len: usize
+struct DialRotBackoffState {
+  entries: [MaxDialRotBackoffs]DialRotBackoffEntry,
+  len: usize,
+}
+
+g_dial_rot: sync.Locked<DialRotBackoffState>
 
 fn dial_rot_backoff_held(store: *const StateStore, ns: str, name: str, now: i64) bool {
   region scratch {
     k := autoscale_cd_key(store, ns, name)
     if k.len > 256 { k = k[k.len - 256..] }
-    sync.lock(&g_dial_rot_lock)
-    defer sync.unlock(&g_dial_rot_lock)
-    for i in 0..g_dial_rot_len {
-      e := &g_dial_rot_entries[i]
+    st := sync.acquire(&g_dial_rot)
+    defer sync.release(&g_dial_rot)
+    for i in 0..st.len {
+      e := &st.entries[i]
       if #cast(str, e.key[..e.key_len]) == k { return e.next_retry_at > now }
     }
     return false
@@ -226,12 +225,12 @@ fn dial_rot_backoff_record_failure(store: *const StateStore, ns: str, name: str,
   region scratch {
     k := autoscale_cd_key(store, ns, name)
     if k.len > 256 { k = k[k.len - 256..] }
-    sync.lock(&g_dial_rot_lock)
-    defer sync.unlock(&g_dial_rot_lock)
-    slot := g_dial_rot_len
+    st := sync.acquire(&g_dial_rot)
+    defer sync.release(&g_dial_rot)
+    slot := st.len
     found := false
-    for i in 0..g_dial_rot_len {
-      if #cast(str, g_dial_rot_entries[i].key[..g_dial_rot_entries[i].key_len]) == k {
+    for i in 0..st.len {
+      if #cast(str, st.entries[i].key[..st.entries[i].key_len]) == k {
         slot = i
         found = true
         break
@@ -241,17 +240,17 @@ fn dial_rot_backoff_record_failure(store: *const StateStore, ns: str, name: str,
       if slot >= MaxDialRotBackoffs {
         slot = 0
         for i in 1..MaxDialRotBackoffs {
-          if g_dial_rot_entries[i].next_retry_at < g_dial_rot_entries[slot].next_retry_at { slot = i }
+          if st.entries[i].next_retry_at < st.entries[slot].next_retry_at { slot = i }
         }
       } else {
-        g_dial_rot_len += 1
+        st.len += 1
       }
-      for j in 0..k.len { g_dial_rot_entries[slot].key[j] = k[j] }
-      g_dial_rot_entries[slot].key_len = k.len
-      g_dial_rot_entries[slot].failures = 0
+      for j in 0..k.len { st.entries[slot].key[j] = k[j] }
+      st.entries[slot].key_len = k.len
+      st.entries[slot].failures = 0
     }
-    fails := g_dial_rot_entries[slot].failures + 1
-    g_dial_rot_entries[slot].failures = fails
+    fails := st.entries[slot].failures + 1
+    st.entries[slot].failures = fails
     shift: u32
     if fails > 5 {
       shift = 5
@@ -260,7 +259,7 @@ fn dial_rot_backoff_record_failure(store: *const StateStore, ns: str, name: str,
     }
     delay: i64 = 10 << #cast(u64, shift)
     if delay > 300 { delay = 300 }
-    g_dial_rot_entries[slot].next_retry_at = now + delay
+    st.entries[slot].next_retry_at = now + delay
   }
 }
 
@@ -268,13 +267,13 @@ fn dial_rot_backoff_clear(store: *const StateStore, ns: str, name: str) {
   region scratch {
     k := autoscale_cd_key(store, ns, name)
     if k.len > 256 { k = k[k.len - 256..] }
-    sync.lock(&g_dial_rot_lock)
-    defer sync.unlock(&g_dial_rot_lock)
-    for i in 0..g_dial_rot_len {
-      if #cast(str, g_dial_rot_entries[i].key[..g_dial_rot_entries[i].key_len]) == k {
-        last := g_dial_rot_len - 1
-        if i != last { g_dial_rot_entries[i] = g_dial_rot_entries[last] }
-        g_dial_rot_len -= 1
+    st := sync.acquire(&g_dial_rot)
+    defer sync.release(&g_dial_rot)
+    for i in 0..st.len {
+      if #cast(str, st.entries[i].key[..st.entries[i].key_len]) == k {
+        last := st.len - 1
+        if i != last { st.entries[i] = st.entries[last] }
+        st.len -= 1
         return
       }
     }
@@ -322,9 +321,12 @@ struct LocalAutoscaleCooldownEntry {
   last_at: i64,
 }
 
-g_autoscale_cd_lock: sync.Mutex
-g_autoscale_cd_entries: [MaxLocalAutoscaleCooldowns]LocalAutoscaleCooldownEntry
-g_autoscale_cd_len: usize
+struct AutoscaleCdState {
+  entries: [MaxLocalAutoscaleCooldowns]LocalAutoscaleCooldownEntry,
+  len: usize,
+}
+
+g_autoscale_cd: sync.Locked<AutoscaleCdState>
 
 fn autoscale_cd_key(store: *const StateStore, ns: str, name: str) str in region {
   return strings.format("{}:{}:{}/{}", store.db_path, #cast(usize, store.stmts), ns, name)
@@ -337,15 +339,15 @@ fn autoscale_in_cooldown(store: *const StateStore, ns: str, name: str, cooldown_
     k := autoscale_cd_key(store, ns, name)
     if k.len > 256 { k = k[k.len - 256..] }
     last: i64 = 0
-    sync.lock(&g_autoscale_cd_lock)
-    for i in 0..g_autoscale_cd_len {
-      c := &g_autoscale_cd_entries[i]
+    st := sync.acquire(&g_autoscale_cd)
+    for i in 0..st.len {
+      c := &st.entries[i]
       if #cast(str, c.key[..c.key_len]) == k {
         last = c.last_at
         break
       }
     }
-    sync.unlock(&g_autoscale_cd_lock)
+    sync.release(&g_autoscale_cd)
     return last > 0 && (now - last) < cd
   }
 }
@@ -354,10 +356,10 @@ fn autoscale_record_scaled(store: *const StateStore, ns: str, name: str, now: i6
   region scratch {
     k := autoscale_cd_key(store, ns, name)
     if k.len > 256 { k = k[k.len - 256..] }
-    sync.lock(&g_autoscale_cd_lock)
+    st := sync.acquire(&g_autoscale_cd)
     found := false
-    for i in 0..g_autoscale_cd_len {
-      c := &g_autoscale_cd_entries[i]
+    for i in 0..st.len {
+      c := &st.entries[i]
       if #cast(str, c.key[..c.key_len]) == k {
         c.last_at = now
         found = true
@@ -365,23 +367,23 @@ fn autoscale_record_scaled(store: *const StateStore, ns: str, name: str, now: i6
       }
     }
     if !found {
-      slot: usize = g_autoscale_cd_len
+      slot: usize = st.len
       if slot >= MaxLocalAutoscaleCooldowns {
         oldest: usize = 0
         for i in 1..MaxLocalAutoscaleCooldowns {
-          if g_autoscale_cd_entries[i].last_at < g_autoscale_cd_entries[oldest].last_at {
+          if st.entries[i].last_at < st.entries[oldest].last_at {
             oldest = i
           }
         }
         slot = oldest
       } else {
-        g_autoscale_cd_len += 1
+        st.len += 1
       }
-      for j in 0..k.len { g_autoscale_cd_entries[slot].key[j] = k[j] }
-      g_autoscale_cd_entries[slot].key_len = k.len
-      g_autoscale_cd_entries[slot].last_at = now
+      for j in 0..k.len { st.entries[slot].key[j] = k[j] }
+      st.entries[slot].key_len = k.len
+      st.entries[slot].last_at = now
     }
-    sync.unlock(&g_autoscale_cd_lock)
+    sync.release(&g_autoscale_cd)
   }
 }
 

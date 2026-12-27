@@ -13,18 +13,23 @@ use "std/testing"
 use "std/thread/posix"
 
 // A loopback HTTP server that answers every request with `status` and closes the connection.
-struct FakeUpstream {
-  ln: net.Listener,
+nocopy struct FakeUpstream {
   port: u16,
-  status: u16,
   stop: atomic.AtomicU32,
   thread: *posix.Thread,
 }
 
-fn fake_upstream_entry(u: *FakeUpstream) {
+nocopy struct FakeUpstreamWorker {
+  ln: net.Listener,
+  status: u16,
+  stop: *const atomic.AtomicU32,
+}
+
+fn fake_upstream_entry(w: FakeUpstreamWorker) {
+  defer net.listener_close(&w.ln)
   for {
-    c := net.listener_accept(&u.ln) catch { break }
-    if atomic.load_u32(&u.stop, atomic.SeqCst) != 0 {
+    c := net.listener_accept(&w.ln) catch { break }
+    if atomic.load_u32(w.stop, atomic.SeqCst) != 0 {
       net.connection_close(&c)
       break
     }
@@ -37,7 +42,7 @@ fn fake_upstream_entry(u: *FakeUpstream) {
       if find_header_end(buf[..total]) > 0 { break }
     }
     region {
-      io.write_str(net.connection_writer(&c), strings.format("HTTP/1.1 {} Test\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n", u.status)) catch {}
+      io.write_str(net.connection_writer(&c), strings.format("HTTP/1.1 {} Test\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n", w.status)) catch {}
     }
     net.connection_close(&c)
   }
@@ -50,15 +55,15 @@ fn start_fake_upstream(status: u16) *FakeUpstream in region {
     testing.expect(false, "fake upstream listen")
     return u
   }
-  port := bound_port_of(ln.descriptor)
-  u.* = .{ ln: #take(&ln), port: port, status: status }
+  u.port = bound_port_of(ln.descriptor)
+  worker := FakeUpstreamWorker{ ln: #take(&ln), status: status, stop: &u.stop }
   no_t: *posix.Thread = nil
-  u.thread = posix.spawn<FakeUpstream>(fake_upstream_entry, u, .{ stack_size: 256 * 1024 }) catch no_t
+  u.thread = posix.spawn(fake_upstream_entry, #take(&worker), .{ stack_size: 256 * 1024 }) catch no_t
   testing.expect(u.thread != nil && u.port != 0, "fake upstream started")
   return u
 }
 
-// Wakes the accept loop with one last connection, joins it and closes the listener.
+// Wakes the accept loop with one last connection and joins it (worker closes the listener).
 fn stop_fake_upstream(u: *FakeUpstream) {
   atomic.store_u32(&u.stop, 1, atomic.SeqCst)
   addr := socket.ipv4(127, 0, 0, 1, u.port)
@@ -67,7 +72,6 @@ fn stop_fake_upstream(u: *FakeUpstream) {
   if u.thread != nil {
     posix.join(u.thread) catch {}
   }
-  net.listener_close(&u.ln)
 }
 
 // A proxy with one route, `default/api` on every host and path, that sends all of its traffic
@@ -160,12 +164,10 @@ fn send_plain_http(rig: *CanaryRig) u16 in region {
   ln := net.listen_tcp_ipv4(&addr, 1) catch { return 0 }
   port := bound_port_of(ln.descriptor)
   once := PlainIngressOnce{ ln: #take(&ln), proxy: rig.proxy }
+  defer net.listener_close(&once.ln)
   no_t: *posix.Thread = nil
-  th := posix.spawn<PlainIngressOnce>(plain_ingress_once_entry, &once, .{ stack_size: 512 * 1024 }) catch no_t
-  if th == nil {
-    net.listener_close(&once.ln)
-    return 0
-  }
+  th := posix_spawn_guarded(plain_ingress_once_entry, &once, .{ stack_size: 512 * 1024 }) catch no_t
+  if th == nil { return 0 }
   caddr := socket.ipv4(127, 0, 0, 1, port)
   resp := #alloc([]u8, 4096)
   total: usize = 0
@@ -180,7 +182,6 @@ fn send_plain_http(rig: *CanaryRig) u16 in region {
     net.connection_close(&c)
   }
   posix.join(th) catch {}
-  net.listener_close(&once.ln)
   return http_status_of(#cast(str, resp[..total]))
 }
 

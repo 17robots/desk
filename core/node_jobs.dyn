@@ -93,16 +93,20 @@ fn encode_cmd_json(cmd: []const str) str in region {
   return strings.text(&b)
 }
 
-fn decode_cmd_json(text: str) []str in region {
-  out: [..]str
-  v := json.parse(text) catch { return out[..] }
-  if !json.is_array(v) { return out[..] }
-  item := v.first
-  for item != nil {
-    if json.is_string(item) { #push(&out, item.text) }
-    item = item.next
+fn decode_cmd_json(text: str) []str in region out {
+  out_list: [..]str
+  region scratch(from: &out) {
+    v := json.parse_borrowed(text) catch { return out_list[..] }
+    if !json.is_array(v) { return out_list[..] }
+    item := v.first
+    for item != nil {
+      if json.is_string(item) {
+        in out { #push(&out_list, #clone(item.text)) }
+      }
+      item = item.next
+    }
   }
-  return out[..]
+  return out_list[..]
 }
 
 // ---- SQLite (single server) ----
@@ -142,9 +146,12 @@ fn sqlite_enqueue_job_encoded(store: *const StateStore, j: *const NodeJob, cmd_j
   return sq.changes(store.db) == 1
 }
 
-g_nj_schema_lock: sync.Mutex
-g_nj_pg_seen: [8]usize
-g_nj_pg_seen_n: usize
+struct NjPgSeenState {
+  seen: [8]usize,
+  count: usize,
+}
+
+g_nj_pg_seen: sync.Locked<NjPgSeenState>
 
 fn ensure_sqlite_node_jobs_finished_at(store: *const StateStore) {
   // Added in `001_init.sql` and idempotently migrated in `open_sqlite_store`.
@@ -153,14 +160,14 @@ fn ensure_sqlite_node_jobs_finished_at(store: *const StateStore) {
 
 fn ensure_pg_node_jobs_finished_at(ha: *HaPostgres) in region {
   key := #cast(usize, ha)
-  sync.lock(&g_nj_schema_lock)
-  for i in 0..g_nj_pg_seen_n {
-    if g_nj_pg_seen[i] == key {
-      sync.unlock(&g_nj_schema_lock)
+  st := sync.acquire(&g_nj_pg_seen)
+  for i in 0..st.count {
+    if st.seen[i] == key {
+      sync.release(&g_nj_pg_seen)
       return
     }
   }
-  sync.unlock(&g_nj_schema_lock)
+  sync.release(&g_nj_pg_seen)
   none: [0]str
   chk := ha_query(
     ha,
@@ -172,15 +179,15 @@ fn ensure_pg_node_jobs_finished_at(ha: *HaPostgres) in region {
     alt := ha_query(ha, "ALTER TABLE desk_node_jobs ADD COLUMN IF NOT EXISTS finished_at BIGINT NOT NULL DEFAULT 0", none[..])
     if !alt.ok { return }
   }
-  sync.lock(&g_nj_schema_lock)
-  idx := g_nj_pg_seen_n
+  st2 := sync.acquire(&g_nj_pg_seen)
+  idx := st2.count
   if idx < 8 {
-    g_nj_pg_seen[idx] = key
-    g_nj_pg_seen_n += 1
+    st2.seen[idx] = key
+    st2.count += 1
   } else {
-    g_nj_pg_seen[0] = key
+    st2.seen[0] = key
   }
-  sync.unlock(&g_nj_schema_lock)
+  sync.release(&g_nj_pg_seen)
 }
 
 fn sqlite_cancel_job(store: *const StateStore, req_id: str, reason: str) i32 {
@@ -417,8 +424,7 @@ fn runs_close(cp: *ControlPlane, id: i64, node: str, undelivered_only: bool, exi
 
 // Claims a schedule run: in Postgres under --pg-url, shared by every replica (so a leader change
 // cannot fire it again), else in the local store under cp.lock.
-fn cp_claim_schedule_run(ctx: rawptr, store: *const StateStore, ns: str, wl: str, name: str, due_at: i64) i64 {
-  cp := #cast(*ControlPlane, ctx)
+fn cp_claim_schedule_run(cp: *ControlPlane, _store: *const StateStore, ns: str, wl: str, name: str, due_at: i64) i64 {
   if cp.ha.enabled {
     region {
       return ha_claim_schedule_run(&cp.ha, ns, wl, name, due_at)
@@ -426,7 +432,7 @@ fn cp_claim_schedule_run(ctx: rawptr, store: *const StateStore, ns: str, wl: str
   }
   sq.checkout(&cp.lock)
   defer sq.checkin(&cp.lock)
-  return claim_schedule_run(store, ns, wl, name, due_at)
+  return claim_schedule_run(cp.store, ns, wl, name, due_at)
 }
 
 // Claims the jobs waiting for `node_name` (remote `desk exec` and cron runs) and returns them as

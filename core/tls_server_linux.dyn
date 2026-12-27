@@ -4,6 +4,7 @@
 
 use "core/io"
 use json "core/encoding/json"
+use xslice "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -201,15 +202,8 @@ fn serve_control_plane_listener(
     console.println("join worker: desk agent --server {}://{}:{} --token <OIDC token of a cluster admin> --name worker-1", scheme, bind_disp, port)
   }
   if router.failed { fail router.failure }
-  sync.lock(&router.state.stream_lock)
-  router.state.workers = workers
-  sync.unlock(&router.state.stream_lock)
-  defer {
-    sync.lock(&router.state.stream_lock)
-    router.state.workers = []
-    router.state.log_streams_opened = false
-    sync.unlock(&router.state.stream_lock)
-  }
+  cp_set_workers(router.state, workers)
+  defer cp_set_workers(router.state, [])
   try serve_evented_on_bind(workers, bind_host, port, config, cp_dispatch, router)
 }
 
@@ -247,17 +241,6 @@ nocopy struct TlsContextHolder {
   gen: u64,
   stop: atomic.AtomicU32,
   lock: sync.Mutex,
-}
-
-fn tls_holder_evented_open(data: rawptr, descriptor: isize) rawptr {
-  if data == nil { return nil }
-  holder := #cast(*TlsContextHolder, data)
-  sync.lock(&holder.lock)
-  // SSL_new(holder.ctx) increments OpenSSL's internal SSL_CTX refcount BEFORE unlock,
-  // preventing hot-reload SSL_CTX_free(old_ctx) from ever causing a UAF.
-  conn := kittls.server_connection_alloc(holder.ctx, descriptor) catch nil
-  sync.unlock(&holder.lock)
-  return conn
 }
 
 fn tls_holder_set_sni_fp(holder: *TlsContextHolder, fp: str) {
@@ -311,17 +294,35 @@ fn list_sorted_tls_dir_names(tls_dir: str) []str in region {
   return names[..]
 }
 
+fn tls_cert_stat_sig_in(root: fs.Root, cert_name: str, key_name: str) str in region {
+  if cert_name.len == 0 || key_name.len == 0 { return "" }
+  cm := fs.metadata_in(root, cert_name) catch { return "" }
+  km := fs.metadata_in(root, key_name) catch { return "" }
+  if !fs.is_file(cm) || !fs.is_file(km) { return "" }
+  return strings.format(
+    "{}:{}:{}:{}:{}:{}:{}:{}",
+    cm.size,
+    cm.inode,
+    cm.modified_seconds,
+    cm.modified_nanoseconds,
+    km.size,
+    km.inode,
+    km.modified_seconds,
+    km.modified_nanoseconds,
+  )
+}
+
 fn sni_dir_stat_sig(tls_dir: str) str in region out {
   if tls_dir.len == 0 { return "" }
+  tls_root := fs.Root{ path: tls_dir }
   names := list_sorted_tls_dir_names(tls_dir)
   b := strings.Builder{}
   for name in names {
     region scratch {
       base := name[..name.len - 4]
       if base.len == 0 { continue }
-      cpath := strings.format("{}/{}", tls_dir, name)
-      kpath := strings.format("{}/{}.key", tls_dir, base)
-      sig := tls_cert_stat_sig(cpath, kpath)
+      kname := strings.format("{}.key", base)
+      sig := tls_cert_stat_sig_in(tls_root, name, kname)
       if sig.len == 0 { continue }
       in out {
         strings.push(&b, base)
@@ -349,121 +350,19 @@ fn sni_host_matches(entry: *const SniCertEntry, sni: str) bool {
   return prefix.len > 0
 }
 
-fn sni_servername_cb(ssl: rawptr, _ad: *i32, arg: rawptr) i32 {
-  if ssl == nil || arg == nil { return SslTlsextErrOk }
-  raw_name := kittls.ssl_get_servername(ssl, TlsextNametypeHostName)
-  if raw_name == nil { return SslTlsextErrOk }
-  raw_slice := #slice(raw_name, 255)
-  name_buf: [256]u8
-  nlen: usize = 0
-  for nlen < 255 {
-    ch := raw_slice[nlen]
-    if ch == 0 { break }
-    name_buf[nlen] = ch
-    nlen += 1
-  }
-  if nlen == 0 { return SslTlsextErrOk }
-  sni := #cast(str, name_buf[..nlen])
-
-  holder := #cast(*TlsContextHolder, arg)
-  sync.lock(&holder.lock)
-  found := false
-  // Exact match takes priority over wildcard match.
-  for i in 0..holder.sni_cache.entries.len {
-    if !holder.sni_cache.entries[i].is_wildcard && sni_host_matches(&holder.sni_cache.entries[i], sni) {
-      if holder.sni_cache.entries[i].ctx != nil {
-        _ = kittls.ssl_set_ssl_ctx(ssl, holder.sni_cache.entries[i].ctx)
-        found = true
-      }
-      break
-    }
-  }
-  if !found {
-    for i in 0..holder.sni_cache.entries.len {
-      if holder.sni_cache.entries[i].is_wildcard && sni_host_matches(&holder.sni_cache.entries[i], sni) {
-        if holder.sni_cache.entries[i].ctx != nil {
-          _ = kittls.ssl_set_ssl_ctx(ssl, holder.sni_cache.entries[i].ctx)
-        }
-        break
-      }
-    }
-  }
-  sync.unlock(&holder.lock)
-  return SslTlsextErrOk
-}
-
-fn attach_sni_callback(ctx: kittls.Context, holder: *TlsContextHolder) {
-  if ctx == nil || holder == nil { return }
-  _ = kittls.ssl_ctx_callback_ctrl(ctx, SslCtrlSetTlsextServernameCb, #cast(rawptr, sni_servername_cb))
-  _ = kittls.ssl_ctx_ctrl(ctx, SslCtrlSetTlsextServernameArg, 0, #cast(rawptr, holder))
-}
-
-fn quic_sni_servername_cb(ssl: rawptr, _ad: *i32, arg: rawptr) i32 {
-  if ssl == nil || arg == nil { return SslTlsextErrOk }
-  holder := #cast(*TlsContextHolder, arg)
-  raw_name := kittls.ssl_get_servername(ssl, TlsextNametypeHostName)
-  name_buf: [256]u8
-  nlen: usize = 0
-  if raw_name != nil {
-    raw_slice := #slice(raw_name, 255)
-    for nlen < 255 {
-      ch := raw_slice[nlen]
-      if ch == 0 { break }
-      name_buf[nlen] = ch
-      nlen += 1
-    }
-  }
-  sni := #cast(str, name_buf[..nlen])
-
-  sync.lock(&holder.lock)
-  switched := false
-  if nlen > 0 {
-    for i in 0..holder.quic_sni_cache.entries.len {
-      if !holder.quic_sni_cache.entries[i].is_wildcard && sni_host_matches(&holder.quic_sni_cache.entries[i], sni) {
-        if holder.quic_sni_cache.entries[i].ctx != nil {
-          _ = kittls.ssl_set_ssl_ctx(ssl, holder.quic_sni_cache.entries[i].ctx)
-          switched = true
-        }
-        break
-      }
-    }
-    if !switched {
-      for i in 0..holder.quic_sni_cache.entries.len {
-        if holder.quic_sni_cache.entries[i].is_wildcard && sni_host_matches(&holder.quic_sni_cache.entries[i], sni) {
-          if holder.quic_sni_cache.entries[i].ctx != nil {
-            _ = kittls.ssl_set_ssl_ctx(ssl, holder.quic_sni_cache.entries[i].ctx)
-            switched = true
-          }
-          break
-        }
-      }
-    }
-  }
-  if !switched && holder.quic_ctx != nil {
-    _ = kittls.ssl_set_ssl_ctx(ssl, holder.quic_ctx)
-  }
-  sync.unlock(&holder.lock)
-  return SslTlsextErrOk
-}
-
-fn attach_quic_sni_callback(ctx: kittls.Context, holder: *TlsContextHolder) {
-  if ctx == nil || holder == nil { return }
-  _ = kittls.ssl_ctx_callback_ctrl(ctx, SslCtrlSetTlsextServernameCb, #cast(rawptr, quic_sni_servername_cb))
-  _ = kittls.ssl_ctx_ctrl(ctx, SslCtrlSetTlsextServernameArg, 0, #cast(rawptr, holder))
-}
-
 fn sni_dir_fingerprint(tls_dir: str) str in region out {
   if tls_dir.len == 0 { return "" }
+  tls_root := fs.Root{ path: tls_dir }
   names := list_sorted_tls_dir_names(tls_dir)
   b := strings.Builder{}
   for name in names {
     region scratch {
       base := name[..name.len - 4]
       if base.len == 0 { continue }
-      cpath := strings.format("{}/{}", tls_dir, name)
-      kpath := strings.format("{}/{}.key", tls_dir, base)
-      if !fs.exists(kpath) { continue }
-      fp := tls_cert_fingerprint(cpath, kpath)
+      kname := strings.format("{}.key", base)
+      if !root_has_file(tls_root, name) || !root_has_file(tls_root, kname) { continue }
+      fp := tls_cert_fingerprint_in(tls_root, name, kname)
+      if fp.len == 0 { continue }
       in out {
         strings.push(&b, base)
         strings.push(&b, ":")
@@ -480,15 +379,17 @@ fn sni_dir_fingerprint(tls_dir: str) str in region out {
 fn load_sni_dir_entries(tls_dir: str) []SniCertEntry in region out {
   out_list: [..]SniCertEntry
   if tls_dir.len == 0 { return out_list[..] }
+  tls_root := fs.Root{ path: tls_dir }
   names := list_sorted_tls_dir_names(tls_dir)
   #reserve(&out_list, names.len)
   for name in names {
     region scratch {
       base := name[..name.len - 4]
       if base.len == 0 { continue }
+      kname := strings.format("{}.key", base)
+      if !root_has_file(tls_root, name) || !root_has_file(tls_root, kname) { continue }
       cpath := strings.format("{}/{}", tls_dir, name)
-      kpath := strings.format("{}/{}.key", tls_dir, base)
-      if !fs.exists(kpath) { continue }
+      kpath := strings.format("{}/{}", tls_dir, kname)
       ctx := kittls.server_config_alloc(cpath, kpath) catch { continue }
       is_wc := strings.starts_with(base, "_.")
       host := base
@@ -508,15 +409,17 @@ fn load_sni_dir_entries(tls_dir: str) []SniCertEntry in region out {
 fn load_quic_sni_dir_entries(tls_dir: str) []SniCertEntry in region out {
   out_list: [..]SniCertEntry
   if tls_dir.len == 0 { return out_list[..] }
+  tls_root := fs.Root{ path: tls_dir }
   names := list_sorted_tls_dir_names(tls_dir)
   #reserve(&out_list, names.len)
   for name in names {
     region scratch {
       base := name[..name.len - 4]
       if base.len == 0 { continue }
+      kname := strings.format("{}.key", base)
+      if !root_has_file(tls_root, name) || !root_has_file(tls_root, kname) { continue }
       cpath := strings.format("{}/{}", tls_dir, name)
-      kpath := strings.format("{}/{}.key", tls_dir, base)
-      if !fs.exists(kpath) { continue }
+      kpath := strings.format("{}/{}", tls_dir, kname)
       ctx := kittls.quic_context(cpath, kpath) catch { continue }
       is_wc := strings.starts_with(base, "_.")
       host := base
@@ -792,6 +695,7 @@ fn tls_proxy_stream_to_endpoints_ka(
   pool: *UpstreamConnPool,
   client_wants_ka: bool,
   trust_proxy: bool,
+  cached_peer_ip: str,
 ) ProxyStreamResult in region {
   if !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length > MaxIngressBodyBytes {
     tls_write_http_response_ka_method(tconn, parsed.method, 413, "Payload Too Large", "text/plain", "desk ingress: request body too large\n", false)
@@ -840,7 +744,10 @@ fn tls_proxy_stream_to_endpoints_ka(
   use_pool := pool != nil && !parsed.is_upgrade
   is_idempotent := parsed.method == "GET" || parsed.method == "HEAD" || parsed.method == "OPTIONS"
   can_retry := is_idempotent && !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length == body_already.len
-  peer_ip := peer_ip_text(client_fd)
+  peer_ip := cached_peer_ip
+  if peer_ip.len == 0 {
+    peer_ip = peer_ip_text(client_fd)
+  }
   fwd_hdrs := build_forwarded_headers_full(raw_req, parsed, "https", use_pool, peer_ip, trust_proxy)
 
   chosen_host: str = ""
@@ -922,34 +829,80 @@ fn tls_proxy_stream_to_endpoints_ka(
         up_hdr_end = find_header_end_from(resp_buf[..up_total], scan_from)
         if up_hdr_end > 0 { break }
       }
-      if up_total == 0 {
+      if up_total == 0 || up_hdr_end == 0 {
         region scratch {
           tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: upstream closed during upgrade\n", false)
         }
         return .{ status: 502, req_consumed: raw_req.len, client_keep_alive: false }
       }
-      up_meta := UpstreamRespMeta{ ok: false }
-      if up_hdr_end > 0 { up_meta = parse_upstream_resp_meta(resp_buf[..up_hdr_end], parsed.method) }
-      up_status: u16
-      if up_meta.ok {
-        up_status = up_meta.status
-      } else {
-        up_status = 0
+      up_meta := parse_upstream_resp_meta(resp_buf[..up_hdr_end], parsed.method)
+      if !up_meta.ok {
+        region scratch {
+          tls_write_http_response_ka_method(tconn, parsed.method, 502, "Bad Gateway", "text/plain", "desk ingress: malformed upstream upgrade response\n", false)
+        }
+        return .{ status: 502, req_consumed: raw_req.len, client_keep_alive: false }
       }
-      if !up_meta.ok || up_meta.status != 101 {
+      up_status := up_meta.status
+      if up_status != 101 {
+        // Upstream refused upgrade: rewrite Connection: close and stream exact framed body without hanging for EOF.
         w_ok := true
-        if up_hdr_end > 0 {
-          region scratch {
-            close_hdrs := rewrite_resp_headers_close(resp_buf[..up_hdr_end])
-            tls_write_all(tconn, close_hdrs) catch { w_ok = false }
-          }
-          if w_ok && up_total > up_hdr_end {
-            tls_write_all(tconn, resp_buf[up_hdr_end..up_total]) catch { w_ok = false }
-          }
-        } else {
-          tls_write_all(tconn, resp_buf[..up_total]) catch { w_ok = false }
+        region scratch {
+          close_hdrs := rewrite_resp_headers_close(resp_buf[..up_hdr_end])
+          tls_write_all(tconn, close_hdrs) catch { w_ok = false }
         }
         if !w_ok { return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false } }
+        up_body_in := resp_buf[up_hdr_end..up_total]
+        up_no_body := up_status == 204 || up_status == 304 || (up_status >= 100 && up_status < 200) || parsed.method == "HEAD"
+        if up_no_body {
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        } else if up_meta.is_chunked {
+          cm := ChunkTailMatcher{}
+          used: usize = 0
+          done := chunk_tail_feed_at(&cm, up_body_in, &used)
+          if used > 0 {
+            tls_write_all(tconn, up_body_in[..used]) catch {
+              return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+            }
+          }
+          if !cm.failed {
+            tbuf: [16384]u8
+            for !done {
+              n := net.connection_read(&upstream, tbuf[..]) catch 0
+              if n == 0 { break }
+              u2: usize = 0
+              done = chunk_tail_feed_at(&cm, tbuf[..n], &u2)
+              if u2 > 0 {
+                tls_write_all(tconn, tbuf[..u2]) catch { break }
+              }
+              if cm.failed { break }
+            }
+          }
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        } else if up_meta.has_content_length {
+          take := up_body_in.len
+          if take > up_meta.content_length { take = up_meta.content_length }
+          if take > 0 {
+            tls_write_all(tconn, up_body_in[..take]) catch {
+              return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+            }
+          }
+          rem := up_meta.content_length - take
+          tbuf: [16384]u8
+          for rem > 0 {
+            want := rem
+            if want > tbuf.len { want = tbuf.len }
+            n := net.connection_read(&upstream, tbuf[..want]) catch 0
+            if n == 0 { break }
+            tls_write_all(tconn, tbuf[..n]) catch { break }
+            rem -= n
+          }
+          return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+        }
+        if up_body_in.len > 0 {
+          tls_write_all(tconn, up_body_in) catch {
+            return .{ status: up_status, req_consumed: raw_req.len, client_keep_alive: false }
+          }
+        }
         tbuf: [16384]u8
         for {
           n := net.connection_read(&upstream, tbuf[..]) catch 0
@@ -1073,7 +1026,9 @@ fn tls_proxy_stream_to_endpoints_ka(
       return .{ status: meta.status, req_consumed: req_consumed, client_keep_alive: false }
     }
     rem_len := resp_total - resp_hdr_end
-    for k in 0..rem_len { resp_buf[k] = resp_buf[resp_hdr_end + k] }
+    if rem_len > 0 {
+      _ = xslice.move(resp_buf[..rem_len], resp_buf[resp_hdr_end..resp_total])
+    }
     resp_total = rem_len
     resp_hdr_end = find_header_end_from(resp_buf[..resp_total], 0)
     for resp_hdr_end == 0 && resp_total < resp_buf.len {
@@ -1272,6 +1227,12 @@ fn remote_tls_stream_serve_conn(
 
   _ = kittls.server_handshake(tconn) catch { return }
 
+  peer_ip_buf: [64]u8
+  peer_ip_len: usize = 0
+  region peer_tmp {
+    peer_ip_len = copy_str_to_buf(peer_ip_buf[..], peer_ip_text(client.descriptor))
+  }
+  peer_ip := #cast(str, peer_ip_buf[..peer_ip_len])
   buffered: usize = 0
   req_count: usize = 0
   for {
@@ -1360,7 +1321,13 @@ fn remote_tls_stream_serve_conn(
         if cur_w * 4 >= max_workers * 3 { allow_ka = false }
       }
 
-      norm_path := normalize_http_path(parsed.path)
+      norm_buf: [4096]u8
+      norm_path: str
+      if parsed.path.len <= norm_buf.len {
+        norm_path = normalize_http_path_into(parsed.path, norm_buf[..])
+      } else {
+        norm_path = normalize_http_path(parsed.path)
+      }
 
       if norm_path == "/_desk/health" {
         extra_len := total - hdr_end
@@ -1389,7 +1356,7 @@ fn remote_tls_stream_serve_conn(
         req_consumed := hdr_end + parsed.content_length
         if req_consumed < total {
           rem_len := total - req_consumed
-          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          _ = xslice.move(buf[..rem_len], buf[req_consumed..total])
           buffered = rem_len
         } else {
           buffered = 0
@@ -1401,7 +1368,7 @@ fn remote_tls_stream_serve_conn(
       wl_name: str = ""
       matched := false
       pick := CanaryPick{}
-      eps := select_remote_endpoints(proxy, parsed.host, norm_path, &wl_ns, &wl_name, &matched, &pick)
+      eps := select_remote_endpoints_normalized(proxy, parsed.host, norm_path, &wl_ns, &wl_name, &matched, &pick)
       if !matched {
         extra_len := total - hdr_end
         body_complete := !parsed.is_upgrade && !parsed.is_chunked && parsed.content_length <= extra_len
@@ -1419,7 +1386,7 @@ fn remote_tls_stream_serve_conn(
         req_consumed := hdr_end + parsed.content_length
         if req_consumed < total {
           rem_len := total - req_consumed
-          for k in 0..rem_len { buf[k] = buf[req_consumed + k] }
+          _ = xslice.move(buf[..rem_len], buf[req_consumed..total])
           buffered = rem_len
         } else {
           buffered = 0
@@ -1441,12 +1408,13 @@ fn remote_tls_stream_serve_conn(
         &proxy.upstream_pool,
         allow_ka,
         proxy.trust_proxy,
+        peer_ip,
       )
       _ = record_canary_response(proxy, &pick, res.status)
       if !res.client_keep_alive { break }
       if res.req_consumed < total {
         rem_len := total - res.req_consumed
-        for k in 0..rem_len { buf[k] = buf[res.req_consumed + k] }
+        _ = xslice.move(buf[..rem_len], buf[res.req_consumed..total])
         buffered = rem_len
       } else {
         buffered = 0
@@ -1788,7 +1756,7 @@ fn serve_remote_ingress_tls_loop(
     release_sni_entries(holder.sni_cache.entries)
     holder.sni_cache = .{}
   }
-  reload_th = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, holder, .{ stack_size: 512 * 1024 }) catch no_t
+  reload_th = posix_spawn_guarded(tls_hot_reload_watch_loop, holder, .{ stack_size: 512 * 1024 }) catch no_t
 
   workers: usize = RemoteIngressMaxWorkers
   if proxy.max_conns > 0 && proxy.max_conns < workers {
@@ -1837,7 +1805,7 @@ fn serve_remote_ingress_tls_loop(
     slot.client = #take(&client)
     slot.proxy = proxy
     slot.holder = holder
-    if !tpool.submit(pool, remote_tls_dispatch_worker, slot) {
+    if !tpool_submit_guarded(pool, remote_tls_dispatch_worker, slot) {
       net.connection_close(&slot.client)
       remote_tls_dispatch_release_slot(dispatch, slot.slot_idx)
       _ = atomic.fetch_sub_u32(&proxy.active_conns, 1, atomic.SeqCst)
@@ -2347,7 +2315,7 @@ fn serve_remote_ingress_evented_h2(
     release_sni_entries(holder.quic_sni_cache.entries)
     holder.quic_sni_cache = .{}
   }
-  reload_th = posix.spawn<TlsContextHolder>(tls_hot_reload_watch_loop, &holder, .{ stack_size: 512 * 1024 }) catch no_t
+  reload_th = posix_spawn_guarded(tls_hot_reload_watch_loop, &holder, .{ stack_size: 512 * 1024 }) catch no_t
 
   spawner := posix.spawner()
   tls_tr := kittls.evented_transport_with_open(&holder, tls_holder_evented_open)

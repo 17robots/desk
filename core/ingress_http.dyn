@@ -4,6 +4,7 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
+use xslice "core/slice"
 use "core/strings"
 use "std/net"
 use "std/net/http"
@@ -131,6 +132,7 @@ struct ParsedRawHttpReq {
   is_upgrade: bool,
   is_chunked: bool,
   keep_alive: bool,
+  has_custom_conn_tokens: bool,
   content_length: usize,
   hdr_end: usize,
 }
@@ -171,9 +173,28 @@ fn chunk_tail_feed(m: *ChunkTailMatcher, data: []const u8) bool {
   return chunk_tail_feed_at(m, data, &used)
 }
 
+// RFC 9110 §5.6.2 tchar lookup table (CTFE constant; O(1) branchless byte check).
+const HttpTokenTable: [256]u8 = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00..0x0F
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10..0x1F
+  0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, // 0x20..0x2F (! # $ % & ' * + - .)
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, // 0x30..0x3F (0..9)
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x40..0x4F (A..O)
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, // 0x50..0x5F (P..Z ^ _)
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x60..0x6F (` a..o)
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, // 0x70..0x7F (p..z | ~)
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x80..0x8F
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x90..0x9F
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xA0..0xAF
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xB0..0xBF
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xC0..0xCF
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xD0..0xDF
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xE0..0xEF
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xF0..0xFF
+]
+
 fn is_http_token_byte(b: u8) bool {
-  if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { return true }
-  return b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+  return HttpTokenTable[b] != 0
 }
 
 fn has_bad_http_ctl(s: []const u8, allow_tab: bool) bool {
@@ -239,16 +260,9 @@ fn is_valid_single_chunked_te(val: str) bool {
 }
 
 fn find_header_end_from(buf: []const u8, start: usize) usize {
-  if buf.len < 4 { return 0 }
-  i := start
-  if i > buf.len - 3 { return 0 }
-  for i < buf.len - 3 {
-    if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-      return i + 4
-    }
-    i += 1
-  }
-  return 0
+  if buf.len < 4 || start + 4 > buf.len { return 0 }
+  rel := bytes.find(buf[start..], "\r\n\r\n") catch { return 0 }
+  return start + rel + 4
 }
 
 fn find_header_end(buf: []const u8) usize {
@@ -279,6 +293,23 @@ fn normalize_http_path_into(raw_path: str, dst: []u8) str {
   if s.len == 0 {
     dst[0] = '/'
     return #cast(str, dst[..1])
+  }
+
+  // Fast path: already-normalized paths (starting with '/' and containing no '%', '//', or '/.')
+  // copy directly via `slice.copy` without segment-tracking overhead.
+  if s[0] == '/' {
+    clean := true
+    for k in 0..s.len {
+      c := s[k]
+      if c == '%' || (c == '/' && k + 1 < s.len && (s[k + 1] == '/' || s[k + 1] == '.')) {
+        clean = false
+        break
+      }
+    }
+    if clean {
+      n := xslice.copy(dst, s)
+      return #cast(str, dst[..n])
+    }
   }
 
   // Track segment start positions in `dst` so `/../` can pop cleanly.
@@ -357,11 +388,8 @@ fn normalize_http_path_into(raw_path: str, dst: []u8) str {
       out_len += 1
     }
     if !seg_overflow {
-      for k in 0..seg_len {
-        if out_len < dst.len {
-          dst[out_len] = seg_buf[k]
-          out_len += 1
-        }
+      if out_len < dst.len {
+        out_len += xslice.copy(dst[out_len..], seg_buf[..seg_len])
       }
     } else {
       // Very long segment (>512 bytes): stream directly from raw input.
@@ -459,26 +487,22 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
   content_len: usize = 0
   conn_close := false
   conn_ka := false
+  has_custom_conn := false
 
   pos := line_end + 2
   for pos < hdrs.len {
-    le := pos
-    for le + 1 < hdrs.len {
-      if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
-      le += 1
-    }
+    rel_crlf := bytes.find(hdrs[pos..], "\r\n") catch (hdrs.len - pos)
+    le := pos + rel_crlf
     line := hdrs[pos..le]
-    pos = le + 2
+    if le + 2 <= hdrs.len {
+      pos = le + 2
+    } else {
+      pos = hdrs.len
+    }
     if line.len == 0 { return .{ ok: false } }
     // Reject obs-fold (leading whitespace on header line)
     if line[0] == ' ' || line[0] == '\t' { return .{ ok: false } }
-    colon: usize = line.len
-    for i in 0..line.len {
-      if line[i] == ':' {
-        colon = i
-        break
-      }
-    }
+    colon := bytes.find_byte(line, ':') catch line.len
     if colon == 0 || colon >= line.len { return .{ ok: false } }
     raw_name := line[..colon]
     for b in raw_name {
@@ -498,9 +522,28 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     } else if strings.equal_ascii_fold(name, "Upgrade") && val.len > 0 {
       has_upgrade_hdr = true
     } else if strings.equal_ascii_fold(name, "Connection") {
-      if has_http_token_icase(val, "upgrade") { conn_upgrade = true }
-      if has_http_token_icase(val, "close") { conn_close = true }
-      if has_http_token_icase(val, "keep-alive") { conn_ka = true }
+      tp: usize = 0
+      for tp < val.len {
+        te := tp
+        for te < val.len && val[te] != ',' { te += 1 }
+        tok := trim_http_ows(val[tp..te])
+        if tok.len > 0 {
+          if strings.equal_ascii_fold(tok, "close") {
+            conn_close = true
+          } else if strings.equal_ascii_fold(tok, "keep-alive") {
+            conn_ka = true
+          } else if strings.equal_ascii_fold(tok, "upgrade") {
+            conn_upgrade = true
+          } else {
+            has_custom_conn = true
+          }
+        }
+        if te < val.len {
+          tp = te + 1
+        } else {
+          tp = val.len
+        }
+      }
     } else if strings.equal_ascii_fold(name, "Transfer-Encoding") {
       if has_te || !is_valid_single_chunked_te(val) { return .{ ok: false } }
       has_te = true
@@ -530,6 +573,7 @@ fn parse_raw_http_headers(buf: []const u8, hdr_end: usize) ParsedRawHttpReq {
     is_upgrade: is_upgrade,
     is_chunked: has_te,
     keep_alive: !is_upgrade && !conn_close && (!is_http10 || conn_ka),
+    has_custom_conn_tokens: has_custom_conn,
     content_length: content_len,
     hdr_end: hdr_end,
   }
@@ -594,17 +638,22 @@ fn peer_ip_text(fd: isize) str in region {
       return strings.format("{}.{}.{}.{}", ip.bytes[12], ip.bytes[13], ip.bytes[14], ip.bytes[15])
     }
     hex := "0123456789abcdef"
-    b := strings.Builder{}
+    out := #alloc([]u8, 39)
+    pos: usize = 0
     for g in 0..8 {
-      if g > 0 { strings.push_byte(&b, ':') }
+      if g > 0 {
+        out[pos] = ':'
+        pos += 1
+      }
       hi := ip.bytes[g * 2]
       lo := ip.bytes[g * 2 + 1]
-      strings.push_byte(&b, hex[hi >> 4])
-      strings.push_byte(&b, hex[hi & 0x0f])
-      strings.push_byte(&b, hex[lo >> 4])
-      strings.push_byte(&b, hex[lo & 0x0f])
+      out[pos] = hex[hi >> 4]
+      out[pos + 1] = hex[hi & 0x0f]
+      out[pos + 2] = hex[lo >> 4]
+      out[pos + 3] = hex[lo & 0x0f]
+      pos += 4
     }
-    return strings.text(&b)
+    return #cast(str, out)
   }
   return ""
 }
@@ -615,6 +664,7 @@ fn rewrite_resp_headers_close(hdrs: []const u8) []const u8 in region {
   if hdrs.len < 4 { return hdrs }
   inner := hdrs[..hdrs.len - 2]
   b := strings.Builder{}
+  strings.reserve(&b, hdrs.len + 32)
   line_end: usize = 0
   for line_end + 1 < inner.len {
     if inner[line_end] == '\r' && inner[line_end + 1] == '\n' { break }
@@ -662,6 +712,7 @@ fn build_forwarded_headers_full(
 ) []const u8 in region {
   hdrs := raw[..parsed.hdr_end - 2]
   b := strings.Builder{}
+  strings.reserve(&b, hdrs.len + 160)
   line_end: usize = 0
   for line_end + 1 < hdrs.len {
     if hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n' { break }
@@ -671,43 +722,41 @@ fn build_forwarded_headers_full(
   strings.push(&b, "\r\n")
 
   // First pass: collect hop-by-hop header names nominated in any Connection header,
-  // refusing to strip framing or protected end-to-end headers.
+  // refusing to strip framing or protected end-to-end headers. Skipped on the common path
+  // when `parse_raw_http_headers` saw no custom Connection tokens.
   conn_tokens: [..]str
-  scan := line_end + 2
-  for scan < hdrs.len {
-    le := scan
-    for le + 1 < hdrs.len {
-      if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
-      le += 1
-    }
-    line := hdrs[scan..le]
-    scan = le + 2
-    if line.len == 0 { continue }
-    colon: usize = line.len
-    for i in 0..line.len {
-      if line[i] == ':' {
-        colon = i
-        break
+  if parsed.has_custom_conn_tokens {
+    scan := line_end + 2
+    for scan < hdrs.len {
+      rel_crlf := bytes.find(hdrs[scan..], "\r\n") catch (hdrs.len - scan)
+      le := scan + rel_crlf
+      line := hdrs[scan..le]
+      if le + 2 <= hdrs.len {
+        scan = le + 2
+      } else {
+        scan = hdrs.len
       }
-    }
-    if colon < line.len {
-      name := trim_http_ows(#cast(str, line[..colon]))
-      if strings.equal_ascii_fold(name, "Connection") {
-        val := trim_http_ows(#cast(str, line[colon + 1..]))
-        tp: usize = 0
-        for tp < val.len {
-          te := tp
-          for te < val.len && val[te] != ',' { te += 1 }
-          tok := trim_http_ows(val[tp..te])
-          if tok.len > 0 && !strings.equal_ascii_fold(tok, "close") && !strings.equal_ascii_fold(tok, "keep-alive") && !is_protected_end_to_end_header(tok) {
-            if !parsed.is_upgrade || !strings.equal_ascii_fold(tok, "upgrade") {
-              #push(&conn_tokens, tok)
+      if line.len == 0 { continue }
+      colon := bytes.find_byte(line, ':') catch line.len
+      if colon < line.len {
+        name := trim_http_ows(#cast(str, line[..colon]))
+        if strings.equal_ascii_fold(name, "Connection") {
+          val := trim_http_ows(#cast(str, line[colon + 1..]))
+          tp: usize = 0
+          for tp < val.len {
+            te := tp
+            for te < val.len && val[te] != ',' { te += 1 }
+            tok := trim_http_ows(val[tp..te])
+            if tok.len > 0 && !strings.equal_ascii_fold(tok, "close") && !strings.equal_ascii_fold(tok, "keep-alive") && !is_protected_end_to_end_header(tok) {
+              if !parsed.is_upgrade || !strings.equal_ascii_fold(tok, "upgrade") {
+                #push(&conn_tokens, tok)
+              }
             }
-          }
-          if te < val.len {
-            tp = te + 1
-          } else {
-            tp = val.len
+            if te < val.len {
+              tp = te + 1
+            } else {
+              tp = val.len
+            }
           }
         }
       }
@@ -720,21 +769,16 @@ fn build_forwarded_headers_full(
 
   pos := line_end + 2
   for pos < hdrs.len {
-    le := pos
-    for le + 1 < hdrs.len {
-      if hdrs[le] == '\r' && hdrs[le + 1] == '\n' { break }
-      le += 1
-    }
+    rel_crlf := bytes.find(hdrs[pos..], "\r\n") catch (hdrs.len - pos)
+    le := pos + rel_crlf
     line := hdrs[pos..le]
-    pos = le + 2
-    if line.len == 0 { continue }
-    colon: usize = line.len
-    for i in 0..line.len {
-      if line[i] == ':' {
-        colon = i
-        break
-      }
+    if le + 2 <= hdrs.len {
+      pos = le + 2
+    } else {
+      pos = hdrs.len
     }
+    if line.len == 0 { continue }
+    colon := bytes.find_byte(line, ':') catch line.len
     if colon < line.len {
       name := trim_http_ows(#cast(str, line[..colon]))
       if is_standard_hop_by_hop(name, parsed.is_upgrade) { continue }
@@ -754,7 +798,7 @@ fn build_forwarded_headers_full(
         if !trust_proxy { continue }
         has_xri = true
       }
-      if !is_protected_end_to_end_header(name) && token_in_list_icase(conn_tokens[..], name) { continue }
+      if conn_tokens.len > 0 && !is_protected_end_to_end_header(name) && token_in_list_icase(conn_tokens[..], name) { continue }
     }
     strings.push_bytes(&b, line)
     strings.push(&b, "\r\n")

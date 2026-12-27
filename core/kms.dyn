@@ -4,9 +4,11 @@
 //   - AWS KMS:                 aws-kms://<key-id-or-arn>
 //   - GCP Cloud KMS:           gcp-kms://<projects/.../cryptoKeys/...>
 
+use ccore "core/crypto/core"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
+use xslice "core/slice"
 use "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
@@ -213,14 +215,19 @@ fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region out {
 
     k_secret := strings.format("AWS4{}", secret_key)
     k_date: [32]u8
+    defer ccore.zeroize(k_date[..])
     _ = hmac.sha256(k_date[..], k_secret, date_stamp)
     k_region: [32]u8
+    defer ccore.zeroize(k_region[..])
     _ = hmac.sha256(k_region[..], k_date[..], region)
     k_service: [32]u8
+    defer ccore.zeroize(k_service[..])
     _ = hmac.sha256(k_service[..], k_region[..], "kms")
     k_signing: [32]u8
+    defer ccore.zeroize(k_signing[..])
     _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
     sig_raw: [32]u8
+    defer ccore.zeroize(sig_raw[..])
     _ = hmac.sha256(sig_raw[..], k_signing[..], sts)
     sig_hex := hex_encode(sig_raw[..])
 
@@ -366,22 +373,37 @@ pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr {
     raw := base64.decode_str(pt_b64) catch { fail .InvalidInput }
     if raw.len != KeyLen { fail .InvalidInput }
     key: [32]u8
-    for i in 0..KeyLen { key[i] = raw[i] }
+    _ = xslice.copy(key[..], raw)
     return key
   }
 }
 
 pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in region {
   try fs.make_directory_all(state_dir)
-  kms_path := strings.format("{}/master.key.kms", state_dir)
-  if fs.exists(kms_path) {
-    raw := try fs.read_all(kms_path, 65536)
-    doc := json.parse_borrowed_bytes(raw) catch { fail .InvalidInput }
+  state_root := fs.Root{ path: state_dir }
+  found_kms := true
+  kms_raw: []u8
+  for _ in 0..1 {
+    kms_raw = fs.read_in(state_root, "master.key.kms", 65536) catch err {
+      if err == .NotFound {
+        found_kms = false
+        break
+      }
+      fail err
+    }
+  }
+  if found_kms {
+    doc := json.parse_borrowed_bytes(kms_raw) catch { fail .InvalidInput }
     ct := json.get<str>(doc, "ciphertext") catch ""
     if ct.len == 0 { fail .InvalidInput }
     return try kms_unwrap_key(kms_uri, ct)
   }
+  kms_path := strings.format("{}/master.key.kms", state_dir)
   key := try generate_key()
+  keep_key := false
+  defer {
+    if !keep_key { ccore.zeroize(key[..]) }
+  }
   ct := try kms_wrap_key(kms_uri, &key)
   envelope := strings.format(
     "{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
@@ -405,31 +427,58 @@ pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in re
     fs.remove(tmp_path) catch {}
     fail err
   }
+  keep_key = true
   return key
 }
 
 pub fn kms_rewrap_master_key(state_dir: str, old_kms_uri: str, new_kms_uri: str) str!io.IoErr in region {
   if new_kms_uri.len == 0 { fail .InvalidInput }
   try fs.make_directory_all(state_dir)
+  state_root := fs.Root{ path: state_dir }
   kms_path := strings.format("{}/master.key.kms", state_dir)
   plain_path := strings.format("{}/master.key", state_dir)
   key: [32]u8
+  defer ccore.zeroize(key[..])
   has_key := false
-  if fs.exists(kms_path) {
-    raw := try fs.read_all(kms_path, 65536)
-    doc := json.parse_borrowed_bytes(raw) catch { fail .InvalidInput }
+  found_kms := true
+  kms_raw: []u8
+  for _ in 0..1 {
+    kms_raw = fs.read_in(state_root, "master.key.kms", 65536) catch err {
+      if err == .NotFound {
+        found_kms = false
+        break
+      }
+      fail err
+    }
+  }
+  if found_kms {
+    doc := json.parse_borrowed_bytes(kms_raw) catch { fail .InvalidInput }
     ct := json.get<str>(doc, "ciphertext") catch ""
     src_uri := old_kms_uri
     if src_uri.len == 0 { src_uri = json.get<str>(doc, "kms_uri") catch "" }
     if ct.len == 0 || src_uri.len == 0 { fail .InvalidInput }
     key = try kms_unwrap_key(src_uri, ct)
     has_key = true
-  } else if fs.exists(plain_path) {
-    raw := try fs.read_text(plain_path)
-    decoded := try hex_decode(strings.trim(raw))
-    if decoded.len != KeyLen { fail .InvalidInput }
-    for i in 0..KeyLen { key[i] = decoded[i] }
-    has_key = true
+  } else {
+    region sec(label: "kms.rewrap_plain_key", limit: 16 * 1024, zero_on_exit: true) {
+      found_plain := true
+      plain_raw: []u8
+      for _ in 0..1 {
+        plain_raw = fs.read_in(state_root, "master.key", 4096) catch err {
+          if err == .NotFound {
+            found_plain = false
+            break
+          }
+          fail err
+        }
+      }
+      if found_plain {
+        decoded := try hex_decode(strings.trim(#cast(str, plain_raw)))
+        if decoded.len != KeyLen { fail .InvalidInput }
+        _ = xslice.copy(key[..], decoded)
+        has_key = true
+      }
+    }
   }
   if !has_key {
     key = try generate_key()
