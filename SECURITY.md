@@ -36,7 +36,7 @@ The cryptographic primitives in `desk` are implemented in memory-safe pure Dyn, 
 ## Supply-Chain & Memory Safety Verification
 
 Every tagged release of `desk` is verified in CI with:
-- Memory & integer-overflow checks (`dyn test core --check-memory --check-overflow`)
+- Memory checks (`dyn test core --check-memory`, with integer-overflow panics enabled by default)
 - Dynamic data-race detection (`dyn test core --race`)
 - Continuous mutation fuzzing (`dyn fuzz core --check-memory`) on untrusted network/YAML/JWT parsers
 - Reproducible release checksums (`SHA256SUMS.txt`) and CycloneDX 1.5 Software Bill of Materials (`desk-<version>-sbom.cdx.json`)

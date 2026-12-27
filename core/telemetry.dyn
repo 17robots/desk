@@ -33,17 +33,21 @@ nocopy struct WebhookWorkerState {
   thread: *posix.Thread,
 }
 
-g_wh_lock: sync.Mutex
-g_wh_cond: sync.Condition
-g_wh_dropped: u64 = 0
-g_wh_worker_starting: bool = false
-g_wh_worker: WebhookWorkerState
+nocopy struct WebhookGlobalState {
+  dropped: u64,
+  starting: bool,
+  worker: WebhookWorkerState,
+}
 
-g_otlp_lock: sync.Mutex
-g_otlp_cond: sync.Condition
-g_otlp_busy: bool = false
-g_otlp_client: TelemetryHttpClient
-g_otlp_inited: bool = false
+g_wh_state: sync.Locked<WebhookGlobalState>
+
+nocopy struct OtlpGlobalState {
+  busy: bool,
+  inited: bool,
+  client: TelemetryHttpClient,
+}
+
+g_otlp_state: sync.Locked<OtlpGlobalState>
 
 fn telemetry_has_crlf(s: str) bool {
   for b in s {
@@ -106,7 +110,7 @@ fn telemetry_deliver_webhook(client: *TelemetryHttpClient, entry: *WebhookEntry)
   _ = telemetry_http_post_pooled(client, entry.url, entry.auth_header, entry.payload)
 }
 
-fn webhook_worker_loop(ch: *sync.Channel<WebhookEntry>) {
+fn webhook_worker_loop(ch: *const sync.Channel<WebhookEntry>) {
   client := TelemetryHttpClient{ roots_mem: region(label: "telemetry.roots", limit: 2 * 1024 * 1024) }
   client.pool.tls_insecure_skip_verify = false
   client.pool.timeout_ns = 10 * time.Second
@@ -118,23 +122,25 @@ fn webhook_worker_loop(ch: *sync.Channel<WebhookEntry>) {
 }
 
 fn ensure_webhook_worker_started() bool {
-  sync.lock(&g_wh_lock)
-  for g_wh_worker_starting {
-    sync.condition_wait(&g_wh_cond, &g_wh_lock)
+  st := sync.acquire(&g_wh_state)
+  for st.starting {
+    sync.release(&g_wh_state)
+    time.sleep(1 * time.Millisecond)
+    st = sync.acquire(&g_wh_state)
   }
-  if g_wh_worker.ch != nil {
-    sync.unlock(&g_wh_lock)
+  if st.worker.ch != nil {
+    sync.release(&g_wh_state)
     return true
   }
-  g_wh_worker_starting = true
-  sync.unlock(&g_wh_lock)
+  st.starting = true
+  sync.release(&g_wh_state)
 
   next := WebhookWorkerState{ mem: region(label: "telemetry.worker", limit: 256 * 1024) }
   no_t: *posix.Thread = nil
   spawned := false
   in next.mem {
     ch := sync.channel<WebhookEntry>(WebhookQueueCap)
-    th := posix.spawn<sync.Channel<WebhookEntry>>(webhook_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
+    th := posix.spawn_shared(webhook_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
     if th != nil {
       next.ch = ch
       next.thread = th
@@ -144,18 +150,16 @@ fn ensure_webhook_worker_started() bool {
     }
   }
 
-  sync.lock(&g_wh_lock)
-  g_wh_worker_starting = false
+  st2 := sync.acquire(&g_wh_state)
+  st2.starting = false
   if spawned {
-    g_wh_worker = #take(&next)
-    sync.condition_broadcast(&g_wh_cond)
-    sync.unlock(&g_wh_lock)
+    st2.worker = #take(&next)
+    sync.release(&g_wh_state)
     return true
   }
-  g_wh_dropped += 1
-  dropped := g_wh_dropped
-  sync.condition_broadcast(&g_wh_cond)
-  sync.unlock(&g_wh_lock)
+  st2.dropped += 1
+  dropped := st2.dropped
+  sync.release(&g_wh_state)
   console.eprintln("desk telemetry: failed to spawn webhook worker (dropped={})", dropped)
   return false
 }
@@ -163,12 +167,14 @@ fn ensure_webhook_worker_started() bool {
 // Closes the webhook channel and joins the background worker thread after all producers stop.
 pub fn shutdown_webhook_worker() {
   worker := WebhookWorkerState{}
-  sync.lock(&g_wh_lock)
-  for g_wh_worker_starting {
-    sync.condition_wait(&g_wh_cond, &g_wh_lock)
+  st := sync.acquire(&g_wh_state)
+  for st.starting {
+    sync.release(&g_wh_state)
+    time.sleep(1 * time.Millisecond)
+    st = sync.acquire(&g_wh_state)
   }
-  worker = #take(&g_wh_worker)
-  sync.unlock(&g_wh_lock)
+  worker = #take(&st.worker)
+  sync.release(&g_wh_state)
   if worker.ch != nil {
     sync.close(worker.ch)
   }
@@ -198,18 +204,18 @@ fn enqueue_webhook(url: str, raw_auth: str, payload: str) {
   }
 
   full_dropped: u64 = 0
-  sync.lock(&g_wh_lock)
-  if g_wh_worker.ch != nil {
-    sent := sync.try_send(g_wh_worker.ch, #take(&entry)) catch false
+  st := sync.acquire(&g_wh_state)
+  if st.worker.ch != nil {
+    sent := sync.try_send(st.worker.ch, #take(&entry)) catch false
     if !sent {
-      g_wh_dropped += 1
-      full_dropped = g_wh_dropped
+      st.dropped += 1
+      full_dropped = st.dropped
     }
   } else {
-    g_wh_dropped += 1
-    full_dropped = g_wh_dropped
+    st.dropped += 1
+    full_dropped = st.dropped
   }
-  sync.unlock(&g_wh_lock)
+  sync.release(&g_wh_state)
 
   if full_dropped > 0 && (full_dropped == 1 || (full_dropped % 64) == 0) {
     console.eprintln("desk telemetry: webhook queue full ({} event(s) dropped)", full_dropped)
@@ -217,9 +223,9 @@ fn enqueue_webhook(url: str, raw_auth: str, payload: str) {
 }
 
 pub fn webhook_dropped_count() u64 {
-  sync.lock(&g_wh_lock)
-  defer sync.unlock(&g_wh_lock)
-  return g_wh_dropped
+  st := sync.acquire(&g_wh_state)
+  defer sync.release(&g_wh_state)
+  return st.dropped
 }
 
 // Formats an audit event as SIEM-ready JSON (including hash-chain links `prev_hash` & `entry_hash`)
@@ -336,26 +342,27 @@ pub fn push_otlp_metrics(
   }
   auth := strings.trim(raw_auth)
   payload := build_otlp_metrics_json(cluster_name, nodes_total, nodes_ready, assignments_total, assignments_healthy, revision_id)
-  // Check out the pooled OTLP client via `#take` so `g_otlp_lock` is never held across network I/O.
+  // Check out the pooled OTLP client via `#take` so `g_otlp_state` is never held across network I/O.
   client := TelemetryHttpClient{}
-  sync.lock(&g_otlp_lock)
-  for g_otlp_busy {
-    sync.condition_wait(&g_otlp_cond, &g_otlp_lock)
+  st := sync.acquire(&g_otlp_state)
+  for st.busy {
+    sync.release(&g_otlp_state)
+    time.sleep(5 * time.Millisecond)
+    st = sync.acquire(&g_otlp_state)
   }
-  if !g_otlp_inited {
-    g_otlp_client = .{ roots_mem: region(label: "telemetry.otlp_roots", limit: 2 * 1024 * 1024) }
-    g_otlp_client.pool.tls_insecure_skip_verify = false
-    g_otlp_client.pool.timeout_ns = 10 * time.Second
-    g_otlp_inited = true
+  if !st.inited {
+    st.client = .{ roots_mem: region(label: "telemetry.otlp_roots", limit: 2 * 1024 * 1024) }
+    st.client.pool.tls_insecure_skip_verify = false
+    st.client.pool.timeout_ns = 10 * time.Second
+    st.inited = true
   }
-  client = #take(&g_otlp_client)
-  g_otlp_busy = true
-  sync.unlock(&g_otlp_lock)
+  client = #take(&st.client)
+  st.busy = true
+  sync.release(&g_otlp_state)
   ok := telemetry_http_post_pooled(&client, url, auth, payload)
-  sync.lock(&g_otlp_lock)
-  g_otlp_client = #take(&client)
-  g_otlp_busy = false
-  sync.condition_signal(&g_otlp_cond)
-  sync.unlock(&g_otlp_lock)
+  st2 := sync.acquire(&g_otlp_state)
+  st2.client = #take(&client)
+  st2.busy = false
+  sync.release(&g_otlp_state)
   return ok
 }

@@ -1,11 +1,13 @@
 // Pure-Dyn RFC 8555 ACME v2 HTTP-01 client for automatic Let's Encrypt HTTPS in `desk ingress`.
-// Uses core/crypto/p256 (ES256), core/crypto/sha256, std/crypto/random, and std/net/tls13.
+// Uses core/crypto/p256 (ES256), core/crypto/sha256, std/crypto/random, and std/net/tls.
 
+use ccore "core/crypto/core"
 use xder "core/crypto/der"
 use "core/crypto/p256"
 use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
+use xslice "core/slice"
 use "core/sync/atomic"
 use xpem "core/crypto/pem"
 use "core/encoding/base64"
@@ -18,7 +20,7 @@ use "std/net"
 use netdns "std/net/dns"
 use "std/net/http"
 use "std/net/socket"
-use "std/net/tls13"
+use "std/net/tls"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
@@ -372,6 +374,22 @@ fn x509_pem_not_after_unix(pem_bytes: []const u8) i64 {
   }
 }
 
+fn root_has_file(root: fs.Root, name: str) bool {
+  md := fs.metadata_in(root, name) catch { return false }
+  return fs.is_file(md)
+}
+
+fn acme_cert_needs_renewal_in(dir_path: str, file_name: str) bool {
+  region scratch {
+    empty: []u8
+    raw := fs.read_in(fs.Root{ path: dir_path }, file_name, 512 * 1024) catch empty
+    if raw.len == 0 { return true }
+    not_after := x509_pem_not_after_unix(raw)
+    if not_after <= 0 { return true }
+    return not_after <= now_unix_secs() + (30 * 86400)
+  }
+}
+
 fn acme_cert_needs_renewal(cert_path: str) bool {
   region scratch {
     empty: []u8
@@ -502,17 +520,20 @@ struct DnsCacheEntry {
   expires_at: i64,
 }
 
-g_dns_cache_lock: sync.Mutex
-g_dns_cache: [DnsCacheCap]DnsCacheEntry
-g_dns_cache_next: usize = 0
+struct DnsCacheState {
+  entries: [DnsCacheCap]DnsCacheEntry,
+  next: usize,
+}
+
+g_dns_cache: sync.Locked<DnsCacheState>
 
 fn dns_cache_lookup(host: str, out: *[4]u8) bool {
   if host.len == 0 || host.len > 256 { return false }
   now := now_unix_secs()
-  sync.lock(&g_dns_cache_lock)
-  defer sync.unlock(&g_dns_cache_lock)
+  st := sync.acquire(&g_dns_cache)
+  defer sync.release(&g_dns_cache)
   for i in 0..DnsCacheCap {
-    e := &g_dns_cache[i]
+    e := &st.entries[i]
     if !e.occupied { continue }
     if now >= e.expires_at {
       e.occupied = false
@@ -529,11 +550,11 @@ fn dns_cache_lookup(host: str, out: *[4]u8) bool {
 fn dns_cache_store(host: str, ip: [4]u8) {
   if host.len == 0 || host.len > 256 { return }
   exp := now_unix_secs() + DnsCacheTtlSecs
-  sync.lock(&g_dns_cache_lock)
-  defer sync.unlock(&g_dns_cache_lock)
+  st := sync.acquire(&g_dns_cache)
+  defer sync.release(&g_dns_cache)
   slot := DnsCacheCap
   for i in 0..DnsCacheCap {
-    e := &g_dns_cache[i]
+    e := &st.entries[i]
     if e.occupied && e.host_len == host.len && strings.equal_ascii_fold(#cast(str, e.host_buf[..e.host_len]), host) {
       slot = i
       break
@@ -541,10 +562,10 @@ fn dns_cache_store(host: str, ip: [4]u8) {
     if !e.occupied && slot == DnsCacheCap { slot = i }
   }
   if slot == DnsCacheCap {
-    slot = g_dns_cache_next % DnsCacheCap
-    g_dns_cache_next += 1
+    slot = st.next % DnsCacheCap
+    st.next += 1
   }
-  e := &g_dns_cache[slot]
+  e := &st.entries[slot]
   e.occupied = true
   for k in 0..host.len { e.host_buf[k] = host[k] }
   e.host_len = host.len
@@ -660,23 +681,23 @@ fn acme_http_do(method: str, url: str, body: str, content_type: str) AcmeHttpRes
 
   resp := http.ClientResponse{}
   if is_https {
-    roots := tls13.load_system_roots() catch []
+    roots := tls.load_system_roots() catch []
     if roots.len == 0 {
       return .{ ok: false, error: "no system TLS root certificates available for ACME HTTPS" }
     }
-    tls_cfg := tls13.ClientConfig{
+    tls_cfg := tls.ClientConfig{
       hostname: host,
       anchors: roots,
       now_unix: now_unix_secs(),
       insecure_skip_verify: false,
     }
-    sess := tls13.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
+    sess := tls.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
       return .{ ok: false, error: strings.format("TLS handshake failed with {}", host) }
     }
-    resp = http.client_do_with(tls13.reader(sess), tls13.writer(sess), req) catch {
+    resp = http.client_do_with(tls.reader(sess), tls.writer(sess), req) catch {
       return .{ ok: false, error: strings.format("ACME HTTPS {} {} failed", method, url) }
     }
-    tls13.close_notify(sess) catch {}
+    tls.close_notify(sess) catch {}
   } else {
     resp = http.client_do_with(net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
       return .{ ok: false, error: strings.format("ACME HTTP {} {} failed", method, url) }
@@ -749,10 +770,16 @@ fn acme_jws_post(
 
 // --- Built-in temporary HTTP-01 challenge responder ---
 
-struct Http01ChallengeCtx {
+struct Http01ChallengeData {
   port: u16,
-  token: str,
-  key_auth: str,
+  token_buf: [256]u8,
+  token_len: usize,
+  key_auth_buf: [512]u8,
+  key_auth_len: usize,
+}
+
+nocopy struct Http01ChallengeCtx {
+  cfg: sync.Locked<Http01ChallengeData>,
   stop_flag: atomic.AtomicU32,
 }
 
@@ -764,11 +791,22 @@ fn listen_http01_challenge(port: u16) net.Listener!io.IoErr {
   return try listen_tcp_dual_stack("0.0.0.0", port, 16)
 }
 
-fn http01_server_entry(ctx: *Http01ChallengeCtx) {
-  ln := listen_http01_challenge(ctx.port) catch { return }
+fn http01_server_entry(ctx: *const Http01ChallengeCtx) {
+  tok_buf: [256]u8
+  ka_buf: [512]u8
+  cfg := sync.acquire(&ctx.cfg)
+  port := cfg.port
+  tok_len := cfg.token_len
+  for i in 0..tok_len { tok_buf[i] = cfg.token_buf[i] }
+  ka_len := cfg.key_auth_len
+  for i in 0..ka_len { ka_buf[i] = cfg.key_auth_buf[i] }
+  sync.release(&ctx.cfg)
+  token := #cast(str, tok_buf[..tok_len])
+  key_auth := #cast(str, ka_buf[..ka_len])
+  ln := listen_http01_challenge(port) catch { return }
   defer net.listener_close(&ln)
   region http01_srv(label: "acme.http01_srv", limit: 256 * 1024) {
-    expected_prefix := strings.format("GET /.well-known/acme-challenge/{} HTTP/1.", ctx.token)
+    expected_prefix := strings.format("GET /.well-known/acme-challenge/{} HTTP/1.", token)
     for atomic.load_u32(&ctx.stop_flag, atomic.Acquire) == 0 {
       conn := net.listener_accept(&ln) catch {
         if atomic.load_u32(&ctx.stop_flag, atomic.Acquire) != 0 { break }
@@ -800,8 +838,8 @@ fn http01_server_entry(ctx: *Http01ChallengeCtx) {
           if matched {
             resp := strings.format(
               "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-              ctx.key_auth.len,
-              ctx.key_auth,
+              key_auth.len,
+              key_auth,
             )
             io.write_str(net.connection_writer(&conn), resp) catch {}
           } else {
@@ -816,28 +854,45 @@ fn http01_server_entry(ctx: *Http01ChallengeCtx) {
 
 fn acme_load_or_create_account_key(dir_path: str, priv32: []u8, pub65: []u8) bool {
   region sec(label: "acme.account_key", limit: 64 * 1024, zero_on_exit: true) {
-    acct_key_path := strings.format("{}/account.key", dir_path)
-    if fs.exists(acct_key_path) {
-      // Never overwrite an existing account key on a transient read or decode error.
-      raw := fs.read_text(acct_key_path) catch { return false }
-      trimmed := strings.trim(raw)
+    dir_root := fs.Root{ path: dir_path }
+    found_existing := true
+    raw_bytes: []u8
+    for _ in 0..1 {
+      raw_bytes = fs.read_in(dir_root, "account.key", 4096) catch err {
+        if err == .NotFound {
+          found_existing = false
+          break
+        }
+        // Never overwrite an existing account key on a transient read or symlink error.
+        return false
+      }
+    }
+    if found_existing {
+      trimmed := strings.trim(#cast(str, raw_bytes))
       decoded := base64.decode_str(trimmed) catch { return false }
       if decoded.len != 32 { return false }
-      for i in 0..32 { priv32[i] = decoded[i] }
+      _ = xslice.copy(priv32, decoded)
       pub_ok := true
       p256.public_key(pub65, priv32) catch { pub_ok = false }
+      if !pub_ok { ccore.zeroize(priv32) }
       return pub_ok
     }
+    acct_key_path := strings.format("{}/account.key", dir_path)
     if !generate_p256_keypair(priv32, pub65) { return false }
     encoded := strings.format("{}\n", base64.encode_str(priv32))
-    return write_file_private_atomic(acct_key_path, encoded)
+    if !write_file_private_atomic(acct_key_path, encoded) {
+      ccore.zeroize(priv32)
+      return false
+    }
+    return true
   }
 }
 
 fn acme_load_account_kid(dir_path: str, dir_url: str) str in region {
-  kid_path := strings.format("{}/account.kid", dir_path)
-  if !fs.exists(kid_path) { return "" }
-  raw := fs.read_text(kid_path) catch ""
+  empty_b: []u8
+  raw_bytes := fs.read_in(fs.Root{ path: dir_path }, "account.kid", 4096) catch empty_b
+  if raw_bytes.len == 0 { return "" }
+  raw := #cast(str, raw_bytes)
   nl := strings.find_byte(raw, '\n') catch raw.len
   if nl >= raw.len { return "" }
   saved_dir := strings.trim(raw[..nl])
@@ -887,10 +942,15 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
   if dir_path.len == 0 { dir_path = ".desk/acme" }
   fs.make_directory_all(dir_path) catch {}
 
-  cert_path := strings.format("{}/{}.crt.pem", dir_path, cfg.domain)
-  key_path := strings.format("{}/{}.key.pem", dir_path, cfg.domain)
-  if !cfg.force_renew && fs.exists(cert_path) && fs.exists(key_path) && !acme_cert_needs_renewal(cert_path) {
-    return .{ ok: true, cert_path: cert_path, key_path: key_path, reused: true }
+  cert_name := strings.format("{}.crt.pem", cfg.domain)
+  key_name := strings.format("{}.key.pem", cfg.domain)
+  cert_path := strings.format("{}/{}", dir_path, cert_name)
+  key_path := strings.format("{}/{}", dir_path, key_name)
+  if !cfg.force_renew {
+    dir_root := fs.Root{ path: dir_path }
+    if root_has_file(dir_root, key_name) && !acme_cert_needs_renewal_in(dir_path, cert_name) {
+      return .{ ok: true, cert_path: cert_path, key_path: key_path, reused: true }
+    }
   }
 
   dir_url := cfg.directory_url
@@ -930,6 +990,7 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
 
   // 3. Load or create persistent 0600 account key & reuse/register account kid
   acct_priv: [32]u8
+  defer ccore.zeroize(acct_priv[..])
   acct_pub: [65]u8
   if !acme_load_or_create_account_key(dir_path, acct_priv[..], acct_pub[..]) {
     return .{ ok: false, error: "failed to load or persist ACME account keypair" }
@@ -1024,13 +1085,13 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
     // 6. Start HTTP-01 responder and guarantee clean stop + wake + join via defer.
     thumb := p256_jwk_thumbprint(acct_pub[..])
     key_auth := strings.format("{}.{}", ch_token, thumb)
-    hctx = .{
-      port: http01_port,
-      token: ch_token,
-      key_auth: key_auth,
-    }
+    cfg_slot := sync.acquire(&hctx.cfg)
+    cfg_slot.port = http01_port
+    cfg_slot.token_len = copy_str_to_buf(cfg_slot.token_buf[..], ch_token)
+    cfg_slot.key_auth_len = copy_str_to_buf(cfg_slot.key_auth_buf[..], key_auth)
+    sync.release(&hctx.cfg)
     http01_stopped = false
-    hth = posix.spawn<Http01ChallengeCtx>(http01_server_entry, &hctx, .{ stack_size: 256 * 1024 }) catch no_t
+    hth = posix.spawn_shared(http01_server_entry, &hctx, .{ stack_size: 256 * 1024 }) catch no_t
     time.sleep(100 * time.Millisecond)
 
     trig_resp := acme_jws_post(ch_url, "{}", &nonce, kid, acct_priv[..], acct_pub[..])
@@ -1073,6 +1134,7 @@ pub fn acme_obtain_certificate(cfg: *const AcmeConfig) AcmeCertResult in region 
 
   // 8. Generate domain P-256 keypair + PKCS#10 CSR and finalize order
   dom_priv: [32]u8
+  defer ccore.zeroize(dom_priv[..])
   dom_pub: [65]u8
   if !generate_p256_keypair(dom_priv[..], dom_pub[..]) {
     return .{ ok: false, error: "failed to generate domain keypair" }

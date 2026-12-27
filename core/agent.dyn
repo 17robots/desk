@@ -15,7 +15,7 @@ use "std/net"
 use netdns "std/net/dns"
 use "std/net/http"
 use "std/net/socket"
-use "std/net/tls13"
+use "std/net/tls"
 use "std/process"
 use "std/sync"
 use "std/thread/posix"
@@ -123,8 +123,7 @@ nocopy struct CachedCaRoots {
   roots: []const []const u8,
 }
 
-g_ca_roots_lock: sync.Mutex
-g_ca_roots: CachedCaRoots
+g_ca_roots: sync.Locked<CachedCaRoots>
 g_ca_roots_slice_ptr: atomic.AtomicUsize
 g_ca_roots_slice_len: atomic.AtomicUsize
 
@@ -138,21 +137,16 @@ fn clone_der_roots(src: []const []const u8) []const []const u8 in region {
 }
 
 fn get_cached_system_roots() []const []const u8 in region {
-  return tls13.load_system_roots() catch []
+  return tls.load_system_roots() catch []
 }
 
 fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
   if ca_path.len == 0 { return [] }
-  sync.lock(&g_ca_roots_lock)
-  hit := g_ca_roots.loaded && ca_path.len == g_ca_roots.path_len && #cast(str, g_ca_roots.path_buf[..g_ca_roots.path_len]) == ca_path
-  already_loaded := g_ca_roots.loaded
-  sync.unlock(&g_ca_roots_lock)
-  if hit {
-    ptr := atomic.load_usize(&g_ca_roots_slice_ptr, atomic.Acquire)
-    cnt := atomic.load_usize(&g_ca_roots_slice_len, atomic.Acquire)
-    if ptr != 0 && cnt > 0 { return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt)) }
-    return []
-  }
+  cached := sync.acquire(&g_ca_roots)
+  hit := cached.loaded && ca_path.len == cached.path_len && #cast(str, cached.path_buf[..cached.path_len]) == ca_path
+  already_loaded := cached.loaded
+  sync.release(&g_ca_roots)
+  if hit { return atomic_clone_der_roots(&g_ca_roots_slice_ptr, &g_ca_roots_slice_len) }
   if !already_loaded && ca_path.len <= CaPathBufLen {
     next := CachedCaRoots{ mem: region(label: "agent.ca_roots", limit: 2 * 1024 * 1024) }
     ok := false
@@ -160,7 +154,7 @@ fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
       empty_b: []u8
       ca_pem := fs.read_all(ca_path, 2 * (1024 * 1024)) catch empty_b
       if ca_pem.len > 0 {
-        roots := tls13.load_pem_roots(ca_pem) catch []
+        roots := tls.load_pem_roots(ca_pem) catch []
         if roots.len > 0 {
           next.roots = roots
           _ = slice_ops.copy(next.path_buf[..ca_path.len], ca_path)
@@ -172,31 +166,22 @@ fn get_cached_ca_roots(ca_path: str) []const []const u8 in region {
     }
     if !ok { return [] }
     installed := false
-    sync.lock(&g_ca_roots_lock)
-    if !g_ca_roots.loaded {
-      r_ptr: usize = 0
-      if next.roots.len > 0 { r_ptr = #cast(usize, &next.roots[0]) }
-      r_len := next.roots.len
-      g_ca_roots = #take(&next)
-      atomic.store_usize(&g_ca_roots_slice_len, r_len, atomic.Release)
-      atomic.store_usize(&g_ca_roots_slice_ptr, r_ptr, atomic.Release)
+    slot := sync.acquire(&g_ca_roots)
+    if !slot.loaded {
+      atomic_store_der_roots(&g_ca_roots_slice_ptr, &g_ca_roots_slice_len, next.roots)
+      slot.* = #take(&next)
       installed = true
-    } else if ca_path.len == g_ca_roots.path_len && #cast(str, g_ca_roots.path_buf[..g_ca_roots.path_len]) == ca_path {
+    } else if ca_path.len == slot.path_len && #cast(str, slot.path_buf[..slot.path_len]) == ca_path {
       installed = true
     }
-    sync.unlock(&g_ca_roots_lock)
-    if installed {
-      ptr := atomic.load_usize(&g_ca_roots_slice_ptr, atomic.Acquire)
-      cnt := atomic.load_usize(&g_ca_roots_slice_len, atomic.Acquire)
-      if ptr != 0 && cnt > 0 { return clone_der_roots(#slice(#cast(*const []const u8, ptr), cnt)) }
-      return []
-    }
+    sync.release(&g_ca_roots)
+    if installed { return atomic_clone_der_roots(&g_ca_roots_slice_ptr, &g_ca_roots_slice_len) }
     return clone_der_roots(next.roots)
   }
   empty_b: []u8
   ca_pem := fs.read_all(ca_path, 2 * (1024 * 1024)) catch empty_b
   if ca_pem.len == 0 { return [] }
-  return tls13.load_pem_roots(ca_pem) catch []
+  return tls.load_pem_roots(ca_pem) catch []
 }
 
 // Performs an authenticated HTTP or HTTPS (TLS 1.3) JSON request against `desk server`.
@@ -352,19 +337,19 @@ fn cp_request_pooled(
         } else if !skip_verify {
           roots = get_cached_system_roots()
         }
-        tls_cfg := tls13.ClientConfig{
+        tls_cfg := tls.ClientConfig{
           hostname: ep.host,
           anchors: roots,
           now_unix: now_unix_secs(),
           insecure_skip_verify: skip_verify,
         }
-        sess := tls13.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
+        sess := tls.client_handshake(net.connection_reader(&conn), net.connection_writer(&conn), tls_cfg) catch {
           return .{ ok: false, error: strings.format("TLS handshake failed with {}", server_url) }
         }
-        resp = http.client_do_with(tls13.reader(sess), tls13.writer(sess), req) catch {
+        resp = http.client_do_with(tls.reader(sess), tls.writer(sess), req) catch {
           return .{ ok: false, error: strings.format("HTTPS {} {} failed", method, target) }
         }
-        tls13.close_notify(sess) catch {}
+        tls.close_notify(sess) catch {}
       }
     } else {
       resp = http.client_do_with(net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
@@ -604,10 +589,12 @@ nocopy struct AgentJobPool {
   threads: []*posix.Thread,
 }
 
-g_agent_cron_lock: sync.Mutex
-g_agent_cron_cond: sync.Condition
-g_agent_cron_starting: bool = false
-g_agent_cron_pool: AgentJobPool
+nocopy struct AgentJobPoolState {
+  starting: bool,
+  pool: AgentJobPool,
+}
+
+g_agent_cron: sync.Locked<AgentJobPoolState>
 
 fn report_exec_result(server_url: str, node_token: str, node_name: str, req_id: str, exit_code: i32, output: str) in region {
   res_path := strings.format("/api/v1/nodes/{}/exec_result", node_name)
@@ -660,7 +647,7 @@ fn agent_run_job(job: *AgentCronJob) {
   }
 }
 
-fn agent_cron_worker_loop(ch: *sync.Channel<AgentCronJob>) {
+fn agent_cron_worker_loop(ch: *const sync.Channel<AgentCronJob>) {
   for {
     job := sync.receive(ch) catch { break }
     agent_run_job(&job)
@@ -668,16 +655,18 @@ fn agent_cron_worker_loop(ch: *sync.Channel<AgentCronJob>) {
 }
 
 fn ensure_agent_job_workers_started() bool {
-  sync.lock(&g_agent_cron_lock)
-  for g_agent_cron_starting {
-    sync.condition_wait(&g_agent_cron_cond, &g_agent_cron_lock)
+  st := sync.acquire(&g_agent_cron)
+  for st.starting {
+    sync.release(&g_agent_cron)
+    time.sleep(1 * time.Millisecond)
+    st = sync.acquire(&g_agent_cron)
   }
-  if g_agent_cron_pool.ch != nil {
-    sync.unlock(&g_agent_cron_lock)
+  if st.pool.ch != nil {
+    sync.release(&g_agent_cron)
     return true
   }
-  g_agent_cron_starting = true
-  sync.unlock(&g_agent_cron_lock)
+  st.starting = true
+  sync.release(&g_agent_cron)
 
   next := AgentJobPool{ mem: region(label: "agent.job_pool", limit: 256 * 1024) }
   no_t: *posix.Thread = nil
@@ -686,7 +675,7 @@ fn ensure_agent_job_workers_started() bool {
     ch := sync.channel<AgentCronJob>(MaxAgentCronSlots)
     next.threads = #alloc([]*posix.Thread, AgentCronWorkerCount)
     for _ in 0..AgentCronWorkerCount {
-      th := posix.spawn<sync.Channel<AgentCronJob>>(agent_cron_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
+      th := posix.spawn_shared(agent_cron_worker_loop, ch, .{ stack_size: 256 * 1024 }) catch no_t
       if th != nil {
         next.threads[started] = th
         started += 1
@@ -701,28 +690,28 @@ fn ensure_agent_job_workers_started() bool {
     }
   }
 
-  sync.lock(&g_agent_cron_lock)
-  g_agent_cron_starting = false
+  st2 := sync.acquire(&g_agent_cron)
+  st2.starting = false
   if started > 0 {
-    g_agent_cron_pool = #take(&next)
-    sync.condition_broadcast(&g_agent_cron_cond)
-    sync.unlock(&g_agent_cron_lock)
+    st2.pool = #take(&next)
+    sync.release(&g_agent_cron)
     return true
   }
-  sync.condition_broadcast(&g_agent_cron_cond)
-  sync.unlock(&g_agent_cron_lock)
+  sync.release(&g_agent_cron)
   return false
 }
 
 // Closes the agent cron/exec job channel and joins all worker threads cleanly outside any lock.
 pub fn shutdown_agent_job_workers() {
   pool_state := AgentJobPool{}
-  sync.lock(&g_agent_cron_lock)
-  for g_agent_cron_starting {
-    sync.condition_wait(&g_agent_cron_cond, &g_agent_cron_lock)
+  st := sync.acquire(&g_agent_cron)
+  for st.starting {
+    sync.release(&g_agent_cron)
+    time.sleep(1 * time.Millisecond)
+    st = sync.acquire(&g_agent_cron)
   }
-  pool_state = #take(&g_agent_cron_pool)
-  sync.unlock(&g_agent_cron_lock)
+  pool_state = #take(&st.pool)
+  sync.release(&g_agent_cron)
   if pool_state.ch != nil {
     sync.close(pool_state.ch)
   }
@@ -736,10 +725,10 @@ pub fn shutdown_agent_job_workers() {
 fn enqueue_agent_job(job: *AgentCronJob) i32 {
   // Returns: 1 = queued, 0 = queue full, -1 = no worker threads available (run inline).
   if !ensure_agent_job_workers_started() { return -1 }
-  sync.lock(&g_agent_cron_lock)
-  defer sync.unlock(&g_agent_cron_lock)
-  if g_agent_cron_pool.ch == nil { return -1 }
-  sent := sync.try_send(g_agent_cron_pool.ch, #take(job)) catch false
+  st := sync.acquire(&g_agent_cron)
+  defer sync.release(&g_agent_cron)
+  if st.pool.ch == nil { return -1 }
+  sent := sync.try_send(st.pool.ch, #take(job)) catch false
   if sent {
     return 1
   } else {
@@ -1171,17 +1160,22 @@ fn agent_tick_cached(store: *const StateStore, cfg: *const AgentConfig, cache: *
     }
   }
 
-  agent_reconcile_desired(store, cfg, cache, local_insts, cache.desired_cache.desired, cache.desired_cache.dns_hosts)
+  dc := #take(&cache.desired_cache)
+  defer { cache.desired_cache = #take(&dc) }
+  agent_reconcile_desired(store, cfg, cache, local_insts, dc.desired, dc.dns_hosts)
 }
 
-g_agent_logs_lock: sync.Mutex
-g_agent_logs_buf: [128]u8
-g_agent_logs_len: usize
+struct AgentLogsPath {
+  buf: [128]u8,
+  len: usize,
+}
+
+g_agent_logs: sync.Locked<AgentLogsPath>
 
 fn agent_private_log_dir() str in region {
-  sync.lock(&g_agent_logs_lock)
-  if g_agent_logs_len == 0 {
-    sync.unlock(&g_agent_logs_lock)
+  st := sync.acquire(&g_agent_logs)
+  if st.len == 0 {
+    sync.release(&g_agent_logs)
     rnd: [12]u8
     rnd_ok := true
     random.fill(rnd[..]) catch { rnd_ok = false }
@@ -1190,16 +1184,16 @@ fn agent_private_log_dir() str in region {
     dir_ok := true
     fs.make_directory_exclusive(cand, 0o700) catch { dir_ok = false }
     if !dir_ok { return "" }
-    sync.lock(&g_agent_logs_lock)
-    if g_agent_logs_len == 0 && cand.len <= g_agent_logs_buf.len {
-      for i in 0..cand.len { g_agent_logs_buf[i] = cand[i] }
-      g_agent_logs_len = cand.len
+    st = sync.acquire(&g_agent_logs)
+    if st.len == 0 && cand.len <= st.buf.len {
+      for i in 0..cand.len { st.buf[i] = cand[i] }
+      st.len = cand.len
     }
   }
-  n := g_agent_logs_len
+  n := st.len
   tmp: [128]u8
-  for i in 0..n { tmp[i] = g_agent_logs_buf[i] }
-  sync.unlock(&g_agent_logs_lock)
+  for i in 0..n { tmp[i] = st.buf[i] }
+  sync.release(&g_agent_logs)
   if n == 0 { return "" }
   return #clone(#cast(str, tmp[..n]))
 }

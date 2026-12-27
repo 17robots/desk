@@ -18,9 +18,8 @@ pub const PostgresCrdSchema: str = "version: string = \"16\" min 1\nreplicas: u3
 
 pub const RedisCrdSchema: str = "version: string = \"7-alpine\" min 1\nreplicas: u32 = 1 min 1 max 9\nmemory: size = 256MiB min 16MiB\nport: u16 = 6379 min 1\nruntime: oci | process = oci\ncmd?: [string min 1]\n"
 
-g_op_schema_lock: sync.Mutex
-g_pg_crd_schema_cache: EmbeddedSchemaCache
-g_redis_crd_schema_cache: EmbeddedSchemaCache
+g_pg_crd_schema_cache: sync.Locked<EmbeddedSchemaCache>
+g_redis_crd_schema_cache: sync.Locked<EmbeddedSchemaCache>
 g_pg_crd_schema_ptr: atomic.AtomicUsize
 g_redis_crd_schema_ptr: atomic.AtomicUsize
 
@@ -34,36 +33,46 @@ fn compile_builtin_crd_schema(src: str, out_cache: *EmbeddedSchemaCache) bool {
   return out_cache.schema != nil
 }
 
-fn get_postgres_crd_schema() *const dcf.Schema {
-  ptr := atomic.load_usize(&g_pg_crd_schema_ptr, atomic.Acquire)
-  if ptr != 0 { return #cast(*const dcf.Schema, ptr) }
-  next := EmbeddedSchemaCache{}
-  if !compile_builtin_crd_schema(PostgresCrdSchema, &next) { return nil }
-  sync.lock(&g_op_schema_lock)
-  ptr = atomic.load_usize(&g_pg_crd_schema_ptr, atomic.Acquire)
-  if ptr == 0 {
-    ptr = #cast(usize, next.schema)
-    g_pg_crd_schema_cache = #take(&next)
-    atomic.store_usize(&g_pg_crd_schema_ptr, ptr, atomic.Release)
+fn resolve_builtin_crd_spec(
+  cache: *const sync.Locked<EmbeddedSchemaCache>,
+  ptr_slot: *atomic.AtomicUsize,
+  schema_src: str,
+  kind: str,
+  res_name: str,
+  spec_dcf: str,
+  out_err: *str,
+) *const dcf.Value in region {
+  problem: dcf.Problem
+  raw := dcf.parse_tree(spec_dcf, &problem) catch {
+    out_err.* = strings.format("{}/{}: invalid spec DCF: {}", kind, res_name, dcf.describe(&problem))
+    return nil
   }
-  sync.unlock(&g_op_schema_lock)
-  return #cast(*const dcf.Schema, ptr)
-}
-
-fn get_redis_crd_schema() *const dcf.Schema {
-  ptr := atomic.load_usize(&g_redis_crd_schema_ptr, atomic.Acquire)
-  if ptr != 0 { return #cast(*const dcf.Schema, ptr) }
-  next := EmbeddedSchemaCache{}
-  if !compile_builtin_crd_schema(RedisCrdSchema, &next) { return nil }
-  sync.lock(&g_op_schema_lock)
-  ptr = atomic.load_usize(&g_redis_crd_schema_ptr, atomic.Acquire)
-  if ptr == 0 {
-    ptr = #cast(usize, next.schema)
-    g_redis_crd_schema_cache = #take(&next)
-    atomic.store_usize(&g_redis_crd_schema_ptr, ptr, atomic.Release)
+  schema := atomic_load_schema(ptr_slot)
+  if schema == nil {
+    next := EmbeddedSchemaCache{}
+    if !compile_builtin_crd_schema(schema_src, &next) {
+      out_err.* = strings.format("internal {} CRD schema error", kind)
+      return nil
+    }
+    slot := sync.acquire(cache)
+    schema = atomic_load_schema(ptr_slot)
+    if schema == nil {
+      atomic_store_schema(ptr_slot, next.schema)
+      slot.* = #take(&next)
+      schema = atomic_load_schema(ptr_slot)
+    }
+    sync.release(cache)
   }
-  sync.unlock(&g_op_schema_lock)
-  return #cast(*const dcf.Schema, ptr)
+  problems := dcf.check_all(raw, schema)
+  if problems.len > 0 {
+    out_err.* = strings.format("{}/{}: CRD validation failed: {}", kind, res_name, dcf.describe(&problems[0]))
+    return nil
+  }
+  resolved := dcf.resolve(raw, schema, &problem) catch {
+    out_err.* = dcf.describe(&problem)
+    return nil
+  }
+  return resolved
 }
 
 fn is_noncanonical_ipv4_literal(h: str) bool {
@@ -684,22 +693,9 @@ fn reconcile_builtin_postgres(store: *const StateStore, guard: *sq.Gate, cs: *Ch
   if !is_valid_object_name(res.namespace) || !is_valid_object_name(res.name) {
     return .{ ok: false, error: strings.format("postgres: invalid resource name '{}/{}'", printable_name(res.namespace), printable_name(res.name)) }
   }
-  problem: dcf.Problem
-  crd_schema := get_postgres_crd_schema()
-  if crd_schema == nil { return .{ ok: false, error: "internal postgres CRD schema error" } }
-  raw := dcf.parse_tree(res.spec_dcf, &problem) catch {
-    return .{ ok: false, error: strings.format("postgres/{}: invalid spec DCF: {}", res.name, dcf.describe(&problem)) }
-  }
-  problems := dcf.check_all(raw, crd_schema)
-  if problems.len > 0 {
-    return .{
-      ok: false,
-      error: strings.format("postgres/{}: CRD validation failed: {}", res.name, dcf.describe(&problems[0])),
-    }
-  }
-  resolved := dcf.resolve(raw, crd_schema, &problem) catch {
-    return .{ ok: false, error: dcf.describe(&problem) }
-  }
+  crd_err: str = ""
+  resolved := resolve_builtin_crd_spec(&g_pg_crd_schema_cache, &g_pg_crd_schema_ptr, PostgresCrdSchema, "postgres", res.name, res.spec_dcf, &crd_err)
+  if resolved == nil { return .{ ok: false, error: crd_err } }
 
   ver := val_str(dcf.get(resolved, "version"), "16")
   replicas := val_u32(dcf.get(resolved, "replicas"), 1)
@@ -813,22 +809,9 @@ fn reconcile_builtin_redis(store: *const StateStore, guard: *sq.Gate, cs: *Chang
   if !is_valid_object_name(res.namespace) || !is_valid_object_name(res.name) {
     return .{ ok: false, error: strings.format("redis: invalid resource name '{}/{}'", printable_name(res.namespace), printable_name(res.name)) }
   }
-  problem: dcf.Problem
-  crd_schema := get_redis_crd_schema()
-  if crd_schema == nil { return .{ ok: false, error: "internal redis CRD schema error" } }
-  raw := dcf.parse_tree(res.spec_dcf, &problem) catch {
-    return .{ ok: false, error: strings.format("redis/{}: invalid spec DCF: {}", res.name, dcf.describe(&problem)) }
-  }
-  problems := dcf.check_all(raw, crd_schema)
-  if problems.len > 0 {
-    return .{
-      ok: false,
-      error: strings.format("redis/{}: CRD validation failed: {}", res.name, dcf.describe(&problems[0])),
-    }
-  }
-  resolved := dcf.resolve(raw, crd_schema, &problem) catch {
-    return .{ ok: false, error: dcf.describe(&problem) }
-  }
+  crd_err: str = ""
+  resolved := resolve_builtin_crd_spec(&g_redis_crd_schema_cache, &g_redis_crd_schema_ptr, RedisCrdSchema, "redis", res.name, res.spec_dcf, &crd_err)
+  if resolved == nil { return .{ ok: false, error: crd_err } }
 
   ver := val_str(dcf.get(resolved, "version"), "7-alpine")
   replicas := val_u32(dcf.get(resolved, "replicas"), 1)

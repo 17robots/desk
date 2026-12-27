@@ -396,11 +396,10 @@ struct ConfinedFsLoader {
   root_dir: str,
 }
 
-fn confined_fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
-  if user == nil {
+fn confined_fs_loader_fn(cfg: *ConfinedFsLoader, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+  if cfg == nil {
     return .{ ok: false, resolved_path: import_path, error_message: "file imports (use/extend) are disabled" }
   }
-  cfg := #cast(*const ConfinedFsLoader, user)
   if import_path.len == 0 || path_has_control(import_path) {
     return .{ ok: false, resolved_path: import_path, error_message: "invalid import path" }
   }
@@ -427,31 +426,44 @@ fn confined_fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.Sch
       error_message: strings.format("cannot resolve imported file '{}'", printable_name(import_path)),
     }
   }
-  allowed := spec_path_within(resolved, cfg.root_dir) && resolved != cfg.root_dir
-  if !allowed && import_path[0] == '/' {
+  allowed_root: str = ""
+  if spec_path_within(resolved, cfg.root_dir) && resolved != cfg.root_dir {
+    allowed_root = cfg.root_dir
+  }
+  if allowed_root.len == 0 && import_path[0] == '/' {
     // Allow installed `.dcf` packages in `<manifest_root>/.desk/packages/` or `~/.desk/packages/`.
     root_pkgs := spec_canonical_path(strings.format("{}/.desk/packages", cfg.root_dir))
     if root_pkgs.len > 0 && spec_path_within(resolved, root_pkgs) && resolved != root_pkgs {
-      allowed = true
+      allowed_root = root_pkgs
     }
-    if !allowed {
+    if allowed_root.len == 0 {
       home := process.environment("HOME") catch ""
       if home.len > 0 {
         home_pkgs := spec_canonical_path(strings.format("{}/.desk/packages", home))
         if home_pkgs.len > 0 && spec_path_within(resolved, home_pkgs) && resolved != home_pkgs {
-          allowed = true
+          allowed_root = home_pkgs
         }
       }
     }
   }
-  if !allowed {
+  if allowed_root.len == 0 {
     return .{
       ok: false,
       resolved_path: resolved,
       error_message: strings.format("imported path '{}' escapes manifest directory or allowed package directories", printable_name(import_path)),
     }
   }
-  meta := fs.metadata(resolved) catch {
+  rel := resolved[allowed_root.len..]
+  for rel.len > 0 && rel[0] == '/' { rel = rel[1..] }
+  f := fs.open_in(fs.Root{ path: allowed_root }, rel) catch {
+    return .{
+      ok: false,
+      resolved_path: resolved,
+      error_message: strings.format("cannot read imported file '{}'", printable_name(import_path)),
+    }
+  }
+  defer fs.close(&f)
+  meta := fs.file_metadata(&f) catch {
     return .{
       ok: false,
       resolved_path: resolved,
@@ -472,7 +484,7 @@ fn confined_fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.Sch
       error_message: strings.format("imported file '{}' exceeds {} byte limit", printable_name(import_path), MaxManifestFileBytes),
     }
   }
-  data := fs.read_all(resolved, MaxManifestFileBytes) catch {
+  data := fs.read_contents(&f, MaxManifestFileBytes) catch {
     return .{
       ok: false,
       resolved_path: resolved,
@@ -519,9 +531,8 @@ nocopy struct EmbeddedSchemaCache {
   schema: *const dcf.Schema,
 }
 
-g_embedded_schema_lock: sync.Mutex
-g_cluster_schema_cache: EmbeddedSchemaCache
-g_federation_schema_cache: EmbeddedSchemaCache
+g_cluster_schema_cache: sync.Locked<EmbeddedSchemaCache>
+g_federation_schema_cache: sync.Locked<EmbeddedSchemaCache>
 g_cluster_schema_ptr: atomic.AtomicUsize
 g_federation_schema_ptr: atomic.AtomicUsize
 
@@ -558,45 +569,45 @@ fn check_and_resolve_with_schema(
 }
 
 fn check_and_resolve_cluster_schema(raw_val: *const dcf.Value, out_err: *str) *const dcf.Value in region {
-  ptr := atomic.load_usize(&g_cluster_schema_ptr, atomic.Acquire)
-  if ptr == 0 {
+  schema := atomic_load_schema(&g_cluster_schema_ptr)
+  if schema == nil {
     problem: dcf.Problem
     next := EmbeddedSchemaCache{}
     if !ensure_embedded_schema_compiled(schemas.ClusterSchemaSrc, "embedded/cluster.schema.dcf", &next, &problem) {
       out_err.* = strings.format("internal schema error: {}", dcf.describe(&problem))
       return nil
     }
-    sync.lock(&g_embedded_schema_lock)
-    ptr = atomic.load_usize(&g_cluster_schema_ptr, atomic.Acquire)
-    if ptr == 0 {
-      ptr = #cast(usize, next.schema)
-      g_cluster_schema_cache = #take(&next)
-      atomic.store_usize(&g_cluster_schema_ptr, ptr, atomic.Release)
+    slot := sync.acquire(&g_cluster_schema_cache)
+    schema = atomic_load_schema(&g_cluster_schema_ptr)
+    if schema == nil {
+      atomic_store_schema(&g_cluster_schema_ptr, next.schema)
+      slot.* = #take(&next)
+      schema = atomic_load_schema(&g_cluster_schema_ptr)
     }
-    sync.unlock(&g_embedded_schema_lock)
+    sync.release(&g_cluster_schema_cache)
   }
-  return check_and_resolve_with_schema(#cast(*const dcf.Schema, ptr), raw_val, out_err)
+  return check_and_resolve_with_schema(schema, raw_val, out_err)
 }
 
 fn check_and_resolve_federation_schema(raw_val: *const dcf.Value, out_err: *str) *const dcf.Value in region {
-  ptr := atomic.load_usize(&g_federation_schema_ptr, atomic.Acquire)
-  if ptr == 0 {
+  schema := atomic_load_schema(&g_federation_schema_ptr)
+  if schema == nil {
     problem: dcf.Problem
     next := EmbeddedSchemaCache{}
     if !ensure_embedded_schema_compiled(schemas.FederationSchemaSrc, "embedded/federation.schema.dcf", &next, &problem) {
       out_err.* = strings.format("internal federation schema error: {}", dcf.describe(&problem))
       return nil
     }
-    sync.lock(&g_embedded_schema_lock)
-    ptr = atomic.load_usize(&g_federation_schema_ptr, atomic.Acquire)
-    if ptr == 0 {
-      ptr = #cast(usize, next.schema)
-      g_federation_schema_cache = #take(&next)
-      atomic.store_usize(&g_federation_schema_ptr, ptr, atomic.Release)
+    slot := sync.acquire(&g_federation_schema_cache)
+    schema = atomic_load_schema(&g_federation_schema_ptr)
+    if schema == nil {
+      atomic_store_schema(&g_federation_schema_ptr, next.schema)
+      slot.* = #take(&next)
+      schema = atomic_load_schema(&g_federation_schema_ptr)
     }
-    sync.unlock(&g_embedded_schema_lock)
+    sync.release(&g_federation_schema_cache)
   }
-  return check_and_resolve_with_schema(#cast(*const dcf.Schema, ptr), raw_val, out_err)
+  return check_and_resolve_with_schema(schema, raw_val, out_err)
 }
 
 pub struct ImageOverride {
@@ -815,7 +826,7 @@ pub fn parse_cluster_file_source(source: str, path: str, overrides: []const Imag
     return .{ ok: false, error: strings.format("cannot resolve manifest path '{}'", path) }
   }
   root_cfg := ConfinedFsLoader{ root_dir: dir_of(canon) }
-  loader := dcf.SchemaLoader{ load: confined_fs_loader_fn, user: &root_cfg }
+  loader := dcf.schema_loader(&root_cfg, confined_fs_loader_fn, nil)
   res := parse_stored_source_internal(source, canon, false, overrides, &loader)
   if !res.ok { return res }
   name_err := validate_cluster_names(&res.cluster)

@@ -1,43 +1,59 @@
+#raw
 #target(kernel: darwin)
 // Platform POSIX helpers on macOS (resolves libSystem symbols via std/dynlib).
 
+use cabi "core/c"
 use "std/dynlib"
 use "std/sync"
 
-g_sys_lock: sync.Mutex
-g_sys_init: bool = false
-g_signal_fn: fn(i32, usize) usize = nil
-g_fchown_fn: fn(i32, u32, u32) i32 = nil
-g_gethostname_fn: fn(*u8, usize) i32 = nil
+struct DarwinSysFns {
+  init: bool,
+  signal_fn: fn(i32, usize) usize,
+  fchown_fn: fn(i32, u32, u32) i32,
+  gethostname_fn: fn(*u8, usize) i32,
+  geteuid_fn: fn() u32,
+  lstat_fn: fn(*const u8, rawptr) i32,
+}
 
-fn init_darwin_libsystem_locked() {
-  if g_sys_init { return }
-  g_sys_init = true
+g_darwin_sys: sync.Locked<DarwinSysFns>
+
+fn init_darwin_libsystem_locked(s: *DarwinSysFns) {
+  if s.init { return }
+  s.init = true
   nil_h: dynlib.Handle = nil
   h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
   if h != nil {
     nil_p: rawptr = nil
     ssym := dynlib.symbol(h, "signal") catch nil_p
     if ssym != nil {
-      g_signal_fn = #cast(fn(i32, usize) usize, ssym)
+      s.signal_fn = #cast(fn(i32, usize) usize, ssym)
     }
     csym := dynlib.symbol(h, "fchown") catch nil_p
     if csym != nil {
-      g_fchown_fn = #cast(fn(i32, u32, u32) i32, csym)
+      s.fchown_fn = #cast(fn(i32, u32, u32) i32, csym)
     }
     hsym := dynlib.symbol(h, "gethostname") catch nil_p
     if hsym != nil {
-      g_gethostname_fn = #cast(fn(*u8, usize) i32, hsym)
+      s.gethostname_fn = #cast(fn(*u8, usize) i32, hsym)
+    }
+    eu := dynlib.symbol(h, "geteuid") catch nil_p
+    if eu != nil {
+      s.geteuid_fn = #cast(fn() u32, eu)
+    }
+    ls := dynlib.symbol(h, "lstat$INODE64") catch nil_p
+    if ls == nil { ls = dynlib.symbol(h, "lstat") catch nil_p }
+    if ls != nil {
+      s.lstat_fn = #cast(fn(*const u8, rawptr) i32, ls)
     }
   }
 }
 
 /// Ignores SIGPIPE process-wide so peer disconnects on HTTP/HTTPS sockets never terminate servers.
 pub fn ignore_sigpipe() {
-  sync.lock(&g_sys_lock)
-  init_darwin_libsystem_locked()
-  f := g_signal_fn
-  sync.unlock(&g_sys_lock)
+  s := sync.acquire(&g_darwin_sys)
+  init_darwin_libsystem_locked(s)
+  f := s.signal_fn
+  sync.release(&g_darwin_sys)
   if f != nil {
     _ = f(13, 1) // SIGPIPE = 13, SIG_IGN = 1
   }
@@ -45,10 +61,10 @@ pub fn ignore_sigpipe() {
 
 /// Sets the owner of open file `fd` (a config file desk writes): `gid` < 0 keeps the group.
 fn chown_descriptor(fd: isize, uid: i64, gid: i64) bool {
-  sync.lock(&g_sys_lock)
-  init_darwin_libsystem_locked()
-  f := g_fchown_fn
-  sync.unlock(&g_sys_lock)
+  s := sync.acquire(&g_darwin_sys)
+  init_darwin_libsystem_locked(s)
+  f := s.fchown_fn
+  sync.release(&g_darwin_sys)
   if f == nil { return false }
   g: u32
   if gid >= 0 {
@@ -61,14 +77,32 @@ fn chown_descriptor(fd: isize, uid: i64, gid: i64) bool {
 
 /// This machine's host name ("" when it cannot be read).
 pub fn host_name() str in region {
-  sync.lock(&g_sys_lock)
-  init_darwin_libsystem_locked()
-  f := g_gethostname_fn
-  sync.unlock(&g_sys_lock)
+  s := sync.acquire(&g_darwin_sys)
+  init_darwin_libsystem_locked(s)
+  f := s.gethostname_fn
+  sync.release(&g_darwin_sys)
   if f == nil { return "" }
   buf := #alloc([]u8, 256)
   if f(&buf[0], 255) != 0 { return "" }
   n: usize = 0
   for n < 255 && buf[n] != 0 { n += 1 }
   return #cast(str, buf[..n])
+}
+
+/// True when `dir` (without following symlinks) is owned by the current effective UID.
+fn dir_owned_by_euid(dir: str) bool {
+  s := sync.acquire(&g_darwin_sys)
+  init_darwin_libsystem_locked(s)
+  eu_fn := s.geteuid_fn
+  ls_fn := s.lstat_fn
+  sync.release(&g_darwin_sys)
+  if eu_fn == nil || ls_fn == nil { return false }
+  if dir.len == 0 || dir.len >= 4096 { return false }
+  pbuf: [4096]u8
+  cpath := cabi.string_into(pbuf[..], #cast([]const u8, dir)) catch { return false }
+  my_uid := eu_fn()
+  // macOS struct stat64: st_uid at byte offset 16 (u32 index 4).
+  raw: [48]u32
+  if ls_fn(cpath, &raw[0]) != 0 { return false }
+  return raw[4] == my_uid
 }

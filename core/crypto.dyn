@@ -3,9 +3,11 @@
 // - ChaCha20-Poly1305 AEAD encryption for cluster secrets at rest
 
 use aead "core/crypto/chacha20poly1305"
+use ccore "core/crypto/core"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
+use xslice "core/slice"
 use "core/strings"
 use "std/crypto/random"
 use "std/fs"
@@ -53,7 +55,7 @@ pub fn parse_master_key_env(raw_env: str) [32]u8 {
       decoded := hex_decode(trimmed) catch empty_b
       if decoded.len == KeyLen {
         key: [32]u8
-        for i in 0..KeyLen { key[i] = decoded[i] }
+        _ = xslice.copy(key[..], decoded)
         return key
       }
     }
@@ -61,11 +63,13 @@ pub fn parse_master_key_env(raw_env: str) [32]u8 {
   // PBKDF2-HMAC-SHA256(password=trimmed, salt="desk-master-key-v2-salt", iterations=100000, dkLen=32)
   salt_block := "desk-master-key-v2-salt\x00\x00\x00\x01"
   u: [32]u8
+  next_u: [32]u8
+  defer ccore.zeroize(u[..])
+  defer ccore.zeroize(next_u[..])
   t: [32]u8
   _ = hmac.sha256(u[..], trimmed, salt_block)
-  for i in 0..KeyLen { t[i] = u[i] }
+  _ = xslice.copy(t[..], u[..])
   for _ in 1..100000 {
-    next_u: [32]u8
     _ = hmac.sha256(next_u[..], trimmed, u[..])
     for i in 0..KeyLen {
       u[i] = next_u[i]
@@ -92,17 +96,32 @@ pub fn ensure_master_key(state_dir: str) [32]u8!io.IoErr {
       return key
     }
     try fs.make_directory_all(state_dir)
-    key_path := strings.format("{}/master.key", state_dir)
-    if fs.exists(key_path) {
-      raw := try fs.read_text(key_path)
-      trimmed := strings.trim(raw)
+    state_root := fs.Root{ path: state_dir }
+    found_existing := true
+    raw_bytes: []u8
+    for _ in 0..1 {
+      raw_bytes = fs.read_in(state_root, "master.key", 4096) catch err {
+        if err == .NotFound {
+          found_existing = false
+          break
+        }
+        fail err
+      }
+    }
+    if found_existing {
+      trimmed := strings.trim(#cast(str, raw_bytes))
       decoded := try hex_decode(trimmed)
       if decoded.len != KeyLen { fail .InvalidInput }
       key: [32]u8
-      for i in 0..KeyLen { key[i] = decoded[i] }
+      _ = xslice.copy(key[..], decoded)
       return key
     }
+    key_path := strings.format("{}/master.key", state_dir)
     key := try generate_key()
+    keep_key := false
+    defer {
+      if !keep_key { ccore.zeroize(key[..]) }
+    }
     encoded := strings.format("{}\n", hex_encode(key[..]))
     rnd: [8]u8
     random.fill(rnd[..]) catch { fail .InvalidInput }
@@ -131,17 +150,15 @@ pub fn ensure_master_key(state_dir: str) [32]u8!io.IoErr {
     }
     if !renamed {
       fs.remove(tmp_path) catch {}
-      if fs.exists(key_path) {
-        raw := try fs.read_text(key_path)
-        trimmed := strings.trim(raw)
-        decoded := try hex_decode(trimmed)
-        if decoded.len != KeyLen { fail .InvalidInput }
-        existing: [32]u8
-        for i in 0..KeyLen { existing[i] = decoded[i] }
-        return existing
-      }
-      fail .PermissionDenied
+      raw_bytes2 := fs.read_in(state_root, "master.key", 4096) catch { fail .PermissionDenied }
+      trimmed := strings.trim(#cast(str, raw_bytes2))
+      decoded := try hex_decode(trimmed)
+      if decoded.len != KeyLen { fail .InvalidInput }
+      existing: [32]u8
+      _ = xslice.copy(existing[..], decoded)
+      return existing
     }
+    keep_key = true
     return key
   }
 }
@@ -194,6 +211,7 @@ fn secret_aad_has_multi_slash(aad: str) bool {
 pub fn encrypt_secret(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr in region out {
   if secret_aad_has_multi_slash(aad) { fail .InvalidInput }
   ns_key := derive_namespace_key(key, secret_aad_namespace(aad))
+  defer ccore.zeroize(ns_key[..])
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
@@ -233,6 +251,7 @@ pub fn decrypt_secret(key: *const [32]u8, aad: str, encoded: str) str!io.IoErr i
     if nonce.len != NonceLen || tag.len != TagLen { fail .InvalidInput }
 
     eff_key: [32]u8
+    defer ccore.zeroize(eff_key[..])
     if is_v2 {
       eff_key = derive_namespace_key(key, secret_aad_namespace(aad))
     } else {
@@ -247,11 +266,15 @@ pub fn decrypt_secret(key: *const [32]u8, aad: str, encoded: str) str!io.IoErr i
         raw_sl := find_byte(aad, '/')
         if raw_sl > 0 && raw_sl < aad.len {
           legacy_key := derive_namespace_key(key, aad[..raw_sl])
+          defer ccore.zeroize(legacy_key[..])
           opened = true
           aead.open(plain, cipher, tag, aad, legacy_key[..], nonce) catch { opened = false }
         }
       }
-      if !opened { fail .PermissionDenied }
+      if !opened {
+        ccore.zeroize(plain)
+        fail .PermissionDenied
+      }
       return #cast(str, plain)
     }
   }
@@ -267,6 +290,7 @@ fn find_byte(s: str, needle: u8) usize {
 // dedicated label, so it never equals the key that encrypts secrets.
 pub fn derive_node_credential_key(master_key: *const [32]u8) str in region {
   mac: [32]u8
+  defer ccore.zeroize(mac[..])
   _ = hmac.sha256(mac[..], master_key.*[..], "desk-node-credential-key-v1")
   return hex_encode(mac[..])
 }

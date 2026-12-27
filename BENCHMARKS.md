@@ -23,4 +23,4 @@ python3 scripts/chaos_bench.py ./build/desk
 
 ## Sanitizer & Mutation Fuzz Coverage
 
-Every CI run ([`.github/workflows/test.yml`](.github/workflows/test.yml)) runs `dyn vet .`, the unit tests under `--check-memory --check-overflow` and under `--race`, and `dyn fuzz core --iterations 2000 --check-memory` over the untrusted-input fuzz targets (PROXY protocol v1/v2, IPv6/URL/PG-URL parsers, the multi-document Kubernetes YAML importer, the OIDC JWT/JWKS verifier, HTTP/1.1 framing and the XFF extractor).
+Every CI run ([`.github/workflows/test.yml`](.github/workflows/test.yml)) runs `dyn vet .`, the unit tests under `--check-memory` and under `--race`, and `dyn fuzz core --iterations 2000 --check-memory` over the untrusted-input fuzz targets (PROXY protocol v1/v2, IPv6/URL/PG-URL parsers, the multi-document Kubernetes YAML importer, the OIDC JWT/JWKS verifier, HTTP/1.1 framing and the XFF extractor).

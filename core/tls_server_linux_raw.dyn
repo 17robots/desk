@@ -1,0 +1,116 @@
+#raw
+#target(kernel: linux)
+// Isolated OpenSSL C callback bridges for Linux TLS/QUIC SNI selection and evented open.
+
+use "std/sync"
+use kittls "../deps/kit/tls"
+
+fn tls_holder_evented_open(data: rawptr, descriptor: isize) rawptr {
+  if data == nil { return nil }
+  holder := #cast(*TlsContextHolder, data)
+  sync.lock(&holder.lock)
+  // SSL_new(holder.ctx) increments OpenSSL's internal SSL_CTX refcount BEFORE unlock,
+  // preventing hot-reload SSL_CTX_free(old_ctx) from ever causing a UAF.
+  conn := kittls.server_connection_alloc(holder.ctx, descriptor) catch nil
+  sync.unlock(&holder.lock)
+  return conn
+}
+
+fn sni_servername_cb(ssl: rawptr, _ad: *i32, arg: rawptr) i32 {
+  if ssl == nil || arg == nil { return SslTlsextErrOk }
+  raw_name := kittls.ssl_get_servername(ssl, TlsextNametypeHostName)
+  if raw_name == nil { return SslTlsextErrOk }
+  raw_slice := #slice(raw_name, 255)
+  name_buf: [256]u8
+  nlen: usize = 0
+  for nlen < 255 {
+    ch := raw_slice[nlen]
+    if ch == 0 { break }
+    name_buf[nlen] = ch
+    nlen += 1
+  }
+  if nlen == 0 { return SslTlsextErrOk }
+  sni := #cast(str, name_buf[..nlen])
+
+  holder := #cast(*TlsContextHolder, arg)
+  sync.lock(&holder.lock)
+  // Single pass: exact match wins immediately; remember first wildcard match as fallback.
+  var_wc: kittls.Context = nil
+  matched_exact := false
+  for i in 0..holder.sni_cache.entries.len {
+    e := &holder.sni_cache.entries[i]
+    if e.ctx == nil { continue }
+    if !e.is_wildcard {
+      if sni_host_matches(e, sni) {
+        _ = kittls.ssl_set_ssl_ctx(ssl, e.ctx)
+        matched_exact = true
+        break
+      }
+    } else if var_wc == nil && sni_host_matches(e, sni) {
+      var_wc = e.ctx
+    }
+  }
+  if !matched_exact && var_wc != nil {
+    _ = kittls.ssl_set_ssl_ctx(ssl, var_wc)
+  }
+  sync.unlock(&holder.lock)
+  return SslTlsextErrOk
+}
+
+fn attach_sni_callback(ctx: kittls.Context, holder: *TlsContextHolder) {
+  if ctx == nil || holder == nil { return }
+  _ = kittls.ssl_ctx_callback_ctrl(ctx, SslCtrlSetTlsextServernameCb, #cast(rawptr, sni_servername_cb))
+  _ = kittls.ssl_ctx_ctrl(ctx, SslCtrlSetTlsextServernameArg, 0, #cast(rawptr, holder))
+}
+
+fn quic_sni_servername_cb(ssl: rawptr, _ad: *i32, arg: rawptr) i32 {
+  if ssl == nil || arg == nil { return SslTlsextErrOk }
+  holder := #cast(*TlsContextHolder, arg)
+  raw_name := kittls.ssl_get_servername(ssl, TlsextNametypeHostName)
+  name_buf: [256]u8
+  nlen: usize = 0
+  if raw_name != nil {
+    raw_slice := #slice(raw_name, 255)
+    for nlen < 255 {
+      ch := raw_slice[nlen]
+      if ch == 0 { break }
+      name_buf[nlen] = ch
+      nlen += 1
+    }
+  }
+  sni := #cast(str, name_buf[..nlen])
+
+  sync.lock(&holder.lock)
+  switched := false
+  if nlen > 0 {
+    var_wc: kittls.Context = nil
+    for i in 0..holder.quic_sni_cache.entries.len {
+      e := &holder.quic_sni_cache.entries[i]
+      if e.ctx == nil { continue }
+      if !e.is_wildcard {
+        if sni_host_matches(e, sni) {
+          _ = kittls.ssl_set_ssl_ctx(ssl, e.ctx)
+          switched = true
+          break
+        }
+      } else if var_wc == nil && sni_host_matches(e, sni) {
+        var_wc = e.ctx
+      }
+    }
+    if !switched && var_wc != nil {
+      _ = kittls.ssl_set_ssl_ctx(ssl, var_wc)
+      switched = true
+    }
+  }
+  if !switched && holder.quic_ctx != nil {
+    _ = kittls.ssl_set_ssl_ctx(ssl, holder.quic_ctx)
+  }
+  sync.unlock(&holder.lock)
+  return SslTlsextErrOk
+}
+
+fn attach_quic_sni_callback(ctx: kittls.Context, holder: *TlsContextHolder) {
+  if ctx == nil || holder == nil { return }
+  _ = kittls.ssl_ctx_callback_ctrl(ctx, SslCtrlSetTlsextServernameCb, #cast(rawptr, quic_sni_servername_cb))
+  _ = kittls.ssl_ctx_ctrl(ctx, SslCtrlSetTlsextServernameArg, 0, #cast(rawptr, holder))
+}

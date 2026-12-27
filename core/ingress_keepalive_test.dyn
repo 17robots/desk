@@ -14,28 +14,37 @@ use "std/time"
 use sq "vendor/sqlite"
 
 // Loopback HTTP/1.1 keep-alive upstream server that serves multiple requests on one TCP socket.
-struct FakeKaUpstream {
-  ln: net.Listener,
-  port: u16,
+nocopy struct FakeKaCounters {
   stop: atomic.AtomicU32,
   conns_accepted: atomic.AtomicU32,
   reqs_served: atomic.AtomicU32,
+}
+
+nocopy struct FakeKaWorker {
+  ln: net.Listener,
+  counters: *const FakeKaCounters,
+}
+
+nocopy struct FakeKaUpstream {
+  port: u16,
+  counters: FakeKaCounters,
   thread: *posix.Thread,
 }
 
-fn fake_ka_upstream_entry(u: *FakeKaUpstream) {
+fn fake_ka_upstream_entry(w: FakeKaWorker) {
+  defer net.listener_close(&w.ln)
   for {
-    c := net.listener_accept(&u.ln) catch { break }
-    if atomic.load_u32(&u.stop, atomic.SeqCst) != 0 {
+    c := net.listener_accept(&w.ln) catch { break }
+    if atomic.load_u32(&w.counters.stop, atomic.SeqCst) != 0 {
       net.connection_close(&c)
       break
     }
-    _ = atomic.fetch_add_u32(&u.conns_accepted, 1, atomic.SeqCst)
+    _ = atomic.fetch_add_u32(&w.counters.conns_accepted, 1, atomic.SeqCst)
     socket.receive_timeout(c.descriptor, 5 * time.Second) catch {}
     buf: [8192]u8
     buffered: usize = 0
     for {
-      if atomic.load_u32(&u.stop, atomic.SeqCst) != 0 { break }
+      if atomic.load_u32(&w.counters.stop, atomic.SeqCst) != 0 { break }
       total := buffered
       hdr_end := find_header_end(buf[..total])
       for hdr_end == 0 && total < buf.len {
@@ -54,7 +63,7 @@ fn fake_ka_upstream_entry(u: *FakeKaUpstream) {
         total += n
       }
       if total < need { break }
-      _ = atomic.fetch_add_u32(&u.reqs_served, 1, atomic.SeqCst)
+      _ = atomic.fetch_add_u32(&w.counters.reqs_served, 1, atomic.SeqCst)
       write_ok := true
       region {
         body := strings.format("ok:{}\n", parsed.path)
@@ -86,23 +95,22 @@ fn start_fake_ka_upstream() *FakeKaUpstream in region {
     testing.expect(false, "fake ka upstream listen")
     return u
   }
-  port := bound_port_of(ln.descriptor)
-  u.* = .{ ln: #take(&ln), port: port }
+  u.port = bound_port_of(ln.descriptor)
+  worker := FakeKaWorker{ ln: #take(&ln), counters: &u.counters }
   no_t: *posix.Thread = nil
-  u.thread = posix.spawn<FakeKaUpstream>(fake_ka_upstream_entry, u, .{ stack_size: 256 * 1024 }) catch no_t
+  u.thread = posix.spawn(fake_ka_upstream_entry, #take(&worker), .{ stack_size: 256 * 1024 }) catch no_t
   testing.expect(u.thread != nil && u.port != 0, "fake ka upstream started")
   return u
 }
 
 fn stop_fake_ka_upstream(u: *FakeKaUpstream) {
-  atomic.store_u32(&u.stop, 1, atomic.SeqCst)
+  atomic.store_u32(&u.counters.stop, 1, atomic.SeqCst)
   addr := socket.ipv4(127, 0, 0, 1, u.port)
   c := net.connect_tcp_ipv4(&addr) catch .{}
   if c.descriptor > 0 { net.connection_close(&c) }
   if u.thread != nil {
     posix.join(u.thread) catch {}
   }
-  net.listener_close(&u.ln)
 }
 
 // Reads one complete Content-Length-framed HTTP/1.1 response from `c` using `buf` as a leftover buffer.
@@ -200,7 +208,7 @@ fn test_local_ingress_keepalive_pipelining_and_upstream_pool() {
     testing.expect(slot != nil, "acquired local conn slot")
     slot.client = #take(&srv_conn)
     slot.proxy = proxy
-    testing.expect(tpool.submit(pool, local_dispatch_worker, slot), "submitted local conn to pool")
+    testing.expect(tpool_submit_guarded(pool, local_dispatch_worker, slot), "submitted local conn to pool")
 
     socket.receive_timeout(client.descriptor, 5 * time.Second) catch {}
     rbuf: [8192]u8
@@ -238,7 +246,7 @@ fn test_local_ingress_keepalive_pipelining_and_upstream_pool() {
     testing.expect(slot2 != nil, "acquired local conn slot 2")
     slot2.client = #take(&srv_conn2)
     slot2.proxy = proxy
-    testing.expect(tpool.submit(pool, local_dispatch_worker, slot2), "submitted local conn 2 to pool")
+    testing.expect(tpool_submit_guarded(pool, local_dispatch_worker, slot2), "submitted local conn 2 to pool")
 
     socket.receive_timeout(client2.descriptor, 5 * time.Second) catch {}
     buffered2: usize = 0
@@ -254,8 +262,8 @@ fn test_local_ingress_keepalive_pipelining_and_upstream_pool() {
 
     tpool.wait(pool)
 
-    testing.expect(atomic.load_u32(&up.reqs_served, atomic.SeqCst) == 3, "upstream served all 3 proxied requests")
-    testing.expect(atomic.load_u32(&up.conns_accepted, atomic.SeqCst) == 1, "upstream keep-alive pool reused 1 TCP connection")
+    testing.expect(atomic.load_u32(&up.counters.reqs_served, atomic.SeqCst) == 3, "upstream served all 3 proxied requests")
+    testing.expect(atomic.load_u32(&up.counters.conns_accepted, atomic.SeqCst) == 1, "upstream keep-alive pool reused 1 TCP connection")
     sync.lock(&proxy.upstream_pool.lock)
     hits := proxy.upstream_pool.hits
     sync.unlock(&proxy.upstream_pool.lock)
@@ -322,7 +330,7 @@ fn test_remote_ingress_keepalive_and_pooled_workers() {
       testing.expect(slot != nil, "acquired remote conn slot")
       slot.client = #take(&srv_conn)
       slot.proxy = proxy
-      testing.expect(tpool.submit(pool, remote_dispatch_worker, slot), "submitted remote conn to pool")
+      testing.expect(tpool_submit_guarded(pool, remote_dispatch_worker, slot), "submitted remote conn to pool")
 
       socket.receive_timeout(client.descriptor, 5 * time.Second) catch {}
       buffered: usize = 0
@@ -345,7 +353,7 @@ fn test_remote_ingress_keepalive_and_pooled_workers() {
     tpool.wait(pool)
 
     testing.expect(atomic.load_u32(&proxy.active_conns, atomic.SeqCst) == 0, "remote active_conns returned to 0")
-    testing.expect(atomic.load_u32(&up.reqs_served, atomic.SeqCst) == 6, "remote upstream served all 6 keep-alive requests")
+    testing.expect(atomic.load_u32(&up.counters.reqs_served, atomic.SeqCst) == 6, "remote upstream served all 6 keep-alive requests")
     sync.lock(&proxy.upstream_pool.lock)
     hits := proxy.upstream_pool.hits
     sync.unlock(&proxy.upstream_pool.lock)
