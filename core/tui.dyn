@@ -8,6 +8,7 @@ use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net/socket"
+use "std/process"
 use "std/terminal"
 use "std/time"
 
@@ -20,34 +21,66 @@ pub enum UiTab {
   Events,
 }
 
+pub enum ConfirmKind {
+  None,
+  Rollback,
+  Restart,
+  ScaleDown,
+}
+
+pub enum ConfirmDecision {
+  None,
+  Confirmed,
+  Cancelled,
+}
+
+pub struct PendingConfirm {
+  kind: ConfirmKind,
+  ns_buf: [64]u8,
+  ns_len: usize,
+  name_buf: [64]u8,
+  name_len: usize,
+  target_replicas: u32,
+}
+
 const MaxTuiLogTailBytes: usize = 64 * 1024
+const MaxTuiLogLines: usize = 200
 const PollInvalid: i16 = 32
+const DrawerPageStep: isize = 5
 
 pub struct UiState {
   tab: UiTab,
   cursor: usize,
   scroll_offset: usize,
+  drawer_scroll: usize,
   show_detail: bool,
   show_logs: bool,
   filtering: bool,
   filter_buf: [64]u8,
   filter_len: usize,
+  ns_filter_buf: [64]u8,
+  ns_filter_len: usize,
+  confirm: PendingConfirm,
+  no_color: bool,
   status_msg: str,
   status_buf: [256]u8,
   status_len: usize,
 }
 
-fn set_status_msg(ui: *UiState, msg: str) {
-  n := msg.len
-  if n > 256 { n = 256 }
-  // Avoid cutting in the middle of a multi-byte UTF-8 sequence.
-  for n > 0 && n < msg.len && (msg[n] & 0xc0) == 0x80 {
+fn copy_utf8_into(dst: []u8, src: str) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  for n > 0 && n < src.len && (src[n] & 0xc0) == 0x80 {
     n -= 1
   }
   for i in 0..n {
-    ui.status_buf[i] = msg[i]
+    dst[i] = src[i]
   }
-  ui.status_len = n
+  return n
+}
+
+fn set_status_msg(ui: *UiState, msg: str) {
+  ui.status_len = copy_utf8_into(ui.status_buf[..], msg)
   ui.status_msg = ""
 }
 
@@ -60,10 +93,192 @@ fn filter_text(ui: *const UiState) str {
   return #cast(str, ui.filter_buf[..ui.filter_len])
 }
 
+pub fn ns_filter_text(ui: *const UiState) str {
+  return #cast(str, ui.ns_filter_buf[..ui.ns_filter_len])
+}
+
+pub fn set_ns_filter(ui: *UiState, ns: str) {
+  ui.ns_filter_len = copy_utf8_into(ui.ns_filter_buf[..], ns)
+}
+
+pub fn confirm_pending(ui: *const UiState) bool {
+  return ui.confirm.kind != .None
+}
+
+pub fn clear_confirm(ui: *UiState) {
+  ui.confirm.kind = .None
+  ui.confirm.ns_len = 0
+  ui.confirm.name_len = 0
+  ui.confirm.target_replicas = 0
+}
+
+pub fn confirm_namespace(ui: *const UiState) str {
+  return #cast(str, ui.confirm.ns_buf[..ui.confirm.ns_len])
+}
+
+pub fn confirm_name(ui: *const UiState) str {
+  return #cast(str, ui.confirm.name_buf[..ui.confirm.name_len])
+}
+
+pub fn arm_confirm_rollback(ui: *UiState) {
+  clear_confirm(ui)
+  ui.confirm.kind = .Rollback
+}
+
+pub fn arm_confirm_restart(ui: *UiState, ns: str, name: str) {
+  clear_confirm(ui)
+  ui.confirm.kind = .Restart
+  ui.confirm.ns_len = copy_utf8_into(ui.confirm.ns_buf[..], ns)
+  ui.confirm.name_len = copy_utf8_into(ui.confirm.name_buf[..], name)
+}
+
+pub fn arm_confirm_scale_down(ui: *UiState, ns: str, name: str, target_replicas: u32) {
+  clear_confirm(ui)
+  ui.confirm.kind = .ScaleDown
+  ui.confirm.ns_len = copy_utf8_into(ui.confirm.ns_buf[..], ns)
+  ui.confirm.name_len = copy_utf8_into(ui.confirm.name_buf[..], name)
+  ui.confirm.target_replicas = target_replicas
+}
+
+pub fn format_confirm_prompt(ui: *const UiState) str in region {
+  case ui.confirm.kind {
+    .None => return ""
+    .Rollback => return "Confirm rollback? [y/N]"
+    .Restart => {
+      ns := sanitize_tui_text(confirm_namespace(ui), false)
+      nm := sanitize_tui_text(confirm_name(ui), false)
+      if ns.len > 0 { return strings.format("Confirm restart {}/{}? [y/N]", ns, nm) }
+      return strings.format("Confirm restart {}? [y/N]", nm)
+    }
+    .ScaleDown => {
+      ns := sanitize_tui_text(confirm_namespace(ui), false)
+      nm := sanitize_tui_text(confirm_name(ui), false)
+      if ns.len > 0 {
+        return strings.format("Scale {}/{} down to {}? [y/N]", ns, nm, ui.confirm.target_replicas)
+      }
+      return strings.format("Scale {} down to {}? [y/N]", nm, ui.confirm.target_replicas)
+    }
+  }
+}
+
+pub fn handle_confirm_key(ui: *UiState, key: terminal.Key) ConfirmDecision {
+  if !confirm_pending(ui) { return .None }
+  if key.kind == .Text && (key.codepoint == 'y' || key.codepoint == 'Y') { return .Confirmed }
+  clear_confirm(ui)
+  set_status_msg(ui, "cancelled")
+  return .Cancelled
+}
+
+pub fn scroll_drawer(ui: *UiState, delta: isize) {
+  if delta < 0 {
+    amt := #cast(usize, 0 - delta)
+    if amt >= ui.drawer_scroll {
+      ui.drawer_scroll = 0
+    } else {
+      ui.drawer_scroll -= amt
+    }
+  } else if delta > 0 {
+    ui.drawer_scroll += #cast(usize, delta)
+  }
+}
+
+fn detect_no_color() bool {
+  region scratch {
+    v := process.environment("NO_COLOR") catch ""
+    return v.len > 0
+  }
+}
+
 fn row_matches_filter(ui: *const UiState, haystack: str) bool {
   q := filter_text(ui)
   if q.len == 0 { return true }
   return strings.contains(haystack, q)
+}
+
+fn row_matches_ns(snap: *const ClusterSnapshot, tab: UiTab, idx: usize, ns: str) bool {
+  if ns.len == 0 { return true }
+  case tab {
+    .Workloads => return idx < snap.workloads.len && snap.workloads[idx].namespace == ns
+    .Instances => return idx < snap.instances.len && snap.instances[idx].namespace == ns
+    .Nodes => return true
+    .Resources => return idx < snap.resources.len && snap.resources[idx].namespace == ns
+    .Dns => return idx < snap.dns.len && snap.dns[idx].namespace == ns
+    .Events => return idx < snap.events.len && snap.events[idx].namespace == ns
+  }
+}
+
+fn str_less(a: str, b: str) bool {
+  n := a.len
+  if b.len < n { n = b.len }
+  for i in 0..n {
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  return a.len < b.len
+}
+
+fn tui_push_unique_ns(list: *[..]str, ns: str) in region {
+  if ns.len == 0 { return }
+  for ex in list[..] {
+    if ex == ns { return }
+  }
+  #push(list, ns)
+}
+
+pub fn collect_snapshot_namespaces(snap: *const ClusterSnapshot) []str in region {
+  out: [..]str
+  for w in snap.workloads { tui_push_unique_ns(&out, w.namespace) }
+  for iv in snap.instances { tui_push_unique_ns(&out, iv.namespace) }
+  for cr in snap.resources { tui_push_unique_ns(&out, cr.namespace) }
+  for d in snap.dns { tui_push_unique_ns(&out, d.namespace) }
+  for ev in snap.events { tui_push_unique_ns(&out, ev.namespace) }
+  for i in 1..out.len {
+    key := out[i]
+    j := i
+    for j > 0 && str_less(key, out[j - 1]) {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = key
+  }
+  return out[..]
+}
+
+pub fn cycle_namespace_filter(snap: *const ClusterSnapshot, ui: *UiState) {
+  region ns_mem {
+    nss := collect_snapshot_namespaces(snap)
+    if nss.len == 0 {
+      set_ns_filter(ui, "")
+      set_status_msg(ui, "namespace: all")
+      return
+    }
+    cur := ns_filter_text(ui)
+    next_ns: str = ""
+    if cur.len == 0 {
+      next_ns = nss[0]
+    } else {
+      found_idx := nss.len
+      for i in 0..nss.len {
+        if nss[i] == cur {
+          found_idx = i
+          break
+        }
+      }
+      if found_idx + 1 < nss.len {
+        next_ns = nss[found_idx + 1]
+      } else {
+        next_ns = ""
+      }
+    }
+    set_ns_filter(ui, next_ns)
+    ui.cursor = 0
+    ui.scroll_offset = 0
+    ui.drawer_scroll = 0
+    if next_ns.len == 0 {
+      set_status_msg(ui, "namespace: all")
+    } else {
+      set_status_msg(ui, strings.format("namespace: {}", sanitize_tui_text(next_ns, false)))
+    }
+  }
 }
 
 // Strips ANSI CSI/OSC/DCS/2-byte escape sequences and C0/C1 control characters from untrusted
@@ -187,67 +402,27 @@ fn tab_label(tab: UiTab) str {
   }
 }
 
-fn format_tab_row(snap: *const ClusterSnapshot, tab: UiTab, idx: usize) str in region {
-  raw: str = ""
-  case tab {
-    .Workloads => {
-      w := &snap.workloads[idx]
-      raw = strings.format("  {}/{}  [{}]  {}/{}  port={}", w.namespace, w.name, w.runtime, w.ready, w.desired, w.port)
+// Counts UTF-8 codepoints in a plain string.
+fn utf8_cols(s: str) usize {
+  cols: usize = 0
+  i: usize = 0
+  for i < s.len {
+    b := s[i]
+    step: usize = 1
+    if (b & 0x80) == 0 {
+      step = 1
+    } else if (b & 0xe0) == 0xc0 {
+      step = 2
+    } else if (b & 0xf0) == 0xe0 {
+      step = 3
+    } else if (b & 0xf8) == 0xf0 {
+      step = 4
     }
-    .Instances => {
-      iv := &snap.instances[idx]
-      hl := "no"
-      if iv.healthy {
-        hl = "yes"
-      }
-      raw = strings.format("  {}  node={}  {}  healthy={}  port={}  cpu={}%  mem={}MiB", iv.id, iv.node, instance_status_text(iv), hl, iv.port, iv.cpu_pct, iv.mem_mib)
-    }
-    .Nodes => {
-      n := &snap.nodes[idx]
-      raw = strings.format("  {}  addr={}  status={}  cpu={}m  mem={}", n.name, n.address, n.status, n.cpu_total, n.mem_total)
-    }
-    .Resources => {
-      cr := &snap.resources[idx]
-      raw = strings.format("  {}  {}/{}  [{}]  {} — {}", cr.namespace, cr.kind, cr.name, cr.phase, cr.children_dcf, cr.message)
-    }
-    .Dns => {
-      d := &snap.dns[idx]
-      raw = strings.format("  {}  ->  {}:{}", d.fqdn, d.address, d.port)
-    }
-    .Events => {
-      ev := &snap.events[idx]
-      raw = strings.format("  {}/{}  [{}]  {}", ev.namespace, ev.workload, ev.kind, ev.message)
-    }
+    if i + step > s.len { break }
+    i += step
+    cols += 1
   }
-  return sanitize_tui_text(raw, false)
-}
-
-// Builds the list of snapshot indices matching the active `/` filter for the active tab.
-fn filtered_tab_indices(snap: *const ClusterSnapshot, ui: *const UiState) []usize in region out {
-  total := tab_count(ui.tab, snap)
-  indices: [..]usize
-  #reserve(&indices, total)
-  if ui.filter_len == 0 {
-    for i in 0..total { #push(&indices, i) }
-    return indices[..]
-  }
-  for i in 0..total {
-    region row_mem {
-      line := format_tab_row(snap, ui.tab, i)
-      if row_matches_filter(ui, line) {
-        in out { #push(&indices, i) }
-      }
-    }
-  }
-  return indices[..]
-}
-
-fn append_tab_chip(b: *strings.Builder, key: str, label: str, count: usize, active: bool) in region {
-  if active {
-    strings.push_format(b, "\x1b[1;30;46m {}:{} ({}) \x1b[0m ", key, label, count)
-  } else {
-    strings.push_format(b, "\x1b[37m{}:{}({})\x1b[0m  ", key, label, count)
-  }
+  return cols
 }
 
 // Truncates a plain (non-ANSI) UTF-8 line to at most `max_cols` codepoints without splitting
@@ -276,6 +451,341 @@ fn truncate_tui_line(s: str, max_cols: usize) str {
   return s
 }
 
+// Pads or truncates a single cell to exact visible column width `width`.
+pub fn pad_tui_cell(s: str, width: usize) str in region {
+  if width == 0 { return "" }
+  cols := utf8_cols(s)
+  if cols == width { return s }
+  if cols > width {
+    if width >= 4 {
+      cut := truncate_tui_line(s, width - 3)
+      return strings.format("{}...", cut)
+    }
+    return truncate_tui_line(s, width)
+  }
+  b := strings.make_builder(s.len + (width - cols))
+  strings.push(&b, s)
+  for _ in 0..(width - cols) {
+    strings.push_byte(&b, ' ')
+  }
+  return strings.text(&b)
+}
+
+// Truncates a string that may contain ANSI SGR sequences (`\x1b[...m`) to `max_cols` visible
+// columns, always closing any active ANSI color sequence on truncation.
+fn truncate_tui_line_ansi(s: str, max_cols: usize) str in region {
+  if max_cols == 0 || s.len == 0 { return s }
+  if !strings.contains(s, "\x1b") { return truncate_tui_line(s, max_cols) }
+  b := strings.make_builder(s.len + 4)
+  cols_seen: usize = 0
+  i: usize = 0
+  in_color := false
+  truncated := false
+  for i < s.len {
+    if s[i] == 0x1b && i + 1 < s.len && s[i + 1] == '[' {
+      start := i
+      i += 2
+      for i < s.len && !(s[i] >= 0x40 && s[i] <= 0x7e) { i += 1 }
+      if i < s.len { i += 1 }
+      seq := s[start..i]
+      strings.push(&b, seq)
+      if seq == "\x1b[0m" {
+        in_color = false
+      } else {
+        in_color = true
+      }
+      continue
+    }
+    if cols_seen >= max_cols {
+      truncated = true
+      break
+    }
+    ch := s[i]
+    step: usize = 1
+    if (ch & 0x80) == 0 {
+      step = 1
+    } else if (ch & 0xe0) == 0xc0 {
+      step = 2
+    } else if (ch & 0xf0) == 0xe0 {
+      step = 3
+    } else if (ch & 0xf8) == 0xf0 {
+      step = 4
+    }
+    if i + step > s.len { break }
+    strings.push(&b, s[i..i + step])
+    i += step
+    cols_seen += 1
+  }
+  if truncated && in_color {
+    strings.push(&b, "\x1b[0m")
+  }
+  return strings.text(&b)
+}
+
+// Returns an ANSI SGR color prefix for a status string (green/amber/red) or "".
+pub fn status_ansi_color(status: str) str {
+  if status.len == 0 { return "" }
+  buf: [64]u8
+  n := status.len
+  if n > 64 { n = 64 }
+  for i in 0..n {
+    c := status[i]
+    if c >= 'A' && c <= 'Z' {
+      buf[i] = c + 32
+    } else {
+      buf[i] = c
+    }
+  }
+  lc := #cast(str, buf[..n])
+  if lc == "running" || lc == "ready" || lc == "healthy" || lc == "yes" || lc == "ok" || lc == "active" || lc == "bound" || lc == "succeeded" || lc == "completed" || lc == "applied" {
+    return "\x1b[32m"
+  }
+  if lc == "degraded" || lc == "pending" || lc == "restarting" || lc == "starting" || lc == "scheduled" || lc == "provisioning" || lc == "cordoned" || lc == "draining" || lc == "updating" || lc == "warning" || lc == "scaling" || lc == "scaled 0" || strings.starts_with(lc, "scheduled (") || strings.starts_with(lc, "pending (") || strings.starts_with(lc, "running (") || strings.starts_with(lc, "restarting") {
+    return "\x1b[33m"
+  }
+  if lc == "failed" || lc == "unhealthy" || lc == "crashed" || lc == "error" || lc == "no" || lc == "not_ready" || lc == "not-ready" || lc == "offline" || lc == "lost" || lc == "crashloopbackoff" || lc == "oomkilled" || lc == "stopped" || lc == "exited" || lc == "terminated" || lc == "denied" || strings.starts_with(lc, "failed") || strings.starts_with(lc, "crashed") || strings.starts_with(lc, "error") || strings.starts_with(lc, "unhealthy") {
+    return "\x1b[31m"
+  }
+  return ""
+}
+
+fn colorize_cell(padded: str, status: str, use_color: bool) str in region {
+  if !use_color { return padded }
+  code := status_ansi_color(status)
+  if code.len == 0 { return padded }
+  return strings.format("{}{}\x1b[0m", code, padded)
+}
+
+fn workload_status_label(w: *const WorkloadSummary) str {
+  if w.desired == 0 { return "scaled 0" }
+  if w.ready >= w.desired { return "healthy" }
+  if w.ready > 0 { return "degraded" }
+  return "unhealthy"
+}
+
+fn format_mem_bytes(mem_bytes: i64) str in region {
+  if mem_bytes <= 0 { return "0MiB" }
+  mib := mem_bytes / (1024 * 1024)
+  if mib > 0 { return strings.format("{}MiB", mib) }
+  return strings.format("{}B", mem_bytes)
+}
+
+fn format_port_val(port: i64) str in region {
+  if port <= 0 { return "-" }
+  return strings.format("{}", port)
+}
+
+pub fn format_tab_header(tab: UiTab) str in region {
+  case tab {
+    .Workloads => {
+      return strings.format(
+        "  {}  {}  {}  {}  {}",
+        pad_tui_cell("NAMESPACE/WORKLOAD", 26),
+        pad_tui_cell("RUNTIME", 10),
+        pad_tui_cell("READY", 7),
+        pad_tui_cell("STATUS", 10),
+        "PORT",
+      )
+    }
+    .Instances => {
+      return strings.format(
+        "  {}  {}  {}  {}  {}  {}  {}",
+        pad_tui_cell("INSTANCE", 34),
+        pad_tui_cell("NODE", 12),
+        pad_tui_cell("STATUS", 12),
+        pad_tui_cell("HEALTHY", 7),
+        pad_tui_cell("PORT", 6),
+        pad_tui_cell("CPU", 5),
+        "MEM",
+      )
+    }
+    .Nodes => {
+      return strings.format(
+        "  {}  {}  {}  {}  {}",
+        pad_tui_cell("NODE", 18),
+        pad_tui_cell("ADDRESS", 16),
+        pad_tui_cell("STATUS", 10),
+        pad_tui_cell("CPU", 8),
+        "MEM",
+      )
+    }
+    .Resources => {
+      return strings.format(
+        "  {}  {}  {}  {}",
+        pad_tui_cell("NAMESPACE", 12),
+        pad_tui_cell("KIND/NAME", 24),
+        pad_tui_cell("PHASE", 10),
+        "CHILDREN / MESSAGE",
+      )
+    }
+    .Dns => {
+      return strings.format(
+        "  {}  {}",
+        pad_tui_cell("FQDN", 38),
+        "ENDPOINT",
+      )
+    }
+    .Events => {
+      return strings.format(
+        "  {}  {}  {}",
+        pad_tui_cell("NAMESPACE/TARGET", 22),
+        pad_tui_cell("KIND", 14),
+        "MESSAGE",
+      )
+    }
+  }
+}
+
+fn format_tab_row_styled(snap: *const ClusterSnapshot, tab: UiTab, idx: usize, use_color: bool) str in region {
+  case tab {
+    .Workloads => {
+      w := &snap.workloads[idx]
+      ns_wl := sanitize_tui_text(strings.format("{}/{}", w.namespace, w.name), false)
+      rt := sanitize_tui_text(w.runtime, false)
+      rdy := strings.format("{}/{}", w.ready, w.desired)
+      st := workload_status_label(w)
+      port_s := format_port_val(w.port)
+      return strings.format(
+        " {}  {}  {}  {}  {}",
+        pad_tui_cell(ns_wl, 26),
+        pad_tui_cell(rt, 10),
+        pad_tui_cell(rdy, 7),
+        colorize_cell(pad_tui_cell(st, 10), st, use_color),
+        port_s,
+      )
+    }
+    .Instances => {
+      iv := &snap.instances[idx]
+      iid := sanitize_tui_text(iv.id, false)
+      node_s := sanitize_tui_text(iv.node, false)
+      if node_s.len == 0 { node_s = "local" }
+      st_s := sanitize_tui_text(instance_status_text(iv), false)
+      hl := "no"
+      if iv.healthy { hl = "yes" }
+      port_s := format_port_val(iv.port)
+      cpu_s := strings.format("{}%", iv.cpu_pct)
+      mem_s := strings.format("{}MiB", iv.mem_mib)
+      return strings.format(
+        " {}  {}  {}  {}  {}  {}  {}",
+        pad_tui_cell(iid, 34),
+        pad_tui_cell(node_s, 12),
+        colorize_cell(pad_tui_cell(st_s, 12), st_s, use_color),
+        colorize_cell(pad_tui_cell(hl, 7), hl, use_color),
+        pad_tui_cell(port_s, 6),
+        pad_tui_cell(cpu_s, 5),
+        mem_s,
+      )
+    }
+    .Nodes => {
+      n := &snap.nodes[idx]
+      nm := sanitize_tui_text(n.name, false)
+      addr := sanitize_tui_text(n.address, false)
+      st := sanitize_tui_text(n.status, false)
+      cpu_s := strings.format("{}m", n.cpu_total)
+      mem_s := format_mem_bytes(n.mem_total)
+      return strings.format(
+        " {}  {}  {}  {}  {}",
+        pad_tui_cell(nm, 18),
+        pad_tui_cell(addr, 16),
+        colorize_cell(pad_tui_cell(st, 10), st, use_color),
+        pad_tui_cell(cpu_s, 8),
+        mem_s,
+      )
+    }
+    .Resources => {
+      cr := &snap.resources[idx]
+      ns := sanitize_tui_text(cr.namespace, false)
+      kn := sanitize_tui_text(strings.format("{}/{}", cr.kind, cr.name), false)
+      ph := sanitize_tui_text(cr.phase, false)
+      ch := sanitize_tui_text(cr.children_dcf, false)
+      msg := sanitize_tui_text(cr.message, false)
+      detail: str
+      if ch.len > 0 && msg.len > 0 {
+        detail = strings.format("{} — {}", ch, msg)
+      } else if ch.len > 0 {
+        detail = ch
+      } else {
+        detail = msg
+      }
+      return strings.format(
+        " {}  {}  {}  {}",
+        pad_tui_cell(ns, 12),
+        pad_tui_cell(kn, 24),
+        colorize_cell(pad_tui_cell(ph, 10), ph, use_color),
+        detail,
+      )
+    }
+    .Dns => {
+      d := &snap.dns[idx]
+      fqdn := sanitize_tui_text(d.fqdn, false)
+      ep := sanitize_tui_text(strings.format("{}:{}", d.address, d.port), false)
+      return strings.format(
+        " {}  {}",
+        pad_tui_cell(fqdn, 38),
+        ep,
+      )
+    }
+    .Events => {
+      ev := &snap.events[idx]
+      tgt := sanitize_tui_text(strings.format("{}/{}", ev.namespace, ev.workload), false)
+      ek := sanitize_tui_text(ev.kind, false)
+      msg := sanitize_tui_text(ev.message, false)
+      return strings.format(
+        " {}  {}  {}",
+        pad_tui_cell(tgt, 22),
+        colorize_cell(pad_tui_cell(ek, 14), ek, use_color),
+        msg,
+      )
+    }
+  }
+}
+
+pub fn format_tab_row(snap: *const ClusterSnapshot, tab: UiTab, idx: usize) str in region {
+  return format_tab_row_styled(snap, tab, idx, false)
+}
+
+// Builds the list of snapshot indices matching the active namespace and `/` filter for the active tab.
+fn filtered_tab_indices(snap: *const ClusterSnapshot, ui: *const UiState) []usize in region out {
+  total := tab_count(ui.tab, snap)
+  indices: [..]usize
+  #reserve(&indices, total)
+  ns := ns_filter_text(ui)
+  if ui.filter_len == 0 && ns.len == 0 {
+    for i in 0..total { #push(&indices, i) }
+    return indices[..]
+  }
+  for i in 0..total {
+    if !row_matches_ns(snap, ui.tab, i, ns) { continue }
+    if ui.filter_len == 0 {
+      #push(&indices, i)
+      continue
+    }
+    region row_mem {
+      line := format_tab_row(snap, ui.tab, i)
+      if row_matches_filter(ui, line) {
+        in out { #push(&indices, i) }
+      }
+    }
+  }
+  return indices[..]
+}
+
+fn append_tab_chip(b: *strings.Builder, key: str, label: str, count: usize, active: bool, use_color: bool) in region {
+  if active {
+    if use_color {
+      strings.push_format(b, "\x1b[1;30;46m {}:{} ({}) \x1b[0m ", key, label, count)
+    } else {
+      strings.push_format(b, "\x1b[7m {}:{} ({}) \x1b[0m ", key, label, count)
+    }
+  } else {
+    if use_color {
+      strings.push_format(b, "\x1b[37m{}:{}({})\x1b[0m  ", key, label, count)
+    } else {
+      strings.push_format(b, "{}:{}({})  ", key, label, count)
+    }
+  }
+}
+
 fn push_tui_eol(b: *strings.Builder, ansi: bool) in region {
   if ansi {
     strings.push(b, "\x1b[K\r\n")
@@ -289,8 +799,22 @@ fn push_tui_plain_line(b: *strings.Builder, line: str, max_cols: usize, ansi: bo
   push_tui_eol(b, ansi)
 }
 
+fn count_text_lines(text: str) usize {
+  if text.len == 0 { return 0 }
+  n: usize = 0
+  lines := strings.lines(text)
+  for strings.next_line(&lines) {
+    n += 1
+  }
+  return n
+}
+
 // Renders a full terminal frame for the current snapshot & UI state.
 pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize, rows: usize, ansi: bool) str in region {
+  return render_tui_frame_with_logs(snap, ui, cols, rows, ansi, "")
+}
+
+pub fn render_tui_frame_with_logs(snap: *const ClusterSnapshot, ui: *UiState, cols: usize, rows: usize, ansi: bool, remote_logs: str) str in region {
   total := tab_count(ui.tab, snap)
   filtered := filtered_tab_indices(snap, ui)
   count := filtered.len
@@ -314,10 +838,14 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
     eff_rows = 30
   }
   is_remote := strings.starts_with(snap.mode, "remote (")
+  use_color := ansi && !ui.no_color
 
   cname := sanitize_tui_text(snap.cluster_name, false)
   mode_s := sanitize_tui_text(snap.mode, false)
   status_s := sanitize_tui_text(current_status_msg(ui), false)
+  ns_cur := sanitize_tui_text(ns_filter_text(ui), false)
+  ns_label: str = "all"
+  if ns_cur.len > 0 { ns_label = ns_cur }
 
   b := strings.Builder{}
   if ansi {
@@ -325,25 +853,30 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
     hdr_w: usize = 1
     if eff_cols > 8 { hdr_w = eff_cols - 8 }
     hdr_rest := truncate_tui_line(
-      strings.format("{}  rev={}  mode={}  nodes={}", cname, snap.revision, mode_s, snap.nodes.len),
+      strings.format("{}  rev={}  ns={}  mode={}  nodes={}", cname, snap.revision, ns_label, mode_s, snap.nodes.len),
       hdr_w,
     )
-    strings.push_format(&b, "\x1b[1;36m DESK \x1b[0m \x1b[1m{}\x1b[0m", hdr_rest)
+    if use_color {
+      strings.push_format(&b, "\x1b[1;36m DESK \x1b[0m \x1b[1m{}\x1b[0m", hdr_rest)
+    } else {
+      strings.push_format(&b, " DESK  {}", hdr_rest)
+    }
     push_tui_eol(&b, true)
-    append_tab_chip(&b, "1", "Workloads", snap.workloads.len, ui.tab == .Workloads)
-    append_tab_chip(&b, "2", "Instances", snap.instances.len, ui.tab == .Instances)
-    append_tab_chip(&b, "3", "Nodes", snap.nodes.len, ui.tab == .Nodes)
-    append_tab_chip(&b, "4", "Resources", snap.resources.len, ui.tab == .Resources)
-    append_tab_chip(&b, "5", "DNS", snap.dns.len, ui.tab == .Dns)
-    append_tab_chip(&b, "6", "Events", snap.events.len, ui.tab == .Events)
+    append_tab_chip(&b, "1", "Workloads", snap.workloads.len, ui.tab == .Workloads, use_color)
+    append_tab_chip(&b, "2", "Instances", snap.instances.len, ui.tab == .Instances, use_color)
+    append_tab_chip(&b, "3", "Nodes", snap.nodes.len, ui.tab == .Nodes, use_color)
+    append_tab_chip(&b, "4", "Resources", snap.resources.len, ui.tab == .Resources, use_color)
+    append_tab_chip(&b, "5", "DNS", snap.dns.len, ui.tab == .Dns, use_color)
+    append_tab_chip(&b, "6", "Events", snap.events.len, ui.tab == .Events, use_color)
     push_tui_eol(&b, true)
   } else {
     push_tui_plain_line(
       &b,
       strings.format(
-        "DESK  cluster={}  rev={}  mode={}  nodes={}",
+        "DESK  cluster={}  rev={}  ns={}  mode={}  nodes={}",
         cname,
         snap.revision,
+        ns_label,
         mode_s,
         snap.nodes.len,
       ),
@@ -366,15 +899,16 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
     )
   }
 
-  // Divider
+  // Divider spans full terminal width.
   div_w := eff_cols
-  if div_w > 120 { div_w = 88 }
-  for _ in 0..div_w { strings.push(&b, "-") }
+  for _ in 0..div_w { strings.push_byte(&b, '-') }
   push_tui_eol(&b, ansi)
 
   // Compute viewport row budget so detail/logs drawers and footer never overflow `eff_rows`.
+  has_confirm := confirm_pending(ui)
   footer_rows: usize = 2
   if ui.filtering || ui.filter_len > 0 { footer_rows += 1 }
+  if has_confirm { footer_rows += 1 }
   if status_s.len > 0 { footer_rows += 1 }
   avail_body: usize
   if eff_rows > 4 + footer_rows {
@@ -408,16 +942,15 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
     }
   }
 
-  col_hdr: str = ""
-  case ui.tab {
-    .Workloads => col_hdr = "  NAMESPACE/WORKLOAD        RUNTIME     READY   PORT"
-    .Instances => col_hdr = "  INSTANCE                               NODE       STATUS    HEALTHY  PORT    CPU    MEM"
-    .Nodes => col_hdr = "  NODE              ADDRESS         STATUS   CAPACITY"
-    .Resources => col_hdr = "  NAMESPACE  KIND/NAME              PHASE   CHILDREN / MESSAGE"
-    .Dns => col_hdr = "  FQDN                                 ENDPOINT"
-    .Events => col_hdr = "  NAMESPACE/TARGET      KIND        MESSAGE"
+  col_hdr := format_tab_header(ui.tab)
+  if use_color {
+    strings.push(&b, "\x1b[1m")
+    strings.push(&b, truncate_tui_line(col_hdr, eff_cols))
+    strings.push(&b, "\x1b[0m")
+    push_tui_eol(&b, true)
+  } else {
+    push_tui_plain_line(&b, col_hdr, eff_cols, ansi)
   }
-  push_tui_plain_line(&b, col_hdr, eff_cols, ansi)
 
   row_cols: usize
   if eff_cols > 1 {
@@ -427,7 +960,7 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
   }
   if count == 0 {
     empty_msg: str
-    if total > 0 && ui.filter_len > 0 {
+    if total > 0 && (ui.filter_len > 0 || ns_cur.len > 0) {
       empty_msg = "  (no matching rows)"
     } else {
       case ui.tab {
@@ -444,21 +977,17 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
     end_idx := ui.scroll_offset + max_rows
     if end_idx > count { end_idx = count }
     for vi in ui.scroll_offset..end_idx {
-      line := truncate_tui_line(format_tab_row(snap, ui.tab, filtered[vi]), row_cols)
-      append_row(&b, line, vi == ui.cursor, ansi)
+      is_sel := vi == ui.cursor
+      row_color := use_color && !is_sel
+      raw_row := format_tab_row_styled(snap, ui.tab, filtered[vi], row_color)
+      line := truncate_tui_line_ansi(raw_row, row_cols)
+      append_row(&b, line, is_sel, ansi, use_color)
     }
   }
 
-  // Optional detail / logs inspector drawer (clamped to `drawer_max` lines, CRLF-safe)
+  // Optional scrollable detail / logs inspector drawer (clamped to `drawer_max` lines, CRLF-safe).
   if drawer_active {
     push_tui_eol(&b, ansi)
-    drawer_title: str
-    if ui.show_detail {
-      drawer_title = "--- Detail ---"
-    } else {
-      drawer_title = "--- Logs (tail 12) ---"
-    }
-    push_tui_plain_line(&b, drawer_title, eff_cols, ansi)
     drawer_text: str = ""
     if ui.show_detail {
       target := selected_describe_target(snap, ui.tab, filtered[ui.cursor])
@@ -466,33 +995,94 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
         drawer_text = sanitize_tui_text(format_describe(snap, target), true)
       }
     } else {
-      log_text := selected_log_tail(snap, ui.tab, filtered[ui.cursor])
-      if log_text.len == 0 {
-        if is_remote {
-          drawer_text = "(remote logs not loaded in TUI — run: desk logs <workload> -f)"
+      if is_remote {
+        if remote_logs.len > 0 {
+          drawer_text = sanitize_tui_text(remote_logs, true)
         } else {
-          drawer_text = "(no local log output available for selected item)"
+          drawer_text = "(loading remote logs...)"
         }
       } else {
-        drawer_text = sanitize_tui_text(log_text, true)
+        log_text := selected_log_tail(snap, ui.tab, filtered[ui.cursor])
+        if log_text.len == 0 {
+          drawer_text = "(no local log output available for selected item)"
+        } else {
+          drawer_text = sanitize_tui_text(log_text, true)
+        }
       }
     }
-    if drawer_text.len > 0 {
+
+    total_lines := count_text_lines(drawer_text)
+    max_scroll: usize = 0
+    if total_lines > drawer_max && drawer_max > 0 {
+      max_scroll = total_lines - drawer_max
+    }
+    if ui.drawer_scroll > max_scroll {
+      ui.drawer_scroll = max_scroll
+    }
+
+    kind_title: str
+    if ui.show_detail {
+      kind_title = "Detail"
+    } else {
+      kind_title = "Logs"
+    }
+    drawer_title: str
+    if total_lines == 0 {
+      drawer_title = strings.format("--- {} ---", kind_title)
+    } else {
+      first_ln := ui.drawer_scroll + 1
+      last_ln := ui.drawer_scroll + drawer_max
+      if last_ln > total_lines { last_ln = total_lines }
+      if total_lines > drawer_max {
+        drawer_title = strings.format("--- {} [lines {}-{}/{} | PgUp/PgDn J/K] ---", kind_title, first_ln, last_ln, total_lines)
+      } else {
+        drawer_title = strings.format("--- {} [lines {}-{}/{}] ---", kind_title, first_ln, last_ln, total_lines)
+      }
+    }
+    if use_color {
+      strings.push(&b, "\x1b[1;36m")
+      strings.push(&b, truncate_tui_line(drawer_title, eff_cols))
+      strings.push(&b, "\x1b[0m")
+      push_tui_eol(&b, true)
+    } else {
+      push_tui_plain_line(&b, drawer_title, eff_cols, ansi)
+    }
+
+    if drawer_text.len > 0 && drawer_max > 0 {
+      line_idx: usize = 0
       emitted: usize = 0
       lines := strings.lines(drawer_text)
       for strings.next_line(&lines) {
-        if emitted >= drawer_max {
-          push_tui_plain_line(&b, "... (truncated)", eff_cols, ansi)
-          break
+        if line_idx < ui.drawer_scroll {
+          line_idx += 1
+          continue
         }
+        if emitted >= drawer_max { break }
         push_tui_plain_line(&b, lines.item, eff_cols, ansi)
         emitted += 1
+        line_idx += 1
       }
     }
   }
 
   // Footer help bar
   push_tui_eol(&b, ansi)
+  if has_confirm {
+    prompt := format_confirm_prompt(ui)
+    if use_color {
+      strings.push(&b, "\x1b[1;30;43m ")
+      strings.push(&b, truncate_tui_line(prompt, row_cols))
+      strings.push(&b, " \x1b[0m")
+      push_tui_eol(&b, true)
+    } else if ansi {
+      strings.push(&b, "\x1b[7m ")
+      strings.push(&b, truncate_tui_line(prompt, row_cols))
+      strings.push(&b, " \x1b[0m")
+      push_tui_eol(&b, true)
+    } else {
+      push_tui_plain_line(&b, prompt, eff_cols, false)
+    }
+  }
   if ui.filtering {
     push_tui_plain_line(
       &b,
@@ -512,31 +1102,25 @@ pub fn render_tui_frame(snap: *const ClusterSnapshot, ui: *UiState, cols: usize,
     push_tui_plain_line(&b, strings.format("Status: {}", status_s), eff_cols, ansi)
   }
   if ansi {
-    help_bar: str
-    if is_remote {
-      help_bar = " [1-6/Tab] View  [j/k] Move  [Enter/d] Describe  [/] Filter  [+/-] Scale  [R] Restart  [b] Rollback  [q] Quit "
-    } else {
-      help_bar = " [1-6/Tab] View  [j/k] Move  [Enter/d] Describe  [l] Logs  [/] Filter  [+/-] Scale  [R] Restart  [b] Rollback  [q] Quit "
-    }
+    help_bar := " [1-6/Tab] View  [n] NS  [j/k] Move  [Enter/d] Detail  [l] Logs  [J/K] Scroll  [/] Filter  [+/-] Scale  [R] Restart  [b] Rollback  [q] Quit "
     strings.push(&b, "\x1b[7m")
     strings.push(&b, truncate_tui_line(help_bar, eff_cols))
     strings.push(&b, "\x1b[0m\x1b[K\x1b[J")
   } else {
-    keys_txt: str
-    if is_remote {
-      keys_txt = "1-6/Tab view, j/k move, Enter describe, / filter, +/- scale, R restart, b rollback, q quit"
-    } else {
-      keys_txt = "1-6/Tab view, j/k move, Enter describe, l logs, / filter, +/- scale, R restart, b rollback, q quit"
-    }
+    keys_txt := "1-6/Tab view, n ns, j/k move, Enter detail, l logs, J/K scroll, / filter, +/- scale, R restart, b rollback, q quit"
     push_tui_plain_line(&b, strings.format("View: {} | Keys: {}", tab_label(ui.tab), keys_txt), eff_cols, false)
   }
   return strings.text(&b)
 }
 
-fn append_row(b: *strings.Builder, line: str, selected: bool, ansi: bool) in region {
+fn append_row(b: *strings.Builder, line: str, selected: bool, ansi: bool, use_color: bool) in region {
   if selected {
     if ansi {
-      strings.push(b, "\x1b[1;30;47m>")
+      if use_color {
+        strings.push(b, "\x1b[1;30;47m>")
+      } else {
+        strings.push(b, "\x1b[7m>")
+      }
       strings.push(b, line)
       strings.push(b, "\x1b[0m\x1b[K\r\n")
     } else {
@@ -577,6 +1161,108 @@ fn selected_describe_target(snap: *const ClusterSnapshot, tab: UiTab, real_idx: 
     _ => {}
   }
   return ""
+}
+
+struct TuiLogTarget {
+  namespace: str,
+  workload: str,
+  instance_id: str,
+}
+
+fn selected_log_target(snap: *const ClusterSnapshot, tab: UiTab, real_idx: usize) TuiLogTarget {
+  case tab {
+    .Workloads => {
+      if real_idx < snap.workloads.len {
+        w := &snap.workloads[real_idx]
+        return .{ namespace: w.namespace, workload: w.name, instance_id: "" }
+      }
+    }
+    .Instances => {
+      if real_idx < snap.instances.len {
+        iv := &snap.instances[real_idx]
+        return .{ namespace: iv.namespace, workload: iv.workload, instance_id: iv.id }
+      }
+    }
+    _ => {}
+  }
+  return .{}
+}
+
+const TuiHexDigits: str = "0123456789ABCDEF"
+
+fn tui_url_encode_segment(seg: str) str in region {
+  b := strings.make_builder(seg.len)
+  for ch in seg {
+    unreserved := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if unreserved {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, TuiHexDigits[ch >> 4])
+      strings.push_byte(&b, TuiHexDigits[ch & 15])
+    }
+  }
+  return strings.text(&b)
+}
+
+fn fetch_remote_logs_text(server_url: str, token: str, target: *const TuiLogTarget) str in region {
+  if target.workload.len == 0 { return "(select a workload or instance to view remote logs)" }
+  ns := target.namespace
+  if ns.len == 0 { ns = "default" }
+  ep := strings.format("/api/v1/logs/{}/{}", tui_url_encode_segment(ns), tui_url_encode_segment(target.workload))
+  resp := cp_request(server_url, token, "GET", ep, "")
+  if !resp.ok { return strings.format("(remote logs error: {})", resp.error) }
+  parsed := json.parse_borrowed(resp.body) catch {
+    if resp.body.len == 0 { return "(no remote log output yet)" }
+    return tail_text_lines(resp.body, MaxTuiLogLines)
+  }
+  arr := json.object_get(parsed, "logs")
+  if !json.is_array(arr) || arr.first == nil {
+    return strings.format("(no remote logs reported yet for {}/{})", ns, target.workload)
+  }
+  // Count items & check whether the selected instance_id matches any entry.
+  total_items: usize = 0
+  matched_inst := false
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      total_items += 1
+      if target.instance_id.len > 0 {
+        iid := json.get<str>(it, "instance_id") catch ""
+        if iid == target.instance_id { matched_inst = true }
+      }
+    }
+    it = it.next
+  }
+  b := strings.Builder{}
+  it = arr.first
+  emitted_insts: usize = 0
+  for it != nil {
+    if json.is_object(it) {
+      iid := json.get<str>(it, "instance_id") catch ""
+      node := json.get<str>(it, "node") catch ""
+      text := json.get<str>(it, "text") catch ""
+      if matched_inst && iid != target.instance_id {
+        it = it.next
+        continue
+      }
+      if !matched_inst && total_items > 1 {
+        if emitted_insts > 0 { strings.push_byte(&b, '\n') }
+        strings.push_format(&b, "=== {} (node={}) ===\n", iid, node)
+      }
+      if text.len > 0 {
+        strings.push(&b, text)
+        if text[text.len - 1] != '\n' { strings.push_byte(&b, '\n') }
+      }
+      emitted_insts += 1
+    }
+    it = it.next
+  }
+  combined := strings.text(&b)
+  if combined.len == 0 {
+    return strings.format("(no remote logs reported yet for {}/{})", ns, target.workload)
+  }
+  return tail_text_lines(combined, MaxTuiLogLines)
 }
 
 fn selected_log_tail(snap: *const ClusterSnapshot, tab: UiTab, real_idx: usize) str in region {
@@ -621,7 +1307,7 @@ fn selected_log_tail(snap: *const ClusterSnapshot, tab: UiTab, real_idx: usize) 
     nl := strings.find_byte(raw, '\n') catch raw.len
     if nl + 1 < raw.len { raw = raw[nl + 1..] }
   }
-  return tail_text_lines(raw, 12)
+  return tail_text_lines(raw, MaxTuiLogLines)
 }
 
 nocopy struct TuiSnapHolder {
@@ -629,9 +1315,113 @@ nocopy struct TuiSnapHolder {
   snap: ClusterSnapshot,
 }
 
+nocopy struct TuiLogHolder {
+  mem: region = region(label: "tui.remote_logs", limit: 4 * 1024 * 1024),
+  text: str,
+}
+
+enum TuiNavKey {
+  Other,
+  PageUp,
+  PageDown,
+}
+
+fn detect_page_key(raw: []const u8) TuiNavKey {
+  if raw.len >= 4 && raw[0] == 27 && raw[1] == '[' && raw[3] == '~' {
+    if raw[2] == '5' { return .PageUp }
+    if raw[2] == '6' { return .PageDown }
+  }
+  return .Other
+}
+
+fn execute_confirmed_action(ui: *UiState, store: *const StateStore, server_url: str, token: str) bool {
+  kind := ui.confirm.kind
+  if kind == .None { return false }
+  region act_mem {
+    ns := #clone(confirm_namespace(ui))
+    nm := #clone(confirm_name(ui))
+    target_reps := ui.confirm.target_replicas
+    clear_confirm(ui)
+    if server_url.len > 0 {
+      case kind {
+        .Rollback => {
+          resp := cp_request(server_url, token, "POST", "/api/v1/rollback", "{\"revision\":0}")
+          if resp.ok {
+            set_status_msg(ui, "rolled back to previous revision")
+          } else {
+            set_status_msg(ui, strings.format("rollback failed: {}", resp.error))
+          }
+          return true
+        }
+        .Restart => {
+          body := strings.format("{{\"namespace\":{},\"workload\":{}}}", json.write_string(ns), json.write_string(nm))
+          resp := cp_request(server_url, token, "POST", "/api/v1/restart", body)
+          if resp.ok {
+            set_status_msg(ui, strings.format("restarted {}/{}", ns, nm))
+          } else {
+            set_status_msg(ui, strings.format("restart failed: {}", resp.error))
+          }
+          return true
+        }
+        .ScaleDown => {
+          body := strings.format("{{\"namespace\":{},\"workload\":{},\"replicas\":{}}}", json.write_string(ns), json.write_string(nm), target_reps)
+          resp := cp_request(server_url, token, "POST", "/api/v1/scale", body)
+          if resp.ok {
+            set_status_msg(ui, strings.format("scaled {}/{} to {}", ns, nm, target_reps))
+          } else {
+            set_status_msg(ui, strings.format("scale failed: {}", resp.error))
+          }
+          return true
+        }
+        .None => return false
+      }
+    } else if store != nil && store.open {
+      case kind {
+        .Rollback => {
+          rb := rollback_cluster(store, 0)
+          if rb.ok {
+            set_status_msg(ui, "rolled back to previous revision")
+          } else {
+            set_status_msg(ui, "rollback failed")
+          }
+          return true
+        }
+        .Restart => {
+          rr := restart_workload(store, ns, nm)
+          if rr.ok {
+            set_status_msg(ui, strings.format("restarted {}/{}", ns, nm))
+          } else {
+            set_status_msg(ui, "restart failed")
+          }
+          return true
+        }
+        .ScaleDown => {
+          sr := scale_workload(store, ns, nm, target_reps)
+          if sr.ok {
+            set_status_msg(ui, strings.format("scaled {}/{} to {}", ns, nm, target_reps))
+          } else {
+            set_status_msg(ui, "scale failed")
+          }
+          return true
+        }
+        .None => return false
+      }
+    }
+  }
+  return false
+}
+
 // Runs the interactive `desk ui` TUI (or prints one snapshot frame when `once == true` or non-TTY).
 pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool) !io.IoErr {
-  ui := UiState{ tab: .Workloads, cursor: 0, scroll_offset: 0, show_detail: false, show_logs: false }
+  ui := UiState{
+    tab: .Workloads,
+    cursor: 0,
+    scroll_offset: 0,
+    drawer_scroll: 0,
+    show_detail: false,
+    show_logs: false,
+    no_color: detect_no_color(),
+  }
 
   if once || !terminal.is_attached(0) || !terminal.is_attached(1) {
     region once_mem(label: "tui.once", limit: 16 * 1024 * 1024) {
@@ -661,7 +1451,9 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
   stdout_file := fs.adopt_handle(1)
 
   holder := TuiSnapHolder{}
+  log_holder := TuiLogHolder{}
   need_refresh := true
+  need_logs_refresh := false
   need_redraw := true
   next_refresh := time.deadline_after(0)
 
@@ -692,8 +1484,37 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
         }
       }
       need_refresh = false
+      if ui.show_logs && server_url.len > 0 {
+        need_logs_refresh = true
+      }
       need_redraw = true
       next_refresh = time.deadline_after(time.Second)
+    }
+
+    if need_logs_refresh {
+      if ui.show_logs && server_url.len > 0 && holder.snap.ok {
+        next_logs := TuiLogHolder{}
+        region sel_mem {
+          filtered := filtered_tab_indices(&holder.snap, &ui)
+          if filtered.len > 0 {
+            cidx := ui.cursor
+            if cidx >= filtered.len { cidx = filtered.len - 1 }
+            tgt := selected_log_target(&holder.snap, ui.tab, filtered[cidx])
+            in next_logs.mem {
+              next_logs.text = fetch_remote_logs_text(server_url, token, &tgt)
+            }
+          } else {
+            in next_logs.mem {
+              next_logs.text = "(no items selected)"
+            }
+          }
+        }
+        log_holder = #take(&next_logs)
+      } else {
+        log_holder = TuiLogHolder{}
+      }
+      need_logs_refresh = false
+      need_redraw = true
     }
 
     if need_redraw {
@@ -701,7 +1522,7 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
       region frame_mem(label: "tui.frame", limit: 4 * 1024 * 1024) {
         default_sz := terminal.Size{ columns: 100, rows: 30 }
         sz := terminal.size(1) catch default_sz
-        frame := render_tui_frame(&holder.snap, &ui, sz.columns, sz.rows, true)
+        frame := render_tui_frame_with_logs(&holder.snap, &ui, sz.columns, sz.rows, true, log_holder.text)
         io.write_str(fs.writer(&stdout_file), frame) catch {
           write_ok = false
         }
@@ -750,6 +1571,7 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
     pos: usize = 0
     quit := false
     for pos < n {
+      page_key := detect_page_key(buf[pos..n])
       key := terminal.key_decode(buf[pos..n])
       step := key.consumed
       if step == 0 {
@@ -759,20 +1581,59 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
       pos += step
       need_redraw = true
 
+      // Confirmation bar intercepts every key: only y/Y confirms; anything else cancels cleanly.
+      if confirm_pending(&ui) {
+        dec := handle_confirm_key(&ui, key)
+        if dec == .Confirmed {
+          if execute_confirmed_action(&ui, store, server_url, token) {
+            need_refresh = true
+          }
+        }
+        continue
+      }
+
+      if page_key == .PageUp {
+        if ui.show_detail || ui.show_logs {
+          scroll_drawer(&ui, 0 - DrawerPageStep)
+        } else if ui.cursor >= 5 {
+          ui.cursor -= 5
+        } else {
+          ui.cursor = 0
+        }
+        continue
+      }
+      if page_key == .PageDown {
+        if ui.show_detail || ui.show_logs {
+          scroll_drawer(&ui, DrawerPageStep)
+        } else {
+          ui.cursor += 5
+        }
+        continue
+      }
+
       case key.kind {
         .Up => {
-          if ui.cursor > 0 { ui.cursor -= 1 }
+          if ui.cursor > 0 {
+            ui.cursor -= 1
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
+          }
         }
         .Down => {
           ui.cursor += 1
+          ui.drawer_scroll = 0
+          if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
         }
         .Left => {
           ui.show_detail = false
           ui.show_logs = false
+          ui.drawer_scroll = 0
+          log_holder = TuiLogHolder{}
         }
         .Right => {
           ui.show_detail = true
           ui.show_logs = false
+          ui.drawer_scroll = 0
         }
         .Escape => {
           if ui.filtering {
@@ -780,13 +1641,17 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
             ui.filter_len = 0
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
           } else if ui.filter_len > 0 {
             ui.filter_len = 0
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
           } else if ui.show_detail || ui.show_logs {
             ui.show_detail = false
             ui.show_logs = false
+            ui.drawer_scroll = 0
+            log_holder = TuiLogHolder{}
           } else {
             quit = true
             break
@@ -801,11 +1666,13 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
               ui.filter_len -= 1
               ui.cursor = 0
               ui.scroll_offset = 0
+              ui.drawer_scroll = 0
             } else if cp >= 32 && cp < 127 && ui.filter_len < 63 {
               ui.filter_buf[ui.filter_len] = #cast(u8, cp)
               ui.filter_len += 1
               ui.cursor = 0
               ui.scroll_offset = 0
+              ui.drawer_scroll = 0
             }
             continue
           }
@@ -817,141 +1684,142 @@ pub fn run_tui(store: *const StateStore, server_url: str, token: str, once: bool
             ui.filtering = true
             continue
           }
-          if cp == 'j' { ui.cursor += 1 }
-          if cp == 'k' && ui.cursor > 0 { ui.cursor -= 1 }
+          if cp == 'n' {
+            cycle_namespace_filter(&holder.snap, &ui)
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
+            continue
+          }
+          if cp == 'j' {
+            ui.cursor += 1
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
+          }
+          if cp == 'k' && ui.cursor > 0 {
+            ui.cursor -= 1
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
+          }
+          if (cp == 'J' || cp == ']') && (ui.show_detail || ui.show_logs) {
+            scroll_drawer(&ui, 1)
+          }
+          if (cp == 'K' || cp == '[') && (ui.show_detail || ui.show_logs) {
+            scroll_drawer(&ui, -1)
+          }
           if cp == '\t' {
             ui.tab = next_tab(ui.tab)
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
           }
           if cp == '1' {
             ui.tab = .Workloads
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
           }
           if cp == '2' {
             ui.tab = .Instances
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 { need_logs_refresh = true }
           }
           if cp == '3' {
             ui.tab = .Nodes
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
           }
           if cp == '4' {
             ui.tab = .Resources
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
           }
           if cp == '5' {
             ui.tab = .Dns
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
           }
           if cp == '6' {
             ui.tab = .Events
             ui.cursor = 0
             ui.scroll_offset = 0
+            ui.drawer_scroll = 0
           }
           if cp == '\r' || cp == '\n' || cp == 'd' {
             ui.show_detail = !ui.show_detail
             ui.show_logs = false
+            ui.drawer_scroll = 0
           }
           if cp == 'l' {
-            if server_url.len > 0 {
-              set_status_msg(&ui, "remote logs: run 'desk logs <workload> -f'")
-            } else {
-              ui.show_logs = !ui.show_logs
-              ui.show_detail = false
+            ui.show_logs = !ui.show_logs
+            ui.show_detail = false
+            ui.drawer_scroll = 0
+            if ui.show_logs && server_url.len > 0 {
+              need_logs_refresh = true
+            } else if !ui.show_logs {
+              log_holder = TuiLogHolder{}
             }
           }
-          if cp == '+' || cp == '-' || cp == 'R' || cp == 'b' {
-            if server_url.len > 0 {
-              region act_mem {
-                if cp == 'b' {
-                  resp := cp_request(server_url, token, "POST", "/api/v1/rollback", "{\"revision\":0}")
-                  if resp.ok {
-                    set_status_msg(&ui, "rolled back to previous revision")
-                  } else {
-                    set_status_msg(&ui, strings.format("rollback failed: {}", resp.error))
-                  }
-                  need_refresh = true
-                } else if cp == 'R' {
-                  filtered := filtered_tab_indices(&holder.snap, &ui)
-                  if ui.tab == .Workloads && ui.cursor < filtered.len {
-                    w := &holder.snap.workloads[filtered[ui.cursor]]
-                    body := strings.format("{{\"namespace\":{},\"workload\":{}}}", json.write_string(w.namespace), json.write_string(w.name))
-                    resp := cp_request(server_url, token, "POST", "/api/v1/restart", body)
-                    if resp.ok {
-                      set_status_msg(&ui, "restarted selected workload")
-                    } else {
-                      set_status_msg(&ui, strings.format("restart failed: {}", resp.error))
-                    }
-                    need_refresh = true
-                  }
-                } else if cp == '+' || cp == '-' {
-                  filtered := filtered_tab_indices(&holder.snap, &ui)
-                  if ui.tab == .Workloads && ui.cursor < filtered.len {
-                    sel := &holder.snap.workloads[filtered[ui.cursor]]
-                    desired := sel.desired
-                    if cp == '+' {
-                      desired += 1
-                    } else if desired > 0 {
-                      desired -= 1
-                    }
-                    body := strings.format("{{\"namespace\":{},\"workload\":{},\"replicas\":{}}}", json.write_string(sel.namespace), json.write_string(sel.name), desired)
-                    resp := cp_request(server_url, token, "POST", "/api/v1/scale", body)
-                    if resp.ok {
-                      set_status_msg(&ui, "scaled selected workload")
-                    } else {
-                      set_status_msg(&ui, strings.format("scale failed: {}", resp.error))
-                    }
-                    need_refresh = true
-                  }
-                }
+          if cp == 'b' {
+            arm_confirm_rollback(&ui)
+          }
+          if cp == 'R' {
+            region sel_mem {
+              filtered := filtered_tab_indices(&holder.snap, &ui)
+              if ui.tab == .Workloads && ui.cursor < filtered.len {
+                w := &holder.snap.workloads[filtered[ui.cursor]]
+                arm_confirm_restart(&ui, w.namespace, w.name)
+              } else {
+                set_status_msg(&ui, "switch to Workloads [1] to restart a workload")
               }
-            } else if store != nil && store.open {
-              region act_mem {
-                if cp == 'b' {
-                  rb := rollback_cluster(store, 0)
-                  if rb.ok {
-                    set_status_msg(&ui, "rolled back to previous revision")
+            }
+          }
+          if cp == '-' {
+            region sel_mem {
+              filtered := filtered_tab_indices(&holder.snap, &ui)
+              if ui.tab == .Workloads && ui.cursor < filtered.len {
+                sel := &holder.snap.workloads[filtered[ui.cursor]]
+                if sel.desired == 0 {
+                  set_status_msg(&ui, strings.format("{}/{} is already at 0 replicas", sel.namespace, sel.name))
+                } else {
+                  arm_confirm_scale_down(&ui, sel.namespace, sel.name, sel.desired - 1)
+                }
+              } else {
+                set_status_msg(&ui, "switch to Workloads [1] to scale a workload")
+              }
+            }
+          }
+          if cp == '+' {
+            region act_mem {
+              filtered := filtered_tab_indices(&holder.snap, &ui)
+              if ui.tab == .Workloads && ui.cursor < filtered.len {
+                sel := &holder.snap.workloads[filtered[ui.cursor]]
+                desired := sel.desired + 1
+                if server_url.len > 0 {
+                  body := strings.format("{{\"namespace\":{},\"workload\":{},\"replicas\":{}}}", json.write_string(sel.namespace), json.write_string(sel.name), desired)
+                  resp := cp_request(server_url, token, "POST", "/api/v1/scale", body)
+                  if resp.ok {
+                    set_status_msg(&ui, strings.format("scaled {}/{} to {}", sel.namespace, sel.name, desired))
                   } else {
-                    set_status_msg(&ui, "rollback failed")
+                    set_status_msg(&ui, strings.format("scale failed: {}", resp.error))
                   }
                   need_refresh = true
-                } else if cp == 'R' {
-                  filtered := filtered_tab_indices(&holder.snap, &ui)
-                  if ui.tab == .Workloads && ui.cursor < filtered.len {
-                    w := &holder.snap.workloads[filtered[ui.cursor]]
-                    rr := restart_workload(store, w.namespace, w.name)
-                    if rr.ok {
-                      set_status_msg(&ui, "restarted selected workload")
-                    } else {
-                      set_status_msg(&ui, "restart failed")
-                    }
-                    need_refresh = true
+                } else if store != nil && store.open {
+                  sr := scale_workload(store, sel.namespace, sel.name, desired)
+                  if sr.ok {
+                    set_status_msg(&ui, strings.format("scaled {}/{} to {}", sel.namespace, sel.name, desired))
+                  } else {
+                    set_status_msg(&ui, "scale failed")
                   }
-                } else if cp == '+' || cp == '-' {
-                  filtered := filtered_tab_indices(&holder.snap, &ui)
-                  if ui.tab == .Workloads && ui.cursor < filtered.len {
-                    sel := &holder.snap.workloads[filtered[ui.cursor]]
-                    desired := sel.desired
-                    if cp == '+' {
-                      desired += 1
-                    } else if desired > 0 {
-                      desired -= 1
-                    }
-                    sr := scale_workload(store, sel.namespace, sel.name, desired)
-                    if sr.ok {
-                      set_status_msg(&ui, "scaled selected workload")
-                    } else {
-                      set_status_msg(&ui, "scale failed")
-                    }
-                    need_refresh = true
-                  }
+                  need_refresh = true
                 }
+              } else {
+                set_status_msg(&ui, "switch to Workloads [1] to scale a workload")
               }
             }
           }

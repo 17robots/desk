@@ -4,9 +4,11 @@
 use "core/strings"
 use "std/console"
 use "std/fs"
+use fswatch "std/fs/watch"
 use "std/process"
 use "std/sync"
 use "core/sync/atomic"
+use "std/terminal"
 use "std/time"
 
 struct DevSupervisorCtx {
@@ -15,6 +17,7 @@ struct DevSupervisorCtx {
   state_path: str,
   interval_ms: i64,
   proxy: *IngressProxy,
+  stream_logs: bool,
   stop: atomic.AtomicU32,
 }
 
@@ -345,6 +348,337 @@ nocopy struct DevDrawFpState {
   fp: str,
 }
 
+const DevWatchMaxDirs: usize = 128
+
+fn dev_watch_register_tree(
+  w: *fswatch.Watcher,
+  dir_path: str,
+  max_depth: usize,
+  depth: usize,
+  added: *usize,
+  complete: *bool,
+  mask: u32,
+) in region {
+  if dir_path.len == 0 { return }
+  if added.* >= DevWatchMaxDirs {
+    complete.* = false
+    return
+  }
+  if fswatch.FixedWatchCapacity > 0 && added.* >= fswatch.FixedWatchCapacity {
+    complete.* = false
+    return
+  }
+  _ = fswatch.add(w, #cast([]const u8, dir_path), mask) catch {
+    complete.* = false
+    return
+  }
+  added.* += 1
+  if depth >= max_depth { return }
+  entries := fs.list(dir_path) catch { return }
+  for e in entries {
+    if skip_draw_watch_entry(e.name, "") { continue }
+    full := strings.format("{}/{}", dir_path, e.name)
+    meta := fs.link_metadata(full) catch { continue }
+    if fs.is_directory(meta) {
+      dev_watch_register_tree(w, full, max_depth, depth + 1, added, complete, mask)
+    }
+  }
+}
+
+fn dev_watch_setup(
+  w: *fswatch.Watcher,
+  storage: []u8,
+  cluster: *const ClusterSpec,
+  manifest_path: str,
+  added_out: *usize,
+  complete_out: *bool,
+) bool in region {
+  added_out.* = 0
+  complete_out.* = true
+  if manifest_path.len == 0 { return false }
+  opened := fswatch.open(storage) catch { return false }
+  w.* = #take(&opened)
+  mask := fswatch.SupportedEvents
+  base_dir := dir_of(manifest_path)
+  if base_dir.len == 0 { base_dir = "." }
+  dev_watch_register_tree(w, base_dir, 4, 0, added_out, complete_out, mask)
+  recipes := collect_unique_draw_recipes(cluster, manifest_path)
+  for rpath in recipes {
+    rdir := dir_of(rpath)
+    if rdir.len > 0 && rdir != base_dir {
+      dev_watch_register_tree(w, rdir, 6, 0, added_out, complete_out, mask)
+    }
+  }
+  if added_out.* == 0 {
+    fswatch.close(w)
+    return false
+  }
+  return true
+}
+
+fn dev_watch_drain(w: *fswatch.Watcher, rescan_out: *bool, saw_dir_out: *bool) bool {
+  dirty := false
+  for {
+    has := fswatch.next(w) catch {
+      rescan_out.* = true
+      return true
+    }
+    if !has { break }
+    ev := w.item
+    if ev.rescan {
+      rescan_out.* = true
+      dirty = true
+      continue
+    }
+    if (ev.mask & fswatch.IsDirectory) != 0 && (ev.mask & (fswatch.Create | fswatch.MoveTo)) != 0 {
+      saw_dir_out.* = true
+    }
+    if ev.name.len > 0 {
+      nm := #cast(str, ev.name)
+      if skip_draw_watch_entry(nm, "") { continue }
+    }
+    dirty = true
+  }
+  if w.rescan_required {
+    rescan_out.* = true
+    fswatch.acknowledge_rescan(w)
+  }
+  return dirty
+}
+
+const DevLogColors: [6]str = [
+  "\x1b[36m",
+  "\x1b[32m",
+  "\x1b[33m",
+  "\x1b[34m",
+  "\x1b[35m",
+  "\x1b[96m",
+]
+
+pub fn format_dev_log_line(label: str, line: str, color_idx: usize, use_color: bool) str in region {
+  clean := line
+  if clean.len > 0 && clean[clean.len - 1] == '\r' {
+    clean = clean[..clean.len - 1]
+  }
+  if use_color {
+    code := DevLogColors[color_idx % DevLogColors.len]
+    return strings.format("{}[{}]\x1b[0m {}", code, label, clean)
+  }
+  return strings.format("[{}] {}", label, clean)
+}
+
+fn dev_log_detect_color() bool {
+  if !terminal.is_attached(1) { return false }
+  region scratch {
+    nc := process.environment("NO_COLOR") catch ""
+    if nc.len > 0 { return false }
+  }
+  return true
+}
+
+fn dev_log_overlap(prev: str, cur: str) usize {
+  max_ov := prev.len
+  if cur.len < max_ov { max_ov = cur.len }
+  if max_ov == 0 { return 0 }
+  if cur.len >= prev.len && strings.starts_with(cur, prev) { return prev.len }
+  // Bounded suffix-prefix match for OCI log tail deltas.
+  limit := max_ov
+  if limit > 4096 { limit = 4096 }
+  k := limit
+  for k > 0 {
+    if prev[prev.len - k..] == cur[..k] { return k }
+    k -= 1
+  }
+  return 0
+}
+
+struct DevLogCursor {
+  id: str,
+  offset: usize,
+  color_idx: usize,
+  last_oci: str,
+}
+
+nocopy struct DevLogState {
+  mem: region = region(label: "dev.log_mux_state", limit: 4 * 1024 * 1024),
+  cursors: []DevLogCursor,
+}
+
+fn dev_log_print_chunk(label: str, text: str, color_idx: usize, use_color: bool) {
+  if text.len == 0 { return }
+  lines := strings.lines(text)
+  for strings.next_line(&lines) {
+    region scratch {
+      console.println("{}", format_dev_log_line(label, lines.item, color_idx, use_color))
+    }
+  }
+}
+
+fn dev_log_label(inst: *const InstanceRecord, all: []const InstanceRecord) str in region {
+  same_wl: usize = 0
+  for other in all {
+    if other.namespace == inst.namespace && other.workload == inst.workload {
+      same_wl += 1
+    }
+  }
+  base: str
+  if inst.namespace.len > 0 && inst.namespace != "default" {
+    base = strings.format("{}/{}", inst.namespace, inst.workload)
+  } else {
+    base = inst.workload
+  }
+  if same_wl > 1 { return strings.format("{}:{}", base, inst.replica_index) }
+  return base
+}
+
+fn dev_log_mux_entry(ctx: *DevSupervisorCtx) {
+  region mux_root(label: "dev.log_mux_root") {
+    store := open_sqlite_store(ctx.state_path) catch { return }
+    defer close_store(&store)
+
+    use_color := dev_log_detect_color()
+    state := DevLogState{}
+    next_color: usize = 0
+    tick: u64 = 0
+    read_buf: [16384]u8
+
+    for {
+      if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
+      tick += 1
+      region tick_mem(label: "dev.log_mux_tick", limit: 8 * 1024 * 1024) {
+        insts := list_instances(&store) catch []
+        next_cursors: [..]DevLogCursor
+        #reserve(&next_cursors, insts.len)
+
+        for i in 0..insts.len {
+          inst := &insts[i]
+          if inst.status != "running" && inst.status != "starting" { continue }
+
+          found := false
+          prev_off: usize = 0
+          c_idx: usize = 0
+          prev_oci: str = ""
+          in state.mem {
+            for ci in 0..state.cursors.len {
+              if state.cursors[ci].id == inst.id {
+                found = true
+                prev_off = state.cursors[ci].offset
+                c_idx = state.cursors[ci].color_idx
+                if state.cursors[ci].last_oci.len > 0 {
+                  in tick_mem {
+                    prev_oci = #clone(state.cursors[ci].last_oci)
+                  }
+                }
+                break
+              }
+            }
+          }
+          if !found {
+            c_idx = next_color
+            next_color += 1
+          }
+
+          new_off := prev_off
+          new_oci := prev_oci
+
+          region inst_mem(label: "dev.log_inst", limit: 2 * 1024 * 1024) {
+            label := dev_log_label(inst, insts)
+            if inst.log_path.len > 0 && fs.exists(inst.log_path) {
+              f := fs.open(inst.log_path) catch .{}
+              if fs.is_open(&f) {
+                size := fs.seek(&f, 0, fs.SeekEnd) catch 0
+                if !found {
+                  if size > 8192 {
+                    new_off = size - 8192
+                  } else {
+                    new_off = 0
+                  }
+                } else if size < new_off {
+                  new_off = 0
+                }
+                if size > new_off {
+                  _ = fs.seek(&f, #cast(isize, new_off), fs.SeekStart) catch 0
+                  n := fs.read(&f, read_buf[..]) catch 0
+                  if n > 0 {
+                    chunk := #cast(str, read_buf[..n])
+                    if !found && new_off > 0 {
+                      nl := strings.find_byte(chunk, '\n') catch chunk.len
+                      if nl + 1 < chunk.len {
+                        new_off += nl + 1
+                        chunk = chunk[nl + 1..]
+                      }
+                    }
+                    // Emit complete lines so partial writes aren't split mid-line.
+                    last_nl := chunk.len
+                    k := chunk.len
+                    for k > 0 {
+                      k -= 1
+                      if chunk[k] == '\n' {
+                        last_nl = k + 1
+                        break
+                      }
+                    }
+                    emit: str = ""
+                    if last_nl <= chunk.len && (last_nl > 0 && chunk[last_nl - 1] == '\n') {
+                      emit = chunk[..last_nl]
+                      new_off += last_nl
+                    } else if chunk.len >= 4096 {
+                      emit = chunk
+                      new_off += chunk.len
+                    }
+                    if emit.len > 0 {
+                      dev_log_print_chunk(label, emit, c_idx, use_color)
+                    }
+                  }
+                }
+                fs.close(&f)
+              }
+            } else if inst.runtime == "oci" && inst.container_id.len > 0 && (tick == 1 || tick % 4 == 0) {
+              cur := oci_logs(inst.container_id, 50) catch ""
+              if cur.len > 0 {
+                if !found {
+                  dev_log_print_chunk(label, cur, c_idx, use_color)
+                } else if cur != prev_oci {
+                  ov := dev_log_overlap(prev_oci, cur)
+                  if ov < cur.len {
+                    dev_log_print_chunk(label, cur[ov..], c_idx, use_color)
+                  }
+                }
+                in tick_mem {
+                  new_oci = #clone(cur)
+                }
+              }
+            }
+          }
+
+          #push(&next_cursors, .{
+            id: inst.id,
+            offset: new_off,
+            color_idx: c_idx,
+            last_oci: new_oci,
+          })
+        }
+
+        next_state := DevLogState{}
+        in next_state.mem {
+          next_state.cursors = #alloc([]DevLogCursor, next_cursors.len)
+          for ni in 0..next_cursors.len {
+            next_state.cursors[ni] = .{
+              id: #clone(next_cursors[ni].id),
+              offset: next_cursors[ni].offset,
+              color_idx: next_cursors[ni].color_idx,
+              last_oci: #clone(next_cursors[ni].last_oci),
+            }
+          }
+        }
+        state = #take(&next_state)
+      }
+
+      time.sleep(150 * time.Millisecond)
+    }
+  }
+}
+
 fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
   region store_mem(label: "dev.supervisor_root") {
     store := open_sqlite_store(ctx.state_path) catch { return }
@@ -363,6 +697,23 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
       manifest_state.fp = fingerprint_manifest_stat(ctx.manifest_path)
     }
 
+    watch_buf := #alloc([]u8, 8192)
+    watcher := fswatch.Watcher{}
+    watch_dirs: usize = 0
+    watch_complete := false
+    watch_active := dev_watch_setup(&watcher, watch_buf, &active.cluster, ctx.manifest_path, &watch_dirs, &watch_complete)
+    defer fswatch.close(&watcher)
+
+    if ctx.manifest_path.len > 0 {
+      if watch_active && watch_complete {
+        console.println("desk dev: native file watcher active ({} dir(s) watched)", watch_dirs)
+      } else if watch_active {
+        console.println("desk dev: native file watcher active ({} dir(s), hybrid stat-poll fallback)", watch_dirs)
+      } else {
+        console.println("desk dev: using stat-poll file watcher ({}ms interval)", ctx.interval_ms)
+      }
+    }
+
     sleep_ms := ctx.interval_ms
     if sleep_ms < 100 { sleep_ms = 100 }
     tick_count: u64 = 0
@@ -374,12 +725,32 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
 
     for {
       if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
-      time.sleep(sleep_ms * time.Millisecond)
+
+      // Sleep up to `sleep_ms` in 100ms slices, waking immediately when the native watcher reports a change.
+      fs_dirty := false
+      fs_rescan := false
+      saw_dir := false
+      waited_ms: i64 = 0
+      for waited_ms < sleep_ms {
+        step_ms: i64 = 100
+        if sleep_ms - waited_ms < step_ms { step_ms = sleep_ms - waited_ms }
+        time.sleep(step_ms * time.Millisecond)
+        waited_ms += step_ms
+        if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
+        if watch_active {
+          if dev_watch_drain(&watcher, &fs_rescan, &saw_dir) {
+            fs_dirty = true
+            break
+          }
+        }
+      }
       if atomic.load_u32(&ctx.stop, atomic.SeqCst) != 0 { return }
       tick_count += 1
+      should_check_fs := !watch_active || !watch_complete || fs_dirty || fs_rescan || (tick_count % 10 == 0)
+
       region tick_mem(label: "dev.supervisor_tick", limit: 16 * 1024 * 1024) {
         // 0. Auto-rebuild `draw` image recipes when saved or when context files change on disk.
-        if ctx.manifest_path.len > 0 && draw_state.fp.len > 0 {
+        if should_check_fs && ctx.manifest_path.len > 0 && draw_state.fp.len > 0 {
           cur_draw_fp := fingerprint_draw_recipes(&active.cluster, ctx.manifest_path)
           if cur_draw_fp != draw_state.fp {
             console.println("desk dev: image recipe/context changed — rebuilding via draw...")
@@ -395,7 +766,7 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
 
         // 1. Hot-reload manifest (and `use`-imported files) when stat metadata changed on disk.
         reloaded := false
-        if ctx.manifest_path.len > 0 {
+        if should_check_fs && ctx.manifest_path.len > 0 {
           cur_mstat := fingerprint_manifest_stat(ctx.manifest_path)
           if cur_mstat != manifest_state.fp {
             next_mstat := DevDrawFpState{}
@@ -448,6 +819,13 @@ fn dev_supervisor_entry(ctx: *DevSupervisorCtx) {
             } else {
               manifest_state = #take(&next_mstat)
             }
+          }
+        }
+
+        if watch_active && (reloaded || saw_dir || fs_rescan) {
+          fswatch.close(&watcher)
+          in store_mem {
+            watch_active = dev_watch_setup(&watcher, watch_buf, &active.cluster, ctx.manifest_path, &watch_dirs, &watch_complete)
           }
         }
 

@@ -1,0 +1,244 @@
+// Unit tests for TUI confirmation bar, aligned columns, full-width divider,
+// status colors / NO_COLOR, drawer scrolling, remote logs, namespace cycling,
+// dev log multiplexing formatting, and Web UI mobile sidebar + login polish.
+
+use "core/strings"
+use "std/terminal"
+use "std/testing"
+
+fn test_tui_confirm_state_machine() {
+  region {
+    ui := UiState{ tab: .Workloads }
+    testing.expect(!confirm_pending(&ui), "starts with no pending confirmation")
+    testing.expect(format_confirm_prompt(&ui) == "", "empty prompt when idle")
+
+    // Rollback confirmation: only y/Y confirms; n/N/Esc/other cancel cleanly.
+    arm_confirm_rollback(&ui)
+    testing.expect(confirm_pending(&ui), "rollback armed")
+    testing.expect(format_confirm_prompt(&ui) == "Confirm rollback? [y/N]", "rollback prompt text")
+    dec_n := handle_confirm_key(&ui, .{ kind: .Text, codepoint: 'n', consumed: 1 })
+    testing.expect(dec_n == .Cancelled && !confirm_pending(&ui), "n cancels rollback")
+    testing.expect(current_status_msg(&ui) == "cancelled", "cancelled status set")
+
+    arm_confirm_rollback(&ui)
+    dec_esc := handle_confirm_key(&ui, .{ kind: .Escape, consumed: 1 })
+    testing.expect(dec_esc == .Cancelled && !confirm_pending(&ui), "Esc cancels rollback")
+
+    arm_confirm_rollback(&ui)
+    dec_other := handle_confirm_key(&ui, .{ kind: .Text, codepoint: 'x', consumed: 1 })
+    testing.expect(dec_other == .Cancelled && !confirm_pending(&ui), "other key cancels rollback")
+
+    arm_confirm_rollback(&ui)
+    dec_y := handle_confirm_key(&ui, .{ kind: .Text, codepoint: 'y', consumed: 1 })
+    testing.expect(dec_y == .Confirmed, "lowercase y confirms rollback")
+    clear_confirm(&ui)
+
+    // Restart confirmation prompt & uppercase Y.
+    arm_confirm_restart(&ui, "prod", "api")
+    testing.expect(format_confirm_prompt(&ui) == "Confirm restart prod/api? [y/N]", "restart prompt includes ns/name")
+    dec_Y := handle_confirm_key(&ui, .{ kind: .Text, codepoint: 'Y', consumed: 1 })
+    testing.expect(dec_Y == .Confirmed, "uppercase Y confirms restart")
+    clear_confirm(&ui)
+
+    // Scale down confirmation prompt & rendering in frame.
+    arm_confirm_scale_down(&ui, "default", "web", 0)
+    testing.expect(format_confirm_prompt(&ui) == "Scale default/web down to 0? [y/N]", "scale down to 0 prompt text")
+    snap := ClusterSnapshot{ ok: true, mode: "local", cluster_name: "demo", revision: 1 }
+    frame := render_tui_frame(&snap, &ui, 100, 24, false)
+    testing.expect(strings.contains(frame, "Scale default/web down to 0? [y/N]"), "confirmation bar rendered in frame")
+  }
+}
+
+fn test_tui_aligned_columns_and_full_divider() {
+  region {
+    testing.expect(pad_tui_cell("api", 8) == "api     ", "pads short cell with spaces")
+    testing.expect(pad_tui_cell("abcdefghij", 7) == "abcd...", "truncates long cell with ellipsis")
+
+    wls: [2]WorkloadSummary = [
+      .{ namespace: "default", name: "api", runtime: "oci", desired: 2, ready: 2, port: 8080 },
+      .{ namespace: "prod", name: "worker", runtime: "process", desired: 3, ready: 1, port: 0 },
+    ]
+    insts: [1]InstanceView = [
+      .{ id: "default-api-0", namespace: "default", workload: "api", node: "n1", runtime: "oci", status: "running", healthy: true, port: 8080, cpu_pct: 12, mem_mib: 64 },
+    ]
+    nodes: [1]NodeRecord = [
+      .{ name: "n1", address: "10.0.0.1", status: "ready", cpu_total: 4000, mem_total: 8 * 1024 * 1024 * 1024 },
+    ]
+    crs: [1]CustomResourceRecord = [
+      .{ namespace: "data", kind: "postgres", name: "main", phase: "Ready", children_dcf: "1 wl", message: "ok" },
+    ]
+    dns_recs: [1]DnsRecord = [
+      .{ fqdn: "api.default.desk.local", address: "127.0.0.1", port: 8080, namespace: "default", workload: "api" },
+    ]
+    evs: [1]EventRecord = [
+      .{ namespace: "default", workload: "api", kind: "applied", message: "rev 1" },
+    ]
+    snap := ClusterSnapshot{
+      ok: true,
+      mode: "local",
+      cluster_name: "align-test",
+      revision: 3,
+      workloads: wls[..],
+      instances: insts[..],
+      nodes: nodes[..],
+      resources: crs[..],
+      dns: dns_recs[..],
+      events: evs[..],
+    }
+
+    // Header and row prefix (" " + row == 2 leading spaces) must align column starts identically.
+    wh := format_tab_header(.Workloads)
+    wr := strings.format(" {}", format_tab_row(&snap, .Workloads, 0))
+    rt_hdr_pos := strings.find(wh, "RUNTIME") catch 999
+    rt_row_pos := strings.find(wr, "oci") catch 998
+    testing.expect(rt_hdr_pos == rt_row_pos, "Workloads RUNTIME column aligns with header")
+
+    nh := format_tab_header(.Nodes)
+    nr := strings.format(" {}", format_tab_row(&snap, .Nodes, 0))
+    addr_hdr_pos := strings.find(nh, "ADDRESS") catch 999
+    addr_row_pos := strings.find(nr, "10.0.0.1") catch 998
+    testing.expect(addr_hdr_pos == addr_row_pos, "Nodes ADDRESS column aligns with header")
+
+    dh := format_tab_header(.Dns)
+    dr := strings.format(" {}", format_tab_row(&snap, .Dns, 0))
+    ep_hdr_pos := strings.find(dh, "ENDPOINT") catch 999
+    ep_row_pos := strings.find(dr, "127.0.0.1:8080") catch 998
+    testing.expect(ep_hdr_pos == ep_row_pos, "DNS ENDPOINT column aligns with header")
+
+    // Wide terminal divider must span full 150 columns (not shrink to 88).
+    ui := UiState{ tab: .Workloads }
+    frame_wide := render_tui_frame(&snap, &ui, 150, 25, false)
+    expected_div := strings.Builder{}
+    for _ in 0..150 { strings.push_byte(&expected_div, '-') }
+    testing.expect(strings.contains(frame_wide, strings.text(&expected_div)), "divider spans full 150-column terminal width")
+  }
+}
+
+fn test_tui_status_colors_and_no_color() {
+  region {
+    testing.expect(status_ansi_color("running") == "\x1b[32m", "running is green")
+    testing.expect(status_ansi_color("healthy") == "\x1b[32m", "healthy is green")
+    testing.expect(status_ansi_color("degraded") == "\x1b[33m", "degraded is amber")
+    testing.expect(status_ansi_color("pending") == "\x1b[33m", "pending is amber")
+    testing.expect(status_ansi_color("restarting") == "\x1b[33m", "restarting is amber")
+    testing.expect(status_ansi_color("failed") == "\x1b[31m", "failed is red")
+    testing.expect(status_ansi_color("unhealthy") == "\x1b[31m", "unhealthy is red")
+    testing.expect(status_ansi_color("crashed") == "\x1b[31m", "crashed is red")
+
+    wls: [3]WorkloadSummary = [
+      .{ namespace: "default", name: "sel", runtime: "oci", desired: 1, ready: 1, port: 80 },
+      .{ namespace: "default", name: "warn", runtime: "oci", desired: 2, ready: 1, port: 81 },
+      .{ namespace: "default", name: "bad", runtime: "oci", desired: 1, ready: 0, port: 82 },
+    ]
+    snap := ClusterSnapshot{ ok: true, mode: "local", cluster_name: "color-test", revision: 1, workloads: wls[..] }
+
+    // With color enabled, non-selected rows carry amber & red status ANSI codes and strict CRLF.
+    ui_color := UiState{ tab: .Workloads, cursor: 0, no_color: false }
+    f_color := render_tui_frame(&snap, &ui_color, 100, 24, true)
+    testing.expect(strings.contains(f_color, "\x1b[33m"), "amber color emitted for degraded workload")
+    testing.expect(strings.contains(f_color, "\x1b[31m"), "red color emitted for unhealthy workload")
+    bare_lf := false
+    for i in 0..f_color.len {
+      if f_color[i] == '\n' && (i == 0 || f_color[i - 1] != '\r') {
+        bare_lf = true
+        break
+      }
+    }
+    testing.expect(!bare_lf, "ANSI frame with colors uses CRLF only")
+
+    // With NO_COLOR set, no color foreground codes are emitted.
+    ui_nc := UiState{ tab: .Workloads, cursor: 0, no_color: true }
+    f_nc := render_tui_frame(&snap, &ui_nc, 100, 24, true)
+    testing.expect(!strings.contains(f_nc, "\x1b[31m") && !strings.contains(f_nc, "\x1b[32m") && !strings.contains(f_nc, "\x1b[33m") && !strings.contains(f_nc, "\x1b[36m"), "NO_COLOR suppresses ANSI color escapes")
+  }
+}
+
+fn test_tui_drawer_scrolling_and_remote_logs() {
+  region {
+    wls: [1]WorkloadSummary = [
+      .{ namespace: "prod", name: "api", runtime: "oci", desired: 1, ready: 1, port: 8080 },
+    ]
+    snap := ClusterSnapshot{
+      ok: true,
+      mode: "remote (http://127.0.0.1:7443)",
+      cluster_name: "prod",
+      revision: 9,
+      workloads: wls[..],
+    }
+
+    lb := strings.Builder{}
+    for i in 1..31 {
+      strings.push_format(&lb, "log-entry-{}\n", i)
+    }
+    remote_logs := strings.text(&lb)
+
+    ui := UiState{ tab: .Workloads, show_logs: true, drawer_scroll: 0 }
+    f0 := render_tui_frame_with_logs(&snap, &ui, 100, 24, false, remote_logs)
+    testing.expect(strings.contains(f0, "log-entry-1"), "top of remote logs visible at scroll 0")
+    testing.expect(strings.contains(f0, "/30 | PgUp/PgDn J/K]"), "scroll position indicator shown")
+    testing.expect(!strings.contains(f0, "log-entry-30"), "bottom line not visible before scrolling")
+
+    scroll_drawer(&ui, 12)
+    f1 := render_tui_frame_with_logs(&snap, &ui, 100, 24, false, remote_logs)
+    testing.expect(strings.contains(f1, "log-entry-13"), "scrolling down shifts drawer window")
+    testing.expect(strings.contains(f1, "[lines 13-"), "scroll indicator reflects offset 12 -> line 13")
+
+    scroll_drawer(&ui, 500)
+    f_end := render_tui_frame_with_logs(&snap, &ui, 100, 24, false, remote_logs)
+    testing.expect(strings.contains(f_end, "log-entry-30"), "scrolling clamps cleanly at end of logs")
+
+    scroll_drawer(&ui, -500)
+    testing.expect(ui.drawer_scroll == 0, "scrolling up clamps cleanly to 0")
+  }
+}
+
+fn test_tui_namespace_filter_cycling() {
+  region {
+    wls: [2]WorkloadSummary = [
+      .{ namespace: "alpha", name: "svc-a", runtime: "oci", desired: 1, ready: 1, port: 8080 },
+      .{ namespace: "beta", name: "svc-b", runtime: "oci", desired: 1, ready: 1, port: 8081 },
+    ]
+    snap := ClusterSnapshot{ ok: true, mode: "local", cluster_name: "ns-test", revision: 1, workloads: wls[..] }
+    ui := UiState{ tab: .Workloads }
+
+    // Initial: all namespaces
+    f_all := render_tui_frame(&snap, &ui, 100, 24, false)
+    testing.expect(strings.contains(f_all, "ns=all") && strings.contains(f_all, "svc-a") && strings.contains(f_all, "svc-b"), "all namespaces shown initially")
+
+    // Cycle 1 -> alpha
+    cycle_namespace_filter(&snap, &ui)
+    testing.expect(ns_filter_text(&ui) == "alpha", "first cycle selects alpha")
+    f_a := render_tui_frame(&snap, &ui, 100, 24, false)
+    testing.expect(strings.contains(f_a, "ns=alpha") && strings.contains(f_a, "svc-a") && !strings.contains(f_a, "svc-b"), "only alpha workloads rendered")
+
+    // Cycle 2 -> beta
+    cycle_namespace_filter(&snap, &ui)
+    testing.expect(ns_filter_text(&ui) == "beta", "second cycle selects beta")
+    f_b := render_tui_frame(&snap, &ui, 100, 24, false)
+    testing.expect(strings.contains(f_b, "ns=beta") && !strings.contains(f_b, "svc-a") && strings.contains(f_b, "svc-b"), "only beta workloads rendered")
+
+    // Cycle 3 -> back to all
+    cycle_namespace_filter(&snap, &ui)
+    testing.expect(ns_filter_text(&ui) == "", "third cycle resets to all namespaces")
+  }
+}
+
+fn test_dev_log_line_formatting() {
+  region {
+    plain := format_dev_log_line("api", "listening on :8080\r", 0, false)
+    testing.expect(plain == "[api] listening on :8080", "plain dev log prefix strips CR")
+    colored := format_dev_log_line("worker", "job done", 1, true)
+    testing.expect(strings.contains(colored, "\x1b[32m[worker]\x1b[0m job done"), "colored dev log prefix uses ANSI color")
+  }
+}
+
+fn test_web_ui_mobile_sidebar_and_login_copy() {
+  region {
+    html := enterprise_web_ui_html()
+    testing.expect(strings.contains(html, "@media (max-width: 840px)"), "Web UI includes mobile breakpoint CSS")
+    testing.expect(strings.contains(html, "btn-nav-toggle"), "Web UI includes mobile sidebar toggle button")
+    testing.expect(strings.contains(html, "sidebar-backdrop"), "Web UI includes mobile sidebar backdrop")
+    testing.expect(strings.contains(html, "setMobileNavOpen"), "Web UI wires collapsible sidebar toggle handler")
+    testing.expect(strings.contains(html, "login-oidc-hint"), "Web UI clarifies OIDC JWT Bearer auth on login card")
+  }
+}
