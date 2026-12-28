@@ -5,12 +5,14 @@ use "core/parse"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
+use "std/fs"
 use core "../core"
+use kit "../deps/kit"
 
 fn cmd_validate(args: []str) i32 in region {
-  path := first_positional(args)
+  path := resolve_default_manifest_path(first_positional(args))
   if path.len == 0 {
-    console.eprintln("usage: desk validate <cluster.dcf>")
+    console.eprintln("usage: desk validate [cluster.dcf]  (defaults to ./cluster.dcf if present)")
     return 2
   }
   loaded := core.load_cluster_file(path)
@@ -29,9 +31,9 @@ fn cmd_validate(args: []str) i32 in region {
 }
 
 fn cmd_resolve(args: []str) i32 in region {
-  path := first_positional(args)
+  path := resolve_default_manifest_path(first_positional(args))
   if path.len == 0 {
-    console.eprintln("usage: desk resolve <cluster.dcf>")
+    console.eprintln("usage: desk resolve [cluster.dcf]  (defaults to ./cluster.dcf if present)")
     return 2
   }
   loaded := core.load_cluster_file(path)
@@ -43,22 +45,32 @@ fn cmd_resolve(args: []str) i32 in region {
   return 0
 }
 
-fn cmd_diff(args: []str) i32 in region {
-  path := first_positional(args)
-  if path.len == 0 {
-    console.eprintln("usage: desk diff <cluster.dcf> [--set-image WL=IMAGE]... [--exit-code] [--server URL --token TOK | --state PATH]")
-    return 2
+fn format_local_plan_json(cluster_name: str, plan: *const core.Plan, dry_run: bool) str in region {
+  w := json.region_writer(512)
+  json.object_begin(&w)
+  json.field(&w, "cluster", cluster_name)
+  json.field(&w, "changed", plan.has_changes)
+  if dry_run {
+    json.field(&w, "dry_run", true)
   }
-  img_ok := true
-  img_overrides := collect_image_overrides(args, &img_ok)
-  if !img_ok { return 2 }
-  loaded := core.load_cluster_file_with_images(path, img_overrides)
-  if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
-    return 1
-  }
+  json.field(&w, "creates", #cast(i64, plan.creates))
+  json.field(&w, "updates", #cast(i64, plan.updates))
+  json.field(&w, "scales", #cast(i64, plan.scales))
+  json.field(&w, "deletes", #cast(i64, plan.deletes))
+  json.field(&w, "unchanged", #cast(i64, plan.unchanged))
+  json.key(&w, "actions")
+  json.raw(&w, core.format_plan_actions_json(plan))
+  json.object_end(&w)
+  return json.finish(&w) catch "{}"
+}
 
-  tgt := resolve_target(args, loaded.cluster.state_path)
+fn run_diff_for_loaded(
+  args: []str,
+  loaded: *const core.LoadResult,
+  tgt: *const ResolvedTarget,
+  as_json: bool,
+  dry_run: bool,
+) i32 in region {
   if tgt.server.len > 0 {
     as_subj := find_flag(args, "--as", "")
     body := strings.format("{{\"manifest_dcf\":{}}}", json.write_string(loaded.cluster.canonical_dcf))
@@ -71,11 +83,16 @@ fn cmd_diff(args: []str) i32 in region {
       console.println("{}", sanitize_cli_str(resp.body))
       return 0
     }
+    changed := json.get<bool>(parsed, "changed") catch true
+    if as_json {
+      console.println("{}", resp.body)
+      if !dry_run && has_flag(args, "--exit-code") && changed { return 2 }
+      return 0
+    }
     cname := sanitize_cli_line(json.get<str>(parsed, "cluster") catch loaded.cluster.name)
     cur_rev := json.get<i64>(parsed, "current_revision") catch 0
     cur_hash := sanitize_cli_line(json.get<str>(parsed, "current_hash") catch "")
     prop_hash := sanitize_cli_line(json.get<str>(parsed, "proposed_hash") catch loaded.cluster.cluster_hash)
-    changed := json.get<bool>(parsed, "changed") catch true
     wl_n := json.get<i64>(parsed, "workloads") catch 0
     rep_n := json.get<i64>(parsed, "total_replicas") catch 0
     quota_err := sanitize_cli_line(json.get<str>(parsed, "quota_error") catch "")
@@ -83,13 +100,92 @@ fn cmd_diff(args: []str) i32 in region {
     pol_ok := json.get<bool>(parsed, "policy_ok") catch true
     checked_wls := json.get<i64>(parsed, "checked_workloads") catch 0
 
-    console.println("Plan for cluster '{}' (remote {}): {} workload(s), {} replica(s)", cname, tgt.server, wl_n, rep_n)
-    if !changed {
-      console.println("  no changes (matches active rev {}, hash {})", cur_rev, cur_hash)
+    color := kit.use_color(1)
+    hdr := strings.format("Plan for cluster '{}' (remote {}): {} workload(s), {} replica(s)", cname, tgt.server, wl_n, rep_n)
+    console.println("{}", kit.bold(hdr, color))
+    actions_arr := json.object_get(parsed, "actions")
+    if json.is_array(actions_arr) && actions_arr.first != nil {
+      acts: [..]core.WorkloadAction
+      creates: usize = 0
+      updates: usize = 0
+      scales: usize = 0
+      deletes: usize = 0
+      unchanged: usize = 0
+      ai := actions_arr.first
+      for ai != nil {
+        if json.is_object(ai) {
+          ks := json.get<str>(ai, "kind") catch "unchanged"
+          ak := core.ActionKind.Unchanged
+          if ks == "create" {
+            ak = .Create
+            creates += 1
+          } else if ks == "update" {
+            ak = .Update
+            updates += 1
+          } else if ks == "scale" {
+            ak = .Scale
+            scales += 1
+          } else if ks == "delete" {
+            ak = .Delete
+            deletes += 1
+          } else {
+            unchanged += 1
+          }
+          chg_slice: []core.FieldDiff
+          chgs := json.object_get(ai, "changes")
+          if json.is_array(chgs) {
+            chg_n: usize = 0
+            c0 := chgs.first
+            for c0 != nil {
+              if json.is_object(c0) { chg_n += 1 }
+              c0 = c0.next
+            }
+            if chg_n > 0 {
+              chg_slice = #alloc([]core.FieldDiff, chg_n)
+              ci := chgs.first
+              idx: usize = 0
+              for ci != nil {
+                if json.is_object(ci) {
+                  chg_slice[idx] = .{
+                    field: sanitize_cli_line(json.get<str>(ci, "field") catch ""),
+                    old_val: sanitize_cli_line(json.get<str>(ci, "old") catch ""),
+                    new_val: sanitize_cli_line(json.get<str>(ci, "new") catch ""),
+                  }
+                  idx += 1
+                }
+                ci = ci.next
+              }
+            }
+          }
+          #push(&acts, .{
+            kind: ak,
+            namespace: sanitize_cli_line(json.get<str>(ai, "namespace") catch "default"),
+            name: sanitize_cli_line(json.get<str>(ai, "name") catch ""),
+            runtime: sanitize_cli_line(json.get<str>(ai, "runtime") catch ""),
+            current_replicas: #cast(u32, json.get<i64>(ai, "current_replicas") catch 0),
+            desired_replicas: #cast(u32, json.get<i64>(ai, "desired_replicas") catch 0),
+            summary: sanitize_cli_line(json.get<str>(ai, "summary") catch ""),
+            changes: chg_slice,
+          })
+        }
+        ai = ai.next
+      }
+      rplan := core.Plan{
+        actions: acts[..],
+        has_changes: (creates + updates + scales + deletes) > 0,
+        creates: creates,
+        updates: updates,
+        scales: scales,
+        deletes: deletes,
+        unchanged: unchanged,
+      }
+      console.print("{}", core.format_plan_styled(cname, &rplan, color))
+    } else if !changed {
+      console.println("  {}", kit.dim(strings.format("no changes (matches active rev {}, hash {})", cur_rev, cur_hash), color))
     } else if cur_rev == 0 {
-      console.println("  + initial revision (proposed hash {})", prop_hash)
+      console.println("  {}", kit.green(strings.format("+ initial revision (proposed hash {})", prop_hash), color))
     } else {
-      console.println("  ~ changes detected: rev {} ({}) -> proposed ({})", cur_rev, cur_hash, prop_hash)
+      console.println("  {}", kit.yellow(strings.format("~ changes detected: rev {} ({}) -> proposed ({})", cur_rev, cur_hash, prop_hash), color))
     }
     if quota_err.len > 0 {
       console.eprintln("  [QUOTA] {}", quota_err)
@@ -117,7 +213,10 @@ fn cmd_diff(args: []str) i32 in region {
         }
       }
     }
-    if has_flag(args, "--exit-code") && changed { return 2 }
+    if dry_run {
+      console.println("(dry-run: no changes applied)")
+    }
+    if !dry_run && has_flag(args, "--exit-code") && changed { return 2 }
     return 0
   }
 
@@ -133,10 +232,52 @@ fn cmd_diff(args: []str) i32 in region {
     return 1
   }
   current := core.refresh_instances(&store) catch []
-  plan := core.build_plan(&expanded.cluster, current)
-  console.print("{}", core.format_plan(loaded.cluster.name, &plan))
-  if has_flag(args, "--exit-code") && plan.has_changes { return 2 }
+  prev_storage := core.ClusterSpec{}
+  prev_ptr: *const core.ClusterSpec = nil
+  empty_rev := core.RevisionRecord{ id: 0 }
+  prev_rev := core.latest_revision(&store) catch empty_rev
+  if prev_rev.id > 0 && prev_rev.canonical_dcf.len > 0 {
+    pl := core.parse_cluster_source(prev_rev.canonical_dcf, "previous.dcf")
+    if pl.ok {
+      pe := core.expand_cluster_resources_dry(&store, &pl.cluster)
+      if pe.ok {
+        prev_storage = pe.cluster
+        prev_ptr = &prev_storage
+      } else {
+        prev_storage = pl.cluster
+        prev_ptr = &prev_storage
+      }
+    }
+  }
+  plan := core.build_plan_with_prev(&expanded.cluster, current, prev_ptr)
+  if as_json {
+    console.println("{}", format_local_plan_json(loaded.cluster.name, &plan, dry_run))
+  } else {
+    console.print("{}", core.format_plan_styled(loaded.cluster.name, &plan, kit.use_color(1)))
+    if dry_run {
+      console.println("(dry-run: no changes applied)")
+    }
+  }
+  if !dry_run && has_flag(args, "--exit-code") && plan.has_changes { return 2 }
   return 0
+}
+
+fn cmd_diff(args: []str) i32 in region {
+  path := resolve_default_manifest_path(first_positional(args))
+  if path.len == 0 {
+    console.eprintln("usage: desk diff [cluster.dcf] [--json] [--set-image WL=IMAGE]... [--exit-code] [--server URL --token TOK | --state PATH]")
+    return 2
+  }
+  img_ok := true
+  img_overrides := collect_image_overrides(args, &img_ok)
+  if !img_ok { return 2 }
+  loaded := core.load_cluster_file_with_images(path, img_overrides)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  tgt := resolve_target(args, loaded.cluster.state_path)
+  return run_diff_for_loaded(args, &loaded, &tgt, has_flag(args, "--json"), false)
 }
 
 fn cmd_policy(args: []str) i32 in region {
@@ -145,9 +286,9 @@ fn cmd_policy(args: []str) i32 in region {
     console.eprintln("usage: desk policy check <cluster.dcf> [--policy file.dcf] [--json]")
     return 2
   }
-  path := nth_positional(args, 1)
+  path := resolve_default_manifest_path(nth_positional(args, 1))
   if path.len == 0 {
-    console.eprintln("usage: desk policy check <cluster.dcf> [--policy file.dcf] [--json]")
+    console.eprintln("usage: desk policy check [cluster.dcf] [--policy file.dcf] [--json]")
     return 2
   }
   loaded := core.load_cluster_file(path)
@@ -182,18 +323,19 @@ fn cmd_policy(args: []str) i32 in region {
 }
 
 fn cmd_apply(args: []str) i32 in region {
-  path := first_positional(args)
+  path := resolve_default_manifest_path(first_positional(args))
   if path.len == 0 {
-    console.eprintln("usage: desk apply <cluster.dcf> [--set-image WL=IMAGE]... [--with-infra] [--build] [--server URL --token TOK] [--state PATH]")
+    console.eprintln("usage: desk apply [cluster.dcf] [--set-image WL=IMAGE]... [--with-infra] [--build] [--server URL --token TOK] [--state PATH]")
     return 2
   }
   img_ok := true
   img_overrides := collect_image_overrides(args, &img_ok)
   if !img_ok { return 2 }
+  dry_run := has_flag(args, "--dry-run")
   want_infra := has_flag(args, "--with-infra")
   want_build := has_flag(args, "--build")
   if want_infra || want_build {
-    if !core.pre_bootstrap_cluster_file(path, want_infra, want_build) { return 1 }
+    if !core.pre_bootstrap_cluster_file_opts(path, want_infra, want_build, dry_run) { return 1 }
   }
   loaded := core.load_cluster_file_with_images(path, img_overrides)
   if !loaded.ok {
@@ -251,6 +393,7 @@ fn cmd_apply(args: []str) i32 in region {
   }
 
   tgt := resolve_target(args, loaded.cluster.state_path)
+  if dry_run { return run_diff_for_loaded(args, &loaded, &tgt, has_flag(args, "--json"), true) }
   if tgt.server.len > 0 {
     as_subj := find_flag(args, "--as", "")
     body := strings.format(
@@ -312,7 +455,7 @@ fn cmd_apply(args: []str) i32 in region {
     console.eprintln("apply failed: {}", res.error)
     return 1
   }
-  console.print("{}", core.format_plan(loaded.cluster.name, &res.plan))
+  console.print("{}", core.format_plan_styled(loaded.cluster.name, &res.plan, kit.use_color(1)))
   console.println(
     "applied rev {} (started {}, stopped {}, hash {})",
     res.revision_id,
@@ -324,12 +467,17 @@ fn cmd_apply(args: []str) i32 in region {
 }
 
 fn cmd_status(args: []str) i32 in region {
+  as_json := has_flag(args, "--json")
   tgt := resolve_target(args, "")
   if tgt.server.len > 0 {
     resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/status", "")
     if !resp.ok {
       console.eprintln("remote status failed: {}", resp.error)
       return 1
+    }
+    if as_json {
+      console.println("{}", resp.body)
+      return 0
     }
     parsed := json.parse_borrowed(resp.body) catch {
       console.println("{}", sanitize_cli_str(resp.body))
@@ -376,13 +524,55 @@ fn cmd_status(args: []str) i32 in region {
 
   empty_rev := core.RevisionRecord{ id: 0 }
   latest := core.latest_revision(&store) catch empty_rev
+  instances := core.refresh_instances(&store) catch []
+  backoffs := core.list_crash_backoffs(&store)
+  if as_json {
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.field(&w, "mode", "local")
+    json.field(&w, "state_path", tgt.state_path)
+    json.field(&w, "cluster", latest.cluster_name)
+    json.field(&w, "revision", latest.id)
+    json.field(&w, "hash", latest.cluster_hash)
+    json.field(&w, "note", latest.note)
+    json.key(&w, "instances")
+    json.array_begin(&w)
+    for inst in instances {
+      json.object_begin(&w)
+      json.field(&w, "id", inst.id)
+      json.field(&w, "namespace", inst.namespace)
+      json.field(&w, "workload", inst.workload)
+      json.field(&w, "runtime", inst.runtime)
+      json.field(&w, "status", inst.status)
+      json.field(&w, "healthy", inst.healthy)
+      json.field(&w, "port", inst.port)
+      json.field(&w, "pid", inst.pid)
+      json.field(&w, "container_id", inst.container_id)
+      json.field(&w, "exit_code", #cast(i64, inst.exit_code))
+      json.object_end(&w)
+    }
+    json.array_end(&w)
+    json.key(&w, "crash_backoffs")
+    json.array_begin(&w)
+    for b in backoffs {
+      json.object_begin(&w)
+      json.field(&w, "key", b.key)
+      json.field(&w, "restarts", #cast(i64, b.restarts))
+      json.field(&w, "next_restart_at", b.next_restart_at)
+      json.field(&w, "reason", b.reason)
+      json.object_end(&w)
+    }
+    json.array_end(&w)
+    json.object_end(&w)
+    console.println("{}", json.finish(&w) catch "{}")
+    return 0
+  }
   if latest.id > 0 {
     console.println("Cluster: {}  Revision: {}  Hash: {}  Note: {}", latest.cluster_name, latest.id, latest.cluster_hash, latest.note)
   } else {
     console.println("Cluster: (none applied yet)")
   }
 
-  instances := core.refresh_instances(&store) catch []
   if instances.len == 0 {
     console.println("No managed instances.")
     return 0
@@ -419,7 +609,6 @@ fn cmd_status(args: []str) i32 in region {
       )
     }
   }
-  backoffs := core.list_crash_backoffs(&store)
   if backoffs.len > 0 {
     now := core.now_unix_secs()
     console.println("")
@@ -433,12 +622,17 @@ fn cmd_status(args: []str) i32 in region {
 }
 
 fn cmd_history(args: []str) i32 in region {
+  as_json := has_flag(args, "--json")
   tgt := resolve_target(args, "")
   if tgt.server.len > 0 {
     resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/history", "")
     if !resp.ok {
       console.eprintln("remote history failed: {}", resp.error)
       return 1
+    }
+    if as_json {
+      console.println("{}", resp.body)
+      return 0
     }
     parsed := json.parse_borrowed(resp.body) catch {
       console.println("{}", sanitize_cli_str(resp.body))
@@ -470,6 +664,25 @@ fn cmd_history(args: []str) i32 in region {
   defer core.close_store(&store)
 
   revs := core.list_revisions(&store, 20) catch []
+  if as_json {
+    w := json.region_writer(512)
+    json.object_begin(&w)
+    json.key(&w, "revisions")
+    json.array_begin(&w)
+    for r in revs {
+      json.object_begin(&w)
+      json.field(&w, "id", r.id)
+      json.field(&w, "cluster", r.cluster_name)
+      json.field(&w, "hash", r.cluster_hash)
+      json.field(&w, "created_at", r.created_at)
+      json.field(&w, "note", r.note)
+      json.object_end(&w)
+    }
+    json.array_end(&w)
+    json.object_end(&w)
+    console.println("{}", json.finish(&w) catch "{}")
+    return 0
+  }
   if revs.len == 0 {
     console.println("No revisions recorded.")
     return 0
@@ -493,15 +706,18 @@ fn cmd_scale(args: []str) i32 in region {
     console.eprintln("error: invalid replica count '{}'", pos1)
     return 2
   }
-  ns := find_flag(args, "--ns", "default")
-  wl_name := pos0
-  slash := find_slash(pos0)
-  if slash < pos0.len {
-    ns = pos0[..slash]
-    wl_name = pos0[slash + 1..]
-  }
   tgt := resolve_target(args, "")
+  wt := parse_workload_target(args, pos0, tgt.default_ns)
+  ns := wt.ns
+  wl_name := wt.name
   if tgt.server.len > 0 {
+    if !wt.explicit_ns {
+      alt := resolve_unique_workload_ns_remote(&tgt, ns, wl_name)
+      if alt.len > 0 {
+        ns = alt
+        note_resolved_ns(wl_name, ns)
+      }
+    }
     as_subj := find_flag(args, "--as", "")
     body := strings.format("{{\"namespace\":{},\"workload\":{},\"replicas\":{}}}", json.write_string(ns), json.write_string(wl_name), desired)
     resp := core.cp_request_as(tgt.server, tgt.token, as_subj, "POST", "/api/v1/scale", body)
@@ -524,6 +740,13 @@ fn cmd_scale(args: []str) i32 in region {
   }
   defer core.close_store(&store)
 
+  if !wt.explicit_ns {
+    alt := resolve_unique_workload_ns_local(&store, ns, wl_name)
+    if alt.len > 0 {
+      ns = alt
+      note_resolved_ns(wl_name, ns)
+    }
+  }
   res := core.scale_workload(&store, ns, wl_name, desired)
   if !res.ok {
     console.eprintln("scale failed: {}", res.error)
@@ -539,15 +762,18 @@ fn cmd_restart(args: []str) i32 in region {
     console.eprintln("usage: desk restart <workload|ns/workload> [--ns NS] [--state PATH]")
     return 2
   }
-  ns := find_flag(args, "--ns", "default")
-  wl_name := target
-  slash := find_slash(target)
-  if slash < target.len {
-    ns = target[..slash]
-    wl_name = target[slash + 1..]
-  }
   tgt := resolve_target(args, "")
+  wt := parse_workload_target(args, target, tgt.default_ns)
+  ns := wt.ns
+  wl_name := wt.name
   if tgt.server.len > 0 {
+    if !wt.explicit_ns {
+      alt := resolve_unique_workload_ns_remote(&tgt, ns, wl_name)
+      if alt.len > 0 {
+        ns = alt
+        note_resolved_ns(wl_name, ns)
+      }
+    }
     as_subj := find_flag(args, "--as", "")
     body := strings.format("{{\"namespace\":{},\"workload\":{}}}", json.write_string(ns), json.write_string(wl_name))
     resp := core.cp_request_as(tgt.server, tgt.token, as_subj, "POST", "/api/v1/restart", body)
@@ -569,12 +795,59 @@ fn cmd_restart(args: []str) i32 in region {
   }
   defer core.close_store(&store)
 
+  if !wt.explicit_ns {
+    alt := resolve_unique_workload_ns_local(&store, ns, wl_name)
+    if alt.len > 0 {
+      ns = alt
+      note_resolved_ns(wl_name, ns)
+    }
+  }
   res := core.restart_workload(&store, ns, wl_name)
   if !res.ok {
     console.eprintln("restart failed: {}", res.error)
     return 1
   }
   console.println("restarted {}/{} (started {}, stopped {})", ns, wl_name, res.started, res.stopped)
+  return 0
+}
+
+/// Pure testable decision helper for destructive CLI operations (`down --volumes`, `rollback`, `drain`).
+/// Returns `0` when confirmed, `2` when refusing non-interactive execution without `--yes`, or `1` when cancelled.
+pub fn confirm_destructive_guard(
+  action_desc: str,
+  yes_flag: bool,
+  interactive: bool,
+  input_line: str,
+) i32 {
+  if yes_flag { return 0 }
+  if !interactive {
+    console.eprintln("error: refusing to {} in non-interactive mode (pass --yes/-y to confirm)", action_desc)
+    return 2
+  }
+  conf := kit.confirm_action_with_input(true, false, "", input_line)
+  if !conf.ok {
+    console.eprintln("error: {}", conf.error)
+    return 2
+  }
+  if !conf.confirmed {
+    console.eprintln("aborted: {} cancelled", action_desc)
+    return 1
+  }
+  return 0
+}
+
+fn confirm_destructive_cli(action_desc: str, prompt: str, yes_flag: bool) i32 in region {
+  if yes_flag { return 0 }
+  if !kit.is_interactive_tty() { return confirm_destructive_guard(action_desc, false, false, "") }
+  conf := kit.confirm_action(prompt, false, "")
+  if !conf.ok {
+    console.eprintln("error: {}", conf.error)
+    return 2
+  }
+  if !conf.confirmed {
+    console.eprintln("aborted: {} cancelled", action_desc)
+    return 1
+  }
   return 0
 }
 
@@ -592,6 +865,19 @@ fn cmd_rollback(args: []str) i32 in region {
       return 2
     }
   }
+  yes_flag := has_flag(args, "--yes") || has_flag(args, "-y")
+  rb_target_desc := "previous revision"
+  if target_rev > 0 {
+    rb_target_desc = strings.format("revision {}", target_rev)
+  }
+  rb_where := tgt.state_path
+  if tgt.server.len > 0 { rb_where = tgt.server }
+  rb_rc := confirm_destructive_cli(
+    strings.format("roll back cluster at {} to {}", rb_where, rb_target_desc),
+    strings.format("Roll back cluster at {} to {}?", rb_where, rb_target_desc),
+    yes_flag,
+  )
+  if rb_rc != 0 { return rb_rc }
   if tgt.server.len > 0 {
     as_subj := find_flag(args, "--as", "")
     body := strings.format("{{\"revision\":{}}}", target_rev)
@@ -625,14 +911,87 @@ fn cmd_rollback(args: []str) i32 in region {
   return 0
 }
 
+fn confirm_remote_down_guard(
+  server_url: str,
+  cluster_name: str,
+  yes_flag: bool,
+  interactive: bool,
+  input_line: str,
+) i32 {
+  if yes_flag { return 0 }
+  cname := cluster_name
+  if cname.len == 0 { cname = "(unknown)" }
+  if !interactive {
+    console.eprintln(
+      "error: refusing to tear down remote cluster '{}' at {} in non-interactive mode (pass --yes to confirm)",
+      cname,
+      server_url,
+    )
+    return 2
+  }
+  conf := kit.confirm_action_with_input(true, false, "", input_line)
+  if !conf.ok {
+    console.eprintln("error: {}", conf.error)
+    return 2
+  }
+  if !conf.confirmed {
+    console.eprintln("aborted: remote cluster '{}' ({}) was not modified", cname, server_url)
+    return 1
+  }
+  return 0
+}
+
 fn cmd_down(args: []str) i32 in region {
-  tgt := resolve_target(args, "")
+  manifest_state: str = ""
+  mpath := resolve_default_manifest_path(first_positional(args))
+  if mpath.len > 0 {
+    msrc := fs.read_text(mpath) catch ""
+    if msrc.len > 0 {
+      manifest_state = extract_top_level_state_key(msrc)
+    }
+  }
+  tgt := resolve_target(args, manifest_state)
+  yes_flag := has_flag(args, "--yes") || has_flag(args, "-y")
   if tgt.server.len > 0 {
     if has_flag(args, "--volumes") || has_flag(args, "-v") {
       console.eprintln("error: --volumes is only supported for local clusters (use `desk volumes` for remote CSI volumes)")
       return 2
     }
-    resp := core.cp_request(tgt.server, tgt.token, "POST", "/api/v1/down", "{}")
+    if !yes_flag {
+      cname := "(unknown)"
+      sresp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/status", "")
+      if sresp.ok {
+        sp := json.parse_borrowed(sresp.body) catch nil
+        if sp != nil {
+          sc := sanitize_cli_line(json.get<str>(sp, "cluster") catch "")
+          if sc.len > 0 { cname = sc }
+        }
+      } else {
+        hresp := core.cp_request(tgt.server, "", "GET", "/api/v1/health", "")
+        if hresp.ok {
+          hp := json.parse_borrowed(hresp.body) catch nil
+          if hp != nil {
+            hc := sanitize_cli_line(json.get<str>(hp, "cluster") catch "")
+            if hc.len > 0 { cname = hc }
+          }
+        }
+      }
+      if !kit.is_interactive_tty() {
+        return confirm_remote_down_guard(tgt.server, cname, false, false, "")
+      }
+      prompt := strings.format("Stop ALL managed workloads on remote cluster '{}' at {}?", cname, tgt.server)
+      conf := kit.confirm_action(prompt, false, "")
+      if !conf.ok {
+        console.eprintln("error: {}", conf.error)
+        return 2
+      }
+      if !conf.confirmed {
+        console.eprintln("aborted: remote cluster '{}' ({}) was not modified", cname, tgt.server)
+        return 1
+      }
+    }
+    as_subj := find_flag(args, "--as", "")
+    resp := core.cp_request_as(tgt.server, tgt.token, "POST", "/api/v1/down", "{}", as_subj)
     if !resp.ok {
       console.eprintln("remote down failed: {}", resp.error)
       return 1
@@ -644,6 +1003,16 @@ fn cmd_down(args: []str) i32 in region {
     cleared := json.get<i64>(parsed, "cleared") catch 0
     console.println("cleared {} scheduled assignment(s) (workers draining)", cleared)
     return 0
+  }
+
+  want_vols := has_flag(args, "--volumes") || has_flag(args, "-v")
+  if want_vols {
+    vrc := confirm_destructive_cli(
+      strings.format("tear down local workloads and permanently delete managed volumes in {}", tgt.state_path),
+      strings.format("Stop all local workloads AND permanently delete managed volumes in '{}'?", tgt.state_path),
+      yes_flag,
+    )
+    if vrc != 0 { return vrc }
   }
 
   store := core.open_sqlite_store(tgt.state_path) catch {
@@ -664,7 +1033,7 @@ fn cmd_down(args: []str) i32 in region {
   } else {
     net_note = ""
   }
-  if has_flag(args, "--volumes") || has_flag(args, "-v") {
+  if want_vols {
     vols := core.remove_managed_volumes(&store)
     console.println("stopped {} managed instance(s) and removed {} volume(s){}", stopped, vols, net_note)
     return 0

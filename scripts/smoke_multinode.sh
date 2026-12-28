@@ -112,8 +112,11 @@ cli dns > "$TMP_DIR/dns.out"
 grep 'worker.app.cluster.local -> 127.0.0.1:' "$TMP_DIR/dns.out" >/dev/null || fail "no DNS record for worker"
 grep 'batch.app.cluster.local -> 127.0.0.1:' "$TMP_DIR/dns.out" >/dev/null || fail "no DNS record for batch"
 
-echo "==> remote down drains both worker agents"
-cli down | grep 'cleared 3 scheduled assignment' >/dev/null || fail "remote down"
+echo "==> remote down requires --yes on non-TTY and drains both worker agents with --yes"
+rc=0
+cli down >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 2 ]] || fail "remote down without --yes should exit 2 (got $rc)"
+cli down --yes | grep 'cleared 3 scheduled assignment' >/dev/null || fail "remote down"
 drained() {
   "$DESK" status --state "$W1_DB" | grep 'No managed instances.' >/dev/null &&
     "$DESK" status --state "$W2_DB" | grep 'No managed instances.' >/dev/null

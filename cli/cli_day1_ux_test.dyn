@@ -1,0 +1,161 @@
+// CLI unit tests for Day-1 UX improvements:
+// - Default manifest path, ps/up aliases, dev --no-logs flag, new command help pages
+// - Smart single-workload namespace resolution
+// - Guarded remote `desk down` (fail-closed on non-TTY without --yes, interactive y/N, --yes bypass)
+// - Context token_env / rm / unset, `desk link` (.desk.dcf), `desk whoami`, `desk doctor`
+
+use "core/strings"
+use "std/fs"
+use "std/process"
+use "std/testing"
+use core "../core"
+use kit "../deps/kit"
+
+fn make_cli_temp_dir(label: str) str in region {
+  pid := process.process_id()
+  nonce := kit.random_hex(4) catch "0000"
+  dir := strings.format("/tmp/desk-cli-day1-{}-{}-{}", label, pid, nonce)
+  fs.make_directory_all(dir) catch {}
+  return dir
+}
+
+fn test_cli_new_commands_and_aliases_help() {
+  cmds: [7]str = ["ps", "up", "login", "logout", "whoami", "link", "doctor"]
+  for c in cmds {
+    txt := command_help_text(c)
+    testing.expect(txt.len > 0, "new command/alias has help text")
+    testing.expect(strings.contains(txt, "Usage:"), "help text contains Usage:")
+  }
+  testing.expect(is_bool_flag("--no-logs"), "--no-logs is a bool flag")
+  testing.expect(is_bool_flag("--yes") && is_bool_flag("-y"), "--yes and -y are bool flags")
+  testing.expect(is_known_value_flag("--token-env"), "--token-env is a known value flag")
+  testing.expect(strings.contains(command_help_text("dev"), "--no-logs"), "dev help documents --no-logs")
+  testing.expect(strings.contains(command_help_text("down"), "--yes"), "down help documents --yes")
+  testing.expect(strings.contains(command_help_text("context"), "unset") && strings.contains(command_help_text("context"), "rm"), "context help documents unset and rm")
+}
+
+fn test_cli_smart_single_workload_ns_resolution() {
+  region {
+    dir := make_cli_temp_dir("smart-ns")
+    defer fs.remove_tree_in(dir) catch {}
+
+    db := strings.format("{}/state.db", dir)
+    store := core.open_sqlite_store(db) catch {
+      testing.expect(false, "open sqlite store")
+      return
+    }
+    defer core.close_store(&store)
+
+    // Insert a single workload `web` in namespace `app` (like `desk init` creates).
+    core.upsert_instance(&store, &.{
+      id: "desk-app-web-0-1",
+      namespace: "app",
+      workload: "web",
+      replica_index: 0,
+      runtime: "process",
+      pid: 999999,
+      spec_hash: "aaaa1111",
+      status: "running",
+      healthy: true,
+    }) catch {}
+
+    resolved := resolve_unique_workload_ns_local(&store, "default", "web")
+    testing.expect(resolved == "app", "unambiguous single-namespace workload resolves to 'app'")
+
+    // Adding a second `web` in `staging` makes bare `web` ambiguous -> must NOT auto-resolve.
+    core.upsert_instance(&store, &.{
+      id: "desk-staging-web-0-2",
+      namespace: "staging",
+      workload: "web",
+      replica_index: 0,
+      runtime: "process",
+      pid: 999998,
+      spec_hash: "bbbb2222",
+      status: "running",
+      healthy: true,
+    }) catch {}
+    ambig := resolve_unique_workload_ns_local(&store, "default", "web")
+    testing.expect(ambig == "", "ambiguous workload across namespaces does not auto-resolve")
+
+    // When `default/api` exists alongside `app/api`, `default` already matches -> returns "".
+    core.upsert_instance(&store, &.{
+      id: "desk-default-api-0-3",
+      namespace: "default",
+      workload: "api",
+      replica_index: 0,
+      runtime: "process",
+      pid: 999997,
+      spec_hash: "cccc3333",
+      status: "running",
+      healthy: true,
+    }) catch {}
+    core.upsert_instance(&store, &.{
+      id: "desk-app-api-0-4",
+      namespace: "app",
+      workload: "api",
+      replica_index: 0,
+      runtime: "process",
+      pid: 999996,
+      spec_hash: "dddd4444",
+      status: "running",
+      healthy: true,
+    }) catch {}
+    keep_def := resolve_unique_workload_ns_local(&store, "default", "api")
+    testing.expect(keep_def == "", "existing default/api stays in default")
+  }
+}
+
+fn test_cli_remote_down_guard() {
+  // Non-TTY without --yes must fail closed with exit 2.
+  testing.expect(confirm_remote_down_guard("https://prod.example.com", "prod", false, false, "") == 2, "non-TTY without --yes exits 2")
+  // Non-TTY with --yes succeeds.
+  testing.expect(confirm_remote_down_guard("https://prod.example.com", "prod", true, false, "") == 0, "non-TTY with --yes exits 0")
+  // Interactive TTY: 'n' or empty aborts with exit 1; 'y' / 'yes' confirms with exit 0.
+  testing.expect(confirm_remote_down_guard("https://prod.example.com", "prod", false, true, "n") == 1, "interactive 'n' aborts")
+  testing.expect(confirm_remote_down_guard("https://prod.example.com", "prod", false, true, "") == 1, "interactive empty defaults to No")
+  testing.expect(confirm_remote_down_guard("https://prod.example.com", "prod", false, true, "yes") == 0, "interactive 'yes' confirms")
+}
+
+fn test_cli_context_token_env_rm_unset_and_link() {
+  region {
+    dir := make_cli_temp_dir("ctx-cli")
+    defer fs.remove_tree_in(dir) catch {}
+
+    cfg_path := strings.format("{}/config.dcf", dir)
+    set_args: [7]str = ["set", "prod", "--server", "https://prod.example.com", "--token-env", "MY_PROD_TOK", "--config"]
+    set_full: [8]str = [set_args[0], set_args[1], set_args[2], set_args[3], set_args[4], set_args[5], set_args[6], cfg_path]
+    testing.expect(cmd_context(set_full[..]) == 0, "context set --token-env succeeds even if env var not set yet")
+
+    raw := fs.read_text(cfg_path) catch ""
+    testing.expect(strings.contains(raw, "token_env = \"MY_PROD_TOK\""), "context set persisted token_env")
+    testing.expect(!strings.contains(raw, "token ="), "context set did not persist plaintext token")
+
+    unset_args: [3]str = ["unset", "--config", cfg_path]
+    testing.expect(cmd_context(unset_args[..]) == 0, "context unset succeeds")
+    cfg_after_unset := core.load_context_config(cfg_path)
+    testing.expect(cfg_after_unset.current == "", "active context cleared by unset")
+
+    link_out := strings.format("{}/.desk.dcf", dir)
+    link_args: [7]str = ["prod", "--ns", "payments", "--out", link_out, "--config", cfg_path]
+    testing.expect(cmd_link(link_args[..]) == 0, "desk link writes .desk.dcf")
+    link_raw := fs.read_text(link_out) catch ""
+    testing.expect(strings.contains(link_raw, "context = \"prod\""), "link file has context")
+    testing.expect(strings.contains(link_raw, "namespace = \"payments\""), "link file has namespace")
+    testing.expect(!strings.contains(link_raw, "token =") && !strings.contains(link_raw, "token_env ="), "link file never stores tokens")
+
+    rm_args: [4]str = ["rm", "prod", "--config", cfg_path]
+    testing.expect(cmd_context(rm_args[..]) == 0, "context rm removes prod")
+    cfg_after_rm := core.load_context_config(cfg_path)
+    testing.expect(cfg_after_rm.contexts.len == 0, "prod removed from config")
+
+    // Verify local `desk whoami` returns 0.
+    whoami_args: [2]str = ["--state", strings.format("{}/local.db", dir)]
+    testing.expect(cmd_whoami(whoami_args[..]) == 0, "whoami local succeeds")
+
+    // Verify `desk doctor` on a valid manifest returns 0.
+    manifest_path := strings.format("{}/cluster.dcf", dir)
+    fs.write_text(manifest_path, "name = doc-demo\nworkloads {\n  web {\n    runtime = process\n    cmd = \"sleep 1\"\n  }\n}\n") catch {}
+    doc_args: [4]str = [manifest_path, "--json", "--state", strings.format("{}/local.db", dir)]
+    testing.expect(cmd_doctor(doc_args[..]) == 0, "doctor succeeds with valid manifest")
+  }
+}

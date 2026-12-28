@@ -126,8 +126,11 @@ echo "==> apply v2 (update)"
 "$DESK" apply "$TMP_DIR/v2.dcf" --state "$STATE_DB"
 "$DESK" logs web --state "$STATE_DB" | grep 'booted version=v2 secret_ok=True' >/dev/null || fail "v2 boot log"
 
-echo "==> rollback to v1"
-"$DESK" rollback --state "$STATE_DB"
+echo "==> rollback requires --yes on non-TTY and restores v1 with --yes"
+rb_rc=0
+"$DESK" rollback --state "$STATE_DB" </dev/null >/dev/null 2>&1 || rb_rc=$?
+[ "$rb_rc" -eq 2 ] || fail "rollback without --yes should exit 2 (got $rb_rc)"
+"$DESK" rollback --yes --state "$STATE_DB"
 "$DESK" logs web --state "$STATE_DB" | grep 'booted version=v1 secret_ok=True' >/dev/null || fail "rollback boot log"
 "$DESK" history --state "$STATE_DB" | grep 'rollback to rev 1' >/dev/null || fail "history lacks the rollback"
 

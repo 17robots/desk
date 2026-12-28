@@ -1,0 +1,302 @@
+// Unit tests covering Desk Day-1 UX, safety, and debuggability improvements:
+// - OCI stderr propagation & crash log tail surfacing on failed apply
+// - Context token_env persistence, rm/unset, .desk.dcf upward discovery, Web UI dev sign-in & starter manifest
+// - Field-level ANSI-colored diff with secret redaction
+// - Honest Docker Compose import (depends_on, env_file, healthcheck, .env interpolation, ingress, unsupported warnings)
+
+use json "core/encoding/json"
+use "core/strings"
+use "std/fs"
+use "std/process"
+use "std/testing"
+use kit "../deps/kit"
+
+fn make_day1_temp_dir(label: str) str in region {
+  pid := process.process_id()
+  nonce := kit.random_hex(4) catch "0000"
+  dir := strings.format("/tmp/desk-day1-{}-{}-{}", label, pid, nonce)
+  fs.make_directory_all(dir) catch {}
+  return dir
+}
+
+fn test_oci_start_detailed_propagates_stderr() {
+  region {
+    dir := make_day1_temp_dir("oci-stderr")
+    defer fs.remove_tree_in(dir) catch {}
+
+    fake_cli := strings.format("{}/fake-podman.sh", dir)
+    script := "#!/bin/sh\necho 'Error: initializing source docker://localhost/missing:latest: manifest unknown' >&2\nexit 125\n"
+    fs.write_text(fake_cli, script) catch {
+      testing.expect(false, "write fake podman script")
+      return
+    }
+    f := fs.open(fake_cli) catch {
+      testing.expect(false, "open fake podman script")
+      return
+    }
+    fs.set_permissions(&f, 0o755) catch {}
+    fs.close(&f)
+
+    req := StartRequest{
+      instance_id: "desk-app-web-0-deadbeef-1-1",
+      namespace: "app",
+      workload: "web",
+      replica_index: 0,
+      runtime: .Oci,
+      image: "localhost/missing:latest",
+    }
+    err_msg: str = ""
+    failed := false
+    _ = oci_start_with_detailed(fake_cli, &req, &err_msg) catch {
+      failed = true
+      testing.expect(strings.contains(err_msg, "manifest unknown"), "OCI stderr propagated into error message")
+      return
+    }
+    testing.expect(failed, "oci_start_with_detailed fails when runtime exits non-zero")
+  }
+}
+
+fn test_process_start_detailed_missing_binary() {
+  region {
+    cmd_arr: [1]str = ["desk_definitely_missing_binary_xyz_999"]
+    req := StartRequest{
+      instance_id: "desk-default-bad-0-00000000-1-1",
+      namespace: "default",
+      workload: "bad",
+      replica_index: 0,
+      runtime: .Process,
+      cmd: cmd_arr[..],
+      log_path: "/tmp/desk-missing-bin.log",
+    }
+    err_msg: str = ""
+    failed := false
+    _ = runtime_start_detailed(&req, &err_msg) catch {
+      failed = true
+      testing.expect(strings.contains(err_msg, "not found in PATH"), "missing binary diagnostic propagated")
+      return
+    }
+    testing.expect(failed, "runtime_start_detailed fails for missing executable")
+  }
+}
+
+fn test_reconciler_surfaces_crash_log_tail_on_failed_apply() {
+  region {
+    dir := make_day1_temp_dir("crash-log")
+    defer fs.remove_tree_in(dir) catch {}
+
+    db_path := strings.format("{}/state.db", dir)
+    store := open_sqlite_store(db_path) catch {
+      testing.expect(false, "open sqlite store")
+      return
+    }
+    defer close_store(&store)
+
+    dcf_src := "name = crash-demo\nnamespace = app\nworkloads {\n  crasher {\n    runtime = process\n    cmd = [\"/bin/sh\", \"-c\", \"echo 'booting crasher'; echo 'FATAL: missing DATABASE_URL' >&2; exit 1\"]\n  }\n}\n"
+    loaded := parse_cluster_source(dcf_src, "cluster.dcf")
+    testing.expect(loaded.ok, "crash manifest parses")
+    res := reconcile_cluster(&store, &loaded.cluster, "test crash")
+    testing.expect(!res.ok, "apply fails when process exits immediately")
+    testing.expect(strings.contains(res.error, "FATAL: missing DATABASE_URL"), "failed apply includes crash log stderr tail")
+    testing.expect(strings.contains(res.error, "last 25 log lines"), "failed apply labels crash log tail")
+  }
+}
+
+fn test_context_token_env_persistence_and_rm_unset() {
+  region {
+    dir := make_day1_temp_dir("ctx-env")
+    defer fs.remove_tree_in(dir) catch {}
+
+    cfg_path := strings.format("{}/config.dcf", dir)
+    cfg := ContextConfig{}
+    upsert_context(&cfg, .{
+      name: "prod",
+      server: "https://desk.example.com",
+      token: "",
+      token_env: "PROD_DESK_TOKEN",
+      state_path: "",
+    })
+    upsert_context(&cfg, .{
+      name: "staging",
+      server: "https://staging.example.com",
+      token: "staging-secret",
+      token_env: "",
+      state_path: "",
+    })
+    save_context_config(cfg_path, &cfg) catch {
+      testing.expect(false, "save context config")
+      return
+    }
+
+    raw := fs.read_text(cfg_path) catch ""
+    testing.expect(strings.contains(raw, "token_env = \"PROD_DESK_TOKEN\""), "config persists token_env")
+    testing.expect(!strings.contains(raw, "PROD_DESK_TOKEN_VALUE"), "plaintext token is not written for token_env")
+
+    reloaded := load_context_config_strict(cfg_path) catch .{ current: "", contexts: [] }
+    testing.expect(reloaded.current == "prod", "first upserted context becomes active")
+    prod := find_context(&reloaded, "prod")
+    testing.expect(prod != nil, "find_context locates prod")
+    if prod != nil {
+      testing.expect(prod.token == "", "prod token field remains empty on disk")
+      testing.expect(prod.token_env == "PROD_DESK_TOKEN", "prod token_env reloaded")
+    }
+
+    unset_active_context(&reloaded)
+    testing.expect(reloaded.current == "", "unset_active_context clears current")
+    testing.expect(active_context(&reloaded) == nil, "active_context nil after unset")
+
+    reloaded.current = "staging"
+    testing.expect(remove_context(&reloaded, "staging"), "remove_context removes staging")
+    testing.expect(reloaded.current == "", "removing active context clears current")
+    testing.expect(reloaded.contexts.len == 1, "one context remains")
+    testing.expect(!remove_context(&reloaded, "no-such"), "removing missing context returns false")
+
+    testing.expect(is_valid_env_var_name("DESK_TOKEN"), "valid env var name")
+    testing.expect(!is_valid_env_var_name("123_BAD"), "env var cannot start with digit")
+    testing.expect(!is_valid_env_var_name("BAD-NAME"), "env var cannot contain hyphen")
+    testing.expect(derive_context_name_from_url("http://127.0.0.1:7443") == "127.0.0.1-7443", "derive context name from localhost URL")
+    testing.expect(derive_context_name_from_url("https://desk.example.com/") == "desk.example.com", "derive context name from HTTPS URL")
+  }
+}
+
+fn test_project_link_save_and_upward_discovery() {
+  region {
+    dir := make_day1_temp_dir("proj-link")
+    defer fs.remove_tree_in(dir) catch {}
+
+    nested := strings.format("{}/services/api/src", dir)
+    fs.make_directory_all(nested) catch {}
+
+    link_path := strings.format("{}/.desk.dcf", dir)
+    save_project_link(link_path, &.{
+      found: true,
+      path: link_path,
+      context: "prod",
+      server: "https://desk.example.com",
+      namespace: "payments",
+    }) catch {
+      testing.expect(false, "save_project_link")
+      return
+    }
+
+    raw := fs.read_text(link_path) catch ""
+    testing.expect(strings.contains(raw, "context = \"prod\""), ".desk.dcf writes context")
+    testing.expect(strings.contains(raw, "namespace = \"payments\""), ".desk.dcf writes namespace")
+    testing.expect(!strings.contains(raw, "token ="), ".desk.dcf never writes tokens")
+
+    found := discover_project_link(nested)
+    testing.expect(found.found, "discover_project_link walks upward from nested directory")
+    testing.expect(found.context == "prod", "discovered context matches")
+    testing.expect(found.server == "https://desk.example.com", "discovered server matches")
+    testing.expect(found.namespace == "payments", "discovered namespace matches")
+  }
+}
+
+fn test_web_ui_dev_signin_and_starter_manifest() {
+  region {
+    html := enterprise_web_ui_html()
+    testing.expect(html.len > 1000, "embedded web UI HTML decompressed")
+    testing.expect(strings.contains(html, "btn-login-dev"), "web UI has dev-mode login button")
+    testing.expect(strings.contains(html, "Sign in (dev mode)"), "web UI has dev-mode sign-in label")
+    testing.expect(strings.contains(html, "h.dev_mode"), "web UI checks /api/v1/health dev_mode flag")
+    testing.expect(strings.contains(html, "btn-manifest-starter"), "web UI has starter manifest button")
+    testing.expect(strings.contains(html, "Insert starter manifest"), "web UI has starter manifest label")
+  }
+}
+
+fn test_field_level_diff_and_secret_redaction() {
+  region {
+    v1_src := "name = diff-app\nnamespace = prod\nworkloads {\n  api {\n    runtime = oci\n    image = \"ghcr.io/org/api:v1\"\n    replicas = 1\n    cmd = [\"server\", \"--port\", \"8080\"]\n    ports { http = 8080 }\n    env {\n      LOG_LEVEL = \"info\"\n      DB_PASSWORD = \"old-super-secret-value\"\n      REMOVED_VAR = \"gone\"\n    }\n    secrets {\n      API_KEY = \"api-key-v1\"\n    }\n    health { kind = http, path = \"/healthz\", port = 8080 }\n    ingress = \"api.local\"\n    resources {\n      cpu_millicores = 250\n      memory = 256MiB\n    }\n  }\n  legacy {\n    runtime = process\n    cmd = [\"/bin/sleep\", \"10\"]\n  }\n}\n"
+    v2_src := "name = diff-app\nnamespace = prod\nworkloads {\n  api {\n    runtime = oci\n    image = \"ghcr.io/org/api:v2\"\n    replicas = 3\n    cmd = [\"server\", \"--port\", \"9090\"]\n    ports { http = 9090 }\n    env {\n      LOG_LEVEL = \"debug\"\n      DB_PASSWORD = \"new-super-secret-value\"\n      NEW_FLAG = \"enabled\"\n    }\n    secrets {\n      API_KEY = \"api-key-v2\"\n    }\n    health { kind = http, path = \"/ready\", port = 9090 }\n    ingress = \"https://api.example.com/v2\"\n    resources {\n      cpu_millicores = 500\n      memory = 512MiB\n    }\n  }\n  worker {\n    runtime = oci\n    image = \"ghcr.io/org/worker:v1\"\n  }\n}\n"
+
+    l1 := parse_cluster_source(v1_src, "v1.dcf")
+    l2 := parse_cluster_source(v2_src, "v2.dcf")
+    testing.expect(l1.ok && l2.ok, "v1 and v2 cluster specs parse")
+
+    plan := build_cluster_diff_plan(&l1.cluster, &l2.cluster)
+    testing.expect(plan.has_changes, "plan reports changes")
+    testing.expect(plan.updates == 1 && plan.creates == 1 && plan.deletes == 1, "1 update, 1 create, 1 delete")
+
+    plain := format_plan_styled("diff-app", &plan, false)
+    testing.expect(!strings.contains(plain, "\x1b["), "non-color diff has no ANSI escapes")
+    testing.expect(!strings.contains(plain, "update spec "), "no opaque spec hash summary")
+    testing.expect(strings.contains(plain, "image: ghcr.io/org/api:v1 -> ghcr.io/org/api:v2"), "image diff rendered")
+    testing.expect(strings.contains(plain, "replicas: 1 -> 3"), "replicas diff rendered")
+    testing.expect(strings.contains(plain, "ports: 8080/tcp -> 9090/tcp"), "ports diff rendered")
+    testing.expect(strings.contains(plain, "env.LOG_LEVEL: info -> debug"), "plain env diff rendered")
+    testing.expect(strings.contains(plain, "+ env.NEW_FLAG: enabled"), "added env rendered")
+    testing.expect(strings.contains(plain, "- env.REMOVED_VAR: gone"), "removed env rendered")
+    testing.expect(strings.contains(plain, "env.DB_PASSWORD: [REDACTED] -> [REDACTED (changed)]"), "secret-like env value redacted")
+    testing.expect(!strings.contains(plain, "old-super-secret-value"), "old secret value never appears")
+    testing.expect(!strings.contains(plain, "new-super-secret-value"), "new secret value never appears")
+    testing.expect(strings.contains(plain, "secret.API_KEY: [REDACTED] -> [REDACTED (changed)]"), "secret binding redacted")
+    testing.expect(strings.contains(plain, "health:"), "health diff rendered")
+    testing.expect(strings.contains(plain, "ingress:"), "ingress diff rendered")
+    testing.expect(strings.contains(plain, "cpu: 250m -> 500m"), "cpu diff rendered")
+    testing.expect(strings.contains(plain, "memory: 256MiB -> 512MiB"), "memory diff rendered")
+    testing.expect(strings.contains(plain, "cmd:"), "cmd diff rendered")
+
+    colored := format_plan_styled("diff-app", &plan, true)
+    testing.expect(strings.contains(colored, "\x1b["), "color diff emits ANSI escapes")
+    testing.expect(kit.ansi_strip(colored) == plain, "stripping ANSI from colored diff matches plain diff")
+
+    actions_json := format_plan_actions_json(&plan)
+    parsed := json.parse_borrowed(actions_json) catch nil
+    testing.expect(parsed != nil && json.is_array(parsed), "actions JSON is valid array")
+    testing.expect(strings.contains(actions_json, "\"field\":\"image\""), "actions JSON carries field diffs")
+  }
+}
+
+fn test_compose_import_honest_full_features() {
+  region {
+    dir := make_day1_temp_dir("compose")
+    defer fs.remove_tree_in(dir) catch {}
+
+    fs.write_text(strings.format("{}/.env", dir), "NGINX_TAG=1.27\nHTTP_PORT=9090\n") catch {}
+    fs.write_text(strings.format("{}/web.env", dir), "FROM_ENV_FILE=loaded_ok\nSHARED_KEY=from_file\n") catch {}
+
+    compose_yml := "version: \"3.9\"\nservices:\n  db:\n    image: postgres:16\n    ports:\n      - \"5432:5432\"\n    environment:\n      POSTGRES_PASSWORD: ${DB_PASS:-devpass}\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]\n      interval: 10s\n      timeout: 5s\n      retries: 4\n    restart: always\n  web:\n    image: nginx:${NGINX_TAG:-latest}\n    build: .\n    entrypoint: [\"/docker-entrypoint.sh\"]\n    depends_on:\n      db:\n        condition: service_healthy\n    env_file:\n      - web.env\n      - missing.env\n    environment:\n      - SHARED_KEY=from_environment\n      - FALLBACK=${UNSET_COMPOSE_VAR:-default_val}\n    ports:\n      - \"${HTTP_PORT:-8080}:80\"\n    networks:\n      - frontend\nnetworks:\n  frontend:\n"
+
+    res := import_compose_to_dcf(compose_yml, "shop", dir)
+    testing.expect(res.services_count == 2, "parsed 2 compose services")
+    testing.expect(res.warnings.len >= 5, "reported unsupported keys & missing env_file warnings")
+
+    // Verify generated DCF validates cleanly against Desk's schema parser.
+    loaded := parse_cluster_source(res.dcf, "cluster.dcf")
+    testing.expect(loaded.ok, strings.format("imported compose DCF is valid: {}", loaded.error))
+    testing.expect(loaded.cluster.ingress_port == 9090, "first published HTTP port mapped to network.ingress_port")
+
+    // Check explicit comments for unsupported keys.
+    testing.expect(strings.contains(res.dcf, "// desk import: unsupported top-level networks"), "top-level networks warning comment")
+    testing.expect(strings.contains(res.dcf, "// desk import: unsupported build"), "service build warning comment")
+    testing.expect(strings.contains(res.dcf, "// desk import: unsupported restart"), "service restart warning comment")
+    testing.expect(strings.contains(res.dcf, "// desk import: unsupported entrypoint"), "service entrypoint warning comment")
+    testing.expect(strings.contains(res.dcf, "// desk import: unsupported networks"), "service networks warning comment")
+    testing.expect(strings.contains(res.dcf, "env_file 'missing.env' not found"), "missing env_file warning comment")
+
+    // Check parsed workloads.
+    db := find_workload(&loaded.cluster, "default", "db")
+    web := find_workload(&loaded.cluster, "default", "web")
+    testing.expect(db != nil && web != nil, "both db and web workloads present")
+    if db != nil {
+      testing.expect(db.health.kind == .Exec, "db healthcheck mapped to exec probe")
+      testing.expect(db.health.unhealthy_after == 4, "db healthcheck retries mapped")
+      testing.expect(!db.ingress.enabled, "postgres 5432 not mapped to HTTP ingress")
+    }
+    if web != nil {
+      testing.expect(web.image == "nginx:1.27", ".env interpolation resolved NGINX_TAG")
+      testing.expect(web.ingress.enabled && web.ingress.host == "localhost", "web HTTP port mapped to ingress = localhost")
+      testing.expect(web.depends_on.len == 1 && web.depends_on[0] == "db", "web depends_on db parsed")
+      found_file := false
+      shared_val := ""
+      fallback_val := ""
+      for kv in web.env {
+        if kv.key == "FROM_ENV_FILE" && kv.value == "loaded_ok" { found_file = true }
+        if kv.key == "SHARED_KEY" { shared_val = kv.value }
+        if kv.key == "FALLBACK" { fallback_val = kv.value }
+      }
+      testing.expect(found_file, "env_file variables loaded")
+      testing.expect(shared_val == "from_environment", "explicit environment overrides env_file")
+      testing.expect(fallback_val == "default_val", "${VAR:-default} fallback expanded")
+    }
+  }
+}

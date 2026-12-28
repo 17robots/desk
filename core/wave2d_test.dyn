@@ -1,0 +1,134 @@
+// Unit tests for Wave 2D core upgrades: DCF bootstrap parsing, dev-server hint
+// auto-discovery, client CA resolution, snapshot/describe JSON, and dev suite links.
+
+use json "core/encoding/json"
+use "core/strings"
+use "std/fs"
+use "std/process"
+use "std/testing"
+use kit "../deps/kit"
+
+fn test_extract_bootstrap_targets_real_dcf() {
+  region scratch {
+    src := "//@schema $desk/cluster\nuse ./generated/infra_env.dcf\nname = demo\n// infra = \"commented-out.dcf\"\ninfra = ../infra/main.dcf\n\nworkloads {\n  api {\n    draw = ../services/api/draw.dcf\n    image = \"localhost/api:latest\"\n  }\n  web {\n    draw = \"./web/draw.dcf\"\n    image = \"localhost/web:latest\"\n  }\n}\n"
+    res := extract_bootstrap_targets(src, "deploy/cluster.dcf")
+    testing.expect(res.ok, "DCF bootstrap parsing succeeds even with missing generated `use` import")
+    testing.expect(res.infra_path == "deploy/../infra/main.dcf", "unquoted relative ../ infra path extracted")
+    testing.expect(res.draw_paths.len == 2, "both draw recipes extracted")
+    testing.expect(res.draw_paths[0] == "deploy/../services/api/draw.dcf", "first unquoted ../ draw path extracted")
+    testing.expect(res.draw_paths[1] == "deploy/./web/draw.dcf" || res.draw_paths[1] == "deploy/web/draw.dcf", "second quoted draw path extracted")
+
+    bad_src := "name = bad\ninfra = \"--flag-injection\"\n"
+    bad_res := extract_bootstrap_targets(bad_src, "cluster.dcf")
+    testing.expect(!bad_res.ok, "leading '-' in infra path is rejected")
+  }
+}
+
+fn test_dev_server_hint_roundtrip_and_liveness() {
+  region scratch {
+    dir := new_test_dir("dev-hint")
+    path := strings.format("{}/dev-server.dcf", dir)
+    my_pid := process.process_id()
+    save_dev_server_hint(path, "http://127.0.0.1:7443", "desk-dev-token", my_pid) catch {
+      testing.expect(false, "save_dev_server_hint should succeed")
+      return
+    }
+    loaded := load_dev_server_hint(path)
+    testing.expect(loaded.found, "live PID dev-server hint is found")
+    testing.expect(loaded.server == "http://127.0.0.1:7443", "server matches")
+    testing.expect(loaded.token == "desk-dev-token", "token matches")
+    testing.expect(loaded.pid == my_pid, "pid matches")
+
+    // Stale/unreachable PID should be ignored so dead dev servers never hijack CLI.
+    save_dev_server_hint(path, "http://127.0.0.1:7443", "stale", 99999999) catch {}
+    stale := load_dev_server_hint(path)
+    testing.expect(!stale.found, "stale dead PID hint is ignored")
+    fs.remove(path) catch {}
+  }
+}
+
+fn test_client_ca_override_and_clear() {
+  region scratch {
+    set_client_ca("/tmp/custom-desk-ca.pem")
+    testing.expect(effective_client_ca() == "/tmp/custom-desk-ca.pem", "explicit client CA override takes precedence")
+    set_client_ca("")
+    testing.expect(effective_client_ca() != "/tmp/custom-desk-ca.pem", "clearing override restores env fallback")
+  }
+}
+
+fn test_snapshot_and_describe_json_output() {
+  region scratch {
+    wls: [1]WorkloadSummary = [.{
+      namespace: "app",
+      name: "api",
+      runtime: "process",
+      desired: 2,
+      ready: 2,
+      port: 8080,
+      spec_dcf: "name = api\n",
+    }]
+    insts: [1]InstanceView = [.{
+      id: "inst-1",
+      namespace: "app",
+      workload: "api",
+      node: "worker-1",
+      runtime: "process",
+      status: "running",
+      healthy: true,
+      port: 8080,
+      pid: 4242,
+    }]
+    nodes: [1]NodeRecord = [.{
+      name: "worker-1",
+      address: "10.0.0.1",
+      status: "ready",
+      cpu_total: 4000,
+      mem_total: 4294967296,
+    }]
+    dns_recs: [1]DnsRecord = [.{
+      fqdn: "api.app.cluster.local",
+      namespace: "app",
+      address: "10.0.0.1",
+      port: 8080,
+    }]
+    snap := ClusterSnapshot{
+      cluster_name: "demo",
+      revision: 3,
+      cluster_hash: "abc123",
+      mode: "local",
+      workloads: wls[..],
+      instances: insts[..],
+      nodes: nodes[..],
+      dns: dns_recs[..],
+      ok: true,
+    }
+
+    all_json := format_snapshot_json(&snap, "all", "")
+    p_all := json.parse_borrowed(all_json) catch nil
+    testing.expect(p_all != nil, "format_snapshot_json('all') produces valid JSON")
+    testing.expect((json.get<str>(p_all, "cluster") catch "") == "demo", "cluster name in JSON")
+
+    dns_json := format_snapshot_json(&snap, "dns", "app")
+    p_dns := json.parse_borrowed(dns_json) catch nil
+    testing.expect(p_dns != nil && json.is_array(json.object_get(p_dns, "records")), "dns JSON contains records array")
+
+    desc_json := format_describe_json(&snap, "app/api")
+    p_desc := json.parse_borrowed(desc_json) catch nil
+    testing.expect(p_desc != nil, "format_describe_json produces valid JSON")
+    testing.expect((json.get<bool>(p_desc, "found") catch false), "describe JSON found=true")
+    testing.expect((json.get<str>(p_desc, "kind") catch "") == "workload", "describe JSON kind=workload")
+
+    miss_json := format_describe_json(&snap, "nonexistent")
+    p_miss := json.parse_borrowed(miss_json) catch nil
+    testing.expect(p_miss != nil && !(json.get<bool>(p_miss, "found") catch true), "missing target returns found=false JSON")
+  }
+}
+
+fn test_dev_suite_links_populated() {
+  region scratch {
+    links := kit.suite_links_with_dev_defaults(.{}, true)
+    testing.expect(strings.contains(links.dial, "8200") && strings.contains(links.door, "9200") && strings.contains(links.deck, "9300"), "dev mode fills sibling suite links")
+    prod := kit.suite_links_with_dev_defaults(.{}, false)
+    testing.expect(prod.dial.len == 0 && prod.door.len == 0, "non-dev mode leaves unset links empty")
+  }
+}

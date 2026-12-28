@@ -1,10 +1,18 @@
 // Docker Compose YAML -> DCF (`cluster.dcf`) converter for `desk import`.
-// Handles common docker-compose.yml service keys: image, command, ports, environment,
-// volumes, working_dir, and deploy.replicas.
+// Supports services: image, command, ports, environment, env_file, volumes, working_dir,
+// deploy.replicas, depends_on, healthcheck, `${VAR:-default}` .env interpolation,
+// HTTP ingress mapping, and explicit comments + warnings for any unsupported Compose keys.
 
 use "core/parse"
 use "core/strings"
 use "std/fs"
+use "std/process"
+
+pub struct ComposeImportResult {
+  dcf: str,
+  warnings: []str,
+  services_count: usize,
+}
 
 struct ComposeService {
   name: str,
@@ -13,13 +21,24 @@ struct ComposeService {
   workdir: str,
   replicas: u32,
   ports: [..]u16,
+  ports_host: [..]u16,
   // Parallel to `ports`: true for a `/udp` entry, so it imports as UDP instead of silently as TCP.
   ports_udp: [..]bool,
   env_keys: [..]str,
   env_vals: [..]str,
+  env_files: [..]str,
+  depends_on: [..]str,
   vol_src: [..]str,
   vol_mnt: [..]str,
   vol_ro: [..]bool,
+  health_cmd: [..]str,
+  health_interval: str,
+  health_timeout: str,
+  health_retries: u32,
+  health_disabled: bool,
+  ingress_host: str,
+  ingress_port: u16,
+  unsupported: [..]str,
 }
 
 fn count_indent(line: str) usize {
@@ -135,59 +154,331 @@ fn compose_mount_opts_has_ro(opts: str) bool {
   return false
 }
 
-fn parse_port_number(spec: str) u16 {
+fn parse_port_spec(spec: str, host_port_out: *u16) u16 {
+  host_port_out.* = 0
   s := strip_quotes(spec)
-  // Strip protocol suffix like "/tcp"
+  // Strip protocol suffix like "/tcp" or "/udp"
   for i in 0..s.len {
     if s[i] == '/' {
       s = s[..i]
       break
     }
   }
-  // Take last colon-separated segment (container port) or first if single
+  // Split by ':' -> [cont], [host, cont], or [ip, host, cont]
   last_colon: isize = -1
+  prev_colon: isize = -1
   for i in 0..s.len {
-    if s[i] == ':' { last_colon = #cast(isize, i) }
+    if s[i] == ':' {
+      prev_colon = last_colon
+      last_colon = #cast(isize, i)
+    }
   }
-  pstr := s
-  if last_colon >= 0 && #cast(usize, last_colon) + 1 < s.len {
-    pstr = s[#cast(usize, last_colon) + 1..]
+  if last_colon < 0 { return parse.value<u16>(s) catch 0 }
+  cont_str := s[#cast(usize, last_colon) + 1..]
+  cont_p := parse.value<u16>(cont_str) catch 0
+  host_start: usize = 0
+  if prev_colon >= 0 { host_start = #cast(usize, prev_colon) + 1 }
+  host_str := s[host_start..#cast(usize, last_colon)]
+  hp := parse.value<u16>(host_str) catch 0
+  host_port_out.* = hp
+  return cont_p
+}
+
+fn parse_dotenv_text(text: str) []KvPair in region {
+  out: [..]KvPair
+  pos: usize = 0
+  for pos < text.len {
+    nl := pos
+    for nl < text.len && text[nl] != '\n' { nl += 1 }
+    line := strings.trim(text[pos..nl])
+    pos = nl + 1
+    if line.len == 0 || line[0] == '#' { continue }
+    if strings.starts_with(line, "export ") {
+      line = strings.trim(line[7..])
+    }
+    eq := strings.find_byte(line, '=') catch line.len
+    if eq == 0 || eq >= line.len { continue }
+    k := strings.trim(line[..eq])
+    raw_v := strings.trim(line[eq + 1..])
+    v := strip_quotes(raw_v)
+    if k.len > 0 {
+      // Update existing key if repeated in the same file.
+      replaced := false
+      for i in 0..out.len {
+        if out[i].key == k {
+          out[i].value = v
+          replaced = true
+          break
+        }
+      }
+      if !replaced {
+        #push(&out, .{ key: k, value: v })
+      }
+    }
   }
-  return parse.value<u16>(pstr) catch 0
+  return out[..]
+}
+
+fn lookup_compose_var(name: str, dotenv: []const KvPair, found: *bool) str in region {
+  for kv in dotenv {
+    if kv.key == name {
+      found.* = true
+      return kv.value
+    }
+  }
+  env_v := process.environment(name) catch {
+    found.* = false
+    return ""
+  }
+  found.* = true
+  return env_v
+}
+
+fn is_env_ident_start(c: u8) bool {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+fn is_env_ident_char(c: u8) bool {
+  return is_env_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+/// Expands Docker Compose variable interpolation (`${VAR:-default}`, `${VAR-default}`, `${VAR}`, `$VAR`, `$$`).
+pub fn interpolate_compose_vars(line: str, dotenv: []const KvPair) str in region {
+  if (strings.find_byte(line, '$') catch line.len) == line.len { return line }
+  b := strings.make_builder(line.len)
+  i: usize = 0
+  for i < line.len {
+    if line[i] != '$' {
+      strings.push_byte(&b, line[i])
+      i += 1
+      continue
+    }
+    if i + 1 >= line.len {
+      strings.push_byte(&b, '$')
+      break
+    }
+    nxt := line[i + 1]
+    if nxt == '$' {
+      strings.push_byte(&b, '$')
+      i += 2
+      continue
+    }
+    if nxt == '{' {
+      close := i + 2
+      depth: usize = 1
+      for close < line.len && depth > 0 {
+        if line[close] == '{' { depth += 1 } else if line[close] == '}' { depth -= 1 }
+        if depth > 0 { close += 1 }
+      }
+      if close >= line.len {
+        strings.push_byte(&b, '$')
+        i += 1
+        continue
+      }
+      expr := line[i + 2..close]
+      i = close + 1
+      // Split name and optional operator (`:-`, `-`, `:?`, `?`)
+      op_pos: usize = 0
+      for op_pos < expr.len && is_env_ident_char(expr[op_pos]) { op_pos += 1 }
+      vname := expr[..op_pos]
+      rest := expr[op_pos..]
+      found := false
+      val := lookup_compose_var(vname, dotenv, &found)
+      if rest.len == 0 {
+        if found { strings.push(&b, val) }
+      } else if strings.starts_with(rest, ":-") {
+        if found && val.len > 0 {
+          strings.push(&b, val)
+        } else {
+          strings.push(&b, interpolate_compose_vars(rest[2..], dotenv))
+        }
+      } else if strings.starts_with(rest, "-") {
+        if found {
+          strings.push(&b, val)
+        } else {
+          strings.push(&b, interpolate_compose_vars(rest[1..], dotenv))
+        }
+      } else if strings.starts_with(rest, ":+") {
+        if found && val.len > 0 {
+          strings.push(&b, interpolate_compose_vars(rest[2..], dotenv))
+        }
+      } else if strings.starts_with(rest, "+") {
+        if found {
+          strings.push(&b, interpolate_compose_vars(rest[1..], dotenv))
+        }
+      } else {
+        if found { strings.push(&b, val) }
+      }
+      continue
+    }
+    if is_env_ident_start(nxt) {
+      end := i + 2
+      for end < line.len && is_env_ident_char(line[end]) { end += 1 }
+      vname := line[i + 1..end]
+      found := false
+      val := lookup_compose_var(vname, dotenv, &found)
+      if found { strings.push(&b, val) }
+      i = end
+      continue
+    }
+    strings.push_byte(&b, '$')
+    i += 1
+  }
+  return strings.text(&b)
+}
+
+fn compose_unsupported_hint(key: str) str {
+  case key {
+    "build" => return "build (build image first or add `draw = \"draw.dcf\"`)"
+    "networks" => return "networks (declare `network { networks { ... } }` and workload `networks = [...]`)"
+    "restart" => return "restart (desk supervises running workloads automatically)"
+    "secrets" => return "secrets (use `desk secret set` and workload `secrets { ... }`)"
+    "entrypoint" => return "entrypoint (merge into workload `cmd = [...]`)"
+    "privileged" => return "privileged (not supported; configure least-privilege `security { ... }`)"
+    "cap_add" => return "cap_add (not supported by desk security model)"
+    "logging" => return "logging (desk captures stdout/stderr automatically; inspect with `desk logs`)"
+    "profiles" => return "profiles (use separate overlay DCF files with `extend`)"
+    "configs" => return "configs (use workload `files { ... }`)"
+    "container_name" => return "container_name (desk manages instance IDs automatically)"
+    _ => return key
+  }
+}
+
+fn compose_is_likely_http_port(port: u16) bool {
+  if port == 0 { return false }
+  // Exclude common non-HTTP database/broker/cache ports.
+  if port == 5432 || port == 3306 || port == 6379 || port == 6380 || port == 27017 ||
+    port == 9092 || port == 5672 || port == 11211 || port == 2379 || port == 4222 ||
+    port == 1433 || port == 1521 || port == 9042 || port == 5984 || port == 7687 {
+    return false
+  }
+  return true
+}
+
+fn compose_normalize_duration(raw: str, fallback: str) str {
+  s := strings.trim(strip_quotes(raw))
+  if s.len == 0 { return fallback }
+  // Accept valid DCF duration suffixes: ms, s, m, h.
+  if strings.ends_with(s, "ms") || strings.ends_with(s, "s") || strings.ends_with(s, "m") || strings.ends_with(s, "h") {
+    // Reject compound durations like 1m30s that DCF single-unit duration doesn't parse; convert simple ones.
+    num_end := s.len - 1
+    if strings.ends_with(s, "ms") { num_end = s.len - 2 }
+    if num_end > 0 {
+      n := parse.value<u64>(s[..num_end]) catch 0
+      if n > 0 { return s }
+    }
+  }
+  return fallback
+}
+
+fn compose_apply_health_test(svc: *ComposeService, tokens: []const str) in region {
+  if tokens.len == 0 { return }
+  first := tokens[0]
+  if first == "NONE" {
+    svc.health_disabled = true
+    return
+  }
+  if first == "CMD" {
+    for i in 1..tokens.len {
+      #push(&svc.health_cmd, tokens[i])
+    }
+    return
+  }
+  if first == "CMD-SHELL" {
+    #push(&svc.health_cmd, "sh")
+    #push(&svc.health_cmd, "-c")
+    if tokens.len == 2 {
+      #push(&svc.health_cmd, tokens[1])
+    } else if tokens.len > 2 {
+      jb := strings.Builder{}
+      for i in 1..tokens.len {
+        if i > 1 { strings.push_byte(&jb, ' ') }
+        strings.push(&jb, tokens[i])
+      }
+      #push(&svc.health_cmd, strings.text(&jb))
+    }
+    return
+  }
+  for t in tokens {
+    #push(&svc.health_cmd, t)
+  }
+}
+
+fn compose_add_env_if_missing(svc: *ComposeService, key: str, val: str) in region {
+  for existing in svc.env_keys[..] {
+    if existing == key { return }
+  }
+  #push(&svc.env_keys, key)
+  #push(&svc.env_vals, val)
+}
+
+fn compose_join_path(base_dir: str, rel: str) str in region {
+  if base_dir.len == 0 || base_dir == "." || strings.starts_with(rel, "/") { return rel }
+  if strings.ends_with(base_dir, "/") { return strings.format("{}{}", base_dir, rel) }
+  return strings.format("{}/{}", base_dir, rel)
 }
 
 pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
-  svcs: [..]*ComposeService
-  defer {
-    for s in svcs[..] {
+  res := import_compose_to_dcf(yaml_text, cluster_name, "")
+  return res.dcf
+}
+
+pub fn import_compose_to_dcf(yaml_text: str, cluster_name: str, base_dir: str) ComposeImportResult in region out {
+  dotenv: []KvPair
+  if base_dir.len > 0 {
+    dotenv_path := compose_join_path(base_dir, ".env")
+    if fs.exists(dotenv_path) {
+      dotenv_raw := fs.read_text(dotenv_path) catch ""
+      if dotenv_raw.len > 0 {
+        dotenv = parse_dotenv_text(dotenv_raw)
+      }
     }
   }
+
+  svcs: [..]*ComposeService
+  top_unsupported: [..]str
+  warnings: [..]str
   in_services := false
   svc_indent: usize = 0
   prop_indent: usize = 0
   cur_idx: isize = -1
   section: str = ""
+  subsection: str = ""
+  sub_indent: usize = 0
+  flow_tmp: [..]str
 
   pos: usize = 0
   for pos < yaml_text.len {
     nl := pos
     for nl < yaml_text.len && yaml_text[nl] != '\n' { nl += 1 }
-    raw := strip_inline_comment(yaml_text[pos..nl])
+    raw_no_comment := strip_inline_comment(yaml_text[pos..nl])
     pos = nl + 1
 
+    raw := interpolate_compose_vars(raw_no_comment, dotenv)
     trimmed := strings.trim(raw)
     if trimmed.len == 0 { continue }
     ind := count_indent(raw)
 
     if ind == 0 {
+      section = ""
+      subsection = ""
+      sub_indent = 0
       if trimmed == "services:" {
         in_services = true
         svc_indent = 0
         prop_indent = 0
         cur_idx = -1
-        section = ""
       } else {
         in_services = false
+        colon0 := strings.find_byte(trimmed, ':') catch trimmed.len
+        if colon0 < trimmed.len {
+          tk := strings.trim(trimmed[..colon0])
+          if tk != "version" && tk != "name" && tk != "volumes" {
+            hint := compose_unsupported_hint(tk)
+            push_unique_str(&top_unsupported, hint)
+            push_unique_str(&warnings, strings.format("top-level unsupported key: {}", hint))
+          }
+        }
       }
       continue
     }
@@ -205,20 +496,24 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
       cur_idx = #cast(isize, svcs.len - 1)
       prop_indent = 0
       section = ""
+      subsection = ""
+      sub_indent = 0
       continue
     }
     if cur_idx < 0 { continue }
     svc := svcs[#cast(usize, cur_idx)]
     if prop_indent == 0 && ind > svc_indent { prop_indent = ind }
 
-    // List item under ports / environment / volumes / command
+    // List item under ports / environment / volumes / command / depends_on / env_file / healthcheck.test
     if strings.starts_with(trimmed, "- ") {
       item := strip_quotes(trimmed[2..])
       case section {
         "ports" => {
-          p := parse_port_number(item)
+          hp: u16 = 0
+          p := parse_port_spec(item, &hp)
           if p > 0 {
             #push(&svc.ports, p)
+            #push(&svc.ports_host, hp)
             is_udp := item.len >= 4 && strings.equal_ascii_fold(item[item.len - 4..], "/udp")
             #push(&svc.ports_udp, is_udp)
           }
@@ -228,7 +523,25 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
           if eq < item.len {
             #push(&svc.env_keys, strings.trim(item[..eq]))
             #push(&svc.env_vals, strip_quotes(item[eq + 1..]))
+          } else if item.len > 0 {
+            // Bare `environment: [FOO]` inherits from .env / host env.
+            region env_scratch {
+              found := false
+              ev := lookup_compose_var(item, dotenv, &found)
+              if found {
+                in out {
+                  #push(&svc.env_keys, item)
+                  #push(&svc.env_vals, #clone(ev))
+                }
+              }
+            }
           }
+        }
+        "env_file" => {
+          if item.len > 0 { push_unique_str(&svc.env_files, item) }
+        }
+        "depends_on" => {
+          if item.len > 0 { push_unique_str(&svc.depends_on, compose_normalize_name(item)) }
         }
         "volumes" => {
           c1 := strings.find(item, ":") catch item.len
@@ -246,6 +559,11 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
         "command" => {
           #push(&svc.cmd, item)
         }
+        "healthcheck" => {
+          if subsection == "test" {
+            #push(&svc.health_cmd, item)
+          }
+        }
         _ => {}
       }
       continue
@@ -259,8 +577,42 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
 
     // Service-level keys at `ind <= prop_indent` always select or reset `section`.
     if ind <= prop_indent {
-      if k == "ports" || k == "environment" || k == "volumes" || k == "deploy" {
+      subsection = ""
+      sub_indent = 0
+      if k == "ports" || k == "environment" || k == "volumes" || k == "deploy" || k == "healthcheck" {
         section = k
+        continue
+      }
+      if k == "depends_on" {
+        if raw_val.len == 0 {
+          section = "depends_on"
+        } else if strings.starts_with(raw_val, "[") && strings.ends_with(raw_val, "]") {
+          #clear(&flow_tmp)
+          compose_parse_flow_list(raw_val, &flow_tmp)
+          for d in flow_tmp[..] {
+            push_unique_str(&svc.depends_on, compose_normalize_name(d))
+          }
+          section = ""
+        } else {
+          push_unique_str(&svc.depends_on, compose_normalize_name(v))
+          section = ""
+        }
+        continue
+      }
+      if k == "env_file" {
+        if raw_val.len == 0 {
+          section = "env_file"
+        } else if strings.starts_with(raw_val, "[") && strings.ends_with(raw_val, "]") {
+          #clear(&flow_tmp)
+          compose_parse_flow_list(raw_val, &flow_tmp)
+          for ef in flow_tmp[..] {
+            if ef.len > 0 { push_unique_str(&svc.env_files, ef) }
+          }
+          section = ""
+        } else if v.len > 0 {
+          push_unique_str(&svc.env_files, v)
+          section = ""
+        }
         continue
       }
       if k == "command" {
@@ -277,33 +629,161 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
         }
         continue
       }
-      if k == "image" && v.len > 0 {
-        svc.image = v
-      } else if k == "working_dir" && v.len > 0 {
-        svc.workdir = v
+      if k == "image" {
+        if v.len > 0 { svc.image = v }
+        section = ""
+        continue
       }
-      section = ""
+      if k == "working_dir" {
+        if v.len > 0 { svc.workdir = v }
+        section = ""
+        continue
+      }
+      // Any other service-level key is explicitly surfaced as unsupported (never silently dropped).
+      hint := compose_unsupported_hint(k)
+      push_unique_str(&svc.unsupported, hint)
+      push_unique_str(&warnings, strings.format("service '{}': unsupported key {}", svc.name, hint))
+      section = "unsupported"
       continue
     }
 
     // Nested mapping key inside a section (`ind > prop_indent`).
-    if section == "deploy" && k == "replicas" && v.len > 0 {
-      svc.replicas = parse.value<u32>(v) catch 1
+    if section == "unsupported" {
+      continue
+    } else if section == "deploy" {
+      if k == "replicas" && v.len > 0 {
+        svc.replicas = parse.value<u32>(v) catch 1
+      } else {
+        hint := strings.format("deploy.{}", k)
+        push_unique_str(&svc.unsupported, hint)
+        push_unique_str(&warnings, strings.format("service '{}': unsupported key {}", svc.name, hint))
+      }
     } else if section == "environment" {
       #push(&svc.env_keys, strip_quotes(k))
       #push(&svc.env_vals, v)
+    } else if section == "depends_on" {
+      if sub_indent == 0 { sub_indent = ind }
+      if ind <= sub_indent {
+        push_unique_str(&svc.depends_on, compose_normalize_name(k))
+      }
+    } else if section == "healthcheck" {
+      if k == "test" {
+        if raw_val.len == 0 {
+          subsection = "test"
+        } else if strings.starts_with(raw_val, "[") && strings.ends_with(raw_val, "]") {
+          #clear(&flow_tmp)
+          compose_parse_flow_list(raw_val, &flow_tmp)
+          compose_apply_health_test(svc, flow_tmp[..])
+          subsection = ""
+        } else if v.len > 0 {
+          sh_toks: [2]str = ["CMD-SHELL", v]
+          compose_apply_health_test(svc, sh_toks[..])
+          subsection = ""
+        }
+      } else if k == "interval" && v.len > 0 {
+        svc.health_interval = compose_normalize_duration(v, "5s")
+        subsection = ""
+      } else if k == "timeout" && v.len > 0 {
+        svc.health_timeout = compose_normalize_duration(v, "2s")
+        subsection = ""
+      } else if k == "retries" && v.len > 0 {
+        r := parse.value<u32>(v) catch 3
+        if r == 0 { r = 1 }
+        svc.health_retries = r
+        subsection = ""
+      } else if k == "disable" {
+        if strings.equal_ascii_fold(v, "true") { svc.health_disabled = true }
+        subsection = ""
+      } else {
+        hint := strings.format("healthcheck.{}", k)
+        push_unique_str(&svc.unsupported, hint)
+        push_unique_str(&warnings, strings.format("service '{}': unsupported key {}", svc.name, hint))
+        subsection = ""
+      }
+    }
+  }
+
+  // Post-process block-list `healthcheck.test` tokens (strip leading CMD / CMD-SHELL / NONE).
+  for i in 0..svcs.len {
+    s := svcs[i]
+    if s.health_cmd.len > 0 && (s.health_cmd[0] == "CMD" || s.health_cmd[0] == "CMD-SHELL" || s.health_cmd[0] == "NONE") {
+      orig := #take(&s.health_cmd)
+      compose_apply_health_test(s, orig[..])
+    }
+  }
+
+  // Load `env_file` entries in reverse order so later files override earlier ones
+  // (explicit `environment:` still takes highest precedence).
+  for i in 0..svcs.len {
+    s := svcs[i]
+    ei := s.env_files.len
+    for ei > 0 {
+      ei -= 1
+      ef := s.env_files[ei]
+      region ef_scratch {
+        if !compose_env_file_is_safe(ef) {
+          in out {
+            note := strings.format("env_file '{}' refused (must be a relative path inside the compose directory)", ef)
+            push_unique_str(&s.unsupported, note)
+            push_unique_str(&warnings, strings.format("service '{}': {}", s.name, note))
+          }
+          continue
+        }
+        ef_path := compose_join_path(base_dir, ef)
+        if !fs.exists(ef_path) {
+          in out {
+            note := strings.format("env_file '{}' not found during import", ef)
+            push_unique_str(&s.unsupported, note)
+            push_unique_str(&warnings, strings.format("service '{}': {}", s.name, note))
+          }
+          continue
+        }
+        ef_raw := fs.read_text_bounded(ef_path, 1024 * 1024) catch ""
+        pairs := parse_dotenv_text(ef_raw)
+        for kv in pairs {
+          in out {
+            compose_add_env_if_missing(s, #clone(kv.key), #clone(kv.value))
+          }
+        }
+      }
+    }
+  }
+
+  // Map the first published HTTP-like TCP port to `ingress = localhost` + `network.ingress_port`.
+  cluster_ingress_port: u16 = 8080
+  ingress_mapped := false
+  for i in 0..svcs.len {
+    if ingress_mapped { break }
+    s := svcs[i]
+    for pi in 0..s.ports.len {
+      if s.ports_udp[pi] { continue }
+      hp := s.ports_host[pi]
+      cp := s.ports[pi]
+      if hp > 0 && compose_is_likely_http_port(cp) && compose_is_likely_http_port(hp) {
+        cluster_ingress_port = hp
+        s.ingress_host = "localhost"
+        s.ingress_port = cp
+        ingress_mapped = true
+        break
+      }
     }
   }
 
   b := strings.Builder{}
   strings.push(&b, "//@schema $desk/cluster\n")
   strings.push(&b, "// Generated by `desk import` from Docker Compose\n")
-  strings.push_format(&b, "name = {}\nprovider = local\n\nnetwork {{\n  ingress_port = 8080\n}}\n\nworkloads = [\n", dcf_quote_str(cluster_name))
+  for tu in top_unsupported[..] {
+    strings.push_format(&b, "// desk import: unsupported top-level {}\n", compose_sanitize_comment(tu))
+  }
+  strings.push_format(&b, "name = {}\nprovider = local\n\nnetwork {{\n  ingress_port = {}\n}}\n\nworkloads = [\n", dcf_quote_str(cluster_name), cluster_ingress_port)
   for i in 0..svcs.len {
     s := svcs[i]
     img := s.image
     if img.len == 0 { img = strings.format("localhost/{}:latest", s.name) }
     strings.push(&b, "  {\n")
+    for u in s.unsupported[..] {
+      strings.push_format(&b, "    // desk import: unsupported {}\n", compose_sanitize_comment(u))
+    }
     strings.push_format(&b, "    name = {}\n", dcf_quote_str(s.name))
     strings.push(&b, "    namespace = default\n")
     strings.push(&b, "    runtime = oci\n")
@@ -320,6 +800,14 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
       }
       strings.push(&b, "]\n")
     }
+    if s.depends_on.len > 0 {
+      strings.push(&b, "    depends_on = [")
+      for di in 0..s.depends_on.len {
+        if di > 0 { strings.push(&b, ", ") }
+        strings.push(&b, dcf_quote_str(s.depends_on[di]))
+      }
+      strings.push(&b, "]\n")
+    }
     if s.ports.len > 0 {
       strings.push(&b, "    ports {\n")
       for pi in 0..s.ports.len {
@@ -328,6 +816,40 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
         } else {
           strings.push_format(&b, "      p{} = {}\n", pi, s.ports[pi])
         }
+      }
+      strings.push(&b, "    }\n")
+    }
+    if s.ingress_host.len > 0 {
+      first_tcp: u16 = 0
+      for pi in 0..s.ports.len {
+        if !s.ports_udp[pi] {
+          first_tcp = s.ports[pi]
+          break
+        }
+      }
+      if s.ingress_port == 0 || s.ingress_port == first_tcp {
+        strings.push_format(&b, "    ingress = {}\n", s.ingress_host)
+      } else {
+        strings.push_format(&b, "    ingress {{ host = {}, port = {} }}\n", s.ingress_host, s.ingress_port)
+      }
+    }
+    if !s.health_disabled && s.health_cmd.len > 0 {
+      strings.push(&b, "    health {\n")
+      strings.push(&b, "      kind = exec\n")
+      strings.push(&b, "      cmd = [")
+      for hi in 0..s.health_cmd.len {
+        if hi > 0 { strings.push(&b, ", ") }
+        strings.push(&b, dcf_quote_str(s.health_cmd[hi]))
+      }
+      strings.push(&b, "]\n")
+      if s.health_interval.len > 0 {
+        strings.push_format(&b, "      interval = {}\n", s.health_interval)
+      }
+      if s.health_timeout.len > 0 {
+        strings.push_format(&b, "      timeout = {}\n", s.health_timeout)
+      }
+      if s.health_retries > 0 {
+        strings.push_format(&b, "      unhealthy_after = {}\n", s.health_retries)
       }
       strings.push(&b, "    }\n")
     }
@@ -367,7 +889,37 @@ pub fn convert_compose_to_dcf(yaml_text: str, cluster_name: str) str in region {
     strings.push(&b, "  }\n")
   }
   strings.push(&b, "]\n")
+  return .{
+    dcf: strings.text(&b),
+    warnings: warnings[..],
+    services_count: svcs.len,
+  }
+}
+
+fn compose_sanitize_comment(s: str) str in region {
+  b := strings.make_builder(s.len)
+  for c in s {
+    if c == '\n' || c == '\r' {
+      strings.push_byte(&b, ' ')
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
   return strings.text(&b)
+}
+
+fn compose_env_file_is_safe(rel: str) bool {
+  if rel.len == 0 || rel[0] == '/' || rel[0] == '\\' { return false }
+  if rel.len >= 2 && rel[1] == ':' { return false }
+  i: usize = 0
+  for i < rel.len {
+    start := i
+    for i < rel.len && rel[i] != '/' && rel[i] != '\\' { i += 1 }
+    seg := rel[start..i]
+    if seg == ".." { return false }
+    if i < rel.len { i += 1 }
+  }
+  return true
 }
 
 fn compose_key_needs_quote(k: str) bool {

@@ -13,12 +13,35 @@ pub struct ContextEntry {
   name: str,
   server: str,
   token: str,
+  token_env: str,
   state_path: str,
+  cacert: str,
+}
+
+pub const DevServerHintFile: str = ".desk/dev-server.dcf"
+
+pub struct DevServerHint {
+  found: bool,
+  path: str,
+  server: str,
+  token: str,
+  pid: i64,
 }
 
 pub struct ContextConfig {
   current: str,
   contexts: []ContextEntry,
+}
+
+pub const ProjectLinkFile: str = ".desk.dcf"
+
+pub struct ProjectLink {
+  found: bool,
+  path: str,
+  context: str,
+  server: str,
+  namespace: str,
+  state_path: str,
 }
 
 const DcfHexDigits: str = "0123456789abcdef"
@@ -66,6 +89,44 @@ pub fn is_valid_context_name(name: str) bool {
   return true
 }
 
+/// True when `name` is a valid POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_env_var_name(name: str) bool {
+  if name.len == 0 || name.len > 128 { return false }
+  c0 := name[0]
+  if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false }
+  for i in 1..name.len {
+    c := name[i]
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { continue }
+    return false
+  }
+  return true
+}
+
+/// Derives a clean default context name from a server URL (e.g. `https://desk.example.com` -> `desk.example.com`).
+pub fn derive_context_name_from_url(raw_url: str) str in region {
+  s := strings.trim(raw_url)
+  if strings.starts_with(s, "https://") {
+    s = s[8..]
+  } else if strings.starts_with(s, "http://") {
+    s = s[7..]
+  }
+  slash := strings.find_byte(s, '/') catch s.len
+  s = s[..slash]
+  if s.len == 0 { return "remote" }
+  b := strings.make_builder(s.len)
+  for c in s {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+      strings.push_byte(&b, c)
+    } else if c == ':' {
+      strings.push_byte(&b, '-')
+    }
+  }
+  out := strings.text(&b)
+  if out.len == 0 { return "remote" }
+  if out.len > 64 { return out[..64] }
+  return out
+}
+
 pub fn default_config_path() str in region {
   env_path := process.environment_or("DESK_CONFIG", "")
   if env_path.len > 0 { return env_path }
@@ -97,7 +158,9 @@ pub fn load_context_config_strict(path: str) ContextConfig!io.IoErr in region {
           name: child.key,
           server: val_str(dcf.get(child, "server"), ""),
           token: val_str(dcf.get(child, "token"), ""),
+          token_env: val_str(dcf.get(child, "token_env"), ""),
           state_path: val_str(dcf.get(child, "state"), ""),
+          cacert: val_str(dcf.get(child, "cacert"), ""),
         })
       }
       child = child.next
@@ -143,11 +206,16 @@ pub fn save_context_config(path: str, cfg: *const ContextConfig) !io.IoErr in re
     if c.server.len > 0 {
       strings.push_format(&b, "    server = \"{}\"\n", dcf_escape_str(c.server))
     }
-    if c.token.len > 0 {
+    if c.token_env.len > 0 {
+      strings.push_format(&b, "    token_env = \"{}\"\n", dcf_escape_str(c.token_env))
+    } else if c.token.len > 0 {
       strings.push_format(&b, "    token = \"{}\"\n", dcf_escape_str(c.token))
     }
     if c.state_path.len > 0 {
       strings.push_format(&b, "    state = \"{}\"\n", dcf_escape_str(c.state_path))
+    }
+    if c.cacert.len > 0 {
+      strings.push_format(&b, "    cacert = \"{}\"\n", dcf_escape_str(c.cacert))
     }
     strings.push(&b, "  }\n")
   }
@@ -192,4 +260,164 @@ pub fn active_context(cfg: *const ContextConfig) *const ContextEntry {
     if cfg.contexts[i].name == cfg.current { return &cfg.contexts[i] }
   }
   return nil
+}
+
+pub fn find_context(cfg: *const ContextConfig, name: str) *const ContextEntry {
+  if name.len == 0 { return nil }
+  for i in 0..cfg.contexts.len {
+    if cfg.contexts[i].name == name { return &cfg.contexts[i] }
+  }
+  return nil
+}
+
+fn normalize_server_url_cmp(url: str) str {
+  t := strings.trim(url)
+  for t.len > 0 && t[t.len - 1] == '/' {
+    t = t[..t.len - 1]
+  }
+  return t
+}
+
+pub fn find_context_by_server(cfg: *const ContextConfig, server_url: str) *const ContextEntry {
+  want := normalize_server_url_cmp(server_url)
+  if want.len == 0 { return nil }
+  for i in 0..cfg.contexts.len {
+    if normalize_server_url_cmp(cfg.contexts[i].server) == want { return &cfg.contexts[i] }
+  }
+  return nil
+}
+
+/// Resolves the runtime bearer token for `ctx`: dynamically reads `token_env` from the process
+/// environment when configured (never persisted to disk), otherwise returns `ctx.token`.
+pub fn resolve_context_token(ctx: *const ContextEntry) str in region {
+  if ctx == nil { return "" }
+  if ctx.token_env.len > 0 { return kit.trim_ascii(process.environment_or(ctx.token_env, "")) }
+  return ctx.token
+}
+
+pub fn remove_context(cfg: *ContextConfig, name: str) bool in region {
+  list: [..]ContextEntry
+  removed := false
+  for c in cfg.contexts {
+    if c.name == name {
+      removed = true
+    } else {
+      #push(&list, c)
+    }
+  }
+  if !removed { return false }
+  cfg.contexts = list[..]
+  if cfg.current == name {
+    cfg.current = ""
+  }
+  return true
+}
+
+pub fn unset_active_context(cfg: *ContextConfig) {
+  cfg.current = ""
+}
+
+/// Loads a `.desk.dcf` project link file from `path`. Tokens are intentionally never read.
+pub fn load_project_link(path: str) ProjectLink in region {
+  if path.len == 0 || !fs.exists(path) { return .{} }
+  src := fs.read_text(path) catch { return .{} }
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(src, &problem) catch { return .{} }
+  ns := val_str(dcf.get(root, "namespace"), "")
+  if ns.len == 0 { ns = val_str(dcf.get(root, "ns"), "") }
+  return .{
+    found: true,
+    path: path,
+    context: val_str(dcf.get(root, "context"), ""),
+    server: val_str(dcf.get(root, "server"), ""),
+    namespace: ns,
+    state_path: val_str(dcf.get(root, "state"), ""),
+  }
+}
+
+/// Walks upward from `start_dir` (or CWD when empty) looking for `.desk.dcf`.
+pub fn discover_project_link(start_dir: str) ProjectLink in region {
+  found_path := kit.find_upward(start_dir, ProjectLinkFile)
+  if found_path.len == 0 { return .{} }
+  return load_project_link(found_path)
+}
+
+/// Writes a committable `.desk.dcf` project link file. Never persists tokens or credentials.
+pub fn save_project_link(path: str, link: *const ProjectLink) !io.IoErr in region {
+  if path.len == 0 { fail .InvalidInput }
+  b := strings.Builder{}
+  strings.push(&b, "// Desk project link (safe to commit; never stores tokens)\n")
+  if link.context.len > 0 {
+    strings.push_format(&b, "context = \"{}\"\n", dcf_escape_str(link.context))
+  }
+  if link.server.len > 0 {
+    strings.push_format(&b, "server = \"{}\"\n", dcf_escape_str(link.server))
+  }
+  if link.namespace.len > 0 {
+    strings.push_format(&b, "namespace = \"{}\"\n", dcf_escape_str(link.namespace))
+  }
+  if link.state_path.len > 0 {
+    strings.push_format(&b, "state = \"{}\"\n", dcf_escape_str(link.state_path))
+  }
+  try fs.write_text(path, strings.text(&b))
+}
+
+/// Writes a mode-0600 local dev-server hint file (e.g. `.desk/dev-server.dcf`) so
+/// local CLI commands automatically talk to a running `desk server --dev` instance.
+pub fn save_dev_server_hint(path: str, server: str, token: str, pid: i64) !io.IoErr in region {
+  if path.len == 0 || server.len == 0 { fail .InvalidInput }
+  dir := parent_dir_of(path)
+  if dir.len > 0 && dir != "." {
+    try fs.make_directory_all(dir)
+  }
+  b := strings.Builder{}
+  strings.push(&b, "// Auto-generated by `desk server --dev` (mode 0600; removed on exit)\n")
+  strings.push_format(&b, "server = \"{}\"\n", dcf_escape_str(server))
+  if token.len > 0 {
+    strings.push_format(&b, "token = \"{}\"\n", dcf_escape_str(token))
+  }
+  if pid > 0 {
+    strings.push_format(&b, "pid = {}\n", pid)
+  }
+  nonce := kit.random_hex(4) catch strings.format("{}", time.monotonic_now().nanoseconds)
+  tmp_path := strings.format("{}.tmp-{}-{}", path, pid, nonce)
+  f := try fs.create_private(tmp_path)
+  errdefer {
+    fs.close(&f)
+    fs.remove(tmp_path) catch {}
+  }
+  try fs.set_permissions(&f, 0o600)
+  try io.write_str(fs.writer(&f), strings.text(&b))
+  try fs.sync(&f)
+  fs.close(&f)
+  try fs.rename(tmp_path, path)
+}
+
+/// Parses a dev-server hint file at `path`. Returns `.found = false` when missing,
+/// invalid, or the recorded `pid` is no longer alive.
+pub fn load_dev_server_hint(path: str) DevServerHint in region {
+  if path.len == 0 || !fs.exists(path) { return .{} }
+  src := fs.read_text_bounded(path, 64 * 1024) catch { return .{} }
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(src, &problem) catch { return .{} }
+  srv := val_str(dcf.get(root, "server"), "")
+  if srv.len == 0 { return .{} }
+  pid := #cast(i64, val_u64(dcf.get(root, "pid"), 0))
+  if pid > 0 && !pid_is_alive(pid) { return .{} }
+  return .{
+    found: true,
+    path: path,
+    server: srv,
+    token: val_str(dcf.get(root, "token"), ""),
+    pid: pid,
+  }
+}
+
+/// Walks upward from `start_dir` (or CWD when empty) looking for a live `.desk/dev-server.dcf`.
+pub fn discover_dev_server_hint(start_dir: str) DevServerHint in region {
+  found_path := kit.find_upward(start_dir, DevServerHintFile)
+  if found_path.len == 0 { return .{} }
+  return load_dev_server_hint(found_path)
 }

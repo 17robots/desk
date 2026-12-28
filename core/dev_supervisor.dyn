@@ -10,6 +10,8 @@ use "std/sync"
 use "core/sync/atomic"
 use "std/terminal"
 use "std/time"
+use dcf "../deps/dcf"
+use kit "../deps/kit"
 
 struct DevSupervisorCtx {
   cluster: *const ClusterSpec,
@@ -119,127 +121,162 @@ fn fingerprint_draw_recipes(cluster: *const ClusterSpec, manifest_path: str) str
   return short_hash(strings.bytes(&b))
 }
 
-fn extract_quoted_field_value(line: str, key: str) str {
-  t := strings.trim(line)
-  if !strings.starts_with(t, key) { return "" }
-  rest := strings.trim(t[key.len..])
-  if rest.len == 0 || rest[0] != '=' { return "" }
-  val := strings.trim(rest[1..])
-  if val.len >= 2 && val[0] == '"' {
-    end: usize = 1
-    for end < val.len && val[end] != '"' { end += 1 }
-    if end > 1 && end < val.len { return val[1..end] }
-  }
-  return ""
+pub struct BootstrapTargets {
+  ok: bool,
+  error: str,
+  infra_path: str,
+  draw_paths: []str,
 }
 
 fn is_safe_bootstrap_path(p: str) bool {
-  if p.len == 0 || p[0] == '-' || path_has_control(p) || path_has_parent_traversal(p) {
+  if p.len == 0 || p[0] == '-' || path_has_control(p) { return false }
+  base := basename_of(p)
+  if base.len == 0 || base[0] == '-' { return false }
+  return true
+}
+
+fn bootstrap_permissive_loader_fn(_user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+  base_dir := dir_of(base_path)
+  resolved := join_path(base_dir, import_path)
+  if fs.exists(resolved) {
+    raw := fs.read_text_bounded(resolved, MaxManifestFileBytes) catch ""
+    if raw.len > 0 { return .{ ok: true, source: raw, resolved_path: resolved } }
+  }
+  // Generated files (e.g. `./generated/infra_env.dcf`, `./generated/image.dcf`) may not exist
+  // until bootstrap runs; return an empty table so DCF parsing still extracts `infra` and `draw`.
+  return .{ ok: true, source: "", resolved_path: resolved }
+}
+
+fn bootstrap_push_unique(list: *[..]str, p: str) in region {
+  for ex in list[..] {
+    if ex == p { return }
+  }
+  #push(list, p)
+}
+
+/// Parses `source` via `deps/dcf` (tolerating not-yet-generated `use` imports) and extracts
+/// top-level `infra` and every workload's `draw` recipe path (quoted or unquoted, including `../`).
+pub fn extract_bootstrap_targets(source: str, manifest_path: str) BootstrapTargets in region {
+  base_dir := dir_of(manifest_path)
+  loader := dcf.SchemaLoader{ load: bootstrap_permissive_loader_fn, user: nil }
+  problem: dcf.Problem
+  root := dcf.parse_tree_unresolved_with_loader(source, manifest_path, &loader, &problem) catch {
+    return .{ ok: false, error: dcf.describe(&problem) }
+  }
+
+  infra_path: str = ""
+  iv := strings.trim(val_str(dcf.get(root, "infra"), ""))
+  if iv.len > 0 {
+    if !is_safe_bootstrap_path(iv) {
+      return .{ ok: false, error: strings.format("unsafe infra path '{}' (leading '-' or control characters rejected)", printable_name(iv)) }
+    }
+    infra_path = join_path(base_dir, iv)
+  }
+
+  draw_paths: [..]str
+  wls := dcf.get(root, "workloads")
+  if wls != nil && (dcf.kind(wls) == .Table || dcf.kind(wls) == .List) {
+    child := wls.first
+    for child != nil {
+      if dcf.kind(child) == .Table {
+        dv := strings.trim(val_str(dcf.get(child, "draw"), ""))
+        if dv.len > 0 {
+          if !is_safe_bootstrap_path(dv) {
+            return .{ ok: false, error: strings.format("unsafe draw path '{}' (leading '-' or control characters rejected)", printable_name(dv)) }
+          }
+          bootstrap_push_unique(&draw_paths, join_path(base_dir, dv))
+        }
+      }
+      child = child.next
+    }
+  }
+
+  return .{
+    ok: true,
+    infra_path: infra_path,
+    draw_paths: draw_paths[..],
+  }
+}
+
+fn run_streaming_tool(bin: str, argv: []const str, work_dir: str, label: str) bool in region {
+  child := process.spawn(bin, argv, .{
+    environment: inherit_base_env(),
+    directory: work_dir,
+    group: false,
+  }) catch {
+    console.eprintln("desk: failed to invoke `{}`", label)
+    return false
+  }
+  ex := process.wait(child, false) catch {
+    console.eprintln("desk: failed waiting for `{}`", label)
+    return false
+  }
+  if !ex.finished || ex.code != 0 {
+    console.eprintln("desk: `{}` failed (exit {})", label, ex.code)
     return false
   }
   return true
 }
 
-// Pre-bootstraps `infra = "..."` (via `dam apply`) and `draw = "..."` (via `draw build`)
-// BEFORE parsing `cluster.dcf`, eliminating chicken-and-egg failures when `cluster.dcf`
-// imports `./generated/image.dcf` or `./generated/infra_env.dcf` via `use`.
-pub fn pre_bootstrap_cluster_file(manifest_path: str, run_infra: bool, run_draw: bool) bool in region {
+// Pre-bootstraps `infra = ...` (via `dam apply --yes`) and `draw = ...` (via `draw build`)
+// BEFORE full schema resolution of `cluster.dcf`, eliminating chicken-and-egg failures when
+// `cluster.dcf` imports `./generated/image.dcf` or `./generated/infra_env.dcf` via `use`.
+// When `dry_run` is true, prints the planned bootstrap commands without executing them.
+pub fn pre_bootstrap_cluster_file_opts(manifest_path: str, run_infra: bool, run_draw: bool, dry_run: bool) bool in region {
   if !run_infra && !run_draw { return true }
   raw := fs.read_text(manifest_path) catch { return true }
-  base_dir := dir_of(manifest_path)
 
-  infra_path: str = ""
-  draw_paths: [..]str
-  pos: usize = 0
-  for pos < raw.len {
-    nl := pos
-    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
-    line := raw[pos..nl]
-    pos = nl + 1
-    iv := extract_quoted_field_value(line, "infra")
-    if iv.len > 0 && infra_path.len == 0 {
-      if !is_safe_bootstrap_path(iv) {
-        region scratch {
-          console.eprintln("desk: unsafe infra path '{}' (leading '-' or '..' rejected)", printable_name(iv))
-        }
+  targets := extract_bootstrap_targets(raw, manifest_path)
+  if !targets.ok {
+    console.eprintln("desk: bootstrap parse failed for '{}': {}", manifest_path, targets.error)
+    return false
+  }
+
+  if run_infra && targets.infra_path.len > 0 {
+    if dry_run {
+      kit.print_stage("dry-run", strings.format("would run `dam apply --yes {}`", targets.infra_path))
+    } else {
+      dam_bin := process.find_executable("dam") catch ""
+      if dam_bin.len == 0 {
+        console.eprintln("desk: bootstrap needs `dam` in PATH for infra '{}'", targets.infra_path)
         return false
       }
-      infra_path = join_path(base_dir, iv)
-    }
-    dv := extract_quoted_field_value(line, "draw")
-    if dv.len > 0 {
-      if !is_safe_bootstrap_path(dv) {
-        region scratch {
-          console.eprintln("desk: unsafe draw path '{}' (leading '-' or '..' rejected)", printable_name(dv))
-        }
-        return false
-      }
-      resolved := join_path(base_dir, dv)
-      dup := false
-      for ex in draw_paths[..] {
-        if ex == resolved {
-          dup = true
-          break
-        }
-      }
-      if !dup { #push(&draw_paths, resolved) }
+      kit.print_stage("infra", strings.format("dam apply --yes {}", targets.infra_path))
+      dargs: [4]str = [dam_bin, "apply", "--yes", targets.infra_path]
+      label := strings.format("dam apply --yes {}", targets.infra_path)
+      if !run_streaming_tool(dam_bin, dargs[..], "", label) { return false }
     }
   }
 
-  if run_infra && infra_path.len > 0 {
-    dam_bin := process.find_executable("dam") catch ""
-    if dam_bin.len == 0 {
-      console.eprintln("desk: bootstrap needs `dam` in PATH for infra '{}'", infra_path)
-      return false
+  if run_draw && targets.draw_paths.len > 0 {
+    draw_bin := ""
+    if !dry_run {
+      draw_bin = process.find_executable("draw") catch ""
+      if draw_bin.len == 0 {
+        console.eprintln("desk: bootstrap needs `draw` in PATH for recipe(s)")
+        return false
+      }
     }
-    console.println("desk: bootstrapping infra via `dam apply {}`...", infra_path)
-    dargs: [3]str = [dam_bin, "apply", infra_path]
-    cap := process.capture_text(
-      dam_bin,
-      dargs[..],
-      .{ environment: inherit_base_env(), group: true },
-      .{ timeout: 600 * time.Second, output_limit: 1 * (1024 * 1024), error_limit: 256 * 1024 },
-    ) catch {
-      console.eprintln("desk: failed to invoke `dam apply {}`", infra_path)
-      return false
-    }
-    if cap.output.len > 0 { console.print("{}", cap.output) }
-    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-      console.eprintln("desk: `dam apply {}` failed: {}", infra_path, strings.trim(cap.errors))
-      return false
-    }
-  }
-
-  if run_draw && draw_paths.len > 0 {
-    draw_bin := process.find_executable("draw") catch ""
-    if draw_bin.len == 0 {
-      console.eprintln("desk: bootstrap needs `draw` in PATH for recipe(s)")
-      return false
-    }
-    for rpath in draw_paths[..] {
+    for rpath in targets.draw_paths {
       region scratch {
         rdir := dir_of(rpath)
         rfile := basename_of(rpath)
-        console.println("desk: bootstrapping image via `draw build {}`...", rpath)
+        if dry_run {
+          kit.print_stage("dry-run", strings.format("would run `draw build {}` (in {})", rfile, rdir))
+          continue
+        }
+        kit.print_stage("build", strings.format("draw build {}", rpath))
         bargs: [3]str = [draw_bin, "build", rfile]
-        cap := process.capture_text(
-          draw_bin,
-          bargs[..],
-          .{ environment: inherit_base_env(), directory: rdir, group: true },
-          .{ timeout: 600 * time.Second, output_limit: 1 * (1024 * 1024), error_limit: 512 * 1024 },
-        ) catch {
-          console.eprintln("desk: failed to invoke `draw build {}`", rpath)
-          return false
-        }
-        if cap.output.len > 0 { console.print("{}", cap.output) }
-        if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-          console.eprintln("desk: `draw build {}` failed: {}", rpath, strings.trim(cap.errors))
-          return false
-        }
+        label := strings.format("draw build {}", rpath)
+        if !run_streaming_tool(draw_bin, bargs[..], rdir, label) { return false }
       }
     }
   }
   return true
+}
+
+pub fn pre_bootstrap_cluster_file(manifest_path: str, run_infra: bool, run_draw: bool) bool in region {
+  return pre_bootstrap_cluster_file_opts(manifest_path, run_infra, run_draw, false)
 }
 
 // Runs `draw build` for every unique `workloads[].draw` recipe declared in the cluster.
@@ -255,24 +292,10 @@ pub fn build_cluster_draw_recipes(cluster: *const ClusterSpec, manifest_path: st
     region scratch {
       rdir := dir_of(rpath)
       rfile := basename_of(rpath)
+      kit.print_stage("build", strings.format("draw build {}", rpath))
       dargs: [3]str = [draw_bin, "build", rfile]
-      cap := process.capture_text(
-        draw_bin,
-        dargs[..],
-        .{ environment: inherit_base_env(), directory: rdir, group: true },
-        .{ timeout: 600 * time.Second, output_limit: 1 * (1024 * 1024), error_limit: 512 * 1024 },
-      ) catch {
-        console.eprintln("desk: failed to invoke `draw build {}`", rpath)
-        return false
-      }
-      if cap.output.len > 0 { console.print("{}", cap.output) }
-      if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-        err := strings.trim(cap.errors)
-        if err.len > 0 {
-          console.eprintln("desk: `draw build {}` failed: {}", rpath, err)
-        }
-        return false
-      }
+      label := strings.format("draw build {}", rpath)
+      if !run_streaming_tool(draw_bin, dargs[..], rdir, label) { return false }
     }
   }
   return true

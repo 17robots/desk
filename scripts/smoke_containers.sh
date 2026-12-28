@@ -201,7 +201,7 @@ PATH="$FAKE_BIN:$TRAP_BIN:$PATH" start_agent "$W_DB" "$TMP_DIR/agent.log" --serv
 wait_for 4 out_has 'fake-worker.*status=ready' "$DESK" nodes --server "$SRV_URL" --token "$TOKEN" || fail "fake-worker not ready"
 wstatus() { "$DESK" status --state "$W_DB"; }
 remote_down() {
-  "$DESK" down --server "$SRV_URL" --token "$TOKEN" >/dev/null
+  "$DESK" down --yes --server "$SRV_URL" --token "$TOKEN" >/dev/null
   wait_for 6 out_has 'No managed instances.' wstatus || fail "the agent did not stop its replicas"
 }
 

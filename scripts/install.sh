@@ -49,7 +49,12 @@ kit_hex() { od -An -tx1 -v | tr -d ' \n'; }
 # A key id as minisign shows it: the 8 bytes little-endian, upper-case hex.
 kit_display_id() { awk '{ s = ""; for (i = length($0) - 1; i >= 1; i -= 2) s = s substr($0, i, 2); print toupper(s) }'; }
 
-kit_names_release() { printf '%s\n' "$1" | tr '\t' '\n' | grep -qxF "release:$2"; }
+kit_names_release() {
+  case "$(printf '\t%s\t' "$1")" in
+    *$'\t'"release:$2"$'\t'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 kit_openssl3() {
   case "$(openssl version 2>/dev/null)" in
@@ -71,7 +76,11 @@ kit_verify_signature() {
           echo "SHA256SUMS.txt.minisig is not for $release (trusted comment: $comment)" >&2
           return 1
         fi
-        KIT_SIGNED_BY="$(printf '%s' "$key" | openssl base64 -d -A 2>/dev/null | head -c 10 | tail -c 8 | kit_hex | kit_display_id)"
+        if printf '%s' "$key" | openssl base64 -d -A > "$work/key.raw" 2>/dev/null; then
+          KIT_SIGNED_BY="$(head -c 10 "$work/key.raw" | tail -c 8 | kit_hex | kit_display_id)"
+        else
+          KIT_SIGNED_BY=""
+        fi
         KIT_SIGNED_BY="${KIT_SIGNED_BY:-$key} (minisign)"
         return 0
       fi
@@ -193,7 +202,8 @@ main() {
   esac
 
   if [ "$VERSION" = "latest" ]; then
-    TAG="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')"
+    LATEST_JSON="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest")"
+    TAG="$(printf '%s\n' "$LATEST_JSON" | awk 'match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"/) { s = substr($0, RSTART, RLENGTH); sub(/^.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s); print s; exit }')"
   else
     TAG="v${VERSION#v}"
   fi
@@ -218,7 +228,7 @@ main() {
 
   TMP="$(mktemp -d)"
   STAGE=""
-  trap 'rm -rf "$TMP"; [ -n "$STAGE" ] && rm -f "$STAGE"' EXIT
+  trap 'rm -rf "$TMP"; if [ -n "$STAGE" ]; then rm -f "$STAGE"; fi' EXIT
   echo "Downloading desk $TAG ($LABEL)..."
   curl -fsSL --proto '=https' --tlsv1.2 "$BASE/$ASSET" -o "$TMP/$ASSET"
   kit_verify_release "$TMP" "$BASE" "$REPO" "$TAG" "$EFFECTIVE_MIN" "$ASSET"
@@ -244,7 +254,8 @@ main() {
     esac
   done <<< "$TAR_VERB"
   TAR_EXTRA=""
-  if tar --help 2>&1 | grep -q -- '--no-same-owner'; then
+  TAR_HELP="$(tar --help 2>&1 || true)"
+  if printf '%s\n' "$TAR_HELP" | grep -q -- '--no-same-owner'; then
     TAR_EXTRA="--no-same-owner"
   fi
   # shellcheck disable=SC2086

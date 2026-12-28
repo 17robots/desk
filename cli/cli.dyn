@@ -1,6 +1,7 @@
 // Desk CLI entry point: command dispatch, usage text, flag helpers and
 // target/state resolution. Commands live in the other cli_*.dyn files.
 
+use json "core/encoding/json"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -12,11 +13,22 @@ use kit "../deps/kit"
 const SelfUpdateMinSigned: str = "0.27.1"
 
 const DefaultStatePath: str = ".desk/state.db"
+const DefaultManifestPath: str = "cluster.dcf"
 
 struct ResolvedTarget {
   server: str,
   token: str,
   state_path: str,
+  default_ns: str,
+  source: str,
+  context_name: str,
+  link_path: str,
+}
+
+struct WorkloadTarget {
+  ns: str,
+  name: str,
+  explicit_ns: bool,
 }
 
 pub fn run(args: []str) i32 in region {
@@ -47,7 +59,28 @@ pub fn run(args: []str) i32 in region {
     print_unknown_command(cmd)
     return 2
   }
-  if !validate_value_flags(cmd, rest) { return 2 }
+  if !is_known_command(cmd) {
+    print_unknown_command(cmd)
+    return 2
+  }
+  vflags := validate_command_flags(cmd, rest)
+  if !vflags.ok {
+    console.eprintln("error: {}", vflags.error)
+    return vflags.exit_code
+  }
+  explicit_ca := find_flag(rest, "--ca", "")
+  if explicit_ca.len > 0 {
+    core.set_client_ca(explicit_ca)
+  } else {
+    core.set_client_ca("")
+  }
+  // Fail fast if `--token-file` was supplied but cannot be read (never silently fall back to empty token).
+  tf_check := find_flag(rest, "--token-file", "")
+  if tf_check.len > 0 {
+    tf_ok := true
+    _ = read_secret_file(tf_check, "--token-file", &tf_ok)
+    if !tf_ok { return 2 }
+  }
   region boot(label: "desk.boot_schemas", limit: 4 * 1024 * 1024) {
     ensure_desk_schemas()
   }
@@ -56,7 +89,7 @@ pub fn run(args: []str) i32 in region {
   if cmd == "resolve" { return cmd_resolve(rest) }
   if cmd == "diff" { return cmd_diff(rest) }
   if cmd == "apply" { return cmd_apply(rest) }
-  if cmd == "status" { return cmd_status(rest) }
+  if cmd == "status" || cmd == "ps" { return cmd_status(rest) }
   if cmd == "get" { return cmd_get(rest) }
   if cmd == "describe" { return cmd_describe(rest) }
   if cmd == "exec" { return cmd_exec(rest) }
@@ -64,6 +97,11 @@ pub fn run(args: []str) i32 in region {
   if cmd == "rollout" { return cmd_rollout(rest) }
   if cmd == "ui" { return cmd_ui(rest) }
   if cmd == "context" { return cmd_context(rest) }
+  if cmd == "login" { return cmd_login(rest) }
+  if cmd == "logout" { return cmd_logout(rest) }
+  if cmd == "whoami" { return cmd_whoami(rest) }
+  if cmd == "link" { return cmd_link(rest) }
+  if cmd == "doctor" { return cmd_doctor(rest) }
   if cmd == "operator" { return cmd_operator(rest) }
   if cmd == "gitops" { return cmd_gitops(rest) }
   if cmd == "pkg" { return cmd_pkg(rest) }
@@ -75,7 +113,7 @@ pub fn run(args: []str) i32 in region {
   if cmd == "rollback" { return cmd_rollback(rest) }
   if cmd == "down" { return cmd_down(rest) }
   if cmd == "secret" { return cmd_secret(rest) }
-  if cmd == "dev" { return cmd_dev(rest) }
+  if cmd == "dev" || cmd == "up" { return cmd_dev(rest) }
   if cmd == "server" { return cmd_server(rest) }
   if cmd == "agent" { return cmd_agent(rest) }
   if cmd == "nodes" { return cmd_nodes(rest) }
@@ -101,20 +139,20 @@ pub fn run(args: []str) i32 in region {
 }
 
 // Grouped usage text printed by `desk --help` and, filtered to one command, by `desk CMD --help`.
-const usage_lines: [59]str = [
+const usage_lines: [64]str = [
   "Start:",
   "  desk init     [cluster.dcf]                                 Scaffold a starter cluster.dcf",
   "  desk import   <compose.yml|k8s.yaml|--helm CHART> [-o out]  Convert Compose, K8s YAML, or Helm chart to cluster.dcf",
-  "  desk dev      <cluster.dcf> [--port PORT] [--logs] [--interval MS]  Hot-reload, supervise, logs & local ingress",
-  "  desk validate <cluster.dcf>                                 Validate manifest against DCF schemas",
-  "  desk resolve  <cluster.dcf>                                 Print canonical resolved DCF",
-  "  desk diff     <cluster.dcf> [--exit-code] [--server URL] [--state PATH]  Show desired-vs-actual plan",
-  "  desk apply    <cluster.dcf> [--server URL --token TOK]      Reconcile locally or push to server",
+  "  desk dev|up   [cluster.dcf] [--no-logs] [--port PORT]       Hot-reload, supervise, live logs & local ingress",
+  "  desk validate [cluster.dcf]                                 Validate manifest against DCF schemas",
+  "  desk resolve  [cluster.dcf]                                 Print canonical resolved DCF",
+  "  desk diff     [cluster.dcf] [--exit-code] [--server URL]    Show field-level desired-vs-actual plan",
+  "  desk apply    [cluster.dcf] [--server URL --token TOK]      Reconcile locally or push to server",
   "",
   "Workloads:",
-  "  desk status   [--server URL --token TOK] [--state PATH]     Show revision, nodes, and instances",
+  "  desk status|ps [--server URL --token TOK] [--state PATH]    Show revision, nodes, and instances",
   "  desk get      <workloads|instances|nodes|resources|dns|events|secrets|operators|all> [--ns NS]",
-  "  desk describe <workload|node/NAME|KIND/NAME>                Inspect full spec, instances & events",
+  "  desk describe <workload|node/NAME|KIND/NAME> [--ns NS]      Inspect full spec, instances & events",
   "  desk logs     <workload> [--ns NS] [--tail N] [-f]          Read or stream (-f) workload logs",
   "  desk exec     [-it] <workload> [--ns NS] -- <cmd...>        Execute (or interactive shell) in instance",
   "  desk port-forward <workload> <local>[:<remote>]             Forward local TCP port to workload instance",
@@ -123,7 +161,7 @@ const usage_lines: [59]str = [
   "  desk rollout  status [--server URL --token TOK]             Inspect cluster rollout & auto-rollback state",
   "  desk history  [--state PATH]                                List stored cluster revisions",
   "  desk rollback [rev] [--state PATH]                          Restore previous or specified revision",
-  "  desk down     [--volumes|-v] [--server URL] [--state PATH]  Stop all managed workloads (and optional volumes)",
+  "  desk down     [--yes|-y] [--volumes|-v] [--server URL]      Stop all managed workloads (and optional volumes)",
   "  desk ui       [--once]                                      Interactive k9s-style terminal dashboard",
   "",
   "Cluster & Storage:",
@@ -145,15 +183,20 @@ const usage_lines: [59]str = [
   "Security & Fleet:",
   "  desk secret     set|get|list|rm|rewrap ...                  Manage AEAD/KMS-encrypted cluster secrets",
   "  desk token      mint <subject> [--ttl 24h] | revoke <jti>   Mint or revoke signed per-subject RBAC tokens",
-  "  desk policy     check <cluster.dcf> [--policy p.dcf] [--json] Evaluate Policy-as-Code admission guardrails",
+  "  desk policy     check [cluster.dcf] [--policy p.dcf] [--json] Evaluate Policy-as-Code admission guardrails",
   "  desk audit      [--verify] [--limit 50] [--json] [--server U] Inspect or verify tamper-evident audit chain",
   "  desk federation status|apply|rollout <fed.dcf> [cluster]    Multi-region progressive rollout & failover",
   "  desk gitops     <cluster.dcf> [--once]                      Sync cluster state from Git repo",
   "",
   "Utilities:",
-  "  desk context     list|set|use|current                       Manage cluster contexts (~/.desk/config.dcf)",
+  "  desk login       <url> [--token T|--token-env VAR|--name N] Verify & save remote cluster context (0600)",
+  "  desk logout      [name]                                     Remove saved credentials & return to local mode",
+  "  desk whoami      [--config PATH]                            Show active target, context, link & auth status",
+  "  desk link        <context-or-url> [--ns NS]                 Write committable .desk.dcf project link",
+  "  desk context     list|set|use|rm|unset|current              Manage cluster contexts (~/.desk/config.dcf)",
+  "  desk doctor      [cluster.dcf] [--json]                     Check runtime, context, server & manifest health",
   "  desk pkg         add|install|list                           Manage reusable DCF packages (desk.lock)",
-  "  desk lock        <cluster.dcf> [--out F] [--check]          Pin OCI image tags to immutable @sha256 digests",
+  "  desk lock        [cluster.dcf] [--out F] [--check]          Pin OCI image tags to immutable @sha256 digests",
   "  desk schemas     [DIR]                                      Install DCF schemas for dcf lsp",
   "  desk completions <bash|zsh|fish>                            Print shell tab-completion script",
   "  desk self-update [VERSION] [--check] [--force]              Upgrade this desk binary to the latest release",
@@ -172,15 +215,17 @@ fn print_usage() {
 }
 
 fn cmd_completions(args: []str) i32 {
-  cmds: [48]kit.CompletionCmd = [
+  cmds: [55]kit.CompletionCmd = [
     .{ name: "init", desc: "Scaffold a starter cluster.dcf" },
     .{ name: "import", desc: "Convert Compose, K8s YAML, or Helm chart to cluster.dcf" },
-    .{ name: "dev", desc: "Hot-reload, supervise, cron & local ingress" },
+    .{ name: "dev", desc: "Hot-reload, supervise, live logs & local ingress" },
+    .{ name: "up", desc: "Alias for desk dev" },
     .{ name: "validate", desc: "Validate manifest against DCF schemas" },
     .{ name: "resolve", desc: "Print canonical resolved DCF" },
-    .{ name: "diff", desc: "Show desired-vs-actual plan" },
+    .{ name: "diff", desc: "Show field-level desired-vs-actual plan" },
     .{ name: "apply", desc: "Reconcile locally or push to server" },
     .{ name: "status", desc: "Show revision, nodes, and instances" },
+    .{ name: "ps", desc: "Alias for desk status" },
     .{ name: "get", desc: "List workloads, instances, nodes, or resources" },
     .{ name: "describe", desc: "Inspect full spec, instances & events" },
     .{ name: "logs", desc: "Read or stream workload logs" },
@@ -213,7 +258,12 @@ fn cmd_completions(args: []str) i32 {
     .{ name: "audit", desc: "Inspect or verify tamper-evident audit chain" },
     .{ name: "federation", desc: "Multi-region progressive rollout & failover" },
     .{ name: "gitops", desc: "Sync cluster state from Git repo" },
+    .{ name: "login", desc: "Verify and save a remote Desk cluster context" },
+    .{ name: "logout", desc: "Remove saved cluster credentials and return to local mode" },
+    .{ name: "whoami", desc: "Show active Desk target, context, link, and auth status" },
+    .{ name: "link", desc: "Write a committable .desk.dcf project link" },
     .{ name: "context", desc: "Manage cluster contexts" },
+    .{ name: "doctor", desc: "Diagnose runtime, context, server, and manifest health" },
     .{ name: "pkg", desc: "Manage reusable DCF packages" },
     .{ name: "lock", desc: "Pin OCI image tags to immutable digests" },
     .{ name: "schemas", desc: "Install DCF schemas for dcf lsp" },
@@ -222,15 +272,22 @@ fn cmd_completions(args: []str) i32 {
     .{ name: "version", desc: "Print desk version" },
     .{ name: "help", desc: "Show help for desk or a subcommand" },
   ]
-  flags: [44]str = [
+  flags: [51]str = [
     "--server",
     "--token",
+    "--token-file",
+    "--token-env",
+    "--pg-url-file",
+    "--ca",
     "--state",
     "--config",
     "--ns",
     "--dev",
     "--ui",
     "--logs",
+    "--no-logs",
+    "--yes",
+    "-y",
     "--port",
     "--bind",
     "--policy",
@@ -380,17 +437,17 @@ fn is_bool_flag(arg: str) bool {
     arg == "--acme-auto" || arg == "--http2" || arg == "--http3" || arg == "--trust-proxy" ||
     arg == "--proxy-protocol" || arg == "--nft" || arg == "--apply" || arg == "--check" ||
     arg == "--locked" || arg == "--enforce-netpol" || arg == "--force" || arg == "--verify" ||
-    arg == "--ui" || arg == "--dev" || arg == "--logs" || arg == "--dry-run" || arg == "--help" || arg == "-h" ||
+    arg == "--ui" || arg == "--dev" || arg == "--logs" || arg == "--no-logs" || arg == "--yes" || arg == "-y" || arg == "--dry-run" || arg == "--help" || arg == "-h" ||
     arg == "--version" || arg == "-V"
 }
 
 fn is_known_value_flag(arg: str) bool {
-  return arg == "--server" || arg == "--token" || arg == "--token-env" || arg == "--ns" ||
+  return arg == "--server" || arg == "--token" || arg == "--token-file" || arg == "--token-env" || arg == "--ns" ||
     arg == "--state" || arg == "--state-dir" || arg == "--config" || arg == "--port" ||
     arg == "--bind" || arg == "--interval" || arg == "--policy" || arg == "--federation" ||
     arg == "--audit-webhook" || arg == "--alert-webhook" || arg == "--otlp-endpoint" ||
-    arg == "--pg-url" || arg == "--tls-cert" || arg == "--tls-key" || arg == "--tls-dir" ||
-    arg == "--tls-client-ca" || arg == "--oidc-issuer" || arg == "--oidc-jwks-url" ||
+    arg == "--pg-url" || arg == "--pg-url-file" || arg == "--tls-cert" || arg == "--tls-key" || arg == "--tls-dir" ||
+    arg == "--tls-client-ca" || arg == "--ca" || arg == "--oidc-issuer" || arg == "--oidc-jwks-url" ||
     arg == "--oidc-audience" || arg == "--oidc-claim" || arg == "--bootstrap-subject" ||
     arg == "--public-url" || arg == "--node-ttl" || arg == "--node-provider" ||
     arg == "--node-kind" || arg == "--ami" || arg == "--instance-type" || arg == "--project" ||
@@ -414,11 +471,7 @@ fn takes_freeform_value(arg: str) bool {
 
 fn flag_consumes_next(arg: str) bool {
   if arg == "-o" { return true }
-  if is_known_value_flag(arg) { return true }
-  if strings.starts_with(arg, "--") && !is_bool_flag(arg) {
-    return (strings.find_byte(arg, '=') catch arg.len) == arg.len
-  }
-  return false
+  return is_known_value_flag(arg)
 }
 
 // True when the arguments ask for help (`--help` or `-h` before any `--`), skipping values
@@ -469,49 +522,39 @@ fn wants_help_for_cmd(cmd: str, args: []str) bool {
   return false
 }
 
-// Validates that every value-taking flag has a following value (and for strict flags, that the
-// next argv element is not another `--flag`). Prevents silent wrong-cluster targets or using
-// a subsequent flag like `--ui` as a `--token`.
-fn validate_value_flags(cmd: str, args: []str) bool {
-  i: usize = 0
-  for i < args.len {
-    a := args[i]
-    if a == "--" { break }
-    if cmd == "import" && a == "-f" {
-      if i + 1 >= args.len || strings.starts_with(args[i + 1], "--") {
-        console.eprintln("error: flag '-f' requires a values file path")
-        return false
-      }
-      i += 2
-      continue
-    }
-    if is_bool_flag(a) {
-      i += 1
-      continue
-    }
-    if is_known_value_flag(a) {
-      if i + 1 >= args.len {
-        console.eprintln("error: flag '{}' requires a value", a)
-        return false
-      }
-      if !takes_freeform_value(a) && strings.starts_with(args[i + 1], "--") {
-        console.eprintln("error: flag '{}' requires a value (got '{}')", a, args[i + 1])
-        return false
-      }
-      i += 2
-      continue
-    }
-    if strings.starts_with(a, "--") && (strings.find_byte(a, '=') catch a.len) == a.len {
-      if i + 1 < args.len {
-        i += 2
-      } else {
-        i += 1
-      }
-      continue
-    }
-    i += 1
+// Reads a trimmed secret value from a regular file (e.g. `--token-file` or `--pg-url-file`),
+// keeping sensitive credentials out of process argv (`/proc/<pid>/cmdline`).
+fn read_secret_file(path: str, flag_name: str, ok_out: *bool) str in region {
+  ok_out.* = true
+  if path.len == 0 { return "" }
+  f := fs.open(path) catch {
+    console.eprintln("error: {} '{}' could not be opened", flag_name, path)
+    ok_out.* = false
+    return ""
   }
-  return true
+  defer fs.close(&f)
+  md := fs.file_metadata(&f) catch {
+    console.eprintln("error: {} '{}' metadata could not be read", flag_name, path)
+    ok_out.* = false
+    return ""
+  }
+  if !fs.is_file(md) {
+    console.eprintln("error: {} '{}' must be a regular file", flag_name, path)
+    ok_out.* = false
+    return ""
+  }
+  raw := fs.read_contents(&f, 64 * 1024) catch {
+    console.eprintln("error: failed to read {} '{}'", flag_name, path)
+    ok_out.* = false
+    return ""
+  }
+  val := strings.trim(#cast(str, raw))
+  if val.len == 0 {
+    console.eprintln("error: {} '{}' is empty", flag_name, path)
+    ok_out.* = false
+    return ""
+  }
+  return val
 }
 
 // Prints detailed multi-line help for one command; returns false when the command is unknown.
@@ -525,18 +568,33 @@ fn print_command_usage(cmd: str) bool {
 }
 
 fn has_flag(args: []str, name: str) bool {
+  found := false
   i: usize = 0
   for i < args.len {
     a := args[i]
     if a == "--" { break }
-    if a == name { return true }
+    if a == name {
+      found = true
+      i += 1
+      continue
+    }
+    if strings.starts_with(a, name) && a.len > name.len && a[name.len] == '=' {
+      val := a[name.len + 1..]
+      if val == "true" {
+        found = true
+      } else if val == "false" {
+        found = false
+      }
+      i += 1
+      continue
+    }
     if !is_bool_flag(a) && flag_consumes_next(a) {
       i += 2
       continue
     }
     i += 1
   }
-  return false
+  return found
 }
 
 // Reads flag `name` as a whole number that desk later multiplies by `unit` (ms or s to ns).
@@ -677,6 +735,160 @@ fn nth_positional(args: []str, idx: usize) str {
 
 fn first_positional(args: []str) str {
   return nth_positional(args, 0)
+}
+
+fn resolve_default_manifest_path(explicit: str) str in region {
+  if explicit.len > 0 { return explicit }
+  if fs.exists(DefaultManifestPath) { return DefaultManifestPath }
+  return kit.find_upward("", DefaultManifestPath)
+}
+
+fn parse_workload_target(args: []str, raw: str, default_ns: str) WorkloadTarget {
+  slash := find_slash(raw)
+  if slash < raw.len { return .{ ns: raw[..slash], name: raw[slash + 1..], explicit_ns: true } }
+  ns_flag := find_flag(args, "--ns", "")
+  if ns_flag.len > 0 { return .{ ns: ns_flag, name: raw, explicit_ns: true } }
+  if default_ns.len > 0 { return .{ ns: default_ns, name: raw, explicit_ns: false } }
+  return .{ ns: "default", name: raw, explicit_ns: false }
+}
+
+fn note_resolved_ns(name: str, resolved_ns: str) in region {
+  msg := strings.format("note: resolved '{}' to '{}/{}'", name, resolved_ns, name)
+  console.eprintln("{}", kit.dim(msg, kit.use_color(2)))
+}
+
+fn resolve_unique_workload_ns_from_instances(
+  insts: []const core.InstanceRecord,
+  current_ns: str,
+  name: str,
+) str {
+  found_ns: str = ""
+  for inst in insts {
+    if inst.workload != name { continue }
+    if inst.namespace == current_ns { return "" }
+    if found_ns.len == 0 {
+      found_ns = inst.namespace
+    } else if found_ns != inst.namespace { return "" }
+  }
+  return found_ns
+}
+
+fn resolve_unique_workload_ns_local(
+  store: *const core.StateStore,
+  current_ns: str,
+  name: str,
+) str in region {
+  found_ns: str = ""
+  ambiguous := false
+  insts := core.list_instances(store) catch []
+  for inst in insts {
+    if inst.workload != name { continue }
+    if inst.namespace == current_ns { return "" }
+    if found_ns.len == 0 {
+      found_ns = inst.namespace
+    } else if found_ns != inst.namespace {
+      ambiguous = true
+    }
+  }
+  empty_rev := core.RevisionRecord{ id: 0 }
+  rev := core.latest_revision(store) catch empty_rev
+  if rev.id > 0 && rev.canonical_dcf.len > 0 {
+    loaded := core.parse_cluster_source(rev.canonical_dcf, "stored.dcf")
+    if loaded.ok {
+      for w in loaded.cluster.workloads {
+        if w.name != name { continue }
+        if w.namespace == current_ns { return "" }
+        if found_ns.len == 0 {
+          found_ns = w.namespace
+        } else if found_ns != w.namespace {
+          ambiguous = true
+        }
+      }
+    }
+  }
+  if ambiguous { return "" }
+  return found_ns
+}
+
+fn resolve_unique_workload_ns_from_snapshot(
+  snap: *const core.ClusterSnapshot,
+  current_ns: str,
+  name: str,
+) str {
+  found_ns: str = ""
+  ambiguous := false
+  for w in snap.workloads {
+    if w.name != name { continue }
+    if w.namespace == current_ns { return "" }
+    if found_ns.len == 0 {
+      found_ns = w.namespace
+    } else if found_ns != w.namespace {
+      ambiguous = true
+    }
+  }
+  for iv in snap.instances {
+    if iv.workload != name { continue }
+    if iv.namespace == current_ns { return "" }
+    if found_ns.len == 0 {
+      found_ns = iv.namespace
+    } else if found_ns != iv.namespace {
+      ambiguous = true
+    }
+  }
+  if ambiguous { return "" }
+  return found_ns
+}
+
+fn resolve_unique_workload_ns_remote(
+  tgt: *const ResolvedTarget,
+  current_ns: str,
+  name: str,
+) str in region {
+  resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/status", "")
+  if !resp.ok { return "" }
+  parsed := json.parse_borrowed(resp.body) catch { return "" }
+  found_ns: str = ""
+  ambiguous := false
+  wl_arr := json.object_get(parsed, "workloads")
+  if json.is_array(wl_arr) {
+    wi := wl_arr.first
+    for wi != nil {
+      if json.is_object(wi) {
+        wnm := json.get<str>(wi, "name") catch ""
+        if wnm == name {
+          wns := json.get<str>(wi, "namespace") catch "default"
+          if wns == current_ns { return "" }
+          if found_ns.len == 0 {
+            found_ns = wns
+          } else if found_ns != wns {
+            ambiguous = true
+          }
+        }
+      }
+      wi = wi.next
+    }
+  }
+  arr := json.object_get(parsed, "assignments")
+  if json.is_array(arr) {
+    it := arr.first
+    for it != nil {
+      if json.is_object(it) {
+        wnm := json.get<str>(it, "workload") catch ""
+        if wnm == name {
+          wns := json.get<str>(it, "namespace") catch "default"
+          if wns == current_ns { return "" }
+          if found_ns.len == 0 {
+            found_ns = wns
+          } else if found_ns != wns {
+            ambiguous = true
+          }
+        }
+      }
+      it = it.next
+    }
+  }
+  if ambiguous { return "" }
+  return found_ns
 }
 
 fn discover_local_state_path(fallback: str) str in region {
@@ -896,6 +1108,14 @@ fn resolve_local_target_state(args: []str, manifest_state_path: str) str in regi
 
   cfg_path := find_flag(args, "--config", core.default_config_path())
   cfg := core.load_context_config(cfg_path)
+  link := core.discover_project_link("")
+  if link.found {
+    if link.context.len > 0 {
+      lctx := core.find_context(&cfg, link.context)
+      if lctx != nil && lctx.server.len == 0 && lctx.state_path.len > 0 { return lctx.state_path }
+    }
+    if link.server.len == 0 && link.state_path.len > 0 { return link.state_path }
+  }
   ctx := core.active_context(&cfg)
   if ctx != nil && ctx.server.len == 0 && ctx.state_path.len > 0 { return ctx.state_path }
 
@@ -908,38 +1128,195 @@ fn resolve_local_target_state(args: []str, manifest_state_path: str) str in regi
 fn resolve_target(args: []str, manifest_state_path: str) ResolvedTarget in region {
   explicit_state := find_flag(args, "--state", "")
   explicit_server := find_flag(args, "--server", "")
-  // Token precedence: --token, then the context's own token when the server comes from that
-  // context, then DESK_TOKEN. DESK_TOKEN never overrides a context's token, so one cluster's secret
-  // is not sent to another cluster's server.
+  explicit_ca := find_flag(args, "--ca", "")
+  // Token precedence: --token / --token-file, then the context's own token (or token_env) when
+  // the server comes from that context, then DESK_TOKEN. DESK_TOKEN never overrides a context's
+  // token, so one cluster's secret is not sent to another cluster's server.
   flag_token := find_flag(args, "--token", "")
+  if flag_token.len == 0 {
+    tf := find_flag(args, "--token-file", "")
+    if tf.len > 0 {
+      tf_ok := true
+      flag_token = read_secret_file(tf, "--token-file", &tf_ok)
+    }
+  }
 
   local_st := manifest_state_path
   if local_st.len == 0 { local_st = manifest_state_from_args(args) }
   if local_st.len == 0 { local_st = discover_local_state_path(DefaultStatePath) }
 
+  link := core.discover_project_link("")
+  link_ns := ""
+  link_path := ""
+  if link.found {
+    link_ns = link.namespace
+    link_path = link.path
+  }
+
   // Explicit --state always forces local mode.
-  if explicit_state.len > 0 { return .{ server: "", token: "", state_path: explicit_state } }
+  if explicit_state.len > 0 {
+    return .{
+      server: "",
+      token: "",
+      state_path: explicit_state,
+      default_ns: link_ns,
+      source: "--state",
+      link_path: link_path,
+    }
+  }
   if explicit_server.len > 0 {
     tok := flag_token
     if tok.len == 0 { tok = env_or("DESK_TOKEN", "") }
-    return .{ server: explicit_server, token: tok, state_path: local_st }
+    return .{
+      server: explicit_server,
+      token: tok,
+      state_path: local_st,
+      default_ns: link_ns,
+      source: "--server",
+      link_path: link_path,
+    }
+  }
+
+  env_server := env_or("DESK_SERVER", "")
+  if env_server.len > 0 {
+    tok := flag_token
+    if tok.len == 0 { tok = env_or("DESK_TOKEN", "") }
+    return .{
+      server: env_server,
+      token: tok,
+      state_path: local_st,
+      default_ns: link_ns,
+      source: "DESK_SERVER",
+      link_path: link_path,
+    }
+  }
+
+  cfg_path := find_flag(args, "--config", core.default_config_path())
+  cfg := core.load_context_config(cfg_path)
+
+  // Project-level `.desk.dcf` (discovered upward from CWD) overrides global active context.
+  if link.found {
+    if link.context.len > 0 {
+      lctx := core.find_context(&cfg, link.context)
+      if lctx != nil {
+        if lctx.server.len > 0 {
+          if explicit_ca.len == 0 && lctx.cacert.len > 0 { core.set_client_ca(lctx.cacert) }
+          tok := flag_token
+          if tok.len == 0 { tok = core.resolve_context_token(lctx) }
+          if tok.len == 0 && lctx.token_env.len == 0 { tok = env_or("DESK_TOKEN", "") }
+          return .{
+            server: lctx.server,
+            token: tok,
+            state_path: local_st,
+            default_ns: link_ns,
+            source: ".desk.dcf",
+            context_name: lctx.name,
+            link_path: link_path,
+          }
+        }
+        if lctx.state_path.len > 0 {
+          return .{
+            server: "",
+            token: "",
+            state_path: lctx.state_path,
+            default_ns: link_ns,
+            source: ".desk.dcf",
+            context_name: lctx.name,
+            link_path: link_path,
+          }
+        }
+      }
+    }
+    if link.server.len > 0 {
+      tok := flag_token
+      matched_name := ""
+      matched_ctx := core.find_context_by_server(&cfg, link.server)
+      if matched_ctx != nil {
+        matched_name = matched_ctx.name
+        if explicit_ca.len == 0 && matched_ctx.cacert.len > 0 { core.set_client_ca(matched_ctx.cacert) }
+        if tok.len == 0 { tok = core.resolve_context_token(matched_ctx) }
+        if tok.len == 0 && matched_ctx.token_env.len == 0 { tok = env_or("DESK_TOKEN", "") }
+      } else if tok.len == 0 {
+        tok = env_or("DESK_TOKEN", "")
+      }
+      return .{
+        server: link.server,
+        token: tok,
+        state_path: local_st,
+        default_ns: link_ns,
+        source: ".desk.dcf",
+        context_name: matched_name,
+        link_path: link_path,
+      }
+    }
+    if link.state_path.len > 0 {
+      return .{
+        server: "",
+        token: "",
+        state_path: link.state_path,
+        default_ns: link_ns,
+        source: ".desk.dcf",
+        link_path: link_path,
+      }
+    }
   }
 
   // Fall back to active context in ~/.desk/config.dcf (or DESK_CONFIG)
-  cfg_path := find_flag(args, "--config", core.default_config_path())
-  cfg := core.load_context_config(cfg_path)
   ctx := core.active_context(&cfg)
   if ctx != nil {
     if ctx.server.len > 0 {
+      if explicit_ca.len == 0 && ctx.cacert.len > 0 { core.set_client_ca(ctx.cacert) }
       tok := flag_token
-      if tok.len == 0 { tok = ctx.token }
-      if tok.len == 0 { tok = env_or("DESK_TOKEN", "") }
-      return .{ server: ctx.server, token: tok, state_path: local_st }
+      if tok.len == 0 { tok = core.resolve_context_token(ctx) }
+      if tok.len == 0 && ctx.token_env.len == 0 { tok = env_or("DESK_TOKEN", "") }
+      return .{
+        server: ctx.server,
+        token: tok,
+        state_path: local_st,
+        default_ns: link_ns,
+        source: "context",
+        context_name: ctx.name,
+        link_path: link_path,
+      }
     }
-    if ctx.state_path.len > 0 { return .{ server: "", token: "", state_path: ctx.state_path } }
+    if ctx.state_path.len > 0 {
+      return .{
+        server: "",
+        token: "",
+        state_path: ctx.state_path,
+        default_ns: link_ns,
+        source: "context",
+        context_name: ctx.name,
+        link_path: link_path,
+      }
+    }
   }
 
-  return .{ server: "", token: "", state_path: local_st }
+  // Auto-discover a live local `desk server --dev` via `.desk/dev-server.dcf` so `desk apply`
+  // doesn't split-brain into `.desk/state.db` while a local dev control plane is running.
+  dev_hint := core.discover_dev_server_hint("")
+  if dev_hint.found && dev_hint.server.len > 0 {
+    tok := flag_token
+    if tok.len == 0 { tok = dev_hint.token }
+    if tok.len == 0 { tok = env_or("DESK_TOKEN", "") }
+    return .{
+      server: dev_hint.server,
+      token: tok,
+      state_path: local_st,
+      default_ns: link_ns,
+      source: "dev-server",
+      link_path: link_path,
+    }
+  }
+
+  return .{
+    server: "",
+    token: "",
+    state_path: local_st,
+    default_ns: link_ns,
+    source: "local",
+    link_path: link_path,
+  }
 }
 
 fn resolve_state_path(args: []str, manifest_state_path: str) str {

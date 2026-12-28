@@ -5,6 +5,7 @@
 use "core/io"
 use "core/sync/atomic"
 use "core/strings"
+use "std/fs"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
@@ -92,10 +93,41 @@ fn parallel_stop_instances(store: *const StateStore, instances: []const Instance
   return instances.len
 }
 
+const CrashLogTailLines: usize = 25
+const CrashLogMaxBytes: usize = 4096
+
+pub fn capture_instance_log_tail(inst: *const InstanceRecord, max_lines: usize) str in region {
+  text := runtime_logs(inst, max_lines) catch ""
+  if strings.trim(text).len == 0 && inst.log_path.len > 0 && fs.exists(inst.log_path) {
+    raw := fs.read_text_bounded(inst.log_path, 512 * 1024) catch ""
+    if raw.len > 0 {
+      text = tail_text_lines(raw, max_lines)
+    }
+  }
+  trimmed := strings.trim(text)
+  if trimmed.len == 0 { return "" }
+  if trimmed.len > CrashLogMaxBytes {
+    start := trimmed.len - CrashLogMaxBytes
+    for start < trimmed.len && (trimmed[start] & 0xc0) == 0x80 {
+      start += 1
+    }
+    return trimmed[start..]
+  }
+  return trimmed
+}
+
+pub fn format_failure_with_log_tail(base_msg: str, log_tail: str) str in region {
+  trimmed := strings.trim(log_tail)
+  if trimmed.len == 0 { return base_msg }
+  return strings.format("{}\n--- last {} log lines ---\n{}", base_msg, CrashLogTailLines, trimmed)
+}
+
 nocopy struct LaunchTaskOut {
   mem: region,
   probe_detail: str,
   runtime_id: str,
+  start_error: str,
+  log_tail: str,
 }
 
 nocopy struct LaunchTask {
@@ -117,8 +149,10 @@ nocopy struct LaunchTask {
 
 fn run_launch_task(t: *LaunchTask) {
   in t.out.mem {
-    started := runtime_start(&t.req) catch {
+    start_err: str = ""
+    started := runtime_start_detailed(&t.req, &start_err) catch {
       t.started_ok = false
+      t.out.start_error = start_err
       return
     }
     t.started_ok = true
@@ -157,6 +191,8 @@ fn run_launch_task(t: *LaunchTask) {
     t.out.probe_detail = probe.detail
     t.exit_code = exit_code
     if !probe.ok {
+      // Read the crash log tail BEFORE stopping/removing the container or deleting its state row.
+      t.out.log_tail = capture_instance_log_tail(&tmp_rec, CrashLogTailLines)
       t.job_failed = is_failed_job_exit(t.w, exit_code)
       if !t.job_failed || tmp_rec.runtime == "process" || probe.detail == "job timed out before completing" {
         runtime_stop(&tmp_rec, 2000000000) catch {}
@@ -311,24 +347,31 @@ fn parallel_launch_replicas(
       t := &tasks[i]
       if !t.started_ok {
         if batch_err.len == 0 {
-          batch_err = strings.format("failed to start {}/{} replica {}", w.namespace, w.name, t.replica_idx)
+          if t.out.start_error.len > 0 {
+            batch_err = strings.format("failed to start {}/{} replica {}: {}", w.namespace, w.name, t.replica_idx, t.out.start_error)
+          } else {
+            batch_err = strings.format("failed to start {}/{} replica {}", w.namespace, w.name, t.replica_idx)
+          }
         }
         continue
       }
       if !t.probe_ok {
         detail := #clone(t.out.probe_detail)
+        log_tail := #clone(t.out.log_tail)
         if t.job_failed {
           update_instance_exit(store, t.req.instance_id, "failed", false, t.exit_code) catch {}
           region scratch {
             record_event(store, w.namespace, w.name, "job_failed", strings.format("job {} exited with code {}", t.req.instance_id, t.exit_code)) catch {}
           }
           if batch_err.len == 0 {
-            batch_err = strings.format("job {}/{} failed: {}", w.namespace, w.name, detail)
+            base := strings.format("job {}/{} failed: {}", w.namespace, w.name, detail)
+            batch_err = format_failure_with_log_tail(base, log_tail)
           }
         } else {
           delete_instance(store, t.req.instance_id) catch {}
           if batch_err.len == 0 {
-            batch_err = strings.format("workload {}/{} failed health check: {}", w.namespace, w.name, detail)
+            base := strings.format("workload {}/{} failed health check: {}", w.namespace, w.name, detail)
+            batch_err = format_failure_with_log_tail(base, log_tail)
           }
         }
         continue
@@ -435,7 +478,7 @@ fn primary_port(w: *const WorkloadSpec) i64 {
 }
 
 fn launch_replica_opts(store: *const StateStore, w: *const WorkloadSpec, replica_idx: i64, ephemeral_port: bool) InstanceRecord!io.IoErr in region {
-  return try launch_replica_opts_ex(store, w, replica_idx, ephemeral_port, true)
+  return try launch_replica_opts_detailed(store, w, replica_idx, ephemeral_port, true, nil)
 }
 
 fn launch_replica_opts_ex(
@@ -445,20 +488,49 @@ fn launch_replica_opts_ex(
   ephemeral_port: bool,
   run_init: bool,
 ) InstanceRecord!io.IoErr in region {
-  env := try resolve_workload_env(store, w)
+  return try launch_replica_opts_detailed(store, w, replica_idx, ephemeral_port, run_init, nil)
+}
+
+fn launch_replica_opts_detailed(
+  store: *const StateStore,
+  w: *const WorkloadSpec,
+  replica_idx: i64,
+  ephemeral_port: bool,
+  run_init: bool,
+  err_out: *str,
+) InstanceRecord!io.IoErr in region {
+  if err_out != nil { err_out.* = "" }
+  env := resolve_workload_env(store, w) catch err {
+    if err_out != nil { err_out.* = strings.format("failed to resolve secrets/env for {}/{}", w.namespace, w.name) }
+    fail err
+  }
   fprep := prepare_workload_files(store, w, w.spec_hash)
   if fprep.error.len > 0 {
-    console.eprintln("{}/{}: {}", w.namespace, w.name, fprep.error)
+    if err_out != nil {
+      err_out.* = fprep.error
+    } else {
+      console.eprintln("{}/{}: {}", w.namespace, w.name, fprep.error)
+    }
     fail .InvalidInput
   }
   if run_init && w.init_cmd.len > 0 {
     if !allow_host_hooks_for_workload(w) {
-      console.eprintln("refusing host init_cmd for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name)
+      msg := strings.format("refusing host init_cmd for sandboxed workload {}/{} (set DESK_ALLOW_HOST_HOOKS=1 to allow)", w.namespace, w.name)
+      if err_out != nil {
+        err_out.* = msg
+      } else {
+        console.eprintln("{}", msg)
+      }
       fail .PermissionDenied
     }
     ir := run_rollout_hook(w.init_cmd, env, w.workdir)
     if !ir.ok {
-      console.eprintln("init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output)
+      msg := strings.format("init_cmd failed for {}/{}: {}", w.namespace, w.name, ir.output)
+      if err_out != nil {
+        err_out.* = msg
+      } else {
+        console.eprintln("{}", msg)
+      }
       fail .InvalidInput
     }
   }
@@ -497,7 +569,7 @@ fn launch_replica_opts_ex(
     security: w.security,
     exit_file: job_exit_file_for(w, log_path),
   }
-  started := try runtime_start(&req)
+  started := try runtime_start_detailed(&req, err_out)
   inst_port := primary_port(w)
   if started.host_port > 0 {
     inst_port = started.host_port

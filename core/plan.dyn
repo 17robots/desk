@@ -1,6 +1,8 @@
 // Desired-vs-actual planner and human-readable diff engine for desk.
 
 use "core/strings"
+use json "core/encoding/json"
+use kit "../deps/kit"
 
 pub enum ActionKind {
   Create,
@@ -8,6 +10,12 @@ pub enum ActionKind {
   Scale,
   Delete,
   Unchanged,
+}
+
+pub struct FieldDiff {
+  field: str,
+  old_val: str,
+  new_val: str,
 }
 
 pub struct WorkloadAction {
@@ -20,6 +28,7 @@ pub struct WorkloadAction {
   old_hash: str,
   new_hash: str,
   summary: str,
+  changes: []FieldDiff,
 }
 
 pub struct Plan {
@@ -242,6 +251,268 @@ fn order_workloads_by_deps(workloads: []const WorkloadSpec) []usize in region {
 }
 
 pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) Plan in region {
+  return build_plan_with_prev(cluster, current, nil)
+}
+
+fn diff_contains_ci(hay: str, needle: str) bool {
+  if needle.len == 0 || needle.len > hay.len { return false }
+  limit := hay.len - needle.len + 1
+  for i in 0..limit {
+    matched := true
+    for j in 0..needle.len {
+      a := hay[i + j]
+      b := needle[j]
+      if a >= 'a' && a <= 'z' { a -= 32 }
+      if b >= 'a' && b <= 'z' { b -= 32 }
+      if a != b {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  return false
+}
+
+/// True when an env var name looks like a credential or secret whose value must be redacted in diffs.
+pub fn env_key_looks_secret(key: str) bool {
+  return diff_contains_ci(key, "SECRET") ||
+    diff_contains_ci(key, "PASSWORD") ||
+    diff_contains_ci(key, "PASSWD") ||
+    diff_contains_ci(key, "TOKEN") ||
+    diff_contains_ci(key, "API_KEY") ||
+    diff_contains_ci(key, "APIKEY") ||
+    diff_contains_ci(key, "PRIVATE") ||
+    diff_contains_ci(key, "CREDENTIAL") ||
+    diff_contains_ci(key, "AUTH") ||
+    diff_contains_ci(key, "JWT") ||
+    diff_contains_ci(key, "DSN")
+}
+
+fn format_ports_diff_val(ports: []const PortMapping) str in region {
+  if ports.len == 0 { return "(none)" }
+  b := strings.Builder{}
+  for i in 0..ports.len {
+    if i > 0 { strings.push(&b, ", ") }
+    p := &ports[i]
+    proto := p.protocol
+    if proto.len == 0 { proto = "tcp" }
+    if p.bind.len > 0 && p.bind != "127.0.0.1" {
+      strings.push_format(&b, "{}:{}/{}", p.bind, p.port, proto)
+    } else {
+      strings.push_format(&b, "{}/{}", p.port, proto)
+    }
+  }
+  return strings.text(&b)
+}
+
+fn format_cmd_diff_val(cmd: []const str) str in region {
+  if cmd.len == 0 { return "(default)" }
+  b := strings.Builder{}
+  strings.push_byte(&b, '[')
+  for i in 0..cmd.len {
+    if i > 0 { strings.push(&b, ", ") }
+    strings.push(&b, json.write_string(cmd[i]))
+  }
+  strings.push_byte(&b, ']')
+  return strings.text(&b)
+}
+
+fn format_health_diff_val(h: *const ProbeSpec) str in region {
+  case h.kind {
+    .None => return "none"
+    .Http => {
+      if h.port > 0 {
+        return strings.format("http :{}{} (every {}s)", h.port, h.path, h.interval_ns / 1000000000)
+      }
+      return strings.format("http {} (every {}s)", h.path, h.interval_ns / 1000000000)
+    }
+    .Tcp => return strings.format("tcp :{} (every {}s)", h.port, h.interval_ns / 1000000000)
+    .Exec => return strings.format("exec {} (every {}s)", format_cmd_diff_val(h.cmd), h.interval_ns / 1000000000)
+  }
+}
+
+fn format_ingress_diff_val(ing: *const IngressSpec) str in region {
+  if !ing.enabled { return "none" }
+  scheme := "http"
+  if ing.tls { scheme = "https" }
+  path := ing.path
+  if path.len == 0 { path = "/" }
+  if ing.port > 0 { return strings.format("{}://{}{} -> :{}", scheme, ing.host, path, ing.port) }
+  return strings.format("{}://{}{}", scheme, ing.host, path)
+}
+
+fn format_cpu_diff_val(m: u32) str in region {
+  if m == 0 { return "unlimited" }
+  return strings.format("{}m", m)
+}
+
+fn format_mem_diff_val(nbytes: u64) str in region {
+  if nbytes == 0 { return "unlimited" }
+  if nbytes >= 1073741824 && (nbytes % 1073741824) == 0 {
+    return strings.format("{}GiB", nbytes / 1073741824)
+  }
+  if nbytes >= 1048576 && (nbytes % 1048576) == 0 {
+    return strings.format("{}MiB", nbytes / 1048576)
+  }
+  return strings.format("{}B", nbytes)
+}
+
+fn find_kv_value(list: []const KvPair, key: str, found: *bool) str {
+  for kv in list {
+    if kv.key == key {
+      found.* = true
+      return kv.value
+    }
+  }
+  found.* = false
+  return ""
+}
+
+/// Computes field-level diffs between two versions of a workload spec.
+/// Secret values and secret-like env var values are always redacted.
+pub fn diff_workload_fields(old_w: *const WorkloadSpec, new_w: *const WorkloadSpec) []FieldDiff in region {
+  if old_w == nil || new_w == nil { return [] }
+  out: [..]FieldDiff
+  old_rt := runtime_name(old_w.runtime)
+  new_rt := runtime_name(new_w.runtime)
+  if old_rt != new_rt {
+    #push(&out, .{ field: "runtime", old_val: old_rt, new_val: new_rt })
+  }
+  if old_w.image != new_w.image {
+    ov := old_w.image
+    nv := new_w.image
+    if ov.len == 0 { ov = "(none)" }
+    if nv.len == 0 { nv = "(none)" }
+    #push(&out, .{ field: "image", old_val: ov, new_val: nv })
+  }
+  if old_w.replicas != new_w.replicas {
+    #push(&out, .{
+      field: "replicas",
+      old_val: strings.format("{}", old_w.replicas),
+      new_val: strings.format("{}", new_w.replicas),
+    })
+  }
+  old_ports := format_ports_diff_val(old_w.ports)
+  new_ports := format_ports_diff_val(new_w.ports)
+  if old_ports != new_ports {
+    #push(&out, .{ field: "ports", old_val: old_ports, new_val: new_ports })
+  }
+  old_cmd := format_cmd_diff_val(old_w.cmd)
+  new_cmd := format_cmd_diff_val(new_w.cmd)
+  if old_cmd != new_cmd {
+    #push(&out, .{ field: "cmd", old_val: old_cmd, new_val: new_cmd })
+  }
+  if old_w.workdir != new_w.workdir {
+    ov := old_w.workdir
+    nv := new_w.workdir
+    if ov.len == 0 { ov = "(default)" }
+    if nv.len == 0 { nv = "(default)" }
+    #push(&out, .{ field: "workdir", old_val: ov, new_val: nv })
+  }
+  // Diff `env` keys with secret-like values redacted.
+  for kv in new_w.env {
+    had := false
+    old_v := find_kv_value(old_w.env, kv.key, &had)
+    redact := env_key_looks_secret(kv.key)
+    fname := strings.format("env.{}", kv.key)
+    if !had {
+      nv := kv.value
+      if redact { nv = "[REDACTED]" }
+      #push(&out, .{ field: fname, old_val: "", new_val: nv })
+    } else if old_v != kv.value {
+      if redact {
+        #push(&out, .{ field: fname, old_val: "[REDACTED]", new_val: "[REDACTED (changed)]" })
+      } else {
+        #push(&out, .{ field: fname, old_val: old_v, new_val: kv.value })
+      }
+    }
+  }
+  for kv in old_w.env {
+    has_new := false
+    _ = find_kv_value(new_w.env, kv.key, &has_new)
+    if !has_new {
+      ov := kv.value
+      if env_key_looks_secret(kv.key) { ov = "[REDACTED]" }
+      #push(&out, .{ field: strings.format("env.{}", kv.key), old_val: ov, new_val: "" })
+    }
+  }
+  // Diff `secrets` bindings (always redacted).
+  for kv in new_w.secrets {
+    had := false
+    old_v := find_kv_value(old_w.secrets, kv.key, &had)
+    fname := strings.format("secret.{}", kv.key)
+    if !had {
+      #push(&out, .{ field: fname, old_val: "", new_val: "[REDACTED]" })
+    } else if old_v != kv.value {
+      #push(&out, .{ field: fname, old_val: "[REDACTED]", new_val: "[REDACTED (changed)]" })
+    }
+  }
+  for kv in old_w.secrets {
+    has_new := false
+    _ = find_kv_value(new_w.secrets, kv.key, &has_new)
+    if !has_new {
+      #push(&out, .{ field: strings.format("secret.{}", kv.key), old_val: "[REDACTED]", new_val: "" })
+    }
+  }
+  old_health := format_health_diff_val(&old_w.health)
+  new_health := format_health_diff_val(&new_w.health)
+  if old_health != new_health {
+    #push(&out, .{ field: "health", old_val: old_health, new_val: new_health })
+  }
+  old_ing := format_ingress_diff_val(&old_w.ingress)
+  new_ing := format_ingress_diff_val(&new_w.ingress)
+  if old_ing != new_ing {
+    #push(&out, .{ field: "ingress", old_val: old_ing, new_val: new_ing })
+  }
+  if old_w.cpu_millicores != new_w.cpu_millicores {
+    #push(&out, .{
+      field: "cpu",
+      old_val: format_cpu_diff_val(old_w.cpu_millicores),
+      new_val: format_cpu_diff_val(new_w.cpu_millicores),
+    })
+  }
+  if old_w.memory_bytes != new_w.memory_bytes {
+    #push(&out, .{
+      field: "memory",
+      old_val: format_mem_diff_val(old_w.memory_bytes),
+      new_val: format_mem_diff_val(new_w.memory_bytes),
+    })
+  }
+  return out[..]
+}
+
+fn summarize_update_changes(changes: []const FieldDiff, old_hash: str, new_hash: str, cur_rep: u32, des_rep: u32) str in region {
+  if changes.len == 0 {
+    return strings.format("update config ({} -> {}, {} -> {} replica(s))", old_hash, new_hash, cur_rep, des_rep)
+  }
+  b := strings.Builder{}
+  strings.push(&b, "update ")
+  limit := changes.len
+  if limit > 4 { limit = 4 }
+  for i in 0..limit {
+    if i > 0 { strings.push(&b, ", ") }
+    strings.push(&b, changes[i].field)
+  }
+  if changes.len > limit {
+    strings.push_format(&b, " (+{} more)", changes.len - limit)
+  }
+  return strings.text(&b)
+}
+
+fn summarize_create_workload(w: *const WorkloadSpec) str in region {
+  rt := runtime_name(w.runtime)
+  if w.image.len > 0 {
+    return strings.format("create {} replica(s) [{} {}]", w.replicas, rt, w.image)
+  }
+  return strings.format("create {} replica(s) [{}]", w.replicas, rt)
+}
+
+pub fn build_plan_with_prev(
+  cluster: *const ClusterSpec,
+  current: []const InstanceRecord,
+  prev_cluster: *const ClusterSpec,
+) Plan in region {
   actions: [..]WorkloadAction
   #reserve(&actions, cluster.workloads.len)
   creates: usize = 0
@@ -334,10 +605,34 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
         desired_replicas: w.replicas,
         old_hash: "",
         new_hash: w.spec_hash,
-        summary: strings.format("create {} replica(s) [{} {}]", w.replicas, runtime_name(w.runtime), w.spec_hash),
+        summary: summarize_create_workload(&w),
       })
     } else if running_count > 0 && w.replicas > 0 && matching_hash_count < running_count {
       updates += 1
+      changes: []FieldDiff
+      if prev_cluster != nil {
+        old_w := find_workload(prev_cluster, w.namespace, w.name)
+        if old_w != nil {
+          changes = diff_workload_fields(old_w, &w)
+        }
+      }
+      if running_count != w.replicas {
+        has_rep := false
+        for ch in changes {
+          if ch.field == "replicas" { has_rep = true }
+        }
+        if !has_rep {
+          cl: [..]FieldDiff
+          #reserve(&cl, changes.len + 1)
+          for ch in changes { #push(&cl, ch) }
+          #push(&cl, .{
+            field: "replicas",
+            old_val: strings.format("{}", running_count),
+            new_val: strings.format("{}", w.replicas),
+          })
+          changes = cl[..]
+        }
+      }
       #push(&actions, .{
         kind: .Update,
         namespace: w.namespace,
@@ -347,10 +642,17 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
         desired_replicas: w.replicas,
         old_hash: old_hash,
         new_hash: w.spec_hash,
-        summary: strings.format("update spec {} -> {} ({} -> {} replica(s))", old_hash, w.spec_hash, running_count, w.replicas),
+        summary: summarize_update_changes(changes, old_hash, w.spec_hash, running_count, w.replicas),
+        changes: changes,
       })
     } else if running_count != w.replicas {
       scales += 1
+      rep_diff := #alloc([]FieldDiff, 1)
+      rep_diff[0] = .{
+        field: "replicas",
+        old_val: strings.format("{}", running_count),
+        new_val: strings.format("{}", w.replicas),
+      }
       #push(&actions, .{
         kind: .Scale,
         namespace: w.namespace,
@@ -361,6 +663,7 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
         old_hash: old_hash,
         new_hash: w.spec_hash,
         summary: strings.format("scale {} -> {} replica(s)", running_count, w.replicas),
+        changes: rep_diff,
       })
     } else {
       unchanged += 1
@@ -373,7 +676,7 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
         desired_replicas: w.replicas,
         old_hash: old_hash,
         new_hash: w.spec_hash,
-        summary: strings.format("unchanged ({} replica(s), {})", running_count, w.spec_hash),
+        summary: strings.format("unchanged ({} replica(s))", running_count),
       })
     }
   }
@@ -424,23 +727,225 @@ pub fn build_plan(cluster: *const ClusterSpec, current: []const InstanceRecord) 
   }
 }
 
-pub fn format_plan(cluster_name: str, plan: *const Plan) str in region {
+/// Diffs two ClusterSpecs directly (used by remote `/api/v1/diff` comparing live revision vs proposed).
+pub fn build_cluster_diff_plan(prev_cluster: *const ClusterSpec, next_cluster: *const ClusterSpec) Plan in region {
+  actions: [..]WorkloadAction
+  creates: usize = 0
+  updates: usize = 0
+  scales: usize = 0
+  deletes: usize = 0
+  unchanged: usize = 0
+
+  wl_order := order_workloads_by_deps(next_cluster.workloads)
+  for wi in wl_order {
+    w := &next_cluster.workloads[wi]
+    old_w: *const WorkloadSpec = nil
+    if prev_cluster != nil {
+      old_w = find_workload(prev_cluster, w.namespace, w.name)
+    }
+    if old_w == nil {
+      creates += 1
+      #push(&actions, .{
+        kind: .Create,
+        namespace: w.namespace,
+        name: w.name,
+        runtime: runtime_name(w.runtime),
+        current_replicas: 0,
+        desired_replicas: w.replicas,
+        old_hash: "",
+        new_hash: w.spec_hash,
+        summary: summarize_create_workload(w),
+      })
+    } else {
+      changes := diff_workload_fields(old_w, w)
+      if old_w.spec_hash == w.spec_hash && old_w.replicas == w.replicas && changes.len == 0 {
+        unchanged += 1
+        #push(&actions, .{
+          kind: .Unchanged,
+          namespace: w.namespace,
+          name: w.name,
+          runtime: runtime_name(w.runtime),
+          current_replicas: old_w.replicas,
+          desired_replicas: w.replicas,
+          old_hash: old_w.spec_hash,
+          new_hash: w.spec_hash,
+          summary: strings.format("unchanged ({} replica(s))", w.replicas),
+        })
+      } else if old_w.spec_hash == w.spec_hash && old_w.replicas != w.replicas {
+        scales += 1
+        #push(&actions, .{
+          kind: .Scale,
+          namespace: w.namespace,
+          name: w.name,
+          runtime: runtime_name(w.runtime),
+          current_replicas: old_w.replicas,
+          desired_replicas: w.replicas,
+          old_hash: old_w.spec_hash,
+          new_hash: w.spec_hash,
+          summary: strings.format("scale {} -> {} replica(s)", old_w.replicas, w.replicas),
+          changes: changes,
+        })
+      } else {
+        updates += 1
+        #push(&actions, .{
+          kind: .Update,
+          namespace: w.namespace,
+          name: w.name,
+          runtime: runtime_name(w.runtime),
+          current_replicas: old_w.replicas,
+          desired_replicas: w.replicas,
+          old_hash: old_w.spec_hash,
+          new_hash: w.spec_hash,
+          summary: summarize_update_changes(changes, old_w.spec_hash, w.spec_hash, old_w.replicas, w.replicas),
+          changes: changes,
+        })
+      }
+    }
+  }
+
+  if prev_cluster != nil {
+    for old_w in prev_cluster.workloads {
+      if find_workload(next_cluster, old_w.namespace, old_w.name) == nil {
+        deletes += 1
+        #push(&actions, .{
+          kind: .Delete,
+          namespace: old_w.namespace,
+          name: old_w.name,
+          runtime: runtime_name(old_w.runtime),
+          current_replicas: old_w.replicas,
+          desired_replicas: 0,
+          old_hash: old_w.spec_hash,
+          new_hash: "",
+          summary: strings.format("delete {} replica(s)", old_w.replicas),
+        })
+      }
+    }
+  }
+
+  return .{
+    actions: actions[..],
+    has_changes: (creates + updates + scales + deletes) > 0,
+    creates: creates,
+    updates: updates,
+    scales: scales,
+    deletes: deletes,
+    unchanged: unchanged,
+  }
+}
+
+pub fn action_kind_str(k: ActionKind) str {
+  case k {
+    .Create => return "create"
+    .Update => return "update"
+    .Scale => return "scale"
+    .Delete => return "delete"
+    .Unchanged => return "unchanged"
+  }
+}
+
+pub fn format_plan_actions_json(plan: *const Plan) str in region {
   b := strings.Builder{}
-  strings.push_format(&b, "Cluster: {}\n", cluster_name)
+  strings.push_byte(&b, '[')
+  for i in 0..plan.actions.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    a := &plan.actions[i]
+    strings.push_format(
+      &b,
+      "{{\"kind\":{},\"namespace\":{},\"name\":{},\"runtime\":{},\"current_replicas\":{},\"desired_replicas\":{},\"summary\":{},\"changes\":[",
+      json.write_string(action_kind_str(a.kind)),
+      json.write_string(a.namespace),
+      json.write_string(a.name),
+      json.write_string(a.runtime),
+      a.current_replicas,
+      a.desired_replicas,
+      json.write_string(a.summary),
+    )
+    for ci in 0..a.changes.len {
+      if ci > 0 { strings.push_byte(&b, ',') }
+      ch := &a.changes[ci]
+      strings.push_format(
+        &b,
+        "{{\"field\":{},\"old\":{},\"new\":{}}}",
+        json.write_string(ch.field),
+        json.write_string(ch.old_val),
+        json.write_string(ch.new_val),
+      )
+    }
+    strings.push(&b, "]}")
+  }
+  strings.push_byte(&b, ']')
+  return strings.text(&b)
+}
+
+pub fn format_plan(cluster_name: str, plan: *const Plan) str in region {
+  return format_plan_styled(cluster_name, plan, false)
+}
+
+pub fn format_plan_styled(cluster_name: str, plan: *const Plan, color: bool) str in region {
+  b := strings.Builder{}
+  hdr := strings.format("Cluster: {}", cluster_name)
+  strings.push(&b, kit.bold(hdr, color))
+  strings.push_byte(&b, '\n')
   if plan.actions.len == 0 {
     strings.push(&b, "  (no workloads)\n")
     return strings.text(&b)
   }
   for act in plan.actions {
-    symbol := "="
+    sym := "="
+    ansi_code := kit.AnsiDim
     case act.kind {
-      .Create => symbol = "+"
-      .Update => symbol = "~"
-      .Scale => symbol = "~"
-      .Delete => symbol = "-"
-      .Unchanged => symbol = "="
+      .Create => {
+        sym = "+"
+        ansi_code = kit.AnsiGreen
+      }
+      .Update => {
+        sym = "~"
+        ansi_code = kit.AnsiYellow
+      }
+      .Scale => {
+        sym = "~"
+        ansi_code = kit.AnsiCyan
+      }
+      .Delete => {
+        sym = "-"
+        ansi_code = kit.AnsiRed
+      }
+      .Unchanged => {
+        sym = "="
+        ansi_code = kit.AnsiDim
+      }
     }
-    strings.push_format(&b, "  {} {}/{}: {}\n", symbol, act.namespace, act.name, act.summary)
+    if color { strings.push(&b, ansi_code) }
+    strings.push_format(&b, "  {} {}/{}: {}", sym, act.namespace, act.name, act.summary)
+    if color { strings.push(&b, kit.AnsiReset) }
+    strings.push_byte(&b, '\n')
+    for ch in act.changes {
+      if ch.old_val.len == 0 {
+        if color { strings.push(&b, kit.AnsiGreen) }
+        strings.push_format(&b, "      + {}: {}", ch.field, ch.new_val)
+        if color { strings.push(&b, kit.AnsiReset) }
+        strings.push_byte(&b, '\n')
+      } else if ch.new_val.len == 0 {
+        if color { strings.push(&b, kit.AnsiRed) }
+        strings.push_format(&b, "      - {}: {}", ch.field, ch.old_val)
+        if color { strings.push(&b, kit.AnsiReset) }
+        strings.push_byte(&b, '\n')
+      } else {
+        strings.push(&b, "      ")
+        if color { strings.push(&b, kit.AnsiYellow) }
+        strings.push_byte(&b, '~')
+        if color { strings.push(&b, kit.AnsiReset) }
+        strings.push_format(&b, " {}: ", ch.field)
+        if color { strings.push(&b, kit.AnsiRed) }
+        strings.push(&b, ch.old_val)
+        if color { strings.push(&b, kit.AnsiReset) }
+        strings.push(&b, " -> ")
+        if color { strings.push(&b, kit.AnsiGreen) }
+        strings.push(&b, ch.new_val)
+        if color { strings.push(&b, kit.AnsiReset) }
+        strings.push_byte(&b, '\n')
+      }
+    }
   }
   strings.push(
     &b,

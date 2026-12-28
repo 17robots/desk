@@ -7,8 +7,10 @@ use json "core/encoding/json"
 use "core/strings"
 use "std/console"
 use "std/fs"
+use "std/process"
 use "std/time"
 use core "../core"
+use kit "../deps/kit"
 
 fn cmd_context(args: []str) i32 in region {
   cfg_path := find_flag(args, "--config", core.default_config_path())
@@ -29,7 +31,11 @@ fn cmd_context(args: []str) i32 in region {
         mark = "*"
       }
       if c.server.len > 0 {
-        console.println("{} {}  server={}", mark, c.name, c.server)
+        if c.token_env.len > 0 {
+          console.println("{} {}  server={}  token_env={}", mark, c.name, c.server, c.token_env)
+        } else {
+          console.println("{} {}  server={}", mark, c.name, c.server)
+        }
       } else {
         console.println("{} {}  state={}", mark, c.name, c.state_path)
       }
@@ -77,6 +83,52 @@ fn cmd_context(args: []str) i32 in region {
     return 0
   }
 
+  if sub == "unset" {
+    cfg := core.load_context_config_strict(cfg_path) catch {
+      console.eprintln("error: failed to read or parse {}", cfg_path)
+      return 1
+    }
+    if cfg.current.len == 0 {
+      console.println("active context is already unset (local mode)")
+      return 0
+    }
+    prev := cfg.current
+    core.unset_active_context(&cfg)
+    core.save_context_config(cfg_path, &cfg) catch {
+      console.eprintln("error: failed to save {}", cfg_path)
+      return 1
+    }
+    console.println("unset active context '{}' (switched to local mode)", prev)
+    return 0
+  }
+
+  if sub == "rm" || sub == "delete" {
+    name := nth_positional(args, 1)
+    if name.len == 0 {
+      console.eprintln("usage: desk context rm <name>")
+      return 2
+    }
+    cfg := core.load_context_config_strict(cfg_path) catch {
+      console.eprintln("error: failed to read or parse {}", cfg_path)
+      return 1
+    }
+    was_active := cfg.current == name
+    if !core.remove_context(&cfg, name) {
+      console.eprintln("error: context '{}' not found in {}", name, cfg_path)
+      return 1
+    }
+    core.save_context_config(cfg_path, &cfg) catch {
+      console.eprintln("error: failed to save {}", cfg_path)
+      return 1
+    }
+    if was_active {
+      console.println("removed context '{}' (active context unset; switched to local mode)", name)
+    } else {
+      console.println("removed context '{}' from {}", name, cfg_path)
+    }
+    return 0
+  }
+
   if sub == "set" {
     name := nth_positional(args, 1)
     if name.len == 0 {
@@ -89,17 +141,30 @@ fn cmd_context(args: []str) i32 in region {
     }
     server := find_flag(args, "--server", "")
     token := find_flag(args, "--token", "")
+    token_file := find_flag(args, "--token-file", "")
     token_env := find_flag(args, "--token-env", "")
+    cacert := find_flag(args, "--ca", "")
+    if token.len > 0 && token_file.len > 0 {
+      console.eprintln("error: pass only one of --token, --token-file, or --token-env")
+      return 2
+    }
+    if token_file.len > 0 {
+      tf_ok := true
+      token = read_secret_file(token_file, "--token-file", &tf_ok)
+      if !tf_ok { return 2 }
+    }
     if token_env.len > 0 {
       if token.len > 0 {
-        console.eprintln("error: pass either --token or --token-env, not both")
+        console.eprintln("error: pass either --token/--token-file or --token-env, not both")
         return 2
       }
-      token = env_or(token_env, "")
-      if token.len == 0 {
-        console.eprintln("error: --token-env {}: the variable is unset or empty", token_env)
+      if !core.is_valid_env_var_name(token_env) {
+        console.eprintln("error: invalid --token-env '{}' (expected env var identifier like DESK_TOKEN)", token_env)
         return 2
       }
+      // Persist only the variable name (`token_env`) so the secret is resolved dynamically
+      // at runtime and never written in plaintext to ~/.desk/config.dcf.
+      token = ""
     }
     cfg := core.load_context_config_strict(cfg_path) catch {
       console.eprintln("error: failed to read or parse {} (refusing to overwrite)", cfg_path)
@@ -109,19 +174,577 @@ fn cmd_context(args: []str) i32 in region {
       name: name,
       server: server,
       token: token,
+      token_env: token_env,
       state_path: find_flag(args, "--state", ""),
+      cacert: cacert,
     }
     core.upsert_context(&cfg, entry)
     core.save_context_config(cfg_path, &cfg) catch {
       console.eprintln("error: failed to save {}", cfg_path)
       return 1
     }
-    console.println("saved context '{}' in {}", name, cfg_path)
+    if token_env.len > 0 {
+      console.println("saved context '{}' in {} (token resolved dynamically from ${})", name, cfg_path, token_env)
+    } else {
+      console.println("saved context '{}' in {}", name, cfg_path)
+    }
     return 0
   }
 
   console.eprintln("unknown context subcommand '{}'", sub)
   return 2
+}
+
+fn is_http_url(s: str) bool {
+  return strings.starts_with(s, "http://") || strings.starts_with(s, "https://")
+}
+
+fn cmd_login(args: []str) i32 in region {
+  url := first_positional(args)
+  if url.len == 0 {
+    console.eprintln("usage: desk login <url> [--token TOK | --token-env VAR] [--name NAME] [--config PATH]")
+    return 2
+  }
+  if !is_http_url(url) {
+    console.eprintln("error: invalid server URL '{}' (must start with http:// or https://)", url)
+    return 2
+  }
+  cfg_path := find_flag(args, "--config", core.default_config_path())
+  if cfg_path.len == 0 {
+    console.eprintln("error: cannot determine config path (HOME is unset; pass --config or set DESK_CONFIG)")
+    return 2
+  }
+  flag_token := find_flag(args, "--token", "")
+  token_file := find_flag(args, "--token-file", "")
+  token_env := find_flag(args, "--token-env", "")
+  cacert := find_flag(args, "--ca", "")
+  if flag_token.len > 0 && token_file.len > 0 {
+    console.eprintln("error: pass only one of --token, --token-file, or --token-env")
+    return 2
+  }
+  if token_file.len > 0 {
+    tf_ok := true
+    flag_token = read_secret_file(token_file, "--token-file", &tf_ok)
+    if !tf_ok { return 2 }
+  }
+  if flag_token.len > 0 && token_env.len > 0 {
+    console.eprintln("error: pass either --token/--token-file or --token-env, not both")
+    return 2
+  }
+
+  auth_token: str = flag_token
+  persisted_token: str = flag_token
+  if token_env.len > 0 {
+    if !core.is_valid_env_var_name(token_env) {
+      console.eprintln("error: invalid --token-env '{}' (expected env var identifier like DESK_TOKEN)", token_env)
+      return 2
+    }
+    auth_token = env_or(token_env, "")
+    if auth_token.len == 0 {
+      console.eprintln("error: --token-env {}: the variable is unset or empty", token_env)
+      return 2
+    }
+    persisted_token = ""
+  } else if auth_token.len == 0 {
+    pr := kit.read_secret("Bearer token: ")
+    if !pr.ok {
+      if pr.cancelled {
+        console.eprintln("login cancelled")
+        return 1
+      }
+      console.eprintln("error: {} (pass --token or --token-env VAR)", pr.error)
+      return 2
+    }
+    auth_token = strings.trim(pr.value)
+    if auth_token.len == 0 {
+      console.eprintln("error: bearer token cannot be empty")
+      return 2
+    }
+    persisted_token = auth_token
+  }
+
+  name := find_flag(args, "--name", "")
+  if name.len == 0 {
+    name = core.derive_context_name_from_url(url)
+  }
+  if !core.is_valid_context_name(name) {
+    console.eprintln("error: invalid context name '{}' (must be 1-128 characters without control characters)", name)
+    return 2
+  }
+
+  resp := core.cp_request(url, auth_token, "GET", "/api/v1/status", "")
+  if !resp.ok {
+    console.eprintln("login failed against {}: {}", url, resp.error)
+    return 1
+  }
+  cname := ""
+  rev: i64 = 0
+  parsed := json.parse_borrowed(resp.body) catch nil
+  if parsed != nil {
+    cname = sanitize_cli_line(json.get<str>(parsed, "cluster") catch "")
+    rev = json.get<i64>(parsed, "revision") catch 0
+  }
+
+  cfg := core.load_context_config_strict(cfg_path) catch {
+    console.eprintln("error: failed to read or parse {} (refusing to overwrite)", cfg_path)
+    return 1
+  }
+  entry := core.ContextEntry{
+    name: name,
+    server: url,
+    token: persisted_token,
+    token_env: token_env,
+    state_path: "",
+    cacert: cacert,
+  }
+  core.upsert_context(&cfg, entry)
+  cfg.current = name
+  core.save_context_config(cfg_path, &cfg) catch {
+    console.eprintln("error: failed to save {}", cfg_path)
+    return 1
+  }
+  if cname.len > 0 {
+    if token_env.len > 0 {
+      console.println("logged in to {} (cluster '{}', rev {}) as context '{}' (token_env=${}, mode 0600)", url, cname, rev, name, token_env)
+    } else {
+      console.println("logged in to {} (cluster '{}', rev {}) as context '{}' (saved 0600)", url, cname, rev, name)
+    }
+  } else {
+    if token_env.len > 0 {
+      console.println("logged in to {} as context '{}' (token_env=${}, mode 0600)", url, name, token_env)
+    } else {
+      console.println("logged in to {} as context '{}' (saved 0600)", url, name)
+    }
+  }
+  return 0
+}
+
+fn cmd_logout(args: []str) i32 in region {
+  cfg_path := find_flag(args, "--config", core.default_config_path())
+  if cfg_path.len == 0 {
+    console.eprintln("error: cannot determine config path (HOME is unset; pass --config or set DESK_CONFIG)")
+    return 2
+  }
+  cfg := core.load_context_config_strict(cfg_path) catch {
+    console.eprintln("error: failed to read or parse {}", cfg_path)
+    return 1
+  }
+  target_name := first_positional(args)
+  if target_name.len == 0 {
+    target_name = cfg.current
+  }
+  if target_name.len == 0 {
+    console.println("Not logged in to any active context.")
+    return 0
+  }
+  ctx := core.find_context(&cfg, target_name)
+  if ctx == nil {
+    if cfg.current == target_name {
+      core.unset_active_context(&cfg)
+      core.save_context_config(cfg_path, &cfg) catch {
+        console.eprintln("error: failed to save {}", cfg_path)
+        return 1
+      }
+      console.println("logged out of '{}' (switched to local mode)", target_name)
+      return 0
+    }
+    console.eprintln("error: context '{}' not found in {}", target_name, cfg_path)
+    return 1
+  }
+  srv := ctx.server
+  was_active := cfg.current == target_name
+  _ = core.remove_context(&cfg, target_name)
+  core.save_context_config(cfg_path, &cfg) catch {
+    console.eprintln("error: failed to save {}", cfg_path)
+    return 1
+  }
+  if was_active {
+    if srv.len > 0 {
+      console.println("logged out of '{}' ({}; switched to local mode)", target_name, srv)
+    } else {
+      console.println("logged out of '{}' (switched to local mode)", target_name)
+    }
+  } else {
+    if srv.len > 0 {
+      console.println("logged out of '{}' ({})", target_name, srv)
+    } else {
+      console.println("logged out of '{}'", target_name)
+    }
+  }
+  return 0
+}
+
+fn cmd_whoami(args: []str) i32 in region {
+  as_json := has_flag(args, "--json")
+  tgt := resolve_target(args, "")
+  cfg_path := find_flag(args, "--config", core.default_config_path())
+  cfg := core.load_context_config(cfg_path)
+
+  if tgt.server.len == 0 {
+    if as_json {
+      jw := json.region_writer(256)
+      json.object_begin(&jw)
+      json.field(&jw, "mode", "local")
+      json.field(&jw, "state_path", tgt.state_path)
+      json.field(&jw, "source", tgt.source)
+      if tgt.context_name.len > 0 { json.field(&jw, "context", tgt.context_name) }
+      if tgt.link_path.len > 0 { json.field(&jw, "link", tgt.link_path) }
+      if tgt.default_ns.len > 0 { json.field(&jw, "namespace", tgt.default_ns) }
+      json.object_end(&jw)
+      console.println("{}", json.finish(&jw) catch "{}")
+      return 0
+    }
+    console.println("Mode:       local")
+    console.println("State DB:   {}", tgt.state_path)
+    if tgt.context_name.len > 0 {
+      console.println("Context:    {} (via {})", tgt.context_name, tgt.source)
+    } else if tgt.link_path.len > 0 {
+      console.println("Link:       {}", tgt.link_path)
+    }
+    if tgt.default_ns.len > 0 {
+      console.println("Namespace:  {}", tgt.default_ns)
+    }
+    return 0
+  }
+
+  auth_src := "none"
+  if find_flag(args, "--token", "").len > 0 {
+    auth_src = "--token flag"
+  } else if find_flag(args, "--token-file", "").len > 0 {
+    auth_src = "--token-file"
+  } else if tgt.source == "dev-server" && tgt.token.len > 0 {
+    auth_src = "dev-server hint"
+  } else if tgt.context_name.len > 0 {
+    c := core.find_context(&cfg, tgt.context_name)
+    if c != nil && c.token_env.len > 0 {
+      if tgt.token.len > 0 {
+        auth_src = strings.format("${} (set)", c.token_env)
+      } else {
+        auth_src = strings.format("${} (UNSET)", c.token_env)
+      }
+    } else if c != nil && c.token.len > 0 {
+      auth_src = "saved context token"
+    } else if tgt.token.len > 0 {
+      auth_src = "$DESK_TOKEN"
+    }
+  } else if tgt.token.len > 0 {
+    auth_src = "$DESK_TOKEN"
+  }
+
+  resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/status", "")
+  if as_json {
+    jw := json.region_writer(512)
+    json.object_begin(&jw)
+    json.field(&jw, "mode", "remote")
+    json.field(&jw, "server", tgt.server)
+    json.field(&jw, "source", tgt.source)
+    if tgt.context_name.len > 0 { json.field(&jw, "context", tgt.context_name) }
+    if tgt.link_path.len > 0 { json.field(&jw, "link", tgt.link_path) }
+    if tgt.default_ns.len > 0 { json.field(&jw, "namespace", tgt.default_ns) }
+    json.field(&jw, "auth", auth_src)
+    json.field(&jw, "authenticated", resp.ok)
+    if resp.ok {
+      parsed := json.parse_borrowed(resp.body) catch nil
+      if parsed != nil {
+        json.field(&jw, "cluster", json.get<str>(parsed, "cluster") catch "")
+        json.field(&jw, "revision", json.get<i64>(parsed, "revision") catch 0)
+        json.field(&jw, "nodes", json.get<i64>(parsed, "nodes") catch 0)
+      }
+    } else {
+      json.field(&jw, "error", resp.error)
+    }
+    json.object_end(&jw)
+    console.println("{}", json.finish(&jw) catch "{}")
+    if resp.ok { return 0 }
+    return 1
+  }
+
+  console.println("Mode:       remote")
+  console.println("Server:     {}", tgt.server)
+  if tgt.context_name.len > 0 {
+    console.println("Context:    {} (via {})", tgt.context_name, tgt.source)
+  } else {
+    console.println("Source:     {}", tgt.source)
+  }
+  if tgt.link_path.len > 0 {
+    console.println("Link:       {}", tgt.link_path)
+  }
+  if tgt.default_ns.len > 0 {
+    console.println("Namespace:  {}", tgt.default_ns)
+  }
+  console.println("Auth:       {}", auth_src)
+
+  if resp.ok {
+    parsed := json.parse_borrowed(resp.body) catch nil
+    if parsed != nil {
+      cname := sanitize_cli_line(json.get<str>(parsed, "cluster") catch "(none)")
+      rev := json.get<i64>(parsed, "revision") catch 0
+      nodes_n := json.get<i64>(parsed, "nodes") catch 0
+      console.println("Status:     authenticated (cluster '{}', rev {}, {} node(s))", cname, rev, nodes_n)
+    } else {
+      console.println("Status:     authenticated")
+    }
+    return 0
+  }
+  console.println("Status:     error ({})", sanitize_cli_line(resp.error))
+  return 1
+}
+
+fn cmd_link(args: []str) i32 in region {
+  target := first_positional(args)
+  ns := find_flag(args, "--ns", "")
+  out_path := find_flag(args, "-o", "")
+  if out_path.len == 0 { out_path = find_flag(args, "--out", core.ProjectLinkFile) }
+
+  if target.len == 0 {
+    console.eprintln("usage: desk link <context-or-url> [--ns NS] [--out .desk.dcf]")
+    return 2
+  }
+
+  link := core.ProjectLink{
+    found: true,
+    path: out_path,
+    namespace: ns,
+  }
+  if is_http_url(target) {
+    link.server = target
+  } else {
+    if !core.is_valid_context_name(target) {
+      console.eprintln("error: invalid context name '{}'", target)
+      return 2
+    }
+    cfg_path := find_flag(args, "--config", core.default_config_path())
+    cfg := core.load_context_config(cfg_path)
+    ctx := core.find_context(&cfg, target)
+    link.context = target
+    if ctx != nil && ctx.server.len > 0 {
+      link.server = ctx.server
+    } else if ctx != nil && ctx.state_path.len > 0 {
+      link.state_path = ctx.state_path
+    } else if ctx == nil {
+      console.eprintln("note: context '{}' is not in {} yet (run `desk login <url> --name {}` when ready)", target, cfg_path, target)
+    }
+  }
+
+  core.save_project_link(out_path, &link) catch {
+    console.eprintln("error: failed to write '{}'", out_path)
+    return 1
+  }
+  if link.namespace.len > 0 {
+    console.println("linked '{}' -> {} (namespace={}, safe to commit; no tokens stored)", out_path, target, link.namespace)
+  } else {
+    console.println("linked '{}' -> {} (safe to commit; no tokens stored)", out_path, target)
+  }
+  return 0
+}
+
+fn probe_oci_version(cli: str) str in region {
+  argv: [2]str = [cli, "--version"]
+  cap := process.capture_text(
+    cli,
+    argv[..],
+    .{ group: true },
+    .{ timeout: 3 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch {
+    return ""
+  }
+  out := strings.trim(cap.output)
+  if out.len == 0 { out = strings.trim(cap.errors) }
+  nl := strings.find_byte(out, '\n') catch out.len
+  return strings.trim(out[..nl])
+}
+
+fn cmd_doctor(args: []str) i32 in region {
+  as_json := has_flag(args, "--json")
+  checks: [..]kit.DoctorCheck
+
+  // 1. Desk version.
+  #push(&checks, .{
+    name: "desk version",
+    status: .Ok,
+    detail: core.desk_version(),
+    hint: "",
+  })
+
+  // 2. DCF CLI & `$desk` schema prefix registration.
+  #push(&checks, kit.check_binary_on_path("dcf", false, "install dcf for DCF schema checking & editor LSP support"))
+  #push(&checks, kit.check_dcf_prefix("desk"))
+
+  // 3. Container runtime check (`podman` / `docker` / `nerdctl`).
+  oci_cli := core.detect_oci_cli()
+  if oci_cli.len > 0 {
+    ver := probe_oci_version(oci_cli)
+    detail := oci_cli
+    if ver.len > 0 { detail = strings.format("{} ({})", oci_cli, ver) }
+    #push(&checks, .{ name: "container runtime", status: .Ok, detail: detail, hint: "" })
+  } else {
+    #push(&checks, .{
+      name: "container runtime",
+      status: .Warn,
+      detail: "none found in PATH (podman, docker, nerdctl)",
+      hint: "install podman or docker for OCI workloads (runtime = process still works)",
+    })
+  }
+
+  // 4. Optional companion 17robots tools (`dam`, `draw`, `dial`).
+  #push(&checks, kit.check_binary_on_path("dam", false, "install dam to bootstrap `infra = ...` with --with-infra"))
+  #push(&checks, kit.check_binary_on_path("draw", false, "install draw to build `draw = ...` container recipes"))
+  #push(&checks, kit.check_binary_on_path("dial", false, "install dial for live `dial://` secret injection"))
+
+  // 2. Active context / `.desk.dcf` project link check.
+  cfg_path := find_flag(args, "--config", core.default_config_path())
+  cfg := core.load_context_config(cfg_path)
+  link := core.discover_project_link("")
+  tgt := resolve_target(args, "")
+  if link.found {
+    ldetail := strings.format("{} -> ", link.path)
+    if link.context.len > 0 {
+      ldetail = strings.format("{}context '{}'", ldetail, link.context)
+    } else if link.server.len > 0 {
+      ldetail = strings.format("{}{}", ldetail, link.server)
+    } else if link.state_path.len > 0 {
+      ldetail = strings.format("{}state {}", ldetail, link.state_path)
+    } else {
+      ldetail = strings.format("{}(namespace only)", ldetail)
+    }
+    if link.namespace.len > 0 {
+      ldetail = strings.format("{} (ns={})", ldetail, link.namespace)
+    }
+    if link.context.len > 0 && core.find_context(&cfg, link.context) == nil {
+      #push(&checks, .{
+        name: "project link",
+        status: .Warn,
+        detail: ldetail,
+        hint: strings.format("context '{}' is not saved in {}; run `desk login <url> --name {}`", link.context, cfg_path, link.context),
+      })
+    } else {
+      #push(&checks, .{ name: "project link", status: .Ok, detail: ldetail, hint: "" })
+    }
+  } else if tgt.context_name.len > 0 {
+    ctx := core.find_context(&cfg, tgt.context_name)
+    if ctx != nil && ctx.token_env.len > 0 && tgt.token.len == 0 {
+      #push(&checks, .{
+        name: "active context",
+        status: .Warn,
+        detail: strings.format("'{}' ({}) — ${} is unset", ctx.name, ctx.server, ctx.token_env),
+        hint: strings.format("export {}=<token> before running remote commands", ctx.token_env),
+      })
+    } else if ctx != nil && ctx.server.len > 0 {
+      #push(&checks, .{
+        name: "active context",
+        status: .Ok,
+        detail: strings.format("'{}' -> {}", ctx.name, ctx.server),
+        hint: "",
+      })
+    } else {
+      #push(&checks, .{
+        name: "active context",
+        status: .Ok,
+        detail: strings.format("'{}' (local state {})", tgt.context_name, tgt.state_path),
+        hint: "",
+      })
+    }
+  } else if tgt.server.len > 0 {
+    #push(&checks, .{
+      name: "active context",
+      status: .Ok,
+      detail: strings.format("remote {} (via {})", tgt.server, tgt.source),
+      hint: "",
+    })
+  } else {
+    #push(&checks, .{
+      name: "active context",
+      status: .Ok,
+      detail: strings.format("local mode (state {})", tgt.state_path),
+      hint: "",
+    })
+  }
+
+  // 3. Server reachability (when targeting a remote server) or local state DB check.
+  if tgt.server.len > 0 {
+    hresp := core.cp_request(tgt.server, "", "GET", "/api/v1/health", "")
+    if !hresp.ok {
+      #push(&checks, .{
+        name: "server reachability",
+        status: .Fail,
+        detail: strings.format("{} unreachable ({})", tgt.server, sanitize_cli_line(hresp.error)),
+        hint: "verify the server URL is running or switch back to local mode with `desk context unset`",
+      })
+    } else {
+      ver := ""
+      hp := json.parse_borrowed(hresp.body) catch nil
+      if hp != nil { ver = sanitize_cli_line(json.get<str>(hp, "version") catch "") }
+      sresp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/status", "")
+      if sresp.ok {
+        cname := "(none)"
+        rev: i64 = 0
+        sp := json.parse_borrowed(sresp.body) catch nil
+        if sp != nil {
+          cname = sanitize_cli_line(json.get<str>(sp, "cluster") catch "(none)")
+          rev = json.get<i64>(sp, "revision") catch 0
+        }
+        #push(&checks, .{
+          name: "server reachability",
+          status: .Ok,
+          detail: strings.format("{} reachable (v{}, cluster '{}', rev {}, auth ok)", tgt.server, ver, cname, rev),
+          hint: "",
+        })
+      } else {
+        #push(&checks, .{
+          name: "server reachability",
+          status: .Warn,
+          detail: strings.format("{} healthy (v{}) but auth check failed: {}", tgt.server, ver, sanitize_cli_line(sresp.error)),
+          hint: strings.format("run `desk login {}` or check your bearer token", tgt.server),
+        })
+      }
+    }
+  } else {
+    if fs.exists(tgt.state_path) {
+      #push(&checks, .{ name: "local state store", status: .Ok, detail: strings.format("{} (present)", tgt.state_path), hint: "" })
+    } else {
+      #push(&checks, .{ name: "local state store", status: .Ok, detail: strings.format("{} (not initialized yet)", tgt.state_path), hint: "" })
+    }
+  }
+
+  // 4. Manifest validity (`./cluster.dcf` or explicit positional path).
+  explicit_manifest := first_positional(args)
+  mpath := resolve_default_manifest_path(explicit_manifest)
+  if mpath.len == 0 {
+    if explicit_manifest.len > 0 {
+      #push(&checks, .{
+        name: "cluster manifest",
+        status: .Fail,
+        detail: strings.format("'{}' not found", explicit_manifest),
+        hint: "check the manifest path or run `desk init`",
+      })
+    } else {
+      #push(&checks, .{
+        name: "cluster manifest",
+        status: .Warn,
+        detail: "no ./cluster.dcf in current directory",
+        hint: "run `desk init` to create a starter cluster.dcf",
+      })
+    }
+  } else {
+    loaded := core.load_cluster_file(mpath)
+    if loaded.ok {
+      #push(&checks, .{
+        name: "cluster manifest",
+        status: .Ok,
+        detail: strings.format("{} valid (cluster '{}', {} workload(s))", mpath, loaded.cluster.name, loaded.cluster.workloads.len),
+        hint: "",
+      })
+    } else {
+      #push(&checks, .{
+        name: "cluster manifest",
+        status: .Fail,
+        detail: strings.format("{} invalid: {}", mpath, sanitize_cli_line(loaded.error)),
+        hint: strings.format("run `desk validate {}` for full diagnostics", mpath),
+      })
+    }
+  }
+
+  return kit.run_doctor_report("desk", core.desk_version(), checks[..], as_json)
 }
 
 fn is_valid_operator_kind(kind: str) bool {
@@ -139,12 +762,17 @@ fn is_valid_operator_kind(kind: str) bool {
 fn cmd_operator(args: []str) i32 in region {
   sub := nth_positional(args, 0)
   if sub.len == 0 || sub == "list" {
+    as_json := has_flag(args, "--json")
     target := resolve_target(args, "")
     if target.server.len > 0 {
       resp := core.cp_request(target.server, target.token, "GET", "/api/v1/operators", "")
       if !resp.ok {
         console.eprintln("error: {}", resp.error)
         return 1
+      }
+      if as_json {
+        console.println("{}", resp.body)
+        return 0
       }
       console.println("postgres  [builtin]  (embedded CRD schema)")
       console.println("redis     [builtin]  (embedded CRD schema)")
@@ -171,9 +799,36 @@ fn cmd_operator(args: []str) i32 in region {
       return 1
     }
     defer core.close_store(&store)
+    ops := core.list_operators(&store) catch []
+    if as_json {
+      jw := json.region_writer(512)
+      json.object_begin(&jw)
+      json.key(&jw, "operators")
+      json.array_begin(&jw)
+      json.object_begin(&jw)
+      json.field(&jw, "kind", "postgres")
+      json.field(&jw, "mode", "builtin")
+      json.field(&jw, "endpoint", "")
+      json.object_end(&jw)
+      json.object_begin(&jw)
+      json.field(&jw, "kind", "redis")
+      json.field(&jw, "mode", "builtin")
+      json.field(&jw, "endpoint", "")
+      json.object_end(&jw)
+      for op in ops {
+        json.object_begin(&jw)
+        json.field(&jw, "kind", op.kind)
+        json.field(&jw, "mode", op.mode)
+        json.field(&jw, "endpoint", op.endpoint)
+        json.object_end(&jw)
+      }
+      json.array_end(&jw)
+      json.object_end(&jw)
+      console.println("{}", json.finish(&jw) catch "{}")
+      return 0
+    }
     console.println("postgres  [builtin]  (embedded CRD schema)")
     console.println("redis     [builtin]  (embedded CRD schema)")
-    ops := core.list_operators(&store) catch []
     for op in ops {
       region scratch {
         console.println("{}  [{}]  endpoint={}", sanitize_cli_line(op.kind), sanitize_cli_line(op.mode), sanitize_cli_line(op.endpoint))
@@ -378,6 +1033,30 @@ fn cmd_volumes(args: []str) i32 in region {
     }
     defer core.close_store(&store)
     vols := core.list_persistent_volumes(&store) catch []
+    if has_flag(args, "--json") {
+      jw := json.region_writer(512)
+      json.object_begin(&jw)
+      json.key(&jw, "volumes")
+      json.array_begin(&jw)
+      for v in vols {
+        json.object_begin(&jw)
+        json.field(&jw, "namespace", v.namespace)
+        json.field(&jw, "name", v.name)
+        json.field(&jw, "driver", v.driver)
+        json.field(&jw, "size_bytes", v.size_bytes)
+        json.field(&jw, "access_mode", v.access_mode)
+        json.field(&jw, "zone", v.zone)
+        json.field(&jw, "attached_node", v.attached_node)
+        json.field(&jw, "phase", v.phase)
+        json.field(&jw, "generation", v.generation)
+        json.field(&jw, "provider_id", v.provider_id)
+        json.object_end(&jw)
+      }
+      json.array_end(&jw)
+      json.object_end(&jw)
+      console.println("{}", json.finish(&jw) catch "{}")
+      return 0
+    }
     if vols.len == 0 {
       console.println("(no CSI persistent volumes recorded)")
       return 0
@@ -480,12 +1159,17 @@ fn cmd_volumes(args: []str) i32 in region {
 }
 
 fn cmd_nodes(args: []str) i32 in region {
+  as_json := has_flag(args, "--json")
   tgt := resolve_target(args, ".desk/server.db")
   if tgt.server.len > 0 {
     resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/nodes", "")
     if !resp.ok {
       console.eprintln("error: {}", resp.error)
       return 1
+    }
+    if as_json {
+      console.println("{}", resp.body)
+      return 0
     }
     parsed := json.parse_borrowed(resp.body) catch {
       console.eprintln("error: invalid JSON from /api/v1/nodes")
@@ -517,6 +1201,10 @@ fn cmd_nodes(args: []str) i32 in region {
     console.eprintln("error: {}", snap.error)
     return 1
   }
+  if as_json {
+    console.println("{}", core.format_snapshot_json(&snap, "nodes", ""))
+    return 0
+  }
   if snap.nodes.len == 0 {
     console.println("No nodes registered.")
     return 0
@@ -528,12 +1216,17 @@ fn cmd_nodes(args: []str) i32 in region {
 }
 
 fn cmd_dns(args: []str) i32 in region {
+  as_json := has_flag(args, "--json")
   tgt := resolve_target(args, ".desk/server.db")
   if tgt.server.len > 0 {
     resp := core.cp_request(tgt.server, tgt.token, "GET", "/api/v1/dns", "")
     if !resp.ok {
       console.eprintln("error: {}", resp.error)
       return 1
+    }
+    if as_json {
+      console.println("{}", resp.body)
+      return 0
     }
     parsed := json.parse_borrowed(resp.body) catch {
       console.eprintln("error: invalid JSON from /api/v1/dns")
@@ -562,6 +1255,10 @@ fn cmd_dns(args: []str) i32 in region {
   if !snap.ok {
     console.eprintln("error: {}", snap.error)
     return 1
+  }
+  if as_json {
+    console.println("{}", core.format_snapshot_json(&snap, "dns", ""))
+    return 0
   }
   if snap.dns.len == 0 {
     console.println("No DNS records.")
@@ -780,6 +1477,15 @@ fn cmd_node_maint(action: str, args: []str) i32 in region {
   if !is_safe_path_segment(node) {
     console.eprintln("error: invalid node name '{}'", node)
     return 2
+  }
+  if action == "drain" {
+    yes_flag := has_flag(args, "--yes") || has_flag(args, "-y")
+    drc := confirm_destructive_cli(
+      strings.format("drain node '{}' on {}", node, tgt.server),
+      strings.format("Cordon and drain all workloads off node '{}' on {}?", node, tgt.server),
+      yes_flag,
+    )
+    if drc != 0 { return drc }
   }
   as_subj := find_flag(args, "--as", "")
   ep := strings.format("/api/v1/nodes/{}/{}", url_encode_segment(node), action)

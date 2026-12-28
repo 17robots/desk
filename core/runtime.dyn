@@ -63,12 +63,36 @@ pub struct InspectResult {
 
 // Starts a workload instance with its runtime (process, OCI CLI, crun/runc or containerd).
 pub fn runtime_start(req: *const StartRequest) StartResult!io.IoErr in region {
-  if req.security.sandbox == "firecracker" { return try firecracker_start(req) }
+  return try runtime_start_detailed(req, nil)
+}
+
+// Starts a workload instance and writes a human-readable diagnostic (such as OCI CLI stderr
+// or missing executable details) into `err_out` when non-nil and the launch fails.
+pub fn runtime_start_detailed(req: *const StartRequest, err_out: *str) StartResult!io.IoErr in region {
+  if err_out != nil { err_out.* = "" }
+  if req.security.sandbox == "firecracker" {
+    return firecracker_start(req) catch err {
+      if err_out != nil && err_out.*.len == 0 {
+        err_out.* = "firecracker microVM failed to start"
+      }
+      fail err
+    }
+  }
   case req.runtime {
-    .Process => return try process_start(req)
-    .Oci => return try oci_start(req)
-    .Containerd => return try containerd_start(req)
-    .Crun => return try crun_start(req)
+    .Process => return try process_start_detailed(req, err_out)
+    .Oci => return try oci_start_detailed(req, err_out)
+    .Containerd => return containerd_start(req) catch err {
+      if err_out != nil && err_out.*.len == 0 {
+        err_out.* = "containerd failed to start container"
+      }
+      fail err
+    }
+    .Crun => return crun_start(req) catch err {
+      if err_out != nil && err_out.*.len == 0 {
+        err_out.* = "crun/runc failed to start container"
+      }
+      fail err
+    }
   }
 }
 
@@ -415,16 +439,32 @@ fn find_eq(s: str) usize {
 }
 
 fn process_start(req: *const StartRequest) StartResult!io.IoErr in region {
-  if req.cmd.len == 0 { fail .InvalidInput }
+  return try process_start_detailed(req, nil)
+}
+
+fn process_start_detailed(req: *const StartRequest, err_out: *str) StartResult!io.IoErr in region {
+  if req.cmd.len == 0 {
+    if err_out != nil { err_out.* = "process workload has empty cmd" }
+    fail .InvalidInput
+  }
   exe := resolve_executable(req.cmd[0])
-  if exe.len == 0 { fail .NotFound }
+  if exe.len == 0 {
+    if err_out != nil { err_out.* = strings.format("executable '{}' not found in PATH", req.cmd[0]) }
+    fail .NotFound
+  }
 
   log_dir := parent_dir_of(req.log_path)
   if log_dir.len > 0 && log_dir != "." && log_dir != ":memory:" {
-    try fs.make_directory_all(log_dir)
+    fs.make_directory_all(log_dir) catch err {
+      if err_out != nil { err_out.* = strings.format("cannot create log directory '{}'", log_dir) }
+      fail err
+    }
   }
 
-  log_file := try fs.create(req.log_path)
+  log_file := fs.create(req.log_path) catch err {
+    if err_out != nil { err_out.* = strings.format("cannot open log file '{}'", req.log_path) }
+    fail err
+  }
   defer fs.close(&log_file)
 
   dev_null := try fs.open("/dev/null")
@@ -438,7 +478,10 @@ fn process_start(req: *const StartRequest) StartResult!io.IoErr in region {
   if req.exit_file.len > 0 {
     // Jobs run under a tiny `sh` wrapper that records the exit status ("running" while alive).
     sh := resolve_executable("sh")
-    if sh.len == 0 { fail .NotFound }
+    if sh.len == 0 {
+      if err_out != nil { err_out.* = "'sh' not found in PATH for job wrapper" }
+      fail .NotFound
+    }
     fs.remove(req.exit_file) catch {}
     wrapped := #alloc([]str, req.cmd.len + 4)
     wrapped[0] = "sh"
@@ -452,14 +495,23 @@ fn process_start(req: *const StartRequest) StartResult!io.IoErr in region {
   }
   env := build_child_env(req.env)
 
-  child := try process.spawn(spawn_exe, argv, .{
+  child := process.spawn(spawn_exe, argv, .{
     input: process.redirect(dev_null.descriptor),
     output: process.redirect(log_file.descriptor),
     error: process.redirect(log_file.descriptor),
     environment: env,
     directory: req.workdir,
     group: true,
-  })
+  }) catch err {
+    if err_out != nil {
+      if req.workdir.len > 0 {
+        err_out.* = strings.format("failed to spawn '{}' (workdir '{}')", spawn_exe, req.workdir)
+      } else {
+        err_out.* = strings.format("failed to spawn '{}'", spawn_exe)
+      }
+    }
+    fail err
+  }
   // Intentionally do NOT call process.close(child): workload outlives the CLI apply invocation.
   pid := #cast(i64, child.handle)
   return .{
@@ -1037,20 +1089,51 @@ pub fn oci_remove_managed_network(cli: str, name: str) bool in region {
 }
 
 fn oci_start(req: *const StartRequest) StartResult!io.IoErr in region {
+  return try oci_start_detailed(req, nil)
+}
+
+fn oci_start_detailed(req: *const StartRequest, err_out: *str) StartResult!io.IoErr in region {
   cli := detect_oci_cli()
-  if cli.len == 0 { fail .NotFound }
-  return try oci_start_with(cli, req)
+  if cli.len == 0 {
+    if err_out != nil {
+      err_out.* = "no OCI container runtime found in PATH (install podman, docker, or nerdctl)"
+    }
+    fail .NotFound
+  }
+  return try oci_start_with_detailed(cli, req, err_out)
 }
 
 pub fn oci_start_with(cli: str, req: *const StartRequest) StartResult!io.IoErr in region {
-  if cli.len == 0 { fail .NotFound }
-  if !oci_is_safe_image(req.image) { fail .InvalidInput }
-  if !oci_is_safe_token(req.instance_id) { fail .InvalidInput }
-  if req.oci_network.len > 0 && !oci_is_safe_token(req.oci_network) { fail .InvalidInput }
-  for net_n in req.oci_networks {
-    if !oci_is_safe_token(net_n) { fail .InvalidInput }
+  return try oci_start_with_detailed(cli, req, nil)
+}
+
+pub fn oci_start_with_detailed(cli: str, req: *const StartRequest, err_out: *str) StartResult!io.IoErr in region {
+  if cli.len == 0 {
+    if err_out != nil { err_out.* = "no OCI container runtime specified" }
+    fail .NotFound
   }
-  if req.workdir.len > 0 && !oci_is_safe_arg(req.workdir) { fail .InvalidInput }
+  if !oci_is_safe_image(req.image) {
+    if err_out != nil { err_out.* = strings.format("invalid or unsafe OCI image reference '{}'", req.image) }
+    fail .InvalidInput
+  }
+  if !oci_is_safe_token(req.instance_id) {
+    if err_out != nil { err_out.* = strings.format("invalid instance id '{}'", req.instance_id) }
+    fail .InvalidInput
+  }
+  if req.oci_network.len > 0 && !oci_is_safe_token(req.oci_network) {
+    if err_out != nil { err_out.* = strings.format("invalid OCI network '{}'", req.oci_network) }
+    fail .InvalidInput
+  }
+  for net_n in req.oci_networks {
+    if !oci_is_safe_token(net_n) {
+      if err_out != nil { err_out.* = strings.format("invalid OCI network '{}'", net_n) }
+      fail .InvalidInput
+    }
+  }
+  if req.workdir.len > 0 && !oci_is_safe_arg(req.workdir) {
+    if err_out != nil { err_out.* = strings.format("invalid workdir '{}'", req.workdir) }
+    fail .InvalidInput
+  }
 
   args: [..]str
   #reserve(&args, 28 + req.env.len * 2 + req.files.len * 2 + req.cmd.len + req.ports.len * 2 + req.volumes.len * 2)
@@ -1283,16 +1366,26 @@ pub fn oci_start_with(cli: str, req: *const StartRequest) StartResult!io.IoErr i
   } else {
     child_env = inherit_base_env()
   }
-  cap := try process.capture_text(
+  cap := process.capture_text(
     cli,
     args[..],
     .{ environment: child_env, group: true },
     .{ timeout: 120 * time.Second, output_limit: 65536, error_limit: 65536 },
-  )
+  ) catch err {
+    if err_out != nil { err_out.* = strings.format("failed to execute '{} run'", cli) }
+    fail err
+  }
   if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
     err_msg := strings.trim(cap.errors)
     if err_msg.len == 0 { err_msg = strings.trim(cap.output) }
-    if err_msg.len > 0 {
+    if cap.timed_out && err_msg.len == 0 {
+      err_msg = strings.format("{} run timed out after 120s", cli)
+    } else if err_msg.len == 0 {
+      err_msg = strings.format("{} run exited with code {}", cli, cap.exit.code)
+    }
+    if err_out != nil {
+      err_out.* = err_msg
+    } else if err_msg.len > 0 {
       console.eprintln("oci start error ({}/{}): {}", req.namespace, req.workload, err_msg)
     }
     fail .InvalidInput
