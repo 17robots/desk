@@ -321,7 +321,7 @@ echo "==> remote desk exec and desk logs over the pull channel"
 cli logs app | grep "app-boot greeting=hello-v1" >/dev/null || fail "remote logs"
 
 echo "==> edge ingress: HTTP headers, SSE streaming, WebSocket upgrade"
-"$DESK" ingress --server "$URL" --token "$TOKEN" --port "$ING_PORT" --poll-ms 250 >"$TMP_DIR/ingress.log" 2>&1 &
+"$DESK" ingress --server "$URL" --token "$TOKEN" --port "$ING_PORT" --interval 250 >"$TMP_DIR/ingress.log" 2>&1 &
 PIDS="$PIDS $!"
 wait_for 4 curl -fsS "http://127.0.0.1:${ING_PORT}/_desk/health" || fail "ingress did not come up"
 HTTP_OUT="$(curl -fsS -H "X-Custom-Test: header-ok" "http://127.0.0.1:${ING_PORT}/hello")"
