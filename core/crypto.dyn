@@ -82,85 +82,95 @@ pub fn parse_master_key_env(raw_env: str) [32]u8 {
 // Loads master key from `DESK_MASTER_KEY` (for stateless HA replicas), or `<state_dir>/master.key`,
 // creating a new 0600 key on disk if absent.
 pub fn ensure_master_key(state_dir: str) [32]u8!io.IoErr {
-  region sec(label: "crypto.master_key", limit: 128 * 1024, zero_on_exit: true) {
+  use_kms := false
+  sec_buf: [8192]u8
+  region sec(sec_buf[..], label: "crypto.master_key", zero_on_exit: true) {
     env_key := kit.env_or("DESK_MASTER_KEY", "")
     if strings.trim(env_key).len > 0 { return parse_master_key_env(env_key) }
     kms_uri := strings.trim(kit.env_or("DESK_KMS_KEY", ""))
     if kms_uri.len > 0 && state_dir.len > 0 && state_dir != ":memory:" {
+      use_kms = true
+    } else {
+      if state_dir.len == 0 || state_dir == ":memory:" {
+        // Deterministic dev fallback for in-memory test stores if caller didn't supply a key.
+        key: [32]u8
+        _ = sha256.sum(key[..], "desk-in-memory-dev-key")
+        return key
+      }
+      try fs.make_directory_all(state_dir)
+      state_root := fs.Root{ path: state_dir }
+      found_existing := true
+      raw_bytes: []u8
+      for _ in 0..1 {
+        raw_bytes = fs.read_in(state_root, "master.key", 4096) catch err {
+          if err == .NotFound {
+            found_existing = false
+            break
+          }
+          fail err
+        }
+      }
+      if found_existing {
+        trimmed := strings.trim(#cast(str, raw_bytes))
+        decoded := try hex_decode(trimmed)
+        if decoded.len != KeyLen { fail .InvalidInput }
+        key: [32]u8
+        _ = xslice.copy(key[..], decoded)
+        return key
+      }
+      key_path := strings.format("{}/master.key", state_dir)
+      key := try generate_key()
+      keep_key := false
+      defer {
+        if !keep_key { ccore.zeroize(key[..]) }
+      }
+      encoded := strings.format("{}\n", hex_encode(key[..]))
+      rnd: [8]u8
+      random.fill(rnd[..]) catch { fail .InvalidInput }
+      tmp_path := strings.format("{}.{}.tmp", key_path, hex_encode(rnd[..]))
+      f := try fs.create_private(tmp_path)
+      fs.set_permissions(&f, 0o600) catch {}
+      w_ok := true
+      io.write_str(fs.writer(&f), encoded) catch { w_ok = false }
+      if w_ok {
+        fs.sync(&f) catch { w_ok = false }
+      }
+      fs.close(&f)
+      if !w_ok {
+        fs.remove(tmp_path) catch {}
+        fail .InvalidInput
+      }
+      renamed := true
+      rename_unsupported := false
+      fs.rename_exclusive(tmp_path, key_path) catch err {
+        renamed = false
+        if err == .Unsupported { rename_unsupported = true }
+      }
+      if !renamed && rename_unsupported {
+        renamed = true
+        fs.rename(tmp_path, key_path) catch { renamed = false }
+      }
+      if !renamed {
+        fs.remove(tmp_path) catch {}
+        raw_bytes2 := fs.read_in(state_root, "master.key", 4096) catch { fail .PermissionDenied }
+        trimmed := strings.trim(#cast(str, raw_bytes2))
+        decoded := try hex_decode(trimmed)
+        if decoded.len != KeyLen { fail .InvalidInput }
+        existing: [32]u8
+        _ = xslice.copy(existing[..], decoded)
+        return existing
+      }
+      keep_key = true
+      return key
+    }
+  }
+  if use_kms {
+    region kms_sec(label: "crypto.master_key_kms", limit: 128 * 1024, zero_on_exit: true) {
+      kms_uri := strings.trim(kit.env_or("DESK_KMS_KEY", ""))
       return try kms_ensure_master_key(state_dir, kms_uri)
     }
-    if state_dir.len == 0 || state_dir == ":memory:" {
-      // Deterministic dev fallback for in-memory test stores if caller didn't supply a key.
-      key: [32]u8
-      _ = sha256.sum(key[..], "desk-in-memory-dev-key")
-      return key
-    }
-    try fs.make_directory_all(state_dir)
-    state_root := fs.Root{ path: state_dir }
-    found_existing := true
-    raw_bytes: []u8
-    for _ in 0..1 {
-      raw_bytes = fs.read_in(state_root, "master.key", 4096) catch err {
-        if err == .NotFound {
-          found_existing = false
-          break
-        }
-        fail err
-      }
-    }
-    if found_existing {
-      trimmed := strings.trim(#cast(str, raw_bytes))
-      decoded := try hex_decode(trimmed)
-      if decoded.len != KeyLen { fail .InvalidInput }
-      key: [32]u8
-      _ = xslice.copy(key[..], decoded)
-      return key
-    }
-    key_path := strings.format("{}/master.key", state_dir)
-    key := try generate_key()
-    keep_key := false
-    defer {
-      if !keep_key { ccore.zeroize(key[..]) }
-    }
-    encoded := strings.format("{}\n", hex_encode(key[..]))
-    rnd: [8]u8
-    random.fill(rnd[..]) catch { fail .InvalidInput }
-    tmp_path := strings.format("{}.{}.tmp", key_path, hex_encode(rnd[..]))
-    f := try fs.create_private(tmp_path)
-    fs.set_permissions(&f, 0o600) catch {}
-    w_ok := true
-    io.write_str(fs.writer(&f), encoded) catch { w_ok = false }
-    if w_ok {
-      fs.sync(&f) catch { w_ok = false }
-    }
-    fs.close(&f)
-    if !w_ok {
-      fs.remove(tmp_path) catch {}
-      fail .InvalidInput
-    }
-    renamed := true
-    rename_unsupported := false
-    fs.rename_exclusive(tmp_path, key_path) catch err {
-      renamed = false
-      if err == .Unsupported { rename_unsupported = true }
-    }
-    if !renamed && rename_unsupported {
-      renamed = true
-      fs.rename(tmp_path, key_path) catch { renamed = false }
-    }
-    if !renamed {
-      fs.remove(tmp_path) catch {}
-      raw_bytes2 := fs.read_in(state_root, "master.key", 4096) catch { fail .PermissionDenied }
-      trimmed := strings.trim(#cast(str, raw_bytes2))
-      decoded := try hex_decode(trimmed)
-      if decoded.len != KeyLen { fail .InvalidInput }
-      existing: [32]u8
-      _ = xslice.copy(existing[..], decoded)
-      return existing
-    }
-    keep_key = true
-    return key
   }
+  fail .InvalidInput
 }
 
 // Derives an isolated per-namespace 32-byte encryption subkey (DEK) from the cluster master key
@@ -216,7 +226,7 @@ pub fn encrypt_secret(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
   region scratch(from: &out) {
-    cipher := #try_alloc([]u8, plaintext.len) catch { fail .Capacity }
+    cipher := #try_alloc_many(u8, plaintext.len) catch { fail .Capacity }
     aead.seal(cipher, tag[..], plaintext, aad, ns_key[..], nonce[..]) catch { fail .InvalidInput }
     in out {
       return strings.format(
@@ -258,7 +268,7 @@ pub fn decrypt_secret(key: *const [32]u8, aad: str, encoded: str) str!io.IoErr i
       eff_key = key.*
     }
     in out {
-      plain := #try_alloc([]u8, cipher.len) catch { fail .Capacity }
+      plain := #try_alloc_many(u8, cipher.len) catch { fail .Capacity }
       opened := true
       aead.open(plain, cipher, tag, aad, eff_key[..], nonce) catch { opened = false }
       if !opened && is_v2 && strings.starts_with(aad, "desk-secret:") {

@@ -15,6 +15,7 @@ use "std/process"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 use sq "vendor/sqlite"
 
@@ -329,6 +330,20 @@ fn json_err(msg: str) str in region {
   return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
+// Parses an untrusted HTTP JSON body inside the caller's bounded region.
+// Maps ParseErr.TooLarge to HTTP 413 Payload Too Large (using a static response body so
+// responding never allocates in an exhausted region) and malformed JSON to HTTP 400.
+fn parse_json_body(res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr in region {
+  v := json.parse_borrowed_bytes(req.body) catch err {
+    case err {
+      .TooLarge(_) => { try send_json(res, 413, "{\"error\":\"request body too large\"}") }
+      _ => { try send_json(res, 400, "{\"error\":\"invalid JSON\"}") }
+    }
+    return nil
+  }
+  return v
+}
+
 fn cp_fallback(res: *http.Response, _req: *const http.Request, _cp: *ControlPlane) !io.IoErr {
   try send_json(res, 404, "{\"error\":\"not found\"}")
 }
@@ -485,8 +500,8 @@ fn metrics_cache_measure_bytes_locked(cp: *const ControlPlane) usize {
 // into the caller's region in one guaranteed pass without allocating while holding `cp.metrics_lock`.
 fn metrics_snapshot_frozen(cp: *ControlPlane, n: usize, byte_need: usize) []LiveMetric in region {
   if n == 0 { return [] }
-  items := #alloc([]LiveMetric, n)
-  buf := #alloc([]u8, byte_need)
+  items := #alloc_many(LiveMetric, n)
+  buf := #alloc_many(u8, byte_need)
   pos: usize = 0
   sync.lock(&cp.metrics_lock)
   for i in 0..n {
@@ -522,14 +537,18 @@ fn metrics_commit_swap(cp: *ControlPlane, next: *CpMetricsCache) {
 }
 
 fn metrics_cache_index_entry(cache: *CpMetricsCache, idx: usize) in region {
-  cache.index[cache.items[idx].instance_id] = idx
-  prev_n := cache.node_head[cache.items[idx].node_name] catch 0
+  #set(&cache.index, cache.items[idx].instance_id, idx)
+  prev_n: usize = 0
+  prev_np := #get(&cache.node_head, cache.items[idx].node_name) catch nil
+  if prev_np != nil { prev_n = prev_np.* }
   #push(&cache.node_next, prev_n)
-  cache.node_head[cache.items[idx].node_name] = idx + 1
+  #set(&cache.node_head, cache.items[idx].node_name, idx + 1)
   wl_key := strings.format("{}/{}", cache.items[idx].namespace, cache.items[idx].workload)
-  prev_w := cache.wl_head[wl_key] catch 0
+  prev_w: usize = 0
+  prev_wp := #get(&cache.wl_head, wl_key) catch nil
+  if prev_wp != nil { prev_w = prev_wp.* }
   #push(&cache.wl_next, prev_w)
-  cache.wl_head[wl_key] = idx + 1
+  #set(&cache.wl_head, wl_key, idx + 1)
 }
 
 fn metrics_cache_rebuild_secondary_indexes(cache: *CpMetricsCache) in region {
@@ -543,27 +562,31 @@ fn metrics_cache_rebuild_secondary_indexes(cache: *CpMetricsCache) in region {
   for i in 0..cache.items.len {
     kcap += cache.items[i].namespace.len + 1 + cache.items[i].workload.len
   }
-  kbuf := #alloc([]u8, kcap)
+  kbuf := #alloc_many(u8, kcap)
   kpos: usize = 0
   for i in 0..cache.items.len {
-    prev_n := cache.node_head[cache.items[i].node_name] catch 0
+    prev_n: usize = 0
+    prev_np := #get(&cache.node_head, cache.items[i].node_name) catch nil
+    if prev_np != nil { prev_n = prev_np.* }
     #push(&cache.node_next, prev_n)
-    cache.node_head[cache.items[i].node_name] = i + 1
+    #set(&cache.node_head, cache.items[i].node_name, i + 1)
     need := cache.items[i].namespace.len + 1 + cache.items[i].workload.len
     wl_key := ns_name_key_buf(kbuf[kpos..kpos + need], cache.items[i].namespace, cache.items[i].workload)
     kpos += need
-    prev_w := cache.wl_head[wl_key] catch 0
+    prev_w: usize = 0
+    prev_wp := #get(&cache.wl_head, wl_key) catch nil
+    if prev_wp != nil { prev_w = prev_wp.* }
     #push(&cache.wl_next, prev_w)
-    cache.wl_head[wl_key] = i + 1
+    #set(&cache.wl_head, wl_key, i + 1)
   }
 }
 
 fn metrics_cache_push_cloned(cache: *CpMetricsCache, m: *const LiveMetric) in region {
   lm := LiveMetric{
-    instance_id: #clone(m.instance_id),
-    node_name: #clone(m.node_name),
-    namespace: #clone(m.namespace),
-    workload: #clone(m.workload),
+    instance_id: mem.clone(m.instance_id),
+    node_name: mem.clone(m.node_name),
+    namespace: mem.clone(m.namespace),
+    workload: mem.clone(m.workload),
     cpu_pct: m.cpu_pct,
     mem_mib: m.mem_mib,
     log_offset: m.log_offset,
@@ -759,7 +782,7 @@ fn cp_wait_or_stop(cp: *ControlPlane, dur_ns: i64) bool {
   sync.lock(&cp.stop_lock)
   defer sync.unlock(&cp.stop_lock)
   if cp.stopping { return false }
-  _ = sync.condition_wait_timeout(&cp.stop_cond, &cp.stop_lock, dur_ns) catch .TimedOut
+  _ = sync.condition_wait_timeout(&cp.stop_cond, &cp.stop_lock, dur_ns) catch {}
   return !cp.stopping
 }
 
@@ -785,10 +808,10 @@ fn cp_dev_agent_loop(p: DevAgentParams) {
     }
     defer close_store(&agent_store)
     cfg := AgentConfig{
-      server_url: #clone(p.server_url),
-      token: #clone(p.token),
-      node_name: #clone(p.node_name),
-      address: #clone(p.address),
+      server_url: mem.clone(p.server_url),
+      token: mem.clone(p.token),
+      node_name: mem.clone(p.node_name),
+      address: mem.clone(p.address),
       labels_dcf: "role = dev\n",
       cpu_total: 4000,
       mem_total: 4294967296,
@@ -825,8 +848,8 @@ pub fn serve_control_plane_opts(
         fail .InvalidInput
       }
       in server_mem {
-        token = #clone(sa.token)
-        node_key = #clone(sa.node_key)
+        token = mem.clone(sa.token)
+        node_key = mem.clone(sa.node_key)
       }
       if token.len == 0 {
         console.println("desk server: OIDC-only mode (no master token); node credentials are signed with a key derived from the cluster master key")
@@ -1038,10 +1061,10 @@ pub fn serve_control_plane_opts(
           } else {
             dev_params.db_path = ":memory:"
           }
-          dev_params.server_url = #clone(base_url)
-          dev_params.token = #clone(token)
+          dev_params.server_url = mem.clone(base_url)
+          dev_params.token = mem.clone(token)
           dev_params.node_name = "local"
-          dev_params.address = #clone(display_host)
+          dev_params.address = mem.clone(display_host)
         }
         dev_th = posix.spawn(cp_dev_agent_loop, #take(&dev_params), .{ stack_size: 1024 * 1024 }) catch no_t
       }

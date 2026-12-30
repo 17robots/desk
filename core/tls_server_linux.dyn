@@ -19,12 +19,13 @@ use "core/sync/atomic"
 use tpool "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
+use "core/mem"
 use kittls "../deps/kit/tls"
 
 fn socket_clear_ipv6_v6only(fd: isize) {
   off: i32 = 0
   // Linux IPPROTO_IPV6 = 41, IPV6_V6ONLY = 26
-  _ = sys.syscall5(sys.Setsockopt, fd, 41, 26, #cast(usize, &off), #sizeof(i32))
+  _ = sys.syscall5(sys.Setsockopt, fd, 41, 26, #cast(usize, &off), #typeof(i32).size)
 }
 
 const SslCtrlSetTlsextServernameCb: i32 = kittls.SslCtrlSetTlsextServernameCb
@@ -35,7 +36,7 @@ const SslVerifyPeerStrict: i32 = kittls.SslVerifyPeer | kittls.SslVerifyFailIfNo
 const SslFiletypePem: i32 = kittls.SslFiletypePem
 
 fn c_path_z(s: str) *const u8 in region {
-  buf := #alloc([]u8, s.len + 1)
+  buf := #alloc_many(u8, s.len + 1)
   for i in 0..s.len { buf[i] = s[i] }
   buf[s.len] = 0
   return #cast(*const u8, &buf[0])
@@ -79,7 +80,7 @@ fn tls_mtls_http_do(
   bare_host := strip_ip_brackets(host)
   tconn := try kittls.client_connection_alloc(ctx, conn.descriptor, bare_host)
   defer {
-    _ = kittls.shutdown(tconn) catch .Nothing
+    _ = kittls.shutdown(tconn) catch {}
     kittls.connection_release(&tconn)
   }
   oct4: [4]u8
@@ -180,7 +181,7 @@ fn serve_control_plane_listener(
   }
 
   worker_count: usize = 4
-  workers := #alloc([]evented.Worker, worker_count)
+  workers := #alloc_many(evented.Worker, worker_count)
 
   bind_disp := format_bind_url_host(bind_host)
   if has_tls && tls_client_ca.len > 0 {
@@ -288,7 +289,7 @@ fn list_sorted_tls_dir_names(tls_dir: str) []str in region {
   #reserve(&names, entries.len)
   for e in entries {
     if !strings.ends_with(e.name, ".crt") && !strings.ends_with(e.name, ".pem") { continue }
-    #push(&names, #clone(e.name))
+    #push(&names, mem.clone(e.name))
   }
   sort_strs(names[..])
   return names[..]
@@ -317,7 +318,24 @@ fn sni_dir_stat_sig(tls_dir: str) str in region out {
   tls_root := fs.Root{ path: tls_dir }
   names := list_sorted_tls_dir_names(tls_dir)
   b := strings.Builder{}
+  sbuf: [2048]u8
   for name in names {
+    if name.len < 256 {
+      region scratch(sbuf[..], label: "tls.sni_stat") {
+        base := name[..name.len - 4]
+        if base.len == 0 { continue }
+        kname := strings.format("{}.key", base)
+        sig := tls_cert_stat_sig_in(tls_root, name, kname)
+        if sig.len == 0 { continue }
+        in out {
+          strings.push(&b, base)
+          strings.push(&b, "=")
+          strings.push(&b, sig)
+          strings.push(&b, ";")
+        }
+      }
+      continue
+    }
     region scratch {
       base := name[..name.len - 4]
       if base.len == 0 { continue }
@@ -396,7 +414,7 @@ fn load_sni_dir_entries(tls_dir: str) []SniCertEntry in region out {
       if is_wc { host = base[1..] } // "_.example.com" -> ".example.com"
       in out {
         #push(&out_list, .{
-          host: #clone(host),
+          host: mem.clone(host),
           is_wildcard: is_wc,
           ctx: ctx,
         })
@@ -426,7 +444,7 @@ fn load_quic_sni_dir_entries(tls_dir: str) []SniCertEntry in region out {
       if is_wc { host = base[1..] }
       in out {
         #push(&out_list, .{
-          host: #clone(host),
+          host: mem.clone(host),
           is_wildcard: is_wc,
           ctx: ctx,
         })
@@ -567,7 +585,7 @@ fn tls_tunnel_bidirectional(
       }
     }
     if u_eof && u2c_off == u2c_len && !c_shut_w {
-      _ = kittls.shutdown(tconn) catch .Nothing
+      _ = kittls.shutdown(tconn) catch {}
       socket.shutdown(client_fd, socket.ShutdownWrite) catch {}
       c_shut_w = true
     }
@@ -633,7 +651,7 @@ fn tls_tunnel_bidirectional(
         if att.count == 0 {
           u_eof = true
           if !c_shut_w {
-            _ = kittls.shutdown(tconn) catch .Nothing
+            _ = kittls.shutdown(tconn) catch {}
             socket.shutdown(client_fd, socket.ShutdownWrite) catch {}
             c_shut_w = true
           }
@@ -1221,7 +1239,7 @@ fn remote_tls_stream_serve_conn(
   sync.unlock(&holder.lock)
   tconn := tconn_res
   defer {
-    _ = kittls.shutdown(tconn) catch .Nothing
+    _ = kittls.shutdown(tconn) catch {}
     kittls.connection_release(&tconn)
   }
 
@@ -1229,7 +1247,8 @@ fn remote_tls_stream_serve_conn(
 
   peer_ip_buf: [64]u8
   peer_ip_len: usize = 0
-  region peer_tmp {
+  peer_scratch: [128]u8
+  region peer_tmp(peer_scratch[..]) {
     peer_ip_len = copy_str_to_buf(peer_ip_buf[..], peer_ip_text(client.descriptor))
   }
   peer_ip := #cast(str, peer_ip_buf[..peer_ip_len])
@@ -1430,7 +1449,7 @@ fn remote_tls_stream_handle_conn(ctx: *RemoteTlsStreamConnCtx) {
     _ = atomic.fetch_sub_u32(&ctx.proxy.active_conns, 1, atomic.SeqCst)
   }
   region conn_mem(label: "tls.ingress_conn", limit: 8 * 1024 * 1024) {
-    buf := #alloc([]u8, IngressRecvBufSize)
+    buf := #alloc_many(u8, IngressRecvBufSize)
     remote_tls_stream_serve_conn(buf, &ctx.client, ctx.proxy, ctx.holder, nil, 0)
   }
 }
@@ -1457,8 +1476,8 @@ fn remote_tls_dispatch_init(workers: usize, queue_cap: usize) *RemoteTlsIngressD
   slot_cap := workers + queue_cap
   d := #alloc(RemoteTlsIngressDispatch)
   d.* = .{
-    slots: #alloc([]RemoteTlsConnSlot, slot_cap),
-    free_stack: #alloc([]usize, slot_cap),
+    slots: #alloc_many(RemoteTlsConnSlot, slot_cap),
+    free_stack: #alloc_many(usize, slot_cap),
     free_top: slot_cap,
     slot_lock: sync.mutex(),
     buf_pool: ingress_buf_pool_init(workers),
@@ -1508,7 +1527,7 @@ fn remote_tls_dispatch_worker(slot: *RemoteTlsConnSlot) {
     if from_pool {
       recv_buf = wb.recv_buf
     } else {
-      recv_buf = #alloc([]u8, IngressRecvBufSize)
+      recv_buf = #alloc_many(u8, IngressRecvBufSize)
     }
     defer {
       net.connection_close(&slot.client)
@@ -1534,7 +1553,7 @@ fn tls_hot_reload_tick(holder: *TlsContextHolder, ticks: u64) {
         rt_n += 1
       }
       sync.unlock(&holder.proxy.lock)
-      rts := #alloc([]RemoteIngressRoute, rt_n)
+      rts := #alloc_many(RemoteIngressRoute, rt_n)
       for i in 0..rt_n {
         rts[i] = .{
           base: .{ host: #cast(str, host_bufs[i][..host_lens[i]]) },
@@ -1924,7 +1943,7 @@ fn collect_h2_forwarded_headers(raw_req: []const u8, hdr_len_in: usize, host: st
   } else if has_client_xff {
     #push(&out, .{ name: "X-Forwarded-For", value: strings.text(&xff_b) })
   } else if ip_txt.len > 0 {
-    #push(&out, .{ name: "X-Forwarded-For", value: #clone(ip_txt) })
+    #push(&out, .{ name: "X-Forwarded-For", value: mem.clone(ip_txt) })
   }
   return out[..]
 }

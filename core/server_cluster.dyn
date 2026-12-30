@@ -5,8 +5,8 @@ use "core/io"
 use json "core/encoding/json"
 use "core/strings"
 use "std/net/http"
-use "std/net/http/evented"
 use "std/sync"
+use "core/mem"
 use sq "vendor/sqlite"
 
 fn cp_list_volumes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !io.IoErr {
@@ -73,10 +73,8 @@ fn cp_expand_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
-      return
-    }
+    parsed := try parse_json_body(res, req)
+    if parsed == nil { return }
     ns := json.get<str>(parsed, "namespace") catch "default"
     name := json.get<str>(parsed, "name") catch ""
     new_size := json.get<i64>(parsed, "size_bytes") catch 0
@@ -148,10 +146,8 @@ fn cp_detach_volume(res: *http.Response, req: *const http.Request, cp: *ControlP
       try send_json(res, 401, json_err("unauthorized"))
       return
     }
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
-      return
-    }
+    parsed := try parse_json_body(res, req)
+    if parsed == nil { return }
     ns := json.get<str>(parsed, "namespace") catch "default"
     name := json.get<str>(parsed, "name") catch ""
     if name.len == 0 {
@@ -281,7 +277,7 @@ fn cp_ensure_spec_cache(cp: *ControlPlane, rev: *const RevisionRecord) {
 
   next := CpSpecCache{ rev_id: rev.id, ver: cur_ver, initialized: true }
   in next.mem {
-    next.cluster_hash = #clone(rev.cluster_hash)
+    next.cluster_hash = mem.clone(rev.cluster_hash)
     if rev.id > 0 && rev.canonical_dcf.len > 0 {
       loaded := parse_stored_cluster_source(rev.canonical_dcf, "cached_spec.dcf")
       if loaded.ok {
@@ -342,8 +338,8 @@ fn cp_snapshot_autoscale_spec(cp: *ControlPlane) CpAutoscaleSpecSnap in region {
     }
     sync.unlock(&cp.spec_lock)
     if !has_c || !any_scale || w_cnt == 0 { return .{} }
-    wls := #alloc([]CpAutoscaleWorkloadSnap, w_cnt + margin_cnt)
-    buf := #alloc([]u8, byte_need + margin_b)
+    wls := #alloc_many(CpAutoscaleWorkloadSnap, w_cnt + margin_cnt)
+    buf := #alloc_many(u8, byte_need + margin_b)
     margin_cnt *= 2
     margin_b *= 2
     n: usize = 0
@@ -413,8 +409,8 @@ fn cp_snapshot_routes(cp: *ControlPlane) []CpRouteSnap in region {
     }
     sync.unlock(&cp.spec_lock)
     if cnt == 0 { return [] }
-    snaps := #alloc([]CpRouteSnap, cnt + margin_cnt)
-    buf := #alloc([]u8, byte_need + margin_b)
+    snaps := #alloc_many(CpRouteSnap, cnt + margin_cnt)
+    buf := #alloc_many(u8, byte_need + margin_b)
     margin_cnt *= 2
     margin_b *= 2
     n: usize = 0
@@ -481,17 +477,17 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
         #reserve(&node_addrs, nodes.len)
         for n in nodes {
           if n.status != "not_ready" && n.address.len > 0 {
-            node_addrs[n.name] = n.address
+            #set(&node_addrs, n.name, n.address)
           }
         }
-        next_asgn := #alloc([]isize, assignments.len)
+        next_asgn := #alloc_many(isize, assignments.len)
         asgn_head: map[str]usize
         asgn_tail: map[str]usize
         #reserve(&asgn_head, assignments.len)
         #reserve(&asgn_tail, assignments.len)
         asgn_kcap: usize = 0
         for ai in 0..assignments.len { asgn_kcap += assignments[ai].namespace.len + 1 + assignments[ai].workload.len }
-        asgn_kbuf := #alloc([]u8, asgn_kcap)
+        asgn_kbuf := #alloc_many(u8, asgn_kcap)
         asgn_kpos: usize = 0
         for ai in 0..assignments.len {
           next_asgn[ai] = -1
@@ -501,13 +497,15 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
           need := a.namespace.len + 1 + a.workload.len
           k := ns_name_key_buf(asgn_kbuf[asgn_kpos..asgn_kpos + need], a.namespace, a.workload)
           asgn_kpos += need
-          prev_t := asgn_tail[k] catch assignments.len
+          prev_t := assignments.len
+          prev_tp := #get(&asgn_tail, k) catch nil
+          if prev_tp != nil { prev_t = prev_tp.* }
           if prev_t < assignments.len {
             next_asgn[prev_t] = #cast(isize, ai)
-            asgn_tail[k] = ai
+            #set(&asgn_tail, k, ai)
           } else {
-            asgn_head[k] = ai
-            asgn_tail[k] = ai
+            #set(&asgn_head, k, ai)
+            #set(&asgn_tail, k, ai)
           }
         }
         key_buf: [512]u8
@@ -528,10 +526,14 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
           )
           ep_n: usize = 0
           rk := ns_name_key_buf(key_buf[..], r.namespace, r.workload)
-          ai := asgn_head[rk] catch assignments.len
+          ai := assignments.len
+          ai_p := #get(&asgn_head, rk) catch nil
+          if ai_p != nil { ai = ai_p.* }
           for ai < assignments.len {
             a := &assignments[ai]
-            node_addr := node_addrs[a.node_name] catch ""
+            node_addr := ""
+            node_addr_p := #get(&node_addrs, a.node_name) catch nil
+            if node_addr_p != nil { node_addr = node_addr_p.* }
             if node_addr.len > 0 {
               p := a.port
               if p <= 0 { p = r.port }
@@ -556,10 +558,14 @@ fn cp_routes(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
             )
             cep_n: usize = 0
             ck := ns_name_key_buf(key_buf[..], r.namespace, r.canary.target)
-            ci := asgn_head[ck] catch assignments.len
+            ci := assignments.len
+            ci_p := #get(&asgn_head, ck) catch nil
+            if ci_p != nil { ci = ci_p.* }
             for ci < assignments.len {
               a := &assignments[ci]
-              c_addr := node_addrs[a.node_name] catch ""
+              c_addr := ""
+              c_addr_p := #get(&node_addrs, a.node_name) catch nil
+              if c_addr_p != nil { c_addr = c_addr_p.* }
               if c_addr.len > 0 {
                 cp_p := a.port
                 if cp_p <= 0 { cp_p = r.port }
@@ -659,11 +665,11 @@ fn cp_snapshot_netpol_cluster(cp: *ControlPlane, out_has: *bool) ClusterSpec in 
       out_has.* = true
       return .{ multi_tenant: mt }
     }
-    nps := #alloc([]NetworkPolicySpec, np_cnt + margin_cnt)
-    wls := #alloc([]WorkloadSpec, wl_cnt + margin_cnt)
-    afs := #alloc([]str, af_cnt + margin_sub)
-    ports := #alloc([]u16, port_cnt + margin_sub)
-    buf := #alloc([]u8, byte_need + margin_b)
+    nps := #alloc_many(NetworkPolicySpec, np_cnt + margin_cnt)
+    wls := #alloc_many(WorkloadSpec, wl_cnt + margin_cnt)
+    afs := #alloc_many(str, af_cnt + margin_sub)
+    ports := #alloc_many(u16, port_cnt + margin_sub)
+    buf := #alloc_many(u8, byte_need + margin_b)
     margin_cnt *= 2
     margin_sub *= 2
     margin_b *= 2
@@ -755,7 +761,7 @@ fn cp_try_snapshot_netpol_cache(cp: *ControlPlane, rev_id: i64, cluster_hash: st
     }
     sync.unlock(&cp.spec_lock)
     if !matched { return "" }
-    buf := #alloc([]u8, need)
+    buf := #alloc_many(u8, need)
     copied := false
     sync.lock(&cp.spec_lock)
     if cp.netpol_cache.initialized && cp.netpol_cache.rev_id == rev_id && cp.netpol_cache.cluster_hash == cluster_hash && cp.netpol_cache.ver == cur_ver && cp.netpol_cache.response_json.len == need {
@@ -863,8 +869,8 @@ fn cp_netpol(res: *http.Response, req: *const http.Request, cp: *ControlPlane) !
     if end_ver == cur_ver {
       next := CpNetpolCache{ rev_id: rev.id, ver: cur_ver, initialized: true }
       in next.mem {
-        next.cluster_hash = #clone(rev.cluster_hash)
-        next.response_json = #clone(body)
+        next.cluster_hash = mem.clone(rev.cluster_hash)
+        next.response_json = mem.clone(body)
       }
       old := CpNetpolCache{}
       sync.lock(&cp.spec_lock)
